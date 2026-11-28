@@ -332,6 +332,20 @@ EXPECTATIONS = {
     # KBStorageHelper.delete_storage(kb_path) → shutil.rmtree(kb_path)
     # arbitrary directory delete.  Depends alias current_user stays clean.
     'CVE-2026-42048_langflow_kb_bulk_delete.py': {'7005': 1},
+    # CVE-2026-8481 (IBM Langflow OSS 1.0.0-1.10.0, GHSA-6jrp-2cpp-fpm4,
+    # fix-side alias GHSA-2wcq-pvw2-xh7v, IBM bulletin 7278923, CVSS 9.9,
+    # CWE-94): POST /api/v1/validate/code executes the submitted Python
+    # code — Code.code (FastAPI Pydantic body-model route param, Fix 118
+    # source) → validate_code(code.code) → ast.parse(code) → FunctionDef
+    # node → compile(ast.Module(body=[node])) → exec(code_obj,
+    # exec_globals); definition-time code execution (def f(x=__import__
+    # ("os").system("..."))).  Native detection, zero engine change (GT
+    # task 8160 row 23273, validate.py:67).  Fixed in v1.10.1: compile
+    # only, exec path and _create_langflow_execution_context removed.
+    # Frozen from repro dry-run task 8161 row 23277 (mini line 88).
+    # Negative control: CVE-2026-8481_langflow_validate_code_fixed.py
+    # (the 1.10.1 compile-only shape) is in FORBIDDEN and must stay 0.
+    'CVE-2026-8481_langflow_validate_code_exec.py': {'7001': 1},
     # Fix 160a/b/c (CVE-2026-97677 Langflow 1.0.0–1.12.2, IBM bulletin
     # 7290694, fixed 1.12.3 fec71dca): FileContentRetrieverComponent's
     # persistent_dir StrInput is flow-author data (Fix 160a component-input
@@ -1189,6 +1203,11 @@ EXPECTATIONS = {
 # ServerShell et al.).  A regression here re-opens the whole CLI FP family.
 FORBIDDEN = {
     'ProbeShell.php': ('1011', '1002', '1006'),
+    # CVE-2026-8481 negative control (langflow v1.10.1 compile-only
+    # validate): same route/body-model/AST walk, FunctionDef branch has
+    # compile() but NO exec — a 7001 row here means the detection fires
+    # on the compile/ast shapes instead of the exec sink.
+    'CVE-2026-8481_langflow_validate_code_fixed.py': ('7001',),
     # CVE-2026-124490 safe-escape contrast: the real module echoes every
     # request-derived value through OpenEMR's official output helpers
     # (attr/attr_js/js_escape/text — library/htmlspecialchars.inc.php
@@ -1287,7 +1306,12 @@ def main() -> int:
         proc = subprocess.run(
             [sys.executable, os.path.join(REPO, 'kunlun.py'), 'scan',
              '-t', scan_dir, '--yes', '-lan', _lang68, '--no-cache'],
-            cwd=REPO, capture_output=True, text=True, env=env, timeout=2400)
+            # 3600s: corpus grew past the old 2400s calibration (2026-11-28
+            # CVE-2026-8481 gates: inner scan hit exactly 2400s and raised
+            # an unhandled TimeoutExpired -> spurious REPRO=1; full
+            # cve_regressions scan measures ~40min+ under load).  Harness
+            # fix only — expectations unchanged.
+            cwd=REPO, capture_output=True, text=True, env=env, timeout=3600)
         m = None
         for line in (proc.stdout + '\n' + proc.stderr).splitlines():
             if 'TaskID' in line:
