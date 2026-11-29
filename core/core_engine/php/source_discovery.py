@@ -396,6 +396,57 @@ FRAMEWORK_CONFIGS = {
         },
         'global_source_functions': set(),
     },
+    'joomla': {
+        # Fix 164 (CVE-2026-48939): Joomla CMS / extension request sources.
+        # Joomla code reads user input through the Application's Input
+        # object (Joomla\CMS\Input\Input):
+        #   $app = Factory::getApplication();  $jinput = $app->input;
+        #   $files = $jinput->files->get('jform');
+        # The Input sub-bags (files/post/request/cookie) and the typed
+        # JInput getters are the web source vocabulary.  add_framework()
+        # cross-products request_object_names x request_methods into
+        # source_members, so 'jinput' x 'files' yields '$jinput.files' —
+        # exactly the member chain the graph analyzer rebuilds at the
+        # `$jinput->files` property node (exact-match arm of
+        # _is_source_member_uncached).
+        # $app is deliberately NOT a request object: Application::get()
+        # reads site CONFIG, not request data.  The ->input PROPERTY is
+        # handled through the intermediate receiver-chain prefixes
+        # ('input.get', 'input.files') rebuilt per call site by
+        # knowledge_bridge._php_call_site_member_chains (Fix 164b) —
+        # inline `$app->input->files->get(...)` chains and the MVC trait
+        # form $this->app->input both qualify through them.
+        # Fix 164c: the TYPED getters are NOT registered — the int family
+        # casts to a primitive and the cmd/word/base64 family filters to a
+        # quote-free charset; their return values are sanitized at the
+        # source and cannot carry XSS/SQLi payloads (task 8271: 7 echo rows
+        # on input.getInt members were all int-cast FPs).  See the
+        # request_methods note below for the full vocabulary rationale.
+        'request_object_names': {'$jinput', 'jinput', '$input', 'input'},
+        # Fix 164c: only the payload-grade accessors are registered.  Joomla
+        # Input::get defaults to $filter='cmd' (framework source verified,
+        # Joomla\Input\Input::get → FilterInput::clean cmd → [A-Za-z0-9_.-],
+        # quotes and brackets stripped) — plain get/getBase64/getCmd/getWord/
+        # getInt-family returns are charset-filtered at the source and cannot
+        # carry XSS/SQLi/upload payloads (task 8271: every echo row on
+        # plain-get members was a charset FP).  Registered: the typed RAW
+        # and string-grade getters, plus the BAG names — Files::get
+        # overrides the filter and returns the decoded raw file array
+        # (name/tmp_name), the actual CVE-2026-48939 source primitive.
+        'request_methods': {
+            'files', 'post', 'request', 'cookie',
+            'getString', 'getRaw', 'getArray',
+        },
+        # Fix 164c: no extra_source_members.  An '$app.input' prefix member
+        # would wildcard EVERY method under it (set, getInt, ...) back in
+        # as sources.  It is also unnecessary for the method-call form:
+        # _php_call_site_member_chains enumerates every intermediate
+        # prefix of the receiver chain, so $app->input->get('x') matches
+        # via 'input.get' and $this->app->input->files->get(...) via
+        # 'input.files' — without a receiver-blind wildcard.
+        'extra_source_members': set(),
+        'global_source_functions': set(),
+    },
     'slim': {
         # Fix 59: Slim Framework — route closures receive ($request, $response, $args)
         # via DI; PSR-7 ServerRequestInterface methods return attacker data.
@@ -719,6 +770,34 @@ def detect_framework(project_dir: str) -> Optional[str]:
         return 'thinkphp'
     if os.path.isdir(os.path.join(project_dir, 'application', 'controllers')):
         return 'codeigniter'
+
+    # Fix 164 (CVE-2026-48939): Joomla CMS or extension tree.  Every Joomla
+    # PHP file opens with the _JEXEC execution guard
+    # (defined('_JEXEC') or die) — extension-only corpora (com_icagenda:
+    # site/ admin/ + <extension> manifest, no composer.json) carry none of
+    # the full-CMS markers, but the guard is universal to both.  Sampled
+    # (first ~40 php files' heads) — same walk shape as the WordPress
+    # fallback below, and mutually exclusive with it (WP plugins never
+    # gate on _JEXEC).
+    _joomla_checked = 0
+    for _root, _dirs, _fs in os.walk(project_dir):
+        if 'vendor' in _root:
+            continue
+        for _f in _fs:
+            if not _f.endswith('.php'):
+                continue
+            try:
+                with open(os.path.join(_root, _f), 'r', encoding='utf-8', errors='ignore') as _fh:
+                    _head = _fh.read(4096)
+                if '_JEXEC' in _head:
+                    return 'joomla'
+            except OSError:
+                continue
+            _joomla_checked += 1
+            if _joomla_checked >= 40:
+                break
+        if _joomla_checked >= 40:
+            break
 
     # Fix 52r: WordPress plugin detection — hooks entry files
     # (add_action / register_rest_route / register_activation_hook)

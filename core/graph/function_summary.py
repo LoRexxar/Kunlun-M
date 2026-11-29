@@ -39,6 +39,36 @@ logger = logging.getLogger("KunlunLog")
 # BFS 递归深度上限
 _MAX_TRACE_DEPTH = 15
 
+# ── Fix 163a (CVE-2026-48939): path-enumeration budget for the return DFS ──
+# _trace_return_value explores DFG paths with a PER-PATH visited set (copied
+# at every level) and a depth cap, but NO bound on TOTAL work.  On functions
+# whose DFG is a high-branching DAG — e.g. a 30-statement `$this->content .=`
+# concat chain where every operand hangs off every spine node (icagenda
+# RegistrationsModel::getContent, 197-file corpus) — the DFS enumerates the
+# full exponential path space (py-spy: 2M calls in 57s for ONE function,
+# maxdepth pinned at the cap; the scan never reaches the rule phase).  The
+# budget bounds the enumeration per function: on exhaustion the trace is
+# incomplete, so the function gets NO summary (unknown) and is marked
+# processed instead of deferred (re-tracing would burn the same budget with
+# no new information).  Soundness: a bound cut is the same contract as the
+# depth cap (Fix 17b — neither sets has_unresolved_call), and functions
+# without a summary keep the analyzer's own scan-time trace as their
+# channel — the summary is an optimization, not the only verdict path.
+_TRACE_CALL_BUDGET = 500_000  # _trace_return_value invocations per function
+_trace_budget_state = {"n": 0, "cut": False, "active": False}
+
+
+def _budget_exceeded() -> bool:
+    _st = _trace_budget_state
+    if not _st["active"]:
+        return False
+    _st["n"] += 1
+    if _st["n"] > _TRACE_CALL_BUDGET:
+        _st["cut"] = True
+        return True
+    return False
+
+
 # Fix 53-perf: per-graph __construct node index (52z-3 scan cache)
 _CTOR_NODES_CACHE: dict[int, list[int]] = {}
 # Fix 63b (perf): memoize the per-(ctor, property) assign lookup. The 53-perf
@@ -561,6 +591,15 @@ def build_function_summaries(
             return_flows = _collect_return_flows(
                 graph, fd["return_vids"], fd["own_vids"], fd["param_idx"], eidx
             )
+            if _trace_budget_state["cut"]:
+                # Fix 163a: the path enumeration hit the budget — the trace
+                # is incomplete, so partial flows must NOT be aggregated into
+                # a definitive verdict.  No summary, mark processed (defer
+                # would re-burn the same budget), keep the analyzer's
+                # scan-time trace as this function's channel.
+                processed.add(vid)
+                stats["budget_cut"] = stats.get("budget_cut", 0) + 1
+                continue
             if not return_flows:
                 processed.add(vid)
                 continue
@@ -639,12 +678,16 @@ def _collect_return_flows(
     from utils.igraph_compat import _vattr
 
     flows = []
-    for ret_vid in return_vids:
-        for tgt, role, _ in eidx["ast_ch"].get(ret_vid, []):
-            if role == "value":
-                flow = _trace_return_value(graph, tgt, own_vids, param_idx, set(), eidx)
-                if flow:
-                    flows.append(flow)
+    _trace_budget_state.update({"n": 0, "cut": False, "active": True})
+    try:
+        for ret_vid in return_vids:
+            for tgt, role, _ in eidx["ast_ch"].get(ret_vid, []):
+                if role == "value":
+                    flow = _trace_return_value(graph, tgt, own_vids, param_idx, set(), eidx)
+                    if flow:
+                        flows.append(flow)
+    finally:
+        _trace_budget_state["active"] = False
     return flows
 
 
@@ -715,6 +758,12 @@ def _trace_return_value(
     from core.graph.node_edge_schema import NodeLabel, AstRole
     from utils.igraph_compat import _vattr
 
+    if _budget_exceeded():
+        # Fix 163a: enumeration budget for this function is exhausted —
+        # the trace is incomplete.  Same contract as the depth cap below
+        # (Fix 17b): a bound cut is not an unresolved call, so
+        # has_unresolved_call stays False (no defer-loop starvation).
+        return {"origin": "", "origin_type": "unknown", "dep_params": [], "has_unresolved_call": False}
     if start_vid in visited or depth > _MAX_TRACE_DEPTH:
         # Fix 17b: a visited-set hit is a CYCLE (we are already tracing this
         # node higher in the stack), and a depth overflow is a trace bound —

@@ -1213,6 +1213,33 @@ EXPECTATIONS = {
     'rcube.php': {'1017': 1},
     'rcube_message.php': {'1000': 1, '1017': 2},
     'rcube_text2html.php': {'1002': 1},
+
+    # Fix 163a/164/164b/164c (CVE-2026-48939 iCagenda <4.0.8 unauth
+    # arbitrary file upload → RCE, CVSS 10.0, KEV): Joomla extension
+    # (com_icagenda) corpus.  GT chain: SubmitController::submit (token
+    # check only, no authz in 4.0.7) → SubmitModel::submit:592
+    # $jinput->files->get('jform') — the FILES bag (Files::get overrides
+    # the filter, returns the decoded raw file array; framework source
+    # verified Joomla\Input\Files) → $files['file'] → :616
+    # frontendFileUpload($file) → $filename=$file['name'] (extension
+    # preserved, .php kept) → File::upload($src,$dest,false) :1482 —
+    # Joomla's move_uploaded_file equivalent (Fix 164 CVI_1016 qualified
+    # vocab + tamper joomla.py EXTRA_SINKS line).  Fix 4.0.8 wraps
+    # MediaHelper::canUpload($file) authz gates around both call sites —
+    # an authorization fix, NOT a data-flow break, so the 4.0.8 file is
+    # not forbidden material (statically the taint remains; the 4.0.7
+    # byte-faithful mini carries the expectation, md5
+    # 0953c45703a3ee9aecb3f91d5f0d3008, dry-run task 8274 rows
+    # 23466/23467).  :1388 is the IMAGE arm (frontendImageUpload —
+    # stringToSlug + getimagesize mimetype forcing) in the same
+    # byte-faithful file: engine-correct detection of the same primitive,
+    # source-validated as not exploitable (FP, documented; included in
+    # the count — minimum per Fix 122).  Fix 163a is the perf half:
+    # _trace_return_value path enumeration budget (icagenda
+    # RegistrationsModel::getContent = 4.5M+ recursive calls, scan
+    # never finished; scan4 task 8270 first completed scan 113s, task
+    # 8271/8273 118s).
+    'SubmitModel.php': {'1016': 2},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1223,6 +1250,19 @@ EXPECTATIONS = {
 # ServerShell et al.).  A regression here re-opens the whole CLI FP family.
 FORBIDDEN = {
     'ProbeShell.php': ('1011', '1002', '1006'),
+    # CVE-2026-48939 negative control (joomla/, Fix 164c vocabulary
+    # guard): Joomla typed/charset-filtered Input accessors must NOT be
+    # XSS sources — getInt casts to int, plain get() defaults to the
+    # 'cmd' filter ([A-Za-z0-9_.-], quotes/brackets stripped; framework
+    # source verified Joomla\Input\Input::get), getCmd uses the same
+    # filter.  The three echoes in the control file are charset-safe.  A
+    # 1000 row here means the joomla request_methods regressed back to
+    # registering sanitized accessors, or the Fix 164b receiver-qualified
+    # gate stopped scoping marks to payload-grade receiver chains.  The
+    # payload-grade contrast is the FILES bag (Files::get returns the
+    # decoded raw file array) — that shape is SubmitModel.php, which
+    # must keep firing.
+    'CVE-2026-48939_typed_getter_control.php': ('1000',),
     # CVE-2026-8481 negative control (langflow v1.10.1 compile-only
     # validate): same route/body-model/AST walk, FunctionDef branch has
     # compile() but NO exec — a 7001 row here means the detection fires
@@ -1326,12 +1366,15 @@ def main() -> int:
         proc = subprocess.run(
             [sys.executable, os.path.join(REPO, 'kunlun.py'), 'scan',
              '-t', scan_dir, '--yes', '-lan', _lang68, '--no-cache'],
-            # 3600s: corpus grew past the old 2400s calibration (2026-11-28
-            # CVE-2026-8481 gates: inner scan hit exactly 2400s and raised
-            # an unhandled TimeoutExpired -> spurious REPRO=1; full
-            # cve_regressions scan measures ~40min+ under load).  Harness
-            # fix only — expectations unchanged.
-            cwd=REPO, capture_output=True, text=True, env=env, timeout=3600)
+            # 7200s: corpus keeps growing past each calibration (2400s
+            # raised 2026-11-28 CVE-2026-8481; 3600s raised 2026-11-30
+            # CVE-2026-48939 gates: REPRO hit exactly 3600s with the
+            # python sink-loop still progressing normally in
+            # ScanTask_8275.log — spurious TimeoutExpired, not a hang.
+            # Full cve_regressions scan measures ~90-100min under swap
+            # pressure on the 3GB box.  Harness fix only — expectations
+            # unchanged.
+            cwd=REPO, capture_output=True, text=True, env=env, timeout=7200)
         m = None
         for line in (proc.stdout + '\n' + proc.stderr).splitlines():
             if 'TaskID' in line:

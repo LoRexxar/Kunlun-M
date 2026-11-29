@@ -68,7 +68,7 @@ def enrich_taint(
     _stub_hits = None
     if source_registry is not None and hasattr(source_registry, 'is_source_member'):
         try:
-            _ua, _aa, _ = _get_enrich_adjacency(graph)
+            _ua, _aa, _, _, _ = _get_enrich_adjacency(graph)
             _stub_hits = _build_stub_source_hits(graph, _ua, _aa, source_registry)
         except Exception:
             _stub_hits = None
@@ -533,11 +533,18 @@ _ENRICH_EIDX_CACHE: dict = {}
 
 
 def _get_enrich_adjacency(graph: ig.Graph):
-    """Return (use_adj, alias_adj, dfg_member_in) for this graph.
+    """Return (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in).
 
     use_adj/alias_adj: source vid -> [target vid] for label 'use'/'alias'
     (iteration order = global edge order, same as EdgeSeq.select).
     dfg_member_in:    target vid -> [source vid] for labels 'dfg'/'member'.
+    member_in:        target vid -> [source vid] for label 'member' ONLY
+                     (Fix 164b: PHP call-site receiver chain reconstruction —
+                     dfg edges wander into value flows, only member edges are
+                     the structural receiver chain).
+    ast_callee_in:    operator vid -> callee vid for label 'ast' role
+                     'callee' (Fix 164b: locate the callee property node of a
+                     method/static call from the call operator).
     """
     key = id(graph)
     sig = (graph.vcount(), graph.ecount())
@@ -547,6 +554,8 @@ def _get_enrich_adjacency(graph: ig.Graph):
     use_adj: dict = {}
     alias_adj: dict = {}
     dfg_member_in: dict = {}
+    member_in: dict = {}
+    ast_callee_in: dict = {}
     for e in graph.es:
         lbl = e["label"]
         if lbl == "use":
@@ -555,9 +564,56 @@ def _get_enrich_adjacency(graph: ig.Graph):
             alias_adj.setdefault(e.source, []).append(e.target)
         elif lbl == "dfg" or lbl == "member":
             dfg_member_in.setdefault(e.target, []).append(e.source)
-    idx = (use_adj, alias_adj, dfg_member_in)
+            if lbl == "member":
+                member_in.setdefault(e.target, []).append(e.source)
+        elif lbl == "ast" and e.attributes().get("role") == "callee":
+            ast_callee_in.setdefault(e.source, e.target)
+    idx = (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in)
     _ENRICH_EIDX_CACHE[key] = (sig, idx)
     return idx
+
+
+def _php_call_site_member_chains(graph: ig.Graph, func_vid: int,
+                                  member_in: dict, ast_callee_in: dict) -> list[str]:
+    """Fix 164b (CVE-2026-48939): the receiver-qualified member chains of ONE
+    PHP method/static call site, rebuilt from its callee property node
+    upward along member edges (longest chain last):
+
+        $jinput->files->get('x')   -> ["files.get", "$jinput.files.get"]
+        $input->get('x')           -> ["$input.get"]
+        $this->app->input->get(x)  -> ["input.get", "app.input.get",
+                                       "$this.app.input.get"]
+
+    Consulted by _enrich_from_source_registry's 164b arm with is_source_member
+    (exact + suffix + prefix arms), so e.g. '$jinput.files.get' prefix-matches
+    the registered '$jinput.files'; also gates the receiver-blind Fix 72b
+    stub-hit marking for PHP method calls.
+    """
+    callee_vid = ast_callee_in.get(func_vid)
+    if callee_vid is None:
+        return []
+    callee = graph.vs[callee_vid]
+    if _vattr(callee, "label", "") != "identifier":
+        return []
+    chain = _vattr(callee, "name", "") or ""
+    if not chain:
+        return []
+    out: list[str] = []
+    cur = callee_vid
+    for _ in range(10):
+        member_edges = member_in.get(cur)
+        if not member_edges:
+            break
+        parent = graph.vs[member_edges[0]]
+        pname = _vattr(parent, "name", "") or ""
+        if not pname:
+            break
+        if chain.startswith(pname + "."):
+            break  # cycle / already prefixed
+        chain = f"{pname}.{chain}"
+        out.append(chain)
+        cur = member_edges[0]
+    return out
 
 
 def _build_stub_source_hits(graph: ig.Graph, use_adj: dict, alias_adj: dict,
@@ -766,6 +822,35 @@ def _enrich_from_source_registry(
         graph.vs[func_vid]["taint_type"] = "source"
         return True
 
+    # Fix 164b (CVE-2026-48939): receiver-qualified source arm for PHP method
+    # calls.  The call node's name is the BARE method name ('get'), and the
+    # Fix 72b stub fallback below marks it whenever ANY alias of the shared
+    # bare stub is a source member — receiver-blind.  On a Joomla corpus the
+    # bare 'get' stub is aliased to 'params.get', '$user.get', 'input.get',
+    # ... all at once, so ONE 'input.get' registration source-marked 1,105
+    # unrelated $params->get()/$user->get() call sites (task 8271: the
+    # "source function 'get'" FP family).  This arm rebuilds the receiver
+    # chain of THIS call site from its callee property node up along member
+    # edges ($jinput->files->get → ["files.get", "$jinput.files.get"]) and
+    # marks only on an is_source_member hit — exact, not union-approximate.
+    # _chains_hit is then reused as the 72b gate below: a bare-stub hit
+    # proves some OTHER call site's receiver qualified, never this one's.
+    _chains_hit = False
+    _php_mcall = False
+    if hasattr(source_registry, 'is_source_member'):
+        _v164 = graph.vs[func_vid]
+        _php_mcall = (_vattr(_v164, "type", "") == "method_call"
+                      and _vattr(_v164, "language", "") == "php")
+        if _php_mcall:
+            _ua164, _aa164, _dmi164, _member_in, _ast_callee_in = _get_enrich_adjacency(graph)
+            for _chain in _php_call_site_member_chains(graph, func_vid, _member_in, _ast_callee_in):
+                if source_registry.is_source_member(_chain):
+                    _chains_hit = True
+                    break
+            if _chains_hit:
+                graph.vs[func_vid]["taint_type"] = "source"
+                return True
+
     # Fix 72b: import-qualified fallback.  Module-attribute calls
     # (json.load, yaml.safe_load, os.system...) reach enrich_taint with
     # func_name='load' — the short attribute name — while the import
@@ -777,11 +862,20 @@ def _enrich_from_source_registry(
         # Fix 119e/119f: bucket-indexed adjacency + precomputed per-stub hit
         # verdicts instead of per-pair alias fan-out expansion (the MISP
         # corpus quadratic: 2.03e9 expansions → O(use_targets+alias_edges)).
-        _use_adj, _alias_adj, _ = _get_enrich_adjacency(graph)
+        _use_adj, _alias_adj, _dmi, _member_in, _ast_callee_in = _get_enrich_adjacency(graph)
         _stubs = _use_adj.get(func_vid, ())
         if _stub_hits is not None:
             for _sv in _stubs:
                 if _sv in _stub_hits:
+                    if _php_mcall and not _chains_hit:
+                        # Fix 164b: a bare-name stub hit proves SOME alias of
+                        # the shared stub is a source member — not that THIS
+                        # call site's receiver is one.  PHP method calls must
+                        # qualify through their own receiver chain (see the
+                        # 164b arm above); every other node shape (plain /
+                        # static calls, other languages) keeps the original
+                        # 72b semantics.
+                        continue
                     graph.vs[func_vid]["taint_type"] = "source"
                     return True
         else:
@@ -792,6 +886,8 @@ def _enrich_from_source_registry(
                     candidates.append(_vattr(graph.vs[alias_vid], "name", ""))
                 for cand in candidates:
                     if "." in cand and source_registry.is_source_member(cand):
+                        if _php_mcall and not _chains_hit:
+                            continue
                         graph.vs[func_vid]["taint_type"] = "source"
                         return True
 

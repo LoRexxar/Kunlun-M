@@ -28,6 +28,13 @@
     <framework name="Joomla" language="php" code="https://github.com/joomla/joomla-cms">
         <file value="images/joomla_black.png"/>
         <folder value="layout/joomla"/>
+        <!-- Fix 164 (CVE-2026-48939): full-CMS markers above; EXTENSION-only
+             corpora (com_*: site/ admin/ + <extension> manifest, no CMS tree)
+             are detected by the content-level _JEXEC guard in
+             tamper/php/joomla.py + source_discovery detect_framework —
+             file/folder fingerprints cannot express that, so the legacy CLI
+             line stays "Unknown Framework" for extension trees (display
+             only; authoritative detection is graph-side). -->
     </framework>
     <framework name="Drupal" language="php" code="https://github.com/drupal/drupal">
         <file value="core/lib/Drupal.php"/>
