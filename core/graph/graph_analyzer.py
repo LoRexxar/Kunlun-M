@@ -191,19 +191,33 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     "html.EscapeString", "url.QueryEscape",
     "shellescape.Quote",
     # JavaScript/TypeScript
+    # Fix 162f (CVE-2026-62643): the bare JS-only names (escape,
+    # unescape, sanitizeHtml) moved to _REPAIR_BARE_BY_LANG — same
+    # cross-language poisoning class as the Rails 'tag' entry: a PHP
+    # project defining its own escape()/sanitizeHtml() helper would be
+    # silently certified as a sanitizer.  encodeURIComponent/encodeURI
+    # stay flat (no realistic PHP collision).
     "encodeURIComponent", "encodeURI",
-    "DOMPurify.sanitize", "sanitizeHtml",
-    "escape", "unescape",
+    "DOMPurify.sanitize",
     # Ruby
     "ERB::Util.html_escape", "ERB::Util.url_encode",
     "CGI.escapeHTML", "CGI.escape",
     "Shellwords.escape", "Shellwords.shellescape",
     "ActiveRecord::SanitizationHelper.sanitize_sql",
     "params.to_unsafe_h",
-    # Rails ActionView helpers — auto HTML-escape content
-    "content_tag", "tag", "safe_join", "safe_concat",
-    "sanitize", "strip_links", "strip_tags",
-    "truncate", "excerpt", "word_wrap", "simple_format",
+    # Rails ActionView helpers — auto HTML-escape content.
+    # Fix 162f (CVE-2026-62643): the bare Rails helper names moved to
+    # _REPAIR_BARE_BY_LANG['ruby'].  A flat-set bare name is
+    # language-blind: PHP's Roundcube html::tag()/html::div()
+    # (program/lib/Roundcube/html.php @ 1.7.1) are RAW HTML builders —
+    # tag() concatenates '<'.$tagname.attrib_string().'>'.$content
+    # with NO escaping — yet the bare 'tag' entry certified
+    # html::div as a sanitizer in function_summary Pass 2, and the
+    # "member access inside safe function call" rule then killed the
+    # stored-XSS source read (show.php:709 self::$MESSAGE->body) for
+    # the whole CVE-2026-54433 campaign.  strip_tags stays in the
+    # flat set (it is also a real PHP built-in sanitizer).
+    "strip_tags",
     # Django open-redirect guard
     "url_has_allowed_host_and_scheme", "is_safe_url",
     # NOTE: expandString, getProperty, getPropertyValue, getSignature,
@@ -236,6 +250,33 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # Python URL/path safety validators
     "get_next_path", "is_safe_url", "is_safe_redirect",
 })
+
+# Fix 162f (CVE-2026-62643): language-scoped bare repair names.  These are
+# sanitizer names whose semantics belong to ONE language's framework stack;
+# in the flat set they are language-blind and poison every other language
+# (Roundcube html::tag is a raw HTML builder, Rails tag auto-escapes).
+# Consumers must union the language entry with _REPAIR_FUNCTIONS themselves
+# (graph_analyzer._is_repair_function via self.language; knowledge_bridge
+# and function_summary via the node's 'language' attribute).
+_REPAIR_BARE_BY_LANG: dict[str, frozenset[str]] = {
+    # Rails ActionView helpers — auto HTML-escape content
+    "ruby": frozenset({
+        "content_tag", "tag", "safe_join", "safe_concat",
+        "sanitize", "strip_links", "truncate", "excerpt",
+        "word_wrap", "simple_format",
+    }),
+    # JS global escape family (deprecated JS escape()/unescape())
+    "javascript": frozenset({"escape", "unescape", "sanitizeHtml"}),
+    "typescript": frozenset({"escape", "unescape", "sanitizeHtml"}),
+}
+
+
+def _repair_set_for_lang(lang: str) -> frozenset[str]:
+    """Fix 162f: _REPAIR_FUNCTIONS plus this language's scoped bare names."""
+    extra = _REPAIR_BARE_BY_LANG.get((lang or "").lower(), frozenset())
+    if not extra:
+        return _REPAIR_FUNCTIONS
+    return _REPAIR_FUNCTIONS | extra
 
 # Format-string sanitizers: sanitized ONLY when the format constant (arg0)
 # contains no string-passthrough conversion (%s/%f/%e/%g/%u).  Checked
@@ -952,6 +993,231 @@ class GraphAnalyzer:
         except Exception:
             return []
 
+    def _php_import_alias_map(self) -> dict:
+        """Fix 162 (CVE-2026-62643): per-file PHP ``use`` alias map.
+
+        Import nodes carry the FQN in ``name`` (e.g. ``GuzzleHttp\\Client``)
+        and the local alias in ``alias`` (``HttpClient`` for
+        ``use GuzzleHttp\\Client as HttpClient``).  Returns
+        ``{file_path: {alias_or_tail_segment: fqn}}``, built once.
+        """
+        cached = getattr(self, "_php_import_aliases", None)
+        if cached is not None:
+            return cached
+        amap: dict[str, dict[str, str]] = {}
+        try:
+            for v in self.graph.vs:
+                if _vattr(v, "label") != "import":
+                    continue
+                fqn = str(_vattr(v, "name", "") or "")
+                fp = str(_vattr(v, "file_path", "") or "")
+                if not fqn or not fp or "\\" not in fqn:
+                    continue
+                entries = amap.setdefault(fp, {})
+                alias = str(_vattr(v, "alias", "") or "")
+                if alias:
+                    entries[alias] = fqn
+                tail = fqn.rsplit("\\", 1)[-1]
+                entries[tail] = fqn
+        except Exception:
+            pass
+        self._php_import_aliases = amap
+        return amap
+
+    def _php_function_defs_by_name(self) -> dict:
+        """Fix 162: name -> [non-external definition vids] for php
+        function/method nodes with a real file.  Uniqueness is decided by
+        the CALLER (a name with several definitions stays unresolvable —
+        cross-file bare-name hijack discipline)."""
+        cached = getattr(self, "_php_func_def_idx", None)
+        if cached is not None:
+            return cached
+        idx: dict[str, list[int]] = {}
+        try:
+            for v in self.graph.vs:
+                if _vattr(v, "label") not in ("function", "method"):
+                    continue
+                if _vattr(v, "is_external", False):
+                    continue
+                fp = str(_vattr(v, "file_path", "") or "")
+                nm = str(_vattr(v, "name", "") or "")
+                if not fp or not nm:
+                    continue
+                idx.setdefault(nm, []).append(v.index)
+        except Exception:
+            pass
+        self._php_func_def_idx = idx
+        return idx
+
+    def _php_resolve_class_fqn(self, cls_name: str, file_path: str) -> str:
+        """Fix 162: resolve a NEW-expression class name to its FQN via the
+        file's ``use`` aliases (``new HttpClient`` -> ``GuzzleHttp\\Client``).
+        A name that is already namespace-qualified (contains ``\\``) returns
+        itself stripped; a bare local class with no matching import returns
+        "" (local classes resolve through use-edges, not this channel)."""
+        if not cls_name:
+            return ""
+        if "\\" in cls_name:
+            return cls_name.lstrip("\\")
+        amap = self._php_import_alias_map()
+        entries = amap.get(file_path) or {}
+        fqn = entries.get(cls_name)
+        return fqn or ""
+
+    def _php_own_new_fqns(self, fdef_vid: int, limit: int = 400) -> list[str]:
+        """Fix 162: FQNs of every ``new X(...)`` inside the function/method
+        owned by ``fdef_vid`` (bounded own-edge walk)."""
+        fqns: list[str] = []
+        try:
+            g = self.graph
+            fp = str(_vattr(g.vs[fdef_vid], "file_path", "") or "")
+            seen = {fdef_vid}
+            frontier = [fdef_vid]
+            for _ in range(limit):
+                nxt: list[int] = []
+                for cur in frontier:
+                    for e in self._edge_out(cur, "own"):
+                        t = e.target
+                        if t in seen:
+                            continue
+                        seen.add(t)
+                        tv = g.vs[t]
+                        if _vattr(tv, "label") == "operator" and \
+                                str(_vattr(tv, "raw_type", "") or "") == "New":
+                            cls = str(_vattr(tv, "name", "") or "")
+                            fqn = self._php_resolve_class_fqn(cls, fp)
+                            if fqn:
+                                fqns.append(fqn)
+                        nxt.append(t)
+                frontier = nxt
+                if not frontier:
+                    break
+        except Exception:
+            return []
+        return fqns
+
+    def _php_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
+        """Fix 162 (CVE-2026-62643 Roundcube): receiver-typed qualified
+        candidates for a php method call — ``GuzzleHttp\\Client.get`` for
+        ``$client->get($url)`` where the receiver's reaching def is a
+        factory call whose definition returns ``new HttpClient(...)``
+        (``use GuzzleHttp\\Client as HttpClient``).
+
+        PHP graph shape: the call op carries only the BARE method name;
+        the receiver identifier flows into the call op over a **dfg**
+        in-edge and is NOT among the call's ast children (ast children are
+        the args).  Type evidence, walked over reaching defs (bounded):
+
+        1. CONSTRUCTOR — ``$client = new HttpClient(...)``: the New op's
+           class name resolved through the file's use-aliases.
+        2. FACTORY — ``$client = rcube::get_http_client()``: the call's
+           callee (use-edge) is looked up among function/method
+           definitions BY NAME with a UNIQUENESS constraint (several
+           same-name definitions leave it unresolved — cross-file
+           bare-name hijack discipline), and the definition's own-subtree
+           New ops supply the class names.
+
+        QUALIFIED-only discipline: candidates are always
+        ``<FQN>.<method>`` (>= 2 segments, namespace-qualified FQN); bare
+        local class names yield nothing — those already resolve through
+        use-edges (Path B).  Returns [] when nothing resolvable.
+        """
+        try:
+            g = self.graph
+            # 1. receiver identifier: dfg in-edge from a $variable that is
+            #    not an ast child of the call (ast children are the args).
+            ast_children = {e.target for e in self._edge_out(vid, "ast")}
+            recv_vid = None
+            for e in self._edge_in(vid, "dfg"):
+                s = g.vs[e.source]
+                if (_vattr(s, "label") == "identifier"
+                        and str(_vattr(s, "name", "") or "").startswith("$")
+                        and e.source not in ast_children):
+                    recv_vid = e.source
+                    break
+            if recv_vid is None:
+                # Fix 162h (CVE-2026-62643 corpus miss): structural
+                # fallback — the callee identifier's member-edge parent IS
+                # the receiver.  The dfg receiver edge into the call op is
+                # deleted by the scanner's safe-call DFG cleanup when the
+                # call's external bare-name hub carries a propagated
+                # 'safe' stamp (PHP keeps the calibrated 102b hub
+                # semantics: the rc-171 corpus had 4 natively-safe
+                # Roundcube get() defs, so the 'get' hub was stamped safe
+                # and the any-safe cut removed the $client/$realurl dfg
+                # edges into the Guzzle call — a same-file mini with no
+                # same-name safe def detected it natively).  The member
+                # edge is AST structure: it survives every cut and names
+                # the SAME receiver node the dfg edge named.  Same
+                # $-identifier gate and not-an-ast-arg gate as the dfg
+                # path, so the binding population is unchanged.
+                for ce in self._edge_out(vid, "ast"):
+                    callee_t = g.vs[ce.target]
+                    if _vattr(callee_t, "label") != "identifier":
+                        continue
+                    for me in self._edge_in(ce.target, "member"):
+                        mr = g.vs[me.source]
+                        if (_vattr(mr, "label") == "identifier"
+                                and str(_vattr(mr, "name", "") or "").startswith("$")
+                                and me.source not in ast_children):
+                            recv_vid = me.source
+                            break
+                    if recv_vid is not None:
+                        break
+            if recv_vid is None:
+                return []
+            # 2. bounded reaching-def walk; call ops / New ops are type
+            #    producers, identifiers keep walking.
+            fqns: list[str] = []
+            seen: set[int] = set()
+            frontier = [recv_vid]
+            for _ in range(4):
+                nxt: list[int] = []
+                for rvid in frontier:
+                    if rvid in seen:
+                        continue
+                    seen.add(rvid)
+                    rn = g.vs[rvid]
+                    rlbl = _vattr(rn, "label")
+                    if rlbl == "identifier":
+                        for e in self._edge_in(rvid, "dfg"):
+                            if e.source not in seen:
+                                nxt.append(e.source)
+                        continue
+                    if rlbl == "operator":
+                        raw_t = str(_vattr(rn, "raw_type", "") or "")
+                        if raw_t == "New":
+                            fp = str(_vattr(rn, "file_path", "") or "")
+                            fqn = self._php_resolve_class_fqn(
+                                str(_vattr(rn, "name", "") or ""), fp)
+                            if fqn:
+                                fqns.append(fqn)
+                            continue
+                        if raw_t in ("MethodCall", "StaticCall",
+                                     "FunctionCall"):
+                            # factory call: callee name -> unique definition
+                            callee_nm = str(_vattr(rn, "callee", "") or "") \
+                                or str(_vattr(rn, "name", "") or "")
+                            if not callee_nm:
+                                continue
+                            defs = self._php_function_defs_by_name().get(
+                                callee_nm) or []
+                            if len(defs) != 1:
+                                continue  # unresolved or ambiguous
+                            fqns.extend(self._php_own_new_fqns(defs[0]))
+                            continue
+                frontier = [x for x in nxt if x not in seen]
+                if not frontier:
+                    break
+            fqns_clean = [fqn.replace("\\", "") for fqn in fqns]
+            # sink-name cleaning convention: the rule loader strips PHP
+            # namespace separators from qualified sink names
+            # (GuzzleHttp\Client::get -> GuzzleHttpClient.get), so the
+            # candidates align by dropping backslashes too.
+            return [f"{fqn}.{short_name}" for fqn in fqns_clean]
+        except Exception:
+            return []
+
     def _is_framework_callback_param(self, param_vid: int) -> tuple[str, str] | None:
         """Fix 135a (CVE-2026-90436): is this entry param a source because
         its enclosing method implements a known framework callback interface
@@ -1136,6 +1402,111 @@ class GraphAnalyzer:
             if fname and fname in names:
                 return f"function '{fname}'"
             return None
+        except Exception:
+            return None
+
+    def _washtml_callback_names(self) -> set[str]:
+        """Fix 162b (CVE-2026-62643): handler names registered on a
+        rcube_washtml washer in this scan: ``$washer->add_callback('link',
+        'rcmail_action_mail_index::washtml_link_callback')`` — arg0 is the
+        tag, arg1 the handler ('Class::method' or bare function name).
+        Project-scoped pairing (Fix 152 doctrine): requires an
+        rcube_washtml CLASS in the scan — roundcube and roundcube-derived
+        code only; arg1 must be a string literal."""
+        cache = getattr(self, "_wash_cb_names", None)
+        if cache is not None:
+            return cache
+        names = set()
+        try:
+            has_washtml = False
+            for v in self.graph.vs:
+                if (_vattr(v, "label", "") == "class"
+                        and str(_vattr(v, "name", "") or "") == "rcube_washtml"):
+                    has_washtml = True
+                    break
+            if has_washtml:
+                for v in self.graph.vs:
+                    if _vattr(v, "label", "") != "operator":
+                        continue
+                    if str(_vattr(v, "name", "") or "") != "add_callback":
+                        continue
+                    # must be a method call: callee identifier child
+                    # 'add_callback' carrying a receiver via member edge
+                    is_method = False
+                    for e in self._edge_out(v.index, "ast"):
+                        tv = self.graph.vs[e.target]
+                        if (_vattr(tv, "label", "") == "identifier"
+                                and str(_vattr(tv, "name", "") or "") == "add_callback"):
+                            for _me in self._edge_in(e.target, "member"):
+                                is_method = True
+                                break
+                            break
+                    if not is_method:
+                        continue
+                    # arg1 (the handler name), NOT arg0 (the tag literal)
+                    for e in self._edge_out(v.index, "ast"):
+                        if str(_vattr(e, "arg_index", "") or "") != "1":
+                            continue
+                        tv = self.graph.vs[e.target]
+                        if _vattr(tv, "label", "") == "const":
+                            lit = str(_vattr(tv, "name", "") or "")
+                            if len(lit) >= 2 and lit[0] in "'\"" and lit[-1] == lit[0]:
+                                names.add(lit[1:-1])
+        except Exception:
+            names = set()
+        self._wash_cb_names = names
+        return names
+
+    def _washtml_callback_param(self, param_vid: int) -> str | None:
+        """Fix 162b (CVE-2026-62643): is this one of the first three
+        parameters of a callback registered on a rcube_washtml washer?
+        rcube_washtml washes attacker-supplied e-mail HTML and dispatches
+        ``call_user_func($callback, $tagName, $this->wash_attribs($node),
+        $this->dumpHtml($node), $this)`` (rcube_washtml.php:617) — so a
+        registered callback's parameters 0/1/2 (tag, attribute string,
+        inner content) carry attacker mail data.  Position 3 is the washer
+        object itself and is NEVER tainted.  The registration is
+        ``->add_callback('link', 'Class::method')`` with an arg1 string
+        literal (see _washtml_callback_names).
+        Returns 'Class::method' description or None."""
+        try:
+            names = self._washtml_callback_names()
+            if not names:
+                return None
+            fn_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == "function":
+                    fn_vid = e.source
+                    break
+            if fn_vid is None:
+                return None
+            cls_name = ""
+            for e in self._edge_in(fn_vid, "own"):
+                pv = self.graph.vs[e.source]
+                if _vattr(pv, "label", "") == "class":
+                    cls_name = str(_vattr(pv, "name", "") or "")
+                    break
+            fname = str(_vattr(self.graph.vs[fn_vid], "name", "") or "").strip("$'")
+            if not fname:
+                return None
+            if cls_name:
+                registered = f"{cls_name}::{fname}" in names \
+                    or f"{cls_name}.{fname}" in names.replace("::", ".")
+            else:
+                registered = fname in names
+            if not registered:
+                return None
+            # parameter position: the function's parameter children
+            # ordered by lineno
+            params = [
+                e.target for e in self._edge_out(fn_vid, "own")
+                if _vattr(self.graph.vs[e.target], "label", "") == "parameter"
+            ]
+            params.sort(
+                key=lambda p: (_vattr(self.graph.vs[p], "lineno", 0) or 0, p))
+            if param_vid not in params or params.index(param_vid) > 2:
+                return None
+            return f"{cls_name}::{fname}" if cls_name else fname
         except Exception:
             return None
 
@@ -1481,6 +1852,45 @@ class GraphAnalyzer:
                                 or _q139.lower() in normalized_lower):
                             matched_name = _q139
                             callee_name = _q139
+                            _is_qualified_match = True
+                            break
+
+            if not matched_name:
+                # Fix 162 (CVE-2026-62643 Roundcube): php typed-receiver
+                # sink candidate.  A php method call ``$client->get($url)``
+                # resolves to the VARIABLE-qualified op name
+                # (``$client.get`` — receiver is a local $variable), which
+                # can never equal a qualified sink name
+                # (``GuzzleHttp\Client.get``) textually.  Resolve the
+                # receiver's type over dfg reaching defs — direct
+                # ``new HttpClient(...)`` or a UNIQUE factory definition
+                # (``rcube::get_http_client()`` returning new, with
+                # ``use GuzzleHttp\Client as HttpClient`` alias resolution)
+                # — and try ``<FQN>.<method>``.  The candidate stays
+                # QUALIFIED (namespace-qualified FQN), preserving the
+                # no-bare-name sink discipline; bare local classes never
+                # bind here (local class names are not in use-alias maps).
+                # Gate mirrors Fix 134/139: receiver segment must be a
+                # single unqualified ``$``-variable (``$client.get``) or a
+                # bare callee (no receiver info in the name at all) —
+                # multi-segment receivers (``$a.b.get`` chains) are left
+                # to Path B, and non-$ receivers are class literals.
+                _recv162 = normalized_callee.rsplit(".", 1)
+                if (self.language == "php"
+                        and call_type == OperatorType.METHOD_CALL.value
+                        and ("." not in normalized_callee
+                             or ("." not in _recv162[0]
+                                 and _recv162[0].startswith("$")))):
+                    _short162 = (_recv162[-1]
+                                 if "." in normalized_callee
+                                 else normalized_callee)
+                    _cands162 = self._php_receiver_typed_candidates(
+                        v.index, _short162)
+                    for _q162 in _cands162:
+                        if (_q162 in normalized_set
+                                or _q162.lower() in normalized_lower):
+                            matched_name = _q162
+                            callee_name = _q162
                             _is_qualified_match = True
                             break
 
@@ -4204,6 +4614,30 @@ class GraphAnalyzer:
                                 reason=(f"SOAP entry parameter '{uname}' "
                                         f"({_soap152}, nusoap dispatch)"),
                                 chain=[{"step": "soap_entry_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 162b (CVE-2026-62643): Roundcube washtml
+                    # sanitization callbacks.  rcube_washtml washes attacker
+                    # e-mail HTML and dispatches registered handlers via
+                    # call_user_func($callback, $tagName, wash_attribs($node),
+                    # dumpHtml($node), $this) — the first three parameters
+                    # carry attacker mail content (tag, attribute string,
+                    # inner HTML).  Pairing: ->add_callback('link',
+                    # 'Class::method') arg1 string literal + an rcube_washtml
+                    # class in the scan (roundcube only).
+                    if self.language == "php":
+                        _wash162b = self._washtml_callback_param(up_vid)
+                        if _wash162b is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (washtml callback %s, controllable)",
+                                uname, up_vid, _wash162b,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"washtml callback parameter '{uname}' "
+                                        f"({_wash162b}, attacker mail content)"),
+                                chain=[{"step": "washtml_callback_source", "vid": up_vid,
                                         "name": uname, "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
@@ -11933,13 +12367,16 @@ class GraphAnalyzer:
                 return True
             if self._registry_knows(clean):
                 return False
-        if clean in _REPAIR_FUNCTIONS:
+        # Fix 162f: union this analyzer's language-scoped bare names
+        # (Rails 'tag' must not repair PHP html::tag).
+        _rep162f = _repair_set_for_lang(self.language)
+        if clean in _rep162f:
             return True
         # For fluent API chains (e.g. "EntityQuery.use().from().where().queryOne"),
         # check the final method segment.
         dot = clean.rfind(".")
         tail = clean[dot + 1:] if dot >= 0 else clean
-        if tail != clean and tail in _REPAIR_FUNCTIONS:
+        if tail != clean and tail in _rep162f:
             return True
         # Fix 42v: bare 'preg_replace' is NOT unconditionally safe (an
         # arbitrary pattern can pass anything through), but the whitelist
@@ -12544,8 +12981,61 @@ class GraphAnalyzer:
                 return True
         return False
 
+    def _php_preg_pattern_fully_anchored(self, call_vid: int) -> bool:
+        """Fix 162d (CVE-2026-62643): is the ``preg_match`` pattern at
+        ``call_vid`` a full-string validator (``^...$`` both anchors)?
+
+        Mirrors the anchoring discipline ``check_branch_constraint``
+        already applies to regex BRANCH guards (``^`` and ``$`` anchors
+        mean the pattern constrains the WHOLE string).  A prefix-anchored
+        pattern validates only the prefix — ``if (!preg_match(
+        '~^https?://~i', $realurl))`` proves the SCHEME while host and
+        path stay attacker-controlled, which is exactly the Roundcube
+        modcss SSRF surface (is_local_url bypass family).  Dynamic
+        (non-const) patterns carry no anchoring evidence and are not
+        credited.  Returns False on any parse doubt.
+        """
+        try:
+            pat_vid = None
+            for ae in self._edge_out(call_vid, "ast"):
+                if str(_vattr(ae, "arg_index", "") or "") == "0":
+                    pat_vid = ae.target
+                    break
+            if pat_vid is None:
+                for ae in self._edge_out(call_vid, "ast"):
+                    if _vattr(ae, "role", "") == "arg":
+                        pat_vid = ae.target
+                        break
+            if pat_vid is None:
+                return False
+            pv = self.graph.vs[pat_vid]
+            if _vattr(pv, "label", "") != NodeLabel.CONST.value:
+                return False
+            raw = str(_vattr(pv, "name", "") or "").strip("'\"")
+            if len(raw) < 3:
+                return False
+            delim = raw[0]
+            if delim.isalnum() or delim in ("\\", " "):
+                return False
+            closing = delim
+            if delim in "([{<":
+                closing = ")]}>"["([{<".index(delim)]
+            end = raw.rfind(closing)
+            if end <= 0:
+                return False
+            pattern = raw[1:end]
+            return pattern.startswith("^") and pattern.endswith("$")
+        except Exception:
+            return False
+
     def _check_validation_call_matches(self, call_vid: int, call_name: str, var_name: str) -> bool:
         """Check if a validation call references *var_name*."""
+        # Fix 162d (CVE-2026-62643): preg_match only validates the whole
+        # value when its pattern is anchored at both ends.  Prefix-only
+        # patterns (scheme/host prefix checks) must not be credited as
+        # function-level guards — see _php_preg_pattern_fully_anchored.
+        if call_name == "preg_match" and not self._php_preg_pattern_fully_anchored(call_vid):
+            return False
         if call_name == "check_input_parameter":
             _ai = 0
             for ae in self._edge_out(call_vid, "ast"):
@@ -12674,6 +13164,20 @@ class GraphAnalyzer:
                                     if str(_arg_val).strip("'\"") == _vn:
                                         return True
                                 _ai += 1
+                        continue
+                    # Fix 162d (CVE-2026-62643): preg_match is only a
+                    # full-content validator when its pattern is anchored
+                    # at BOTH ends (^...$) — the same discipline
+                    # check_branch_constraint applies to regex branch
+                    # guards.  Prefix-anchored patterns validate only the
+                    # prefix: `!preg_match('~^https?://~i', $realurl)`
+                    # proves the scheme while host/path stay
+                    # attacker-controlled (Roundcube modcss SSRF surface);
+                    # the write-side counterpart
+                    # `preg_match('/^https?:\/\//i', $attrib['href'])`
+                    # gated the session-stored URL the same way.
+                    if (sv_name == "preg_match"
+                            and not self._php_preg_pattern_fully_anchored(sv)):
                         continue
                     # Check if the call references var_name.  Do NOT require
                     # role=="arg" edges: the PHP normalizer emits call

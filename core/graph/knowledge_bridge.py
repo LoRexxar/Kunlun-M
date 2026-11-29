@@ -28,6 +28,7 @@ taint_passthrough 是 function 上的常驻属性，与 parameter 上的 passthr
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from core.graph.node_edge_schema import NodeLabel
@@ -456,30 +457,56 @@ def _regex_has_dot_wildcard(regex: str) -> bool:
 
 
 def _is_regex_sanitize_safe(graph, func_vid: int) -> bool:
-    """检查正则替换函数的 arg[0]（pattern）是否为常量字符串且不含 dot wildcard。
+    """检查正则替换函数是否为白名单字符集剔除形态（Fix 162e，Fix 42v 判据对齐）。
 
-    遍历 func_vid 出发的 ast 边 + role=arg，按 arg_index 找到 arg[0]，
-    判断其 label 是否为 constant，并检查其正则内容是否含未转义的 `.`。
-    找不到 arg[0] 或不是常量时返回 False。
+    遍历 func_vid 出发的 ast 边 + role=arg，按 arg_index 找到 arg[0]（pattern）
+    与 arg[1]（replacement）。安全形态＝Fix 42v 分析器层已经承认的 whitelist
+    charset-strip：pattern 为**否定字符类** ``[^...]``（成员仅字面/转义字符，
+    不含 ``\\w`` 等宽类复入口），replacement 为常量——类外字符全部被删除，
+    输出被限定在白名单内，才是真正的消毒器。
+
+    旧判据"pattern 常量且无 dot wildcard"不健全：``/[\\x00-\\x1F]/``（正类，
+    只删控制字符）没有 dot，输出却仍是攻击者可控串——Roundcube
+    washtml_link_callback:1281 的 ``$attrib['href'] = preg_replace(
+    '/[\\x00-\\x1F]/', '', $attrib['href'])`` 正是被这条弱判据标 safe，
+    把 CVE-2026-62643 的 $_SESSION 桥→Guzzle SSRF 链整条杀死。正类剔除与
+    一切部分替换形态按 builtin_knowledge 的 passthrough[2] 语义透传污点。
     """
+    args: dict[int, int] = {}
     for e in graph.es.select(_source=func_vid, label="ast"):
         if _vattr(e, "role", "") != "arg":
             continue
-        arg_idx = _vattr(e, "arg_index", -1)
         try:
-            if int(arg_idx) != 0:
-                continue
+            args[int(_vattr(e, "arg_index", -1))] = e.target
         except (TypeError, ValueError):
             continue
-        target = graph.vs[e.target]
-        if _vattr(target, "label", "") != NodeLabel.CONST.value:
-            return False
-        name = _vattr(target, "name", "")
-        pattern = _extract_php_regex_pattern(name)
-        if not pattern:
-            return False
-        return not _regex_has_dot_wildcard(pattern)
-    return False
+    if 0 not in args:
+        return False
+    pat_v = graph.vs[args[0]]
+    if _vattr(pat_v, "label", "") != NodeLabel.CONST.value:
+        return False
+    name = _vattr(pat_v, "name", "")
+    pattern = _extract_php_regex_pattern(name)
+    if not pattern:
+        return False
+    # whitelist strip 形态：否定字符类，成员字面/转义-only（同 Fix 42v）
+    m = re.match(r"^\^?\[\^([^\]]*)\]$", pattern)
+    if not m:
+        return False
+    body = m.group(1)
+    if not re.fullmatch(
+            r"(?:[a-zA-Z0-9@ _\-#&=,;:!?/().\[\]{}~^$+*%|<>]"
+            r"|\\[-./\\]|[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9])*",
+            body):
+        return False
+    # replacement（arg1）必须是常量（通常为空串）
+    if 1 not in args:
+        return False
+    rep_v = graph.vs[args[1]]
+    if _vattr(rep_v, "label", "") == NodeLabel.CONST.value:
+        return True
+    rep = str(_vattr(rep_v, "name", "") or _vattr(rep_v, "value", "") or "")
+    return rep.strip("'\"") == ""
 
 
 # Fix 52z-9: names whose KNOWLEDGE safe=True entry is an ORM query-chain
@@ -1394,7 +1421,7 @@ def _enrich_repair_calls(graph: ig.Graph, repair_funcs: frozenset[str]) -> int:
     能正确识别包含 sanitizer 的 return path 为 safe。
     """
     from core.graph.node_edge_schema import NodeLabel as _NL
-    from core.graph.graph_analyzer import _CALL_TYPES
+    from core.graph.graph_analyzer import _CALL_TYPES, _REPAIR_BARE_BY_LANG
     count = 0
     for v in graph.vs:
         vlabel = _vattr(v, "label", "")
@@ -1410,7 +1437,15 @@ def _enrich_repair_calls(graph: ig.Graph, repair_funcs: frozenset[str]) -> int:
         # Match by callee name (short name like "htmlspecialchars")
         # or full name (like "html.escape", "shlex.quote")
         short = callee or (name.split(".")[-1] if "." in name else name)
-        if short in repair_funcs or name in repair_funcs:
+        # Fix 162f (CVE-2026-62643): language-scoped bare repair names.
+        # The flat set is language-blind — bare 'tag' (Rails helper)
+        # stamped taint_type=safe on PHP html::tag() call nodes
+        # (raw HTML builder), which function_summary 3a then read as
+        # a sanitizer return.  Union the NODE's language entry instead.
+        _lang162f = (_vattr(v, "language", "") or "").lower()
+        _extra162f = _REPAIR_BARE_BY_LANG.get(_lang162f, frozenset())
+        if (short in repair_funcs or name in repair_funcs
+                or short in _extra162f or name in _extra162f):
             graph.vs[v.index]["taint_type"] = "safe"
             count += 1
     return count

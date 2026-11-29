@@ -403,6 +403,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # unification (runs after config bridge + return DFG so def
             # sites already carry their incoming dfg edges)
             self._analyze_php_globals_array()
+            # Fix 162a (CVE-2026-62643): $_SESSION['K'][...] container
+            # store→load bridge (same phase discipline as Fix 141a)
+            self._analyze_php_superglobal_session()
+            # Fix 162c (CVE-2026-62643): DOM loader receiver-mutator
+            # (loadHTML arg → receiver object) so DOM parse roundtrips
+            # keep arg taint (runs before summaries are built)
+            self._analyze_php_dom_loader_mutators()
             # Fix 137d (CVE-2026-83542): java reference-semantics argument
             # write-back (callee mutation of a reference param is visible
             # on the caller's variable)
@@ -605,9 +612,43 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 if src_label == NodeLabel.IDENTIFIER.value:
                                     receiver_vid = member_source
                                 elif src_label == NodeLabel.OPERATOR.value:
-                                    current = member_source
-                                    member_found = True
+                                    # Fix 162g (CVE-2026-62643): nested method
+                                    # chain ``$a->foo()->bar()`` — the member edge
+                                    # points at the INNER CALL OP
+                                    # (``foo``'s call, whose return is ``bar``'s
+                                    # receiver).  The op itself carries NO member
+                                    # in-edge: the chain continues at the op's
+                                    # CALLEE identifier (which holds the op's own
+                                    # member chain down to the base receiver).
+                                    # Descend there and keep walking; without
+                                    # this the outer call got no receiver edge at
+                                    # all (Roundcube html::parse_attrib_string
+                                    # ``$document->getElementsByTagName('div')
+                                    # ->item(0)`` — the DOM roundtrip chain).
+                                    _descend = None
+                                    for _eid3 in self.graph.incident(
+                                            member_source, mode="out"):
+                                        _e3 = self.graph.es[_eid3]
+                                        if (self._elabel[_e3.index]
+                                                == EdgeLabel.AST.value
+                                                and self._erole[_e3.index]
+                                                == "callee"):
+                                            _t3 = _e3.target
+                                            if self._vlabel[_t3] == \
+                                                    NodeLabel.IDENTIFIER.value:
+                                                _descend = _t3
+                                                break
+                                    if _descend is not None and \
+                                            _descend not in visited_chain:
+                                        visited_chain.add(_descend)
+                                        current = _descend
+                                        member_found = True
+                                    else:
+                                        current = member_source
+                                        member_found = True
                                 break
+                        if receiver_vid is not None:
+                            break
                     if receiver_vid is not None or not member_found:
                         break
                 if receiver_vid is not None:
@@ -1897,6 +1938,242 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if added:
             logger.debug(
                 "[DFG] Fix141a $GLOBALS[k] cross-function links: %d edges",
+                added,
+            )
+
+    def _analyze_php_superglobal_session(self) -> None:
+        """Fix 162a (CVE-2026-62643): PHP ``$_SESSION['K']`` store→load bridge.
+
+        ``$_SESSION`` is the process-global session store: a value stored
+        by one handler (Roundcube washtml_link_callback:
+        ``$_SESSION['modcssurls'][$tempurl] = $attrib['href']``) is read
+        back by another handler (modcss.php:
+        ``$realurl = $_SESSION['modcssurls'][$url]``).  The graph keeps
+        per-site ``$_SESSION`` identifier nodes with a ``member`` chain
+        (container → literal outer key K → dynamic inner key); the
+        array-write machinery flows the stored value INTO the K node at
+        the write site (value dfg → ``modcssurls`` member node), and the
+        reader's K node flows OUT into the consuming assignment.  Missing
+        is the cross-scope link between the two K nodes.
+
+        This pass links, per literal outer key K, write sites (bucket node
+        with an incoming dfg edge) to read sites (bucket node with an
+        outgoing dfg edge) in a DIFFERENT enclosing scope, with
+        dfg(superglobal) edges — the Fix 141a ``$GLOBALS['k']`` doctrine.
+        Buckets hold BOTH attachment points so single- and double-subscript
+        writes both bridge:
+        - the K member-identifier node (double-subscript writes: the value
+          dfg lands on the outer key node);
+        - the ``$_SESSION`` container identifier node itself, when it has a
+          member child K (single-subscript writes: the value dfg may land
+          on the container node).
+
+        Scope discipline (FP containment): cross-scope pairs only
+        (same-scope accesses belong to the same-name machinery); def
+        requires a concrete incoming dfg edge (a stored value), use
+        requires an outgoing dfg edge (a consumed value) — no speculative
+        fan-out; buckets are keyed by LITERAL outer member name so
+        unrelated ``$_SESSION`` keys and fully dynamic ``$_SESSION[$k]``
+        accesses never connect.
+        """
+        if (self._language or "").lower() != "php":
+            return
+
+        def _scope_of(vid: int):
+            """Nearest function/file ancestor along own/ast edges."""
+            cur, seen = vid, {vid}
+            for _ in range(32):
+                nxt = None
+                for lbl in ("own", "ast"):
+                    parents = self._edges_to(cur, lbl)
+                    if parents:
+                        nxt = parents[0]
+                        break
+                if nxt is None or nxt in seen:
+                    return None
+                seen.add(nxt)
+                cur = nxt
+                if self._vlabel[cur] in (NodeLabel.FUNCTION.value,
+                                         NodeLabel.FILE.value):
+                    return cur
+            return None
+
+        def _literal_key(name: str) -> str:
+            """'modcssurls' / \"'modcssurls'\" → modcssurls; else ''."""
+            if not name:
+                return ""
+            k = name.strip("'\"")
+            if not k or k.startswith("$"):
+                return ""
+            return k
+
+        ident_label = NodeLabel.IDENTIFIER.value
+        buckets: dict[str, list[int]] = {}
+        for v in self.graph.vs:
+            if self._vlabel[v.index] == ident_label and v["name"] == "$_SESSION":
+                member_keys = [
+                    _literal_key(self._vname[child])
+                    for child in self._edges_from(v.index, "member")
+                ]
+                for k in member_keys:
+                    if k:
+                        # the K member node …
+                        for child in self._edges_from(v.index, "member"):
+                            if _literal_key(self._vname[child]) == k:
+                                buckets.setdefault(k, []).append(child)
+                        # … and the container node itself (single-subscript
+                        # writes may attach the value dfg here)
+                        buckets.setdefault(k, []).append(v.index)
+        # dedupe bucket lists (a container with two same-K member children)
+        for k in list(buckets):
+            buckets[k] = list(dict.fromkeys(buckets[k]))
+
+        added = 0
+        for key, vids in buckets.items():
+            if len(vids) < 2:
+                continue
+            scope_of = {vid: _scope_of(vid) for vid in vids}
+            has_dfg_in = {
+                vid: self._has_edge_to(vid, "dfg") for vid in vids
+            }
+            has_dfg_out = {
+                vid: self._has_edge_from(vid, "dfg") for vid in vids
+            }
+            # Snapshot defs BEFORE adding edges so this pass's own edges
+            # cannot manufacture new defs.
+            defs = [vid for vid in vids if has_dfg_in[vid]]
+            uses = [vid for vid in vids if has_dfg_out[vid]]
+            for d in defs:
+                for u in uses:
+                    if d == u or scope_of[d] is None or scope_of[u] is None:
+                        continue
+                    if scope_of[d] == scope_of[u]:
+                        continue  # same scope — same-name machinery owns it
+                    self._add_dfg_edge(d, u, DfgType.SUPERGLOBAL.value)
+                    added += 1
+        if added:
+            logger.debug(
+                "[DFG] Fix162a $_SESSION[K] cross-scope links: %d edges",
+                added,
+            )
+
+    def _analyze_php_dom_loader_mutators(self) -> None:
+        """Fix 162c (CVE-2026-62643): PHP DOM loader receiver-mutator edge.
+
+        ``$doc = new \\DOMDocument(); $doc->loadHTML($html)`` — the loader
+        parses its argument INTO the receiver object; every later read
+        from the document (getElementsByTagName → attributes → nodeValue)
+        yields content derived from that argument.  DFG had no
+        arg→receiver edge, so a DOM-parse helper whose only input flows
+        through the loader (roundcube html::parse_attrib_string) traced
+        its return back to the ``new \\DOMDocument`` ctor alone —
+        function_summary classified it ``safe``, the scanner's safe-cut
+        deleted its arg edges, and every taint chain crossing a DOM
+        parse died at the call site (GT: washtml mail attributes →
+        $_SESSION['modcssurls'] → modcss.php Guzzle fetch, CVE-2026-62643).
+
+        Mutator set is tight and DOM-loader-specific: loadHTML / loadXML /
+        loadHTMLFile / loadXMLFile.  Edge: arg0 → the receiver identifier
+        node (the member-edge parent of the callee identifier child), so
+        the object's subsequent same-variable reads carry the arg's
+        taint.  No return edges are invented and no callees are resolved —
+        the arg→object mutation semantics hold for any loader-shaped
+        method call; a bare global ``loadHTML(...)`` (no receiver) is
+        skipped.
+        """
+        if (self._language or "").lower() != "php":
+            return
+        op_label = NodeLabel.OPERATOR.value
+        ident_label = NodeLabel.IDENTIFIER.value
+        mutators = {"loadHTML", "loadXML", "loadHTMLFile", "loadXMLFile"}
+        added = 0
+        for v in self.graph.vs:
+            if self._vlabel[v.index] != op_label:
+                continue
+            if self._vtype[v.index] not in _CALL_TYPES_DFG:
+                continue
+            if (self._vname[v.index] or "") not in mutators:
+                continue
+            # receiver identifier = member-edge parent of the callee
+            # identifier child
+            recv_vid = None
+            callee_children = [
+                t for t in self._edges_from(v.index, "ast")
+                if self._vlabel[t] == ident_label
+                and (self._vname[t] or "") in mutators
+            ]
+            for cvid in callee_children:
+                for parent in self._edges_to(cvid, "member"):
+                    if self._vlabel[parent] == ident_label:
+                        recv_vid = parent
+                        break
+                if recv_vid is not None:
+                    break
+            if recv_vid is None:
+                continue
+            args = self._get_ast_children_by_arg_index(v.index)
+            arg0 = args.get(0)
+            if arg0 is None or arg0 == recv_vid:
+                continue
+            self._add_dfg_edge(arg0, recv_vid, DfgType.FORWARD_SLICE.value)
+            added += 1
+            # Fix 162c2: the mutation is state on the OBJECT, visible on
+            # every LATER read of the same variable — the use-site
+            # receiver node itself has no forward fan-out (def-use only
+            # links DEF→USES), so tainting just the load-site receiver
+            # left the next read (``$document->getElementsByTagName``)
+            # tied to the bare ``new \DOMDocument`` ctor.  Connect arg0
+            # to every same-name identifier in the same enclosing scope
+            # at a later line: tight gate (literal loader name + scope +
+            # forward line order), and the def-use edge from the ctor
+            # still provides the pre-mutation provenance for reads.
+            recv_name = self._vname[recv_vid]
+            if not recv_name:
+                continue
+
+            def _scope_of(start_vid: int):
+                cur, seen = start_vid, {start_vid}
+                for _ in range(32):
+                    nxt = None
+                    for lbl in ("own", "ast"):
+                        parents = self._edges_to(cur, lbl)
+                        if parents:
+                            nxt = parents[0]
+                            break
+                    if nxt is None:
+                        # a RECEIVER identifier (``$doc->loadHTML``) has no
+                        # ast/own parent of its own: its structural parent
+                        # is implicit through the member chain
+                        # (identifier -> callee-name -> op).
+                        outs = self._edges_from(cur, "member")
+                        if outs:
+                            nxt = outs[0]
+                    if nxt is None or nxt in seen:
+                        return None
+                    seen.add(nxt)
+                    cur = nxt
+                    if self._vlabel[cur] in (NodeLabel.FUNCTION.value,
+                                             NodeLabel.FILE.value):
+                        return cur
+                return None
+
+            call_scope = _scope_of(v.index)
+            if call_scope is None:
+                continue
+            mut_line = self._vlineno[v.index] or self._vlineno[recv_vid] or 0
+            for cand_vid in self._name_label_idx.get(
+                    (recv_name, ident_label), []):
+                if cand_vid == recv_vid or cand_vid == arg0:
+                    continue
+                if self._vlineno[cand_vid] <= mut_line:
+                    continue
+                if _scope_of(cand_vid) != call_scope:
+                    continue
+                self._add_dfg_edge(arg0, cand_vid, DfgType.FORWARD_SLICE.value)
+                added += 1
+        if added:
+            logger.debug(
+                "[DFG] Fix162c DOM loader arg→receiver edges: %d",
                 added,
             )
 

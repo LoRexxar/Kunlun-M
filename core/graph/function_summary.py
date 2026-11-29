@@ -568,27 +568,6 @@ def build_function_summaries(
             # 汇总
             summary_type, dep_params = _aggregate_flows(return_flows)
 
-            if os.environ.get("KM_DBG_FS"):
-                _fs_nm = _vattr(graph.vs[vid], "name", "")
-                _fs_fp_full = _vattr(graph.vs[vid], "file_path", "") or ""
-                _fs_spec = os.environ["KM_DBG_FS"]
-                _fs_hit = False
-                for _tok in _fs_spec.split(","):
-                    if ":" in _tok:
-                        if _tok.rstrip(":") in _fs_fp_full:
-                            _fs_hit = True
-                    elif _fs_nm == _tok:
-                        _fs_hit = True
-                if _fs_hit:
-                    _fs_fp = _fs_fp_full.split("/")[-1]
-                    print(f"[FS] {_fs_fp}:{_vattr(graph.vs[vid], 'lineno', '')} "
-                          f"{_fs_nm!r} -> {summary_type} dep={sorted(dep_params)}")
-                    for _fl in return_flows:
-                        print(f"    flow origin={_fl.get('origin')!r} "
-                              f"type={_fl.get('origin_type')!r} "
-                              f"dep={_fl.get('dep_params')} "
-                              f"unres={_fl.get('has_unresolved_call')}")
-
             # 如果有未解析的 call（目标函数尚未有摘要），且不是最后一轮，延迟处理
             has_unresolved = any(
                 f.get("has_unresolved_call")
@@ -2440,8 +2419,19 @@ def _trace_call_to_function(
             # fallback: GraphAnalyzer._REPAIR_FUNCTIONS whitelist (pre-existing
             # behaviour — repair functions not in builtin_knowledge still count
             # as safe origins, not unresolved).
-            from core.graph.graph_analyzer import _REPAIR_FUNCTIONS
-            if stub_names & _REPAIR_FUNCTIONS:
+            # Fix 162f (CVE-2026-62643): union the CALL NODE's language-scoped
+            # bare names — the flat set is language-blind and bare 'tag'
+            # (Rails ActionView) certified PHP html::div() (which delegates to
+            # the RAW html::tag() builder) as a sanitizer, killing the
+            # Roundcube stored-XSS source read for the whole campaign.
+            from core.graph.graph_analyzer import (
+                _REPAIR_FUNCTIONS,
+                _REPAIR_BARE_BY_LANG,
+            )
+            _lang162f = (_vattr(graph.vs[call_vid], "language", "") or "").lower()
+            _repair_all162f = _REPAIR_FUNCTIONS | _REPAIR_BARE_BY_LANG.get(
+                _lang162f, frozenset())
+            if stub_names & _repair_all162f:
                 return {"origin": call_vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
 
     # ── Pass 3: builtin_knowledge fallback ──

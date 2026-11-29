@@ -1193,6 +1193,26 @@ EXPECTATIONS = {
     # :715/:889 echo ciphertext/filetext under attachment +
     # application/octet-stream — no XSS execution context:
     'DocumentRestController.php': {'1017': 1},
+    # Fix 162a-h (CVE-2026-62643 Roundcube <1.7.2 SSRF, CVSS 7.2): email
+    # HTML <link href> → washtml_link_callback $attribs (162b callback-
+    # param source) → $_SESSION['modcssurls'] double-subscript store→read
+    # bridge (162a) → modcss.php $realurl → $client->get($realurl)
+    # GuzzleHttp\Client sink (162 qualified CVI_1001 + typed-receiver
+    # use-alias candidate).  162h is the corpus-scan proof point: the safe-
+    # call DFG cut deleted ALL dfg in-edges of the modcss get op (4/8
+    # same-name 'get' defs legitimately safe stamped the bare-name hub),
+    # so the typed-receiver fallback walks op--ast-->callee identifier
+    # <--member--$receiver instead of dfg edges (scan11 task 8228 row
+    # 23372 = full-corpus detection; mini task 8225 row 23286 pre-162h
+    # because the mini has only 1 non-safe same-name def).  Byte-faithful
+    # 1.7.1 mini (13 files, composer.json marker at scan root, md5
+    # fb0323520ecf33a79db8ce1043a274cc on modcss.php); frozen from subdir
+    # scan task 8229.  Sibling rows are the mini's stable family output.
+    'modcss.php': {'1001': 1},
+    'rcmail_output_html.php': {'1000': 2, '10003': 1},
+    'rcube.php': {'1017': 1},
+    'rcube_message.php': {'1000': 1, '1017': 2},
+    'rcube_text2html.php': {'1002': 1},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
