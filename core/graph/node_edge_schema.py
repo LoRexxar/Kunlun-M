@@ -220,6 +220,7 @@ class AstRole(str, Enum):
     RHS = "rhs"
     ARG = "arg"
     CALLEE = "callee"
+    RECEIVER = "receiver"
     LEFT = "left"
     RIGHT = "right"
     OPERAND = "operand"

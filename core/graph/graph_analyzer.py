@@ -455,6 +455,21 @@ _GO_SOURCE_TYPES: frozenset[str] = frozenset({
     # The type itself is not a source - framework internal handling
 })
 
+# Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway): kernel-launch
+# entry methods whose ``**kwargs`` carries the user-supplied kernel env
+# (every KERNEL_* key of the POST /api/kernels body, merged by EG's
+# MainKernelHandler.post into kernel_manager.start_kernel(env=env) and
+# forwarded by the external jupyter_client into these entry methods —
+# no CG edge from scanned code can ever bind them).  Restricted to
+# classes whose extends closure reaches RemoteKernelManager /
+# RemoteProcessProxy, and armed only when the source registry detected
+# an enterprise_gateway/jupyter_server project marker.
+_JUPYTER_KERNEL_ENV_METHODS: frozenset[str] = frozenset({
+    "launch_process",              # *ProcessProxy.launch_process(**kwargs)
+    "_determine_kernel_pod_name",  # k8s pod-name jinja render input
+    "_launch_kernel",              # RemoteKernelManager._launch_kernel(**kwargs)
+})
+
 # Spring/JAX-RS annotations that mark a parameter as user-controlled input
 _USER_CONTROLLED_ANNOTATIONS: frozenset[str] = frozenset({
     "RequestParam", "PathVariable", "RequestBody", "RequestHeader",
@@ -1281,6 +1296,102 @@ class GraphAnalyzer:
             return None
         except Exception:
             return None
+
+    def _is_jupyter_kernel_env_param(self, param_vid: int) -> str | None:
+        """Fix 165a (CVE-2026-44181): is this entry param the Jupyter
+        kernel-launch env (user request data)?
+
+        Jupyter Enterprise Gateway merges the POST /api/kernels body's
+        ``env`` (every KERNEL_* key — docs/source/users/kernel-envs.md,
+        handlers.py MainKernelHandler.post) into
+        ``kernel_manager.start_kernel(env=env, ...)``.  jupyter_client
+        (external) forwards it as ``kwargs['env']`` into
+        ``RemoteKernelManager._launch_kernel`` / the process proxies'
+        ``launch_process(**kwargs)`` — a KERNEL_POD_NAME value carrying a
+        ``{{ ... }}`` expression reaches ``Environment.from_string`` and
+        executes server-side (SSTI → RCE, GHSA-f49j-v924-fx9w).
+
+        Graph-local proof chain (own + crg edges only):
+        param --own--> method named in _JUPYTER_KERNEL_ENV_METHODS
+        --own--> class whose crg EXTENDS closure reaches
+        RemoteKernelManager / RemoteProcessProxy, and the param name is
+        the env-carrying ``kwargs``/``env``.  Armed by the
+        ``jupyter_kernel_env`` registry flag (marker:
+        enterprise_gateway / jupyter_server in the project config) — a
+        non-jupyter scan never enters.  Returns 'Class.method' or None.
+        """
+        try:
+            g = self.graph
+            # param --own--> enclosing method (function node)
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            mname = _vattr(g.vs[method_vid], "name", "")
+            if mname not in _JUPYTER_KERNEL_ENV_METHODS:
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "")
+            if pname not in ("kwargs", "env"):
+                return None
+            # method --own--> enclosing class
+            class_vid = None
+            for e in self._edge_in(method_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "class":
+                    class_vid = e.source
+                    break
+            if class_vid is None:
+                return None
+            cls_name = _vattr(g.vs[class_vid], "name", "")
+            # crg extends closure (name-keyed, cached)
+            if not self._extends_closure_reaches(cls_name,
+                                                 ("RemoteKernelManager",
+                                                  "RemoteProcessProxy")):
+                return None
+            return f"{cls_name}.{mname}"
+        except Exception:
+            return None
+
+    def _extends_closure_reaches(self, class_name: str, roots: tuple) -> bool:
+        """Bounded BFS over the NAME-keyed extends map: does the class's
+        extends closure reach any of ``roots`` (bare names)?
+
+        Base references are per-file external stub CLASS nodes
+        (is_external=True, never merged with the real class node), so a
+        vid-based walk dead-ends at the first cross-file stub — the
+        name-keyed map (child-name → [base-names], built once from all
+        crg 'extends' edges) crosses files by construction.  Mirrors the
+        analyzer-side semantics of dfg.py's _java_extends_map."""
+        g = self.graph
+        if not class_name:
+            return False
+        m = getattr(self, "_jeg_extends_map", None)
+        if m is None:
+            m = {}
+            for e in g.es:
+                if e["label"] != "crg" or _vattr(e, "type", "") != "extends":
+                    continue
+                s, t = e.source, e.target
+                s_name = _vattr(g.vs[s], "name", "")
+                if (s_name
+                        and _vattr(g.vs[s], "label", "") == "class"
+                        and _vattr(g.vs[t], "label", "") == "class"):
+                    m.setdefault(s_name, []).append(
+                        _vattr(g.vs[t], "name", ""))
+            self._jeg_extends_map = m
+        seen = {class_name}
+        stack = [class_name]
+        while stack:
+            cur = stack.pop()
+            for parent in m.get(cur, ()):
+                if parent in roots:
+                    return True
+                if parent not in seen:
+                    seen.add(parent)
+                    stack.append(parent)
+        return False
 
     def _is_rpc_entry_method_param(self, param_vid: int) -> str | None:
         """Fix 149b (CVE-2026-63214): is this entry param a network source
@@ -4587,6 +4698,35 @@ class GraphAnalyzer:
                                         f"({_rpc149}, legacy REST dispatch)"),
                                 chain=[{"step": "rpc_entry_source", "vid": up_vid,
                                         "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway):
+                    # kernel-launch env passthrough.  Params named kwargs/env
+                    # of the kernel-launch entry methods in classes whose
+                    # extends closure reaches RemoteKernelManager /
+                    # RemoteProcessProxy carry the request body's KERNEL_*
+                    # env (forwarded by the EXTERNAL jupyter_client, so no
+                    # CG edge from scanned code can ever bind them — mirrors
+                    # Java Fix 135a callback-interface params).  Armed only
+                    # by the jupyter_kernel_env registry flag (project
+                    # marker), so non-jupyter scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "jupyter_kernel_env", False)):
+                        _jeg165 = self._is_jupyter_kernel_env_param(up_vid)
+                        if _jeg165 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (jupyter kernel-launch entry %s, controllable)",
+                                uname, up_vid, _jeg165,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"kernel-launch env parameter '{uname}' "
+                                        f"({_jeg165}, jupyter gateway entry)"),
+                                chain=[{"step": "jupyter_kernel_env_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
                     # Fix 152 (CVE-2026-97377): PHP nusoap SOAP-registered

@@ -363,6 +363,28 @@ EXPECTATIONS = {
     # + 2 iterdir.  Atomic-write internals (open:207/replace:209/
     # unlink:211) correctly stay dark: mkstemp receiver is not tainted.
     'file_content_retriever.py': {'7005': 11},
+    # Fix 165a/165b/165c/165d (CVE-2026-44181 Jupyter Enterprise Gateway
+    # >=2.0.0rc2 <3.3.0, GHSA-f49j-v924-fx9w, CVSS 10.0, CWE-1336): POST
+    # /api/kernels body env (every KERNEL_* key, merged by EG's
+    # MainKernelHandler.post into kernel_manager.start_kernel(env=env))
+    # is forwarded by the EXTERNAL jupyter_client as kwargs['env'] into
+    # the process proxies' launch_process(**kwargs) — no CG edge from
+    # scanned code can bind it (Fix 165a entry-param source, gated by the
+    # enterprise_gateway/jupyter_server requirements.txt marker + extends
+    # closure to RemoteKernelManager/RemoteProcessProxy).
+    # KubernetesProcessProxy._determine_kernel_pod_name reads
+    # kwargs['env']['KERNEL_POD_NAME'] and renders it with an unsandboxed
+    # Jinja2 Environment.from_string(pod_name).render(**keywords) — SSTI →
+    # RCE (k8s.py:236).  Fix 165b adds the .from_string( method-sink;
+    # Fix 165c the ast[RECEIVER] edge for the chained
+    # env.from_string(pod_name).render call shape; Fix 165d const-only
+    # resolved_value so the mixed-concat kernel username never vetoes the
+    # sink.  Fixed upstream in 3.3.0 (1e6b2f3549): regex-only
+    # _safe_template_substitute, Jinja2 render removed.
+    # Frozen from repro dry-run task 8312 row 23470 (k8s.py:236, 7006:1).
+    # Negative control: CVE-2026-44181_jupyter_pod_name_ssti_fixed.py
+    # (the 3.3.0 shape) is in FORBIDDEN and must stay 0.
+    'k8s.py': {'7006': 1},
     # Fix 117a/b/c/e/f/g/m (CVE-2026-110279 IBM ContextForge MCP Gateway):
     # request.headers → {k.lower(): v for k,v in headers.items()} dict-comp
     # → passthrough_headers["Authorization"]=v subscript write-back → await
@@ -1268,6 +1290,13 @@ FORBIDDEN = {
     # compile() but NO exec — a 7001 row here means the detection fires
     # on the compile/ast shapes instead of the exec sink.
     'CVE-2026-8481_langflow_validate_code_fixed.py': ('7001',),
+    # CVE-2026-44181 negative control (jupyter enterprise_gateway 3.3.0
+    # fixed shape): same launch_process(**kwargs) entry and kwargs['env']
+    # KERNEL_POD_NAME template probe, but pod templates go through the
+    # regex-only _safe_template_substitute (Jinja2 render removed,
+    # upstream 1e6b2f3549) — a 7006 row here means the detection fires
+    # on re.sub/env-arg shapes instead of the from_string sink.
+    'CVE-2026-44181_jupyter_pod_name_ssti_fixed.py': ('7006',),
     # CVE-2026-124490 safe-escape contrast: the real module echoes every
     # request-derived value through OpenEMR's official output helpers
     # (attr/attr_js/js_escape/text — library/htmlspecialchars.inc.php

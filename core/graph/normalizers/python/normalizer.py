@@ -1699,6 +1699,22 @@ class Normalizer:
                         "access_type": MemberAccessType.PROPERTY.value,
                     },
                 })
+                # Fix 165c (CVE-2026-44181): the receiver expression must
+                # also be an ast child of the call op (role RECEIVER) so
+                # parent climbs — the Fix 17a same-statement LHS skip in
+                # _analyze_same_variables, scope resolution — can traverse
+                # CHAINED calls: in ``pod_name = env.from_string(pod_name)
+                # .render(**keywords)`` the assign's ast[rhs] points at the
+                # OUTERMOST (render) call, and the inner from_string op had
+                # no ast parent at all, so the climb from the RHS use died
+                # at from_string and the use linked to the SAME statement's
+                # LHS (self-referential loop, backward trace never reached
+                # the real prior definition of pod_name).  A distinct role
+                # keeps every role-filtered ast consumer (arg/callee/lhs/…)
+                # untouched; the only behavioral change is that parent
+                # walks gain one hop call → receiver expression.
+                self._ast_edge(add_edge, pos, obj_pos,
+                               AstRole.RECEIVER.value)
             # ast edge from call to member identifier
             self._ast_edge(add_edge, pos, member_pos, AstRole.CALLEE.value)
 

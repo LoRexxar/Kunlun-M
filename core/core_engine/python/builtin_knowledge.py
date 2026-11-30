@@ -81,6 +81,50 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[Union[int, str]], bool, Dict[int, int]
         "__method__.items":  {"passthrough": ["this"], "safe": False},
         "__method__.keys":   {"passthrough": ["this"], "safe": False},
         "__method__.values": {"passthrough": ["this"], "safe": False},
+        # Fix 165e (CVE-2026-44181 gates v4 REPRO red): string
+        # content-preserving methods are RECEIVER passthrough in method
+        # form.  The qualified "str.X" entries above document exactly this
+        # intent ("字符串方法（透传 self）"), but they are only reachable
+        # for STATIC calls (str.replace(...)) — a method call
+        # ``value.replace("\r", "")`` resolves the receiver via the
+        # __method__ chain (Fix 93c) or the bare short name, neither of
+        # which carries receiver semantics, so the call stayed
+        # unannotated and its result was treated as clean once the
+        # analyzer could resolve the receiver binding at all.  CVE-2026-
+        # 110279's faithful sanitizer ``sanitize_header_value`` (removes
+        # CRLF only — the credential VALUE survives, that is the vuln)
+        # then killed the whole passthrough-headers chain after Fix 165c
+        # fixed the receiver use-binding self-loop: the walk now reached
+        # the param (tainted), but the replace hop dropped it.  All these
+        # methods keep the receiver's string/bytes content (minus the
+        # replaced/stripped pieces) — taint forwarding is the true
+        # semantics, and a weak ``.replace()`` "sanitizer" remaining
+        # tainted is exactly the CWE the MCP repro freezes.  Same
+        # discipline as Fix 95: receiver passthrough never invents
+        # taint, it only forwards what the receiver already carries.
+        "__method__.replace":      {"passthrough": ["this"], "safe": False},
+        "__method__.upper":        {"passthrough": ["this"], "safe": False},
+        "__method__.lower":        {"passthrough": ["this"], "safe": False},
+        "__method__.strip":        {"passthrough": ["this"], "safe": False},
+        "__method__.lstrip":       {"passthrough": ["this"], "safe": False},
+        "__method__.rstrip":       {"passthrough": ["this"], "safe": False},
+        "__method__.capitalize":   {"passthrough": ["this"], "safe": False},
+        "__method__.title":        {"passthrough": ["this"], "safe": False},
+        "__method__.swapcase":     {"passthrough": ["this"], "safe": False},
+        "__method__.casefold":     {"passthrough": ["this"], "safe": False},
+        "__method__.split":        {"passthrough": ["this"], "safe": False},
+        "__method__.rsplit":       {"passthrough": ["this"], "safe": False},
+        "__method__.splitlines":   {"passthrough": ["this"], "safe": False},
+        "__method__.encode":       {"passthrough": ["this"], "safe": False},
+        "__method__.decode":       {"passthrough": ["this"], "safe": False},
+        "__method__.translate":    {"passthrough": ["this"], "safe": False},
+        "__method__.center":       {"passthrough": ["this"], "safe": False},
+        "__method__.ljust":        {"passthrough": ["this"], "safe": False},
+        "__method__.rjust":        {"passthrough": ["this"], "safe": False},
+        "__method__.zfill":        {"passthrough": ["this"], "safe": False},
+        "__method__.expandtabs":   {"passthrough": ["this"], "safe": False},
+        "__method__.removeprefix": {"passthrough": ["this"], "safe": False},
+        "__method__.removesuffix": {"passthrough": ["this"], "safe": False},
         "sorted":           {"passthrough": [0], "safe": False},
         "reversed":         {"passthrough": [0], "safe": False},
         "enumerate":        {"passthrough": [0], "safe": False},

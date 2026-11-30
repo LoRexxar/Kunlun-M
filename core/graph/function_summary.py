@@ -368,7 +368,7 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
     from core.graph.node_edge_schema import NodeLabel
     from utils.igraph_compat import _vattr
 
-    func_by_name: dict[str, list[tuple[int, str, str, bool]]] = {}
+    func_by_name: dict[str, list[tuple[int, str, str, bool, str]]] = {}
     for v in graph.vs:
         if _vattr(v, "label") != NodeLabel.FUNCTION.value:
             continue
@@ -377,7 +377,8 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
             fst = _vattr(v, "func_summary_type", "")
             func_by_name.setdefault(fname, []).append(
                 (v.index, fst, str(_vattr(v, "fullname", "") or ""),
-                 bool(_vattr(v, "is_external", False))))
+                 bool(_vattr(v, "is_external", False)),
+                 str(_vattr(v, "language", "") or "")))
 
     def _cls158a(fn_full: str) -> str:
         # Fix 158a: class part of a qualified fullname ('Criteria.GetOrder'
@@ -389,7 +390,7 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
 
     for fname, entries in func_by_name.items():
         best = ""
-        for _, fst, _, _ in entries:
+        for _, fst, _, _, _ in entries:
             if fst in ("safe", "source", "source:user"):
                 best = fst
                 break
@@ -414,13 +415,37 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
             # semantics; source/passthrough keep propagating on name (they
             # favour detection).
             _safe_classes158a = None
+            _safe_src_langs_166b: set[str] = set()
             if best == "safe":
                 _safe_classes158a = {
                     _cls158a(fn_full)
-                    for _, fst, fn_full, _ in entries
+                    for _, fst, fn_full, _, _ in entries
                     if fst == "safe"
                 }
-            for vid, fst, fn_full, ext in entries:
+                # Fix 166b (CVE-2026-44181 CI red): language identity for
+                # REAL defs.  A 'safe' stamp is a VETO consumed by the
+                # analyzer's Rule-3a2/Fix-131 defer and by the scanner's
+                # safe-cut; a cross-LANGUAGE same-name def can never be the
+                # same function (separate runtimes, no shared call edge), so
+                # a java/php `get` with an own literal-only summary must not
+                # stamp a python `get` def safe.  Full-tree CI shape: 19
+                # java FlexibleStringExpander.get-family defs + Link2.get
+                # own-safe entries fanned the bare name 'get' onto the
+                # jupyter handlers' python `get` defs (fullname has no class
+                # part, so the 158a gate was blind), every python
+                # request.*.get call then met a safe use-target — ALL-safe
+                # python cut + analyzer veto — and the 5 core python CI
+                # expectations went missing in every multi-language scan
+                # while python-only subsets stayed green (their summary walk
+                # never stamped the defs).  Hub placeholders keep the
+                # calibrated 102a/102b/136 semantics; within-language
+                # fanout is unchanged (a same-language safe def still
+                # seeds its own language).
+                _safe_src_langs_166b = {
+                    _lang for _, fst, _, _, _lang in entries
+                    if fst == "safe" and _lang
+                }
+            for vid, fst, fn_full, ext, _lang166b in entries:
                 if fst != best:
                     # (Fix 102a/102b/136 guards follow — unchanged.)
                     # Fix 102a (CVE-2026-29080 gates): never propagate 'safe'
@@ -481,6 +506,15 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
                         if (_tgt_cls158a
                                 and _tgt_cls158a not in _safe_classes158a):
                             continue
+                    # Fix 166b stamp gate: a REAL def (not external, has a
+                    # language) only receives 'safe' from same-language
+                    # same-name defs.  Language-less entries (hub
+                    # placeholders, synthesized stubs) keep the calibrated
+                    # propagation semantics above.
+                    if (best == "safe" and not ext
+                            and _lang166b
+                            and _lang166b not in _safe_src_langs_166b):
+                        continue
                     graph.vs[vid]["func_summary_type"] = best
 
 
@@ -2583,7 +2617,19 @@ def _trace_method_receivers(
     from core.graph.node_edge_schema import NodeLabel
     from utils.igraph_compat import _vattr
 
-    _ast_child_vids = {t for t, _role, _ in eidx["ast_ch"].get(call_vid, [])}
+    # Fix 165f (CVE-2026-44181 gates v4 REPRO red): Fix 165c added an
+    # ast[role=receiver] edge from the call op to its receiver
+    # expression, so the receiver IS now an ast child too.  The
+    # exclusion set below separates "explicit args / callee identifier"
+    # from the receiver — a role-blind set would swallow the receiver
+    # and this tracer (both call sites: the 117m enrich flag path and
+    # the 117h-2 CG-callee path) went blind for every python method
+    # call, which is how the MCP passthrough-headers chain lost its
+    # ``sanitize_header_value`` leg.  Only genuine arg/callee children
+    # are excluded; role=receiver children stay traceable (they still
+    # have to arrive via a dfg in-edge to be considered).
+    _ast_child_vids = {t for t, _role, _ in eidx["ast_ch"].get(call_vid, [])
+                       if _role != "receiver"}
     dep_params: list[int] = []
     any_unresolved = False
     best_param: dict | None = None

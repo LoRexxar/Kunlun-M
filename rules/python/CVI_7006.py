@@ -17,9 +17,22 @@ class CVI_7006(SingleRuleMixin):
         self.description = "使用了可能存在模板注入风险的渲染函数"
         self.level = 8
         self.match_mode = "function-param-regex"
-        self.match = r"render_template_string|jinja2\.Template\(|Environment\(|mako\.template\.Template|tornado\.template\.Template|TemplateResponse|mark_safe|Markup\("
+        # Fix 165b (CVE-2026-44181 Jupyter EG): Jinja2 Environment.from_string
+        # (and Django Template.from_string) build a Template from the CALLER-
+        # supplied string — a tainted arg0 is SSTI by definition.  The method
+        # form on a local Environment instance (env.from_string(pod_name))
+        # never spells 'Environment' at the call site, so the receiver-blind
+        # '.from_string(' pattern + method_sinks admission carries it; the
+        # main() const veto kills fixed-template call sites.
+        self.match = r"render_template_string|jinja2\.Template\(|Environment\(|mako\.template\.Template|tornado\.template\.Template|TemplateResponse|mark_safe|Markup\(|\.from_string\s*\("
         self.vul_function = ["render_template_string", "Environment", "TemplateResponse",
-                              "render_to_response", "mark_safe", "Markup"]
+                              "render_to_response", "mark_safe", "Markup",
+                              "Environment.from_string", "Template.from_string"]
+        # Fix 165b: 'from_string' is a template-engine idiom (jinja2
+        # Environment.from_string, mako Template.from_string, Django
+        # Template.from_string) — no str/dict/list method collides.  The
+        # const-arg veto in main() + the PB taint gate filter no-taint sites.
+        self.method_sinks = ["from_string"]
 
     def main(self, regex_string, sink_args=None, context=None):
         """

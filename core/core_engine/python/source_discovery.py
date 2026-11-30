@@ -44,6 +44,10 @@ class SourceRegistry:
         # knowledge_bridge._enrich_fastapi_upload_params 以此为语义门：
         # 显式检测到其他框架时不再把 UploadFile 注解参数当 FastAPI 源。
         self.framework: "str | None" = None
+        # Fix 165a (CVE-2026-44181 Jupyter EG): marker 检测到
+        # enterprise_gateway/jupyter_server 时置 True — graph_analyzer 的
+        # entry-param 源检查（_is_jupyter_kernel_env_param）以此为门。
+        self.jupyter_kernel_env: bool = False
 
     def add_source_member(self, name):
         """注册一个 source 变量/属性"""
@@ -608,6 +612,23 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         if _lf_members:
             logger.debug('[SourceDiscovery] Langflow component inputs ({}): {}'.format(
                 len(_lf_members), sorted(_lf_members)[:40]))
+
+    # 2d. Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway): kernel-launch
+    #     env passthrough marker.  EG merges the request body's ``env``
+    #     (all KERNEL_* keys, handlers.py MainKernelHandler.post) into
+    #     ``kernel_manager.start_kernel(env=env)``; jupyter_client forwards
+    #     it as ``kwargs['env']`` into RemoteKernelManager._launch_kernel
+    #     and the process proxies' launch_process(**kwargs).  The user env
+    #     is request data, but it enters the scanned code as a plain
+    #     ``**kwargs`` dict — no member-shaped source can ever fire.  The
+    #     registry flag arms graph_analyzer's entry-param source check
+    #     (_is_jupyter_kernel_env_param); a non-jupyter scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('enterprise_gateway', 'jupyter_server')):
+        registry.jupyter_kernel_env = True
+        logger.debug('[SourceDiscovery] Jupyter kernel-env entry params armed '
+                     '(enterprise_gateway/jupyter_server marker)')
 
     # 3. 遍历 AST 发现用户自定义 source producer
     if tree and hasattr(tree, 'body'):

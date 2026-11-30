@@ -711,9 +711,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     return None
 
             # 按语言分别创建 TraceCache 并 enrich
+            # Fix 166a (CVE-2026-44181 CI task193): keep each language's
+            # registry for the safe-cut gates below — they must consult the
+            # CALL's language registry, not the loop-leftover `sr` of
+            # whichever language enriched last (in the full-tree multi-lang
+            # CI scan that was the go/c registry, so the Fix 99b2/99b3
+            # source-receiver veto was blind for python and every
+            # request.*.get member-chain source chain died at hop one).
+            _lang_regs = {}
             for lang in lang_rules.keys():
                 trace_cache = TraceCache(lang)
                 sr = _make_source_registry(lang)
+                _lang_regs[lang] = sr
                 count = enrich_taint(
                     graph, language=lang,
                     trace_cache=trace_cache,
@@ -783,7 +792,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # all-safe exploded osticket +260 XSS FPs (every
                         # sanitizer sharing a name with one unsafe def
                         # stopped cutting).
-                        _py97 = (language == "python")
+                        # Fix 166a (CVE-2026-44181 CI task193): scope BOTH
+                        # gates to the CALL node's own language.  The
+                        # function-level `language` is the scan's --language
+                        # argument — 'all' in every multi-language scan — so
+                        # `_py97` was False there and python calls were cut
+                        # under the aggressive ANY-safe rule (one safe
+                        # same-named use target suffices) even though the
+                        # Fix 97 calibration for python is ALL-safe.  With
+                        # the full ci_cases tree (19 java + php `get` defs
+                        # stamping the jupyter handlers' python `get` defs
+                        # safe via the shared summary walk), every python
+                        # request.*.get call lost its receiver DFG edge and
+                        # the 5 core python CI expectations went missing
+                        # (task192/193, deterministic under seed 0; python-
+                        # only / subset scans stayed green because their
+                        # summaries never stamped the `get` defs safe).
+                        _cl166a = str(_vattr(graph.vs[call_vid], "language", "") or "").lower()
+                        _py97 = (_cl166a == "python")
                         _all_safe = bool(tgts) and tgts.issubset(safe_func_vids)
                         _any_safe = any(t in safe_func_vids for t in tgts)
                         if not (_all_safe if _py97 else _any_safe):
@@ -818,7 +844,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # of the call's qualified name (`request.args.get` ←
                         # receiver `request.args`); an argument chain
                         # (`$_POST.x` vs call `Format.display`) never matches.
-                        if sr is not None and hasattr(sr, "is_source_member"):
+                        # Fix 166a (CVE-2026-44181): consult the CALL's
+                        # language registry (`_lang_regs`), not the enrich
+                        # loop's leftover `sr` — in a multi-language scan the
+                        # leftover belongs to the last-enriched language
+                        # (go/c here) and `is_source_member('request.GET')`
+                        # was always False, so the veto never fired.
+                        _sr166a = _lang_regs.get(_cl166a)
+                        if _sr166a is not None and hasattr(_sr166a, "is_source_member"):
                             try:
                                 _cut_veto_99 = False
                                 _cname99b = _vattr(graph.vs[call_vid], "name", "") or ""
@@ -2396,6 +2429,44 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # For identifier args, trace one DFG hop upstream to find
                     # constant assignments (e.g. String h = "Content-Disposition").
                     sink_args = []  # list of {name, type, label, vid, resolved_value}
+
+                    def _const_only_expr(_op_vid: int, _depth: int = 0):
+                        """Fix 165d (CVE-2026-44181): True + concatenated text
+                        when the operator's expression is CONST-ONLY (every
+                        ast child is a const or a const-only nested operator,
+                        depth-capped).  A MIXED expression —
+                        ``get_username(**kwargs) + "-" + self.kernel_id`` —
+                        merely EMBEDS a const operand; the old ast-children
+                        scan pocketed that "-" as the identifier's
+                        ``resolved_value``, and every rule with a
+                        known-value veto (CVI_7005 open path, CVI_7006
+                        template check) silently dropped the sink: the
+                        Jupyter EG SSTI chain was killed exactly this way
+                        after the taint analysis itself had already proven
+                        code=1.  A value is "resolved" only when the whole
+                        expression is literal."""
+                        if _depth > 4:
+                            return None
+                        _parts: list[str] = []
+                        for _ae in graph.es.select(_source=_op_vid, label='ast'):
+                            _cv = graph.vs[_ae.target]
+                            _cl = _vattr(_cv, 'label', '')
+                            if _cl == 'const':
+                                _parts.append(str(_vattr(_cv, 'name', '') or ''))
+                                continue
+                            if _cl == 'operator':
+                                if _vattr(_cv, 'type', '') in (
+                                        'call', 'method_call', 'static_call', 'new'):
+                                    return None
+                                _sub = _const_only_expr(_ae.target, _depth + 1)
+                                if _sub is None:
+                                    return None
+                                _parts.append(_sub)
+                                continue
+                            # identifier / parameter / any non-literal leaf
+                            return None
+                        return ''.join(_parts) if _parts else None
+
                     for _av in arg_vids:
                         _avn = _vattr(graph.vs[_av], 'name', '')
                         _avt = _vattr(graph.vs[_av], 'type', '')
@@ -2454,13 +2525,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                             if _sot in ('call', 'method_call', 'static_call', 'new'):
                                                 _next_frontier.append(_svid)
                                                 continue
-                                            for _ae in graph.es.select(_source=_svid, label='ast'):
-                                                _cv = graph.vs[_ae.target]
-                                                if _vattr(_cv, 'label', '') == 'const':
-                                                    _resolved = _vattr(_cv, 'name', '')
-                                                    break
-                                            if _resolved:
+                                            # Fix 165d: only a CONST-ONLY
+                                            # expression resolves the
+                                            # identifier — a mixed concat
+                                            # (call + "-" + id) must NOT
+                                            # pocket its embedded literal
+                                            # as the arg's value.
+                                            _co165d = _const_only_expr(_svid)
+                                            if _co165d is not None:
+                                                _resolved = _co165d
                                                 break
+                                        if _resolved:
+                                            break
                                         _next_frontier.append(_svid)
                                     if _resolved:
                                         break
