@@ -48,3 +48,26 @@ jobs:
         with:
           name: kunlun-ci-report
           path: artifacts/kunlun-ci.json
+
+  review-gate:
+    name: 完整回归门禁
+    runs-on: ubuntu-latest
+    env:
+      DJANGO_SETTINGS_MODULE: Kunlun_M.settings_ci
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 准备测试依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y default-libmysqlclient-dev build-essential pkg-config
+          python -m pip install -r requirements.txt pytest
+      - name: 运行定向回归
+        run: python -m pytest -q tests/test_graph_review_regressions.py
+      - name: 初始化独立测试数据库
+        run: python -m django migrate --noinput
+      - name: 运行完整扫描回归
+        run: python ci_cases/run_cve_regressions.py
