@@ -1262,7 +1262,7 @@ EXPECTATIONS = {
     # never finished; scan4 task 8270 first completed scan 113s, task
     # 8271/8273 118s).
     'SubmitModel.php': {'1016': 2},
-    # Fix 168a/167b (CVE-2025-63601 Snipe-IT <8.3.3, post-auth backup
+    # Fix 168a/168b (CVE-2025-63601 Snipe-IT <8.3.3, post-auth backup
     # restore RCE, CVSS 9.x): an uploaded malicious backup zip is restored
     # by `php artisan snipeit:restore` — RestoreFromBackup::handle walks
     # ZipArchive entries (statIndex/getStream) and, pre-8.3.3, the
