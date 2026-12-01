@@ -28,7 +28,7 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cve_regressions')
 
-# file basename → {cvi_id: min_count}
+# 文件名对应最低命中数；指定相对路径时也可直接锁定应命中的行号。
 EXPECTATIONS = {
     # Fix 55: top-level (file-scope) calls must produce cg edges so the
     # callee escapes the dead-code gate. Was 0 rows before Fix 55.
@@ -436,15 +436,9 @@ EXPECTATIONS = {
     # uncalled function is dead-code-gated. Safe contrast (constant SQL)
     # in the same file must NOT fire.
     'ippf_issues.inc.php': {'1006': 1},
-    # Fix 103/104 (CVE-2026-126483 OpenEMR ippf_statistics.php SQLi):
-    # $_POST['form_facility'] interpolated into $query assembled via
-    # AUG_ASSIGN (.=) appends → sqlStatement (3 executions of the tainted
-    # $query).  Fix 103: .= LHS is read+write — pre-fix the append chain
-    # broke taint (0 detections).  Fix 104: the negated
-    # hadRecentAbService($row0['pid']) guard with $row0 from
-    # sqlFetchArray(sqlStatement($query)) sits BEFORE the sinks — the old
-    # wrong-direction whitelist-guard acceptance killed every chain.
-    'ippf_statistics_126483.php': {'1006': 3},
+    # 此样本只执行两次 sqlStatement，分别位于守卫前后。根目录与子目录
+    # 会扫描相同语句，旧的累计行数不能证明这两处都已命中。
+    'openemr/ippf_statistics_126483.php': {'1006': {38, 47}},
     # Fix 106 (CVE-2026-126482 OpenEMR ERA upload chain): uploaded-file
     # tmp_name → rename() to web-accessible path (1017 file-write primitive
     # at era_payments.php:158), and the ERA file content → preg_split →
@@ -1288,7 +1282,7 @@ EXPECTATIONS = {
     # Byte-faithful app/Console/Commands/RestoreFromBackup.php from
     # v8.3.2 (md5 6a6453e9f8f817af08737e9f8b94e1a5); dry-run task 8463
     # rows 23754-23756; corpus proof task 8439 row 23751.
-    'RestoreFromBackup.php': {'1017': 3},
+    'snipeit/RestoreFromBackup.php': {'1017': {141, 446, 502}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1471,7 +1465,16 @@ def main() -> int:
     failures = []
     for fname, expect in sorted(EXPECTATIONS.items()):
         for cvi, want in sorted(expect.items()):
-            have = len(all_sites.get((fname, cvi), ()))
+            sites = all_sites.get((os.path.basename(fname), cvi), ())
+            if isinstance(want, set):
+                path = Path(CASES_DIR) / fname
+                missing_lines = sorted(line for line in want if (path, line) not in sites)
+                status = 'FAIL' if missing_lines else 'ok'
+                print(f'  [{status}] {fname}: CVI {cvi} 必查行 {sorted(want)}，缺失 {missing_lines}')
+                if missing_lines:
+                    failures.append(f'{fname}:{cvi}:{missing_lines}')
+                continue
+            have = len(sites)
             status = 'ok' if have >= want else 'FAIL'
             print(f'  [{status}] {fname}: CVI {cvi} expected>={want} got {have}')
             if have < want:

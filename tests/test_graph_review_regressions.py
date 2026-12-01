@@ -64,14 +64,15 @@ def test_overlapping_scans_count_distinct_sites(tmp_path):
 
 
 @pytest.mark.parametrize("shared_line,expected_exit", [(20, 1), (30, 0)])
-def test_gate_verdict_for_overlapping_scans(tmp_path, monkeypatch, shared_line, expected_exit):
+@pytest.mark.parametrize("case,want", [("example.php", 3), ("project/example.php", {10, 20, 30})])
+def test_gate_verdict_for_overlapping_scans(tmp_path, monkeypatch, shared_line, expected_exit, case, want):
     from web.index.models import ScanResultTask
 
     scope = tmp_path / "project"
     scope.mkdir()
     (scope / "example.php").touch()
     monkeypatch.setattr(gate, "CASES_DIR", str(tmp_path))
-    monkeypatch.setattr(gate, "EXPECTATIONS", {"example.php": {"1017": 3}})
+    monkeypatch.setattr(gate, "EXPECTATIONS", {case: {"1017": want}})
     monkeypatch.setattr(gate, "FORBIDDEN", {"example.php": ("1000",)})
     scans = {
         str(tmp_path): (1, [("/project/example.php:10", "1017"), ("/project/example.php:20", "1017"),
