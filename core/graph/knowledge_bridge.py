@@ -531,6 +531,12 @@ _ORM_EIDX_CACHE: dict = {}
 # discipline as _ORM_EIDX_CACHE); per-node lookups become O(degree).
 _ENRICH_EIDX_CACHE: dict = {}
 
+# Fix 168b (CVE-2025-63601): per-graph memo of {receiver vid: new-expr class
+# name or ''} for the PHP class-qualified source chain reconstruction.  Same
+# id-keyed cache discipline as _ENRICH_EIDX_CACHE (graph identity, entries
+# never outlive the graph they describe).
+_NEW_EXPR_WALK_CACHE: dict = {}
+
 
 def _get_enrich_adjacency(graph: ig.Graph):
     """Return (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in).
@@ -573,8 +579,56 @@ def _get_enrich_adjacency(graph: ig.Graph):
     return idx
 
 
+def _new_expr_receiver_class(graph: ig.Graph, vid: int,
+                             dfg_member_in: dict) -> str:
+    """Fix 168b (CVE-2025-63601): the class name of a `new ClassName(...)`
+    expression that flows into `vid`, or ''.
+
+    Walks dfg/member in-edges from a receiver identifier through
+    reassignments (``$za@call ← $za@assign ← new ZipArchive`` op) — bounded
+    (≤6 levels, visited-set) and memoized per graph so the enrich loop stays
+    O(1) amortized per call site.  Only a DIRECT new-expression qualifies
+    (V1): a factory call result returns '' and the class-qualified source
+    consult simply misses — conservative.
+    """
+    key = id(graph)
+    cache = _NEW_EXPR_WALK_CACHE.get(key)
+    if cache is None:
+        cache = {}
+        _NEW_EXPR_WALK_CACHE[key] = cache
+    hit = cache.get(vid)
+    if hit is not None:
+        return hit
+    cache[vid] = ''  # cycle guard while walking
+    seen = {vid}
+    frontier = [vid]
+    for _ in range(6):
+        nxt = []
+        for v in frontier:
+            for p in dfg_member_in.get(v, ()):
+                if p in seen:
+                    continue
+                seen.add(p)
+                pv = graph.vs[p]
+                pl = _vattr(pv, "label", "")
+                pt = _vattr(pv, "type", "")
+                if pl == "operator" and pt == "new":
+                    n = str(_vattr(pv, "name", "") or "").lstrip('\\')
+                    if n:
+                        cache[vid] = n
+                        return n
+                    continue
+                if pl in ("identifier", "variable"):
+                    nxt.append(p)
+        if not nxt:
+            break
+        frontier = nxt
+    return cache[vid]
+
+
 def _php_call_site_member_chains(graph: ig.Graph, func_vid: int,
-                                  member_in: dict, ast_callee_in: dict) -> list[str]:
+                                  member_in: dict, ast_callee_in: dict,
+                                  dfg_member_in: dict = None) -> list[str]:
     """Fix 164b (CVE-2026-48939): the receiver-qualified member chains of ONE
     PHP method/static call site, rebuilt from its callee property node
     upward along member edges (longest chain last):
@@ -588,6 +642,17 @@ def _php_call_site_member_chains(graph: ig.Graph, func_vid: int,
     (exact + suffix + prefix arms), so e.g. '$jinput.files.get' prefix-matches
     the registered '$jinput.files'; also gates the receiver-blind Fix 72b
     stub-hit marking for PHP method calls.
+
+    Fix 168b (CVE-2025-63601): when the root receiver traces (via dfg) to a
+    `new ClassName()` expression and dfg_member_in is supplied, a
+    CLASS-qualified chain is appended with the var segment replaced by the
+    class name:
+
+        $za->statIndex($i)   ($za = new ZipArchive())
+                              -> ["$za.statIndex", "ZipArchive.statIndex"]
+
+    That form is what the registry's builtin_class_source_members (Fix 168a)
+    exact-match — receiver-blind bare names never qualify.
     """
     callee_vid = ast_callee_in.get(func_vid)
     if callee_vid is None:
@@ -613,6 +678,15 @@ def _php_call_site_member_chains(graph: ig.Graph, func_vid: int,
         chain = f"{pname}.{chain}"
         out.append(chain)
         cur = member_edges[0]
+    # Fix 168b: new-expr receiver typing — replace the root var segment with
+    # the constructed class name so builtin class sources match this call.
+    if dfg_member_in is not None and out and "." in chain:
+        cls = _new_expr_receiver_class(graph, cur, dfg_member_in)
+        if cls:
+            tail = chain.split(".", 1)[1]
+            qualified = f"{cls}.{tail}"
+            if qualified not in out:
+                out.append(qualified)
     return out
 
 
@@ -843,7 +917,8 @@ def _enrich_from_source_registry(
                       and _vattr(_v164, "language", "") == "php")
         if _php_mcall:
             _ua164, _aa164, _dmi164, _member_in, _ast_callee_in = _get_enrich_adjacency(graph)
-            for _chain in _php_call_site_member_chains(graph, func_vid, _member_in, _ast_callee_in):
+            for _chain in _php_call_site_member_chains(graph, func_vid, _member_in,
+                                                       _ast_callee_in, _dmi164):
                 if source_registry.is_source_member(_chain):
                     _chains_hit = True
                     break

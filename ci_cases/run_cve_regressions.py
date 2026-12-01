@@ -1262,6 +1262,31 @@ EXPECTATIONS = {
     # never finished; scan4 task 8270 first completed scan 113s, task
     # 8271/8273 118s).
     'SubmitModel.php': {'1016': 2},
+    # Fix 168a/167b (CVE-2025-63601 Snipe-IT <8.3.3, post-auth backup
+    # restore RCE, CVSS 9.x): an uploaded malicious backup zip is restored
+    # by `php artisan snipeit:restore` — RestoreFromBackup::handle walks
+    # ZipArchive entries (statIndex/getStream) and, pre-8.3.3, the
+    # dirs-whitelist match (strrpos on the entry name) had NO extension
+    # gate, so an entry named public/uploads/assets/pwn.php lands in the
+    # web-served dir with attacker content → webshell RCE.  Fix = v8.3.3
+    # PR 17966 (allowed_upload_extensions_array gate + SVG sanitize — a
+    # policy fix, NOT a taint cut: the extraction loop is byte-identical
+    # post-fix, so no fixed-shape FORBIDDEN is possible).  Engine chain:
+    # ZipArchive member reads as CLASS-qualified builtin sources (Fix
+    # 168a builtin_class_source_members, matched only on `new
+    # ZipArchive()`-typed receivers via Fix 168b new-expr walk in
+    # knowledge_bridge) → getStream@495 → fgets@501 → fwrite@502 (GT,
+    # arbitrary-file-write content arm); the entry-NAME path arm dies at
+    # basename() (path sanitization — correct: the vulnerability is the
+    # extension policy, not traversal).  SQL-restore arms :141 (SQLStreamer
+    # line_aware_piping) and :446 (legacy direct pipe) are the same
+    # sink family on the same file (backup SQL → mysql stdin).  The two
+    # 1000 print rows (:111/:118 — CLI table-name diagnostics) are
+    # no-advisory CLI output, not in the expectation (63213 precedent).
+    # Byte-faithful app/Console/Commands/RestoreFromBackup.php from
+    # v8.3.2 (md5 6a6453e9f8f817af08737e9f8b94e1a5); dry-run task 8463
+    # rows 23754-23756; corpus proof task 8439 row 23751.
+    'RestoreFromBackup.php': {'1017': 3},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay

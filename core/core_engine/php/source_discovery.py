@@ -71,6 +71,24 @@ class SourceRegistry:
     # Populated from framework config (e.g. "request.input", "request.query").
     source_members: Set[str] = field(default_factory=set)
 
+    # Fix 168a (CVE-2025-63601): framework-independent, CLASS-qualified source
+    # members for PHP built-in attacker-data container classes.  ZipArchive
+    # entry reads (statIndex/getNameIndex name + getStream/getFromName/
+    # getFromIndex content) are attacker data whenever the archive itself is
+    # attacker-supplied (uploaded backup / imported zip) — the $_FILES-content
+    # trust boundary, in class form.  These only ever match a CLASS-qualified
+    # chain emitted by the new-expr receiver typing (knowledge_bridge Fix
+    # 168b: `$za->statIndex(...)` where $za traces to `new ZipArchive()`), so
+    # a same-named method on an unrelated receiver (`$mail->getFromName()`,
+    # SuiteCRM outbound-account case) can never hit.  Exact-match arm only —
+    # deliberately excluded from the suffix/prefix arms so no request-object
+    # cross-product ever widens them.
+    builtin_class_source_members: Set[str] = field(default_factory=lambda: {
+        'ZipArchive.statIndex', 'ZipArchive.getNameIndex',
+        'ZipArchive.getStream', 'ZipArchive.getFromName',
+        'ZipArchive.getFromIndex',
+    })
+
     # Fix 119d (CVE-2026-44381 perf): is_source_member is a pure function of
     # (chain, scope, source_members, framework_request_objects), all static
     # after add_framework — but enrich calls it per call-node (millions of
@@ -228,6 +246,10 @@ class SourceRegistry:
 
         if chain in self.source_members:
             return _gate_ok(chain)
+        # Fix 168a (CVE-2025-63601): PHP built-in container class sources
+        # (ZipArchive.*) — exact-match only, never request-object widened.
+        if self.builtin_class_source_members and chain in self.builtin_class_source_members:
+            return True
         # Suffix match: chain="foo.request.input" should match
         # source_member "request.input" when "foo" is a request object name.
         for sm in self.source_members:
