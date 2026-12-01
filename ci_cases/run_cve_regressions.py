@@ -20,6 +20,8 @@ a failing engine pass — investigate instead.
 """
 import os
 import glob
+from collections import defaultdict
+from pathlib import Path
 import subprocess
 import sys
 
@@ -1346,6 +1348,23 @@ FORBIDDEN = {
 }
 
 
+def _finding_sites(scan_dir, rows):
+    """归一化扫描根目录，按文件、规则和行号保留独立命中。"""
+    root = Path(scan_dir)
+    sites = defaultdict(set)
+    for location, rule in rows:
+        raw = str(location).replace('\\', '/')
+        path, sep, line = raw.rpartition(':')
+        if not sep or not line.isdecimal():
+            path, line = raw, None
+        path = Path(path)
+        # to_db_params 移除扫描根目录后可能留下前导分隔符。
+        if not path.is_relative_to(root):
+            path = root / path.as_posix().lstrip('/')
+        sites[(path.name, str(rule))].add((path, int(line) if line is not None else None))
+    return sites
+
+
 def main() -> int:
     # sys.path[0] is the script's dir (ci_cases/), not the repo root —
     # django needs the repo root importable for Kunlun_M.settings.
@@ -1354,7 +1373,7 @@ def main() -> int:
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings')
     import django
     django.setup()
-    from web.index.models import ScanTask, ScanResultTask
+    from web.index.models import ScanResultTask
 
     def _case_exists(fname: str) -> bool:
         if os.path.exists(os.path.join(CASES_DIR, fname)):
@@ -1388,7 +1407,8 @@ def main() -> int:
     # order (see tools/anchor_baseline.py Fix 110 note).  Gate expectations
     # must not depend on interpreter hash randomization.
     env = dict(os.environ, PYTHONPATH=REPO, PYTHONHASHSEED='0')
-    tasks = []  # Fix 122: (scan_dir, task_id) pairs — forbidden scoping
+    all_sites = defaultdict(set)
+    scoped_sites = {}
     for scan_dir in scan_dirs:
         print(f'[cve-repro-gate] scanning {scan_dir} ...')
         # Fix 68: repros span languages (php root + java repros) — scan all
@@ -1429,6 +1449,10 @@ def main() -> int:
             # pressure on the 3GB box.  Harness fix only — expectations
             # unchanged.
             cwd=REPO, capture_output=True, text=True, env=env, timeout=7200)
+        if proc.returncode:
+            print(f'扫描失败（{proc.returncode}）：{scan_dir}')
+            print(proc.stdout[-800:], proc.stderr[-400:])
+            return 2
         m = None
         for line in (proc.stdout + '\n' + proc.stderr).splitlines():
             if 'TaskID' in line:
@@ -1438,25 +1462,16 @@ def main() -> int:
             print('GATE FAIL: could not read TaskID from scan output for', scan_dir)
             print(proc.stdout[-800:], proc.stderr[-400:])
             return 2
-        tasks.append((scan_dir, int(m)))
-
-    by_file = {}
-    by_file_per_dir = {}  # Fix 122: scan_dir -> {base: {cvi: n}}
-    for scan_dir, task_id in tasks:
-        for r in ScanResultTask.objects.filter(scan_task_id=task_id):
-            # vulfile_path may be stored relative AND suffixed ':lineno'
-            # (e.g. 'CVE-...php:17') — strip both before basename matching.
-            base = os.path.basename(str(r.vulfile_path).split(':')[0])
-            by_file.setdefault(base, {}).setdefault(str(r.cvi_id), 0)
-            by_file[base][str(r.cvi_id)] += 1
-            by_file_per_dir.setdefault(scan_dir, {}).setdefault(base, {}).setdefault(str(r.cvi_id), 0)
-            by_file_per_dir[scan_dir][base][str(r.cvi_id)] += 1
+        # 下一次扫描可能把已有数据库行重新归到新任务，在此读取本次结果。
+        rows = ScanResultTask.objects.filter(scan_task_id=int(m)).values_list('vulfile_path', 'cvi_id')
+        scoped_sites[scan_dir] = _finding_sites(scan_dir, rows)
+        for key, sites in scoped_sites[scan_dir].items():
+            all_sites[key].update(sites)
 
     failures = []
     for fname, expect in sorted(EXPECTATIONS.items()):
-        got = by_file.get(fname, {})
         for cvi, want in sorted(expect.items()):
-            have = got.get(cvi, 0)
+            have = len(all_sites.get((fname, cvi), ()))
             status = 'ok' if have >= want else 'FAIL'
             print(f'  [{status}] {fname}: CVI {cvi} expected>={want} got {have}')
             if have < want:
@@ -1479,9 +1494,9 @@ def main() -> int:
 
     for fname, cvis in sorted(FORBIDDEN.items()):
         scope = _forbidden_scope(fname)
-        got = by_file_per_dir.get(scope, {}) if scope else by_file
+        got = scoped_sites[scope] if scope else all_sites
         for cvi in cvis:
-            have = got.get(fname, {}).get(cvi, 0)
+            have = len(got.get((fname, cvi), ()))
             status = 'ok' if have == 0 else 'FAIL'
             print(f'  [{status}] {fname}: CVI {cvi} expected==0 got {have}'
                   + (f' (scoped to {scope})' if scope else ''))

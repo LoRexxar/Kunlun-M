@@ -1367,6 +1367,8 @@ class GraphAnalyzer:
         g = self.graph
         if not class_name:
             return False
+        if class_name in roots:
+            return True
         m = getattr(self, "_jeg_extends_map", None)
         if m is None:
             m = {}

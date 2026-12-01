@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import re
+import weakref
 from typing import TYPE_CHECKING
 
 from core.graph.node_edge_schema import NodeLabel
@@ -296,17 +297,31 @@ def enrich_taint(
 # receiver passthrough 的字符串标记 ("this"/"self")
 _RECEIVER_PT_NAMES: frozenset[str] = frozenset({"this", "self"})
 
-# Fix 133c (CVE-2026-123551): per-graph name→declared-type index for the
-# typed-receiver fallback — {name: [(vid, java_type, file_path, lineno)]}.
-# Built lazily once per enrichment pass (keyed like _ENRICH_EIDX_CACHE).
-_RECV_TYPE_IDX_CACHE: dict = {}
+# igraph 的图对象不可哈希。用弱引用核对对象身份，并在图释放时回收索引。
+_GRAPH_INDEXES: dict = {}
+
+
+def _graph_indexes(graph: ig.Graph) -> dict:
+    key = id(graph)
+    size = (graph.vcount(), graph.ecount())
+    entry = _GRAPH_INDEXES.get(key)
+    if entry is not None and entry[0]() is graph and entry[1] == size:
+        return entry[2]
+
+    def discard(ref):
+        current = _GRAPH_INDEXES.get(key)
+        if current is not None and current[0] is ref:
+            _GRAPH_INDEXES.pop(key)
+
+    indexes = {}
+    _GRAPH_INDEXES[key] = (weakref.ref(graph, discard), size, indexes)
+    return indexes
 
 
 def _recv_declared_type_index(graph: ig.Graph) -> dict:
-    key = (id(graph), graph.vcount(), graph.ecount())
-    cached = _RECV_TYPE_IDX_CACHE.get(id(graph))
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    indexes = _graph_indexes(graph)
+    if "declared_types" in indexes:
+        return indexes["declared_types"]
     idx: dict = {}
     for v in graph.vs:
         jt = str(_vattr(v, "java_type", "") or "").split("<")[0].strip()
@@ -320,7 +335,7 @@ def _recv_declared_type_index(graph: ig.Graph) -> dict:
         idx.setdefault(nm, []).append(
             (v.index, jt, str(_vattr(v, "file_path", "") or ""),
              _vattr(v, "lineno", 0) or 0))
-    _RECV_TYPE_IDX_CACHE[id(graph)] = (key, idx)
+    indexes["declared_types"] = idx
     return idx
 
 
@@ -515,29 +530,6 @@ _ORM_TERMINATOR_NAMES = frozenset({
     "all", "get", "first", "firstOrFail", "find", "findMany",
     "findOrFail", "pluck", "whereKey", "value", "lists",
 })
-# per-graph edge-index cache for the ORM chain-shape check: id(graph) ->
-# (vcount_at_build, edge_index).  vcount guard cheaply invalidates when the
-# graph is rebuilt (same id reuse across loads is possible only after GC).
-_ORM_EIDX_CACHE: dict = {}
-
-
-# Fix 119e (CVE-2026-44381 perf): per-graph labeled-adjacency index for the
-# enrich hot path.  _enrich_from_source_registry's Fix 72b fallback and
-# _receiver_typed_lookup_name's Fix 79 lookup used to run
-# graph.es.select(_source=vid, label=...) PER CALL NODE — a full-edge
-# predicate scan per node, O(N*E) overall.  On the MISP corpus (964k nodes /
-# 2M edges) that alone burned >26 CPU-minutes (py-spy: 65% in the 72b loop).
-# Build the three buckets ONCE per graph (same id+vcount+ecount guard
-# discipline as _ORM_EIDX_CACHE); per-node lookups become O(degree).
-_ENRICH_EIDX_CACHE: dict = {}
-
-# Fix 168b (CVE-2025-63601): per-graph memo of {receiver vid: new-expr class
-# name or ''} for the PHP class-qualified source chain reconstruction.  Same
-# id-keyed cache discipline as _ENRICH_EIDX_CACHE (graph identity, entries
-# never outlive the graph they describe).
-_NEW_EXPR_WALK_CACHE: dict = {}
-
-
 def _get_enrich_adjacency(graph: ig.Graph):
     """Return (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in).
 
@@ -552,11 +544,9 @@ def _get_enrich_adjacency(graph: ig.Graph):
                      'callee' (Fix 164b: locate the callee property node of a
                      method/static call from the call operator).
     """
-    key = id(graph)
-    sig = (graph.vcount(), graph.ecount())
-    cached = _ENRICH_EIDX_CACHE.get(key)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
+    indexes = _graph_indexes(graph)
+    if "adjacency" in indexes:
+        return indexes["adjacency"]
     use_adj: dict = {}
     alias_adj: dict = {}
     dfg_member_in: dict = {}
@@ -575,7 +565,7 @@ def _get_enrich_adjacency(graph: ig.Graph):
         elif lbl == "ast" and e.attributes().get("role") == "callee":
             ast_callee_in.setdefault(e.source, e.target)
     idx = (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in)
-    _ENRICH_EIDX_CACHE[key] = (sig, idx)
+    indexes["adjacency"] = idx
     return idx
 
 
@@ -591,11 +581,7 @@ def _new_expr_receiver_class(graph: ig.Graph, vid: int,
     (V1): a factory call result returns '' and the class-qualified source
     consult simply misses — conservative.
     """
-    key = id(graph)
-    cache = _NEW_EXPR_WALK_CACHE.get(key)
-    if cache is None:
-        cache = {}
-        _NEW_EXPR_WALK_CACHE[key] = cache
+    cache = _graph_indexes(graph).setdefault("receiver_classes", {})
     hit = cache.get(vid)
     if hit is not None:
         return hit
@@ -813,15 +799,12 @@ def _enrich_from_builtin(graph: ig.Graph, func_vid: int, short_name: str, full_n
             _is_orm_query_chain_terminator as _fs_is_orm_term,
         )
         # per-graph edge-index cache (enrich_taint visits every safe call)
-        _gkey = id(graph)
-        _now = graph.vcount()
-        _c = _ORM_EIDX_CACHE.get(_gkey)
-        if _c is not None and _c[0] == _now:
-            _eidx = _c[1]
-        else:
+        indexes = _graph_indexes(graph)
+        _eidx = indexes.get("orm")
+        if _eidx is None:
             try:
                 _eidx = _fs_build_edge_index(graph)
-                _ORM_EIDX_CACHE[_gkey] = (_now, _eidx)
+                indexes["orm"] = _eidx
             except Exception:
                 _eidx = None
         if _eidx is not None and _fs_is_orm_term(graph, func_vid, _eidx):
