@@ -1334,10 +1334,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         if len(chain) == 2:
             if not enc_cls:
                 return None
-            t = self._func_fullname_idx.get(f"{enc_cls}.{callee_name}")
-            if t is not None and not self._vis_external[t]:
-                return t
-            return None
+            return self._php_method_in_class_chain(enc_cls, callee_name)
         if len(chain) == 3:
             prop = self._vname[chain[1]]
             if not prop:
@@ -1356,9 +1353,33 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if not cands or len(cands) != 1:
                 return None
             cls_name = self._vname[cands[0]]
-            t = self._func_fullname_idx.get(f"{cls_name}.{callee_name}")
+            return self._php_method_in_class_chain(cls_name, callee_name)
+        return None
+
+    def _php_method_in_class_chain(self, cls: str, name: str) -> int | None:
+        """Fix 169d (CVE-2024-44065): own class then corpus superclass chain.
+
+        A PHP subclass calls inherited methods with the same implicit-this
+        syntax (`M2MRelationship extends SugarRelationship` →
+        `$this->removeRow($dataToRemove)` executes the parent's protected
+        method).  Fix 169a bound only the enclosing class's OWN methods, so
+        every inherited-method call still minted a bare-name stub: the
+        parent definition kept no real caller, and once 169a stopped the
+        stub passthrough from polluting same-named corpus functions the
+        relationship-table UPDATE chain (SugarRelationship.php:299) vanished
+        from the CVE-2026-69134 repro arm.  Walk the crg extends map (bounded
+        8, file-backed targets only) so the callgraph leg is real.
+        """
+        cur = cls
+        seen: set[str] = set()
+        for _ in range(8):
+            if not cur or cur in seen:
+                return None
+            seen.add(cur)
+            t = self._func_fullname_idx.get(f"{cur}.{name}")
             if t is not None and not self._vis_external[t]:
                 return t
+            cur = self._cls_extends.get(cur, "")
         return None
 
     def _find_or_create_function(self, graph: "ig.Graph",
