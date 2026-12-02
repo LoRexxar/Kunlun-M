@@ -1685,8 +1685,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # sinks) this does not touch receiver tracing or wrapper
                         # demotion: only the declared positions are skipped.
                         if i in _bind_skip_idxs:
-                            if os.environ.get("KM_DBG_QO"):
-                                print(f"[bind-skip] {sink_name_lower} i={i} vid={sink.get('vid')}")
                             continue
                         # Fix 167e (CVE-2026-32871 FastMCP): URL-position
                         # gate — walk only the URL arg of httpx.* sinks
@@ -2358,11 +2356,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             if _is_import_sink:
                                 continue
                             recv_result = analyzer.parameters_back(sink['vid'])
-                            if os.environ.get("KM_DBG_PB"):
-                                print(f"[PB] noarg sink={sink.get('name')!r} "
-                                      f"vid={sink['vid']} recv="
-                                      f"{getattr(recv_result, 'code', None)} "
-                                      f"reason={getattr(recv_result, 'reason', None)!r}")
                             if recv_result is not None and recv_result.is_controllable:
                                 # Fix 73c: receiver fallback respects the
                                 # import origin gate — arg-loop downgraded
