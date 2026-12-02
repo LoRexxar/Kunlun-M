@@ -1319,6 +1319,25 @@ EXPECTATIONS = {
     # v8.3.2 (md5 6a6453e9f8f817af08737e9f8b94e1a5); dry-run task 8463
     # rows 23754-23756; corpus proof task 8439 row 23751.
     'snipeit/RestoreFromBackup.php': {'1017': {141, 446, 502}},
+    # Fix 169a/169c/169d (CVE-2024-44065 Cloudlog 2.6.15 <2.6.16 unauthenticated
+    # blind SQLi via the Logbook advanced search, CVSS 9.8): GT chain
+    # Logbookadvanced::index:115 qsoresults=xss_clean($this->input->post(
+    # 'qsoresults')) (xss_clean is NOT an SQL sanitiser — Fix 169b) →
+    # $this->logbookadvanced_model->searchDb($searchCriteria) (Fix 169a
+    # explicit-this receiver binding) → Logbookadvanced_model::searchDb:202
+    # $limit ← $searchCriteria['user_id'] array level → :230 "LIMIT $limit"
+    # → :232 $this->db->query($query).  The framework source leg is
+    # CodeIgniter's CI_Input accessors (Fix 169c source registration).
+    # Byte-faithful 3-file focus from 2.6.15 (md5-verified); line-locked so
+    # the bind-parameter sibling rows cannot mask GT loss (Fix 71 doctrine).
+    # Live: task 8842 rows 1004@232; the :14 model-level row and the
+    # User_options_model :15/:27 rows are the arg#1 bind-parameter
+    # over-approximation (documented debt, 69135 convention — not asserted).
+    # The :282 export_to_adif ORDER BY sibling (sortorder via xss_clean →
+    # explode → "ORDER BY $sortorder[1]") is the same family and also real;
+    # it needs the framework-source chain step that is still WIP, so it is
+    # not asserted here yet.
+    'cloudlog/application/models/Logbookadvanced_model.php': {'1004': {232}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
