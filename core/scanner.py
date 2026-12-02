@@ -346,6 +346,19 @@ def _match_sink_arg_index(table, sink_name_lower):
     return -1
 
 
+def _match_bind_arg_skip(table, sink_name_lower):
+    """Fix 169f (CVE-2024-44065): union of bound-parameter arg positions the
+    detected framework tamper declared for this sink (BIND_ARGS, keyed by
+    normalised sink name; exact or .-qualified tail like the table above)."""
+    _out: set = set()
+    if not table or not sink_name_lower:
+        return _out
+    for _fn, _idxs in table.items():
+        if sink_name_lower == _fn or sink_name_lower.endswith("." + _fn):
+            _out.update(_idxs)
+    return _out
+
+
 def _match_rules_for_sink(sink_name, lang_rule_list, _get_rule_sink_names):
     """Collect every rule matching this sink.
 
@@ -427,6 +440,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     # （从 oldscan 移植，适配 graph scan 的 rules dict 格式）
     _framework_method_sinks: set[str] = set()  # short method names for find_sinks Path C
     _framework_static_sinks: set[str] = set()  # Fix 112: Class::method tails for find_sinks Path B
+    # Fix 169f (CVE-2024-44065): bound-parameter arg positions declared by the
+    # detected framework's tamper (BIND_ARGS), keyed by normalised sink name.
+    _framework_bind_arg_skip: dict[str, set] = {}
     if language and target_directory:
         try:
             from rules.tamper._loader import detect_frameworks, merge_framework_config, load_base_config
@@ -440,6 +456,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     _repair_tmp, _controlled_tmp = load_base_config(_lang_lower)
                     for _fw_mod in _detected:
                         _extra = merge_framework_config(_repair_tmp, _controlled_tmp, _fw_mod)
+                        try:
+                            for _bk, _bidx in (getattr(_fw_mod, 'BIND_ARGS', None) or {}).items():
+                                _framework_bind_arg_skip.setdefault(
+                                    str(_bk).lower(), set()).update(
+                                        int(_x) for _x in (_bidx or ()))
+                        except Exception as _bke:
+                            logger.debug('[SCAN] tamper BIND_ARGS load failed: {e}'.format(e=_bke))
                         # Fix 108 (CVE-2026-126482): merge_framework_config
                         # also folds the framework's FILTER_FUNCTIONS into
                         # _repair_tmp, but the dict used to be discarded after
@@ -1504,6 +1527,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # not interpolable).
                     query_only_idx = _match_sink_arg_index(
                         _SQL_QUERY_TEXT_SINK_INDEX, sink_name_lower)
+                    # Fix 169f (CVE-2024-44065): framework-declared bound-
+                    # parameter args (CI db->query($sql, $binds) arg1).
+                    _bind_skip_idxs = _match_bind_arg_skip(
+                        _framework_bind_arg_skip, sink_name_lower)
                     # Fix 167e (CVE-2026-32871 FastMCP): URL-position sinks —
                     # only the URL argument is the SSRF/path-traversal
                     # surface.  params/headers/json/content kwargs are
@@ -1650,6 +1677,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if query_only_idx >= 0 and i != query_only_idx:
                             if os.environ.get("KM_DBG_QO"):
                                 print(f"[qo-skip] {sink_name_lower} i={i} qoi={query_only_idx} vid={sink.get('vid')}")
+                            continue
+                        # Fix 169f (CVE-2024-44065): a bound-parameter arg declared
+                        # by the sink's framework tamper is escaped by the driver
+                        # before the statement is assembled — not an injection
+                        # surface.  Unlike query_only (Fix 106, query-text-table
+                        # sinks) this does not touch receiver tracing or wrapper
+                        # demotion: only the declared positions are skipped.
+                        if i in _bind_skip_idxs:
+                            if os.environ.get("KM_DBG_QO"):
+                                print(f"[bind-skip] {sink_name_lower} i={i} vid={sink.get('vid')}")
                             continue
                         # Fix 167e (CVE-2026-32871 FastMCP): URL-position
                         # gate — walk only the URL arg of httpx.* sinks
@@ -2301,6 +2338,17 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # whole story for these sinks.
                             if query_only_idx >= 0:
                                 continue
+                            # Fix 169f (CVE-2024-44065): a sink with framework-
+                            # declared bind positions — the whole-node PB walk
+                            # below sees every incoming dfg edge of the call,
+                            # i.e. exactly the bind subtree the arg loop just
+                            # excluded by API contract (Cloudlog repro
+                            # `db->query("...?", array($this->input->post('e')))`
+                            # re-reported as SQLi via this fallback).  The
+                            # receiver of such a sink is the framework DB
+                            # handle ($this->db), never the tainted party.
+                            if _bind_skip_idxs:
+                                continue
                             # Fix 73d: import sinks (include/require family)
                             # are language constructs with NO receiver object
                             # — receiver tracing is pure waste here and the
@@ -2366,6 +2414,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # receiver-skip on the args-present fallback (see
                             # the no-args branch above for the rationale).
                             if query_only_idx >= 0:
+                                continue
+                            # Fix 169f (CVE-2024-44065): same bind-position
+                            # receiver-skip on the args-present fallback — this
+                            # is the branch a parameterised `db->query($sql,
+                            # $binds)` actually reaches (arg0 const, arg1
+                            # skipped above), and the whole-node PB walk would
+                            # re-raise the bind subtree.
+                            if _bind_skip_idxs:
                                 continue
                             # Sanitizer detected in args: skip receiver tracing.
                             # If any arg was sanitizer-wrapped (repair result),
