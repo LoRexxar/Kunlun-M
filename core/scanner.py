@@ -43,6 +43,44 @@ from utils.log import logger
 _DEAD_CODE_SKIP_COUNTS = [0, 0]
 
 
+def _has_source_receiver(graph, call_vid, registries):
+    """按调用点的语言和文件作用域判断接收者是否为输入源。"""
+    from utils.igraph_compat import _vattr
+
+    call = graph.vs[call_vid]
+    language = str(_vattr(call, "language", "") or "").lower()
+    lookup = getattr(registries.get(language), "is_source_member", None)
+    if lookup is None:
+        return False
+    call_name = _vattr(call, "name", "") or ""
+    file_path = _vattr(call, "file_path", "") or _vattr(call, "path", "")
+
+    def is_source(name):
+        if language == "php" and file_path:
+            return lookup(name, file_path)
+        return lookup(name)
+
+    for edge in graph.es.select(_target=call_vid, label="dfg"):
+        receiver = graph.vs[edge.source]
+        name = _vattr(receiver, "name", "")
+        if not name or _vattr(receiver, "label", "") != "identifier":
+            continue
+        chain = name
+        current = receiver.index
+        for _ in range(10):
+            members = graph.es.select(_target=current, label="member")
+            if not members:
+                break
+            current = members[0].source
+            prefix = _vattr(graph.vs[current], "name", "")
+            if not prefix:
+                break
+            chain = f"{prefix}.{chain}"
+        if call_name.startswith(chain + ".") and (is_source(chain) or is_source(name)):
+            return True
+    return False
+
+
 def _report_dead_code_skips() -> None:
     taint_skips, presence_skips = _DEAD_CODE_SKIP_COUNTS
     if taint_skips or presence_skips:
@@ -873,55 +911,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # leftover belongs to the last-enriched language
                         # (go/c here) and `is_source_member('request.GET')`
                         # was always False, so the veto never fired.
-                        _sr166a = _lang_regs.get(_cl166a)
-                        if _sr166a is not None and hasattr(_sr166a, "is_source_member"):
-                            try:
-                                _cut_veto_99 = False
-                                _cname99b = _vattr(graph.vs[call_vid], "name", "") or ""
-                                # Fix 119g: scoped consult — gated property
-                                # members ($this->params et al.) only match in
-                                # their class context (member read file).
-                                _fp99b = (_vattr(graph.vs[call_vid], "file_path", "")
-                                          or _vattr(graph.vs[call_vid], "path", ""))
-                                def _ism99b(_n):
-                                    if not _fp99b:
-                                        return sr.is_source_member(_n)
-                                    try:
-                                        return sr.is_source_member(_n, _fp99b)
-                                    except TypeError:
-                                        return sr.is_source_member(_n)
-                                for _e99b in graph.es.select(_target=call_vid, label="dfg"):
-                                    _sv99b = graph.vs[_e99b.source]
-                                    if _vattr(_sv99b, "label", "") != NodeLabel.IDENTIFIER.value:
-                                        continue
-                                    _nm99b = _vattr(_sv99b, "name", "")
-                                    if not _nm99b:
-                                        continue
-                                    _chain99b = _nm99b
-                                    _cur99b = _e99b.source
-                                    for _ in range(10):
-                                        _mi99b = list(graph.es.select(_target=_cur99b, label="member"))
-                                        if not _mi99b:
-                                            break
-                                        _pv99b = graph.vs[_mi99b[0].source]
-                                        _pn99b = _vattr(_pv99b, "name", "")
-                                        if not _pn99b:
-                                            break
-                                        _chain99b = _pn99b + "." + _chain99b
-                                        _cur99b = _mi99b[0].source
-                                    if not (_ism99b(_chain99b) or _ism99b(_nm99b)):
-                                        continue
-                                    # 99b3: source member reached — only a
-                                    # VETO when this chain is the receiver of
-                                    # the call, not a plain argument.
-                                    if (isinstance(_cname99b, str) and _cname99b
-                                            and _cname99b.startswith(_chain99b + ".")):
-                                        _cut_veto_99 = True
-                                        break
-                                if _cut_veto_99:
-                                    continue
-                            except Exception:
-                                pass
+                        if _has_source_receiver(graph, call_vid, _lang_regs):
+                            continue
                         safe_call_vids.add(call_vid)
                         # Delete DFG edges from call args to call_vid (passthrough)
                         for dfg_e in graph.es.select(_target=call_vid, label="dfg"):
