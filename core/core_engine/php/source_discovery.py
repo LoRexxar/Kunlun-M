@@ -393,9 +393,23 @@ FRAMEWORK_CONFIGS = {
         'global_source_functions': {'input', 'request', 'I'},
     },
     'codeigniter': {
-        'request_object_names': {'request', '$request'},
+        # Fix 169c (CVE-2024-44065): the CI3 Input class is the request
+        # object of every CodeIgniter 3 application (system/core/Input.php:
+        # $this->input->post()/get()/cookie()/... — controllers, models via
+        # CI_Model::__get and views all reach it).  The config only knew the
+        # CI4 IncomingRequest accessors, so Cloudlog's 722 xss_clean-wrapped
+        # $this->input->post() reads were "unresolved method 'input.post'"
+        # (code 3) and every controller→model request chain died at hop one.
+        # Only the raw-value accessors are listed; the optional $xss_clean
+        # flag they take is an XSS filter and is judged per-svid by the
+        # repair registry, not here.  Same shape as the Joomla Fix 164c
+        # 'input' object registration.
+        'request_object_names': {'request', '$request', 'input'},
         'request_methods': {
             'getGet', 'getPost', 'getVar', 'getPostGet',
+            # CI3 CI_Input (system/core/Input.php)
+            'get', 'post', 'post_get', 'get_post', 'cookie', 'server',
+            'input_stream', 'user_agent', 'request_header', 'get_request_header',
         },
         'global_source_functions': set(),
     },
