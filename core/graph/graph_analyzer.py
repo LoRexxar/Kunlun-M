@@ -140,7 +140,14 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     "re.escape", "urllib.parse.quote", "urllib.parse.quote_plus",
     "cgi.escape", "markupsafe.escape",
     "os.path.basename",
-    "int", "float", "str",
+    # Fix 167k (CVE-2026-32871 FastMCP): "str" removed — a pure cast
+    # neutralizes NO injection class (str(tainted) is still tainted);
+    # builtin_knowledge already holds the authoritative verdict
+    # ({"passthrough": [0], "safe": False}) and the two tables disagreed,
+    # silently killing every sound chain routed through a str() cast
+    # (FastMCP _build_url's str(param_value) — 142c json.dumps precedent).
+    # int/float stay: they parse to numeric literals, a real constraint.
+    "int", "float",
     # Fix 142c (CVE-2026-104126): json/pickle serialization removed from the
     # repair table. A serializer neutralizes NO injection class: json.dumps
     # escapes neither shell metacharacters ('" breakouts in sshpass
@@ -1349,6 +1356,62 @@ class GraphAnalyzer:
             if not self._extends_closure_reaches(cls_name,
                                                  ("RemoteKernelManager",
                                                   "RemoteProcessProxy")):
+                return None
+            return f"{cls_name}.{mname}"
+        except Exception:
+            return None
+
+    def _is_fastmcp_tool_run_param(self, param_vid: int) -> str | None:
+        """Fix 167a (CVE-2026-32871): is this entry param the FastMCP
+        OpenAPI-provider tool-call ``arguments`` (client request data)?
+
+        FastMCP turns every OpenAPI operation into an MCP tool whose
+        ``run(arguments)`` is invoked by the MCP tool dispatch with the
+        CLIENT-supplied argument mapping (server/providers/openapi/
+        components.py OpenAPITool.run).  RequestDirector.build routes
+        ``flat_args`` into ``path_params``; ``_build_url`` substitutes
+        them into the URL template unencoded (GHSA-vv7q-7jx5-f767) and
+        the result goes straight into ``httpx.Request(url=...)`` —
+        SSRF/path traversal.
+
+        Graph-local proof (own + crg edges only): param ``arguments``
+        --own--> method ``run`` --own--> class whose crg EXTENDS closure
+        reaches ``OpenAPITool`` (or IS OpenAPITool — its base Tool is
+        external, so the closure from the class itself dead-ends).
+        Armed by the ``fastmcp_openapi_tool`` registry flag (marker:
+        fastmcp in the project config) — a non-fastmcp scan never
+        enters.  Returns 'Class.method' or None.
+        """
+        try:
+            g = self.graph
+            # param --own--> enclosing method (function node)
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            mname = _vattr(g.vs[method_vid], "name", "")
+            if mname != "run":
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "")
+            if pname != "arguments":
+                return None
+            # method --own--> enclosing class
+            class_vid = None
+            for e in self._edge_in(method_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "class":
+                    class_vid = e.source
+                    break
+            if class_vid is None:
+                return None
+            cls_name = _vattr(g.vs[class_vid], "name", "")
+            if not cls_name:
+                return None
+            if (cls_name != "OpenAPITool"
+                    and not self._extends_closure_reaches(cls_name,
+                                                          ("OpenAPITool",))):
                 return None
             return f"{cls_name}.{mname}"
         except Exception:
@@ -4729,6 +4792,35 @@ class GraphAnalyzer:
                                         "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 167a (CVE-2026-32871 FastMCP): OpenAPI-provider
+                    # MCP tool-call arguments.  The ``arguments`` param of
+                    # OpenAPITool.run (and subclasses) carries the MCP
+                    # client's tool-call payload — request data entering at
+                    # the framework dispatch boundary, where no CG edge from
+                    # scanned code can ever bind it (mirrors 165a / Java
+                    # Fix 135a callback params).  Armed only by the
+                    # fastmcp_openapi_tool registry flag (project marker),
+                    # so non-fastmcp scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "fastmcp_openapi_tool", False)):
+                        _fm167 = self._is_fastmcp_tool_run_param(up_vid)
+                        if _fm167 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (fastmcp OpenAPI tool-call entry %s, controllable)",
+                                uname, up_vid, _fm167,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"MCP tool-call arguments parameter "
+                                        f"'{uname}' ({_fm167}, OpenAPI "
+                                        f"provider entry)"),
+                                chain=[{"step": "fastmcp_tool_arg_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
                     # Fix 152 (CVE-2026-97377): PHP nusoap SOAP-registered
                     # entry functions.  soap.php builds `$server = new
                     # soap_server;` and every included file registers
@@ -4922,6 +5014,29 @@ class GraphAnalyzer:
                                 sorted(self._edge_out(_bridge_fn, "own"), key=lambda e: e.target)
                                 if _vattr(self.graph.vs[pe.target], "label", "")
                                 == NodeLabel.PARAMETER.value]
+                            # Fix 167f (CVE-2026-32871 FastMCP): python
+                            # method formals include the receiver `self` as
+                            # param[0], but the call-site ast children with
+                            # role=arg EXCLUDE it (the receiver rides its own
+                            # role=receiver edge).  Binding by raw position
+                            # was off-by-one: RequestDirector.build(route,
+                            # flat_args, base_url) called as
+                            # self._director.build(self._route, arguments,
+                            # base_url) bound route↔arguments and
+                            # flat_args↔base_url — every python method param
+                            # trace could inherit the WRONG caller arg's
+                            # taint (FastMCP fixed tree: route (clean spec
+                            # object) inherited the tainted `arguments`,
+                            # defeating the urllib.parse.quote sanitizer).
+                            # Python-only: PHP/JS/Java/Ruby never declare the
+                            # receiver as a formal param, so their binding
+                            # stays positional as before.
+                            _lead_recv_167f = False
+                            if (_fparams and self.language == "python"):
+                                _p0_nm = str(_vattr(self.graph.vs[_fparams[0]],
+                                                    "name", "") or "")
+                                if _p0_nm in ("self", "this", "cls"):
+                                    _lead_recv_167f = True
                             try:
                                 _fpos = _fparams.index(up_vid)
                             except ValueError:
@@ -4952,7 +5067,20 @@ class GraphAnalyzer:
                                         ae.target for ae in
                                         sorted(self._edge_out(_csite, "ast"), key=lambda e: e.target)
                                         if _vattr(ae, "role", "") == "arg"]
-                                    if len(_cargs) <= _fpos:
+                                    # Fix 167f: offset the formal position by
+                                    # the receiver slot when THIS call site is
+                                    # a receiver-style method call and the
+                                    # formals declare the receiver.  Static
+                                    # call sites against a self-bearing
+                                    # formals list keep the raw position.
+                                    _bind_pos_167f = _fpos
+                                    if (_lead_recv_167f and _fpos >= 0
+                                            and any(
+                                                _vattr(_re167, "role", "") == "receiver"
+                                                for _re167 in
+                                                self._edge_out(_csite, "ast"))):
+                                        _bind_pos_167f = _fpos - 1
+                                    if _bind_pos_167f < 0 or len(_cargs) <= _bind_pos_167f:
                                         continue
                                     # Fix 53-perf: same frame-cap as the 52k
                                     # dep recursion — the 52s callsite bridge
@@ -4965,7 +5093,7 @@ class GraphAnalyzer:
                                     self._pb_dep_depth = _pd52s + 1
                                     try:
                                         _res = self.parameters_back(
-                                            _cargs[_fpos], context_vid=None,
+                                            _cargs[_bind_pos_167f], context_vid=None,
                                             max_depth=max_depth - depth)
                                     finally:
                                         self._pb_dep_depth = _pd52s
@@ -6672,10 +6800,114 @@ class GraphAnalyzer:
                                 # stub-intersection hole (see Fix 130).
                                 if not _orm_builder:
                                     _dbg_pbarms = os.environ.get("KM_DBG_PBARMS")
+                                    # Fix 167g (CVE-2026-32871 FastMCP): the
+                                    # unresolved-call arg passthrough must
+                                    # respect builtin_knowledge passthrough
+                                    # indices — an argument NOT in the list
+                                    # never flows into the call's return.
+                                    # str.replace(old, new) embeds only the
+                                    # REPLACEMENT (arg 1): a tainted f-string
+                                    # key as arg 0 (FastMCP _build_url's
+                                    # `placeholder` built from the tainted
+                                    # path-param NAME) leaked through
+                                    # `.replace(placeholder, ...)` and kept
+                                    # the FIXED (quote-encoded) tree firing
+                                    # httpx.Request.  Plain calls consult
+                                    # KNOWLEDGE[<callee>], method calls
+                                    # KNOWLEDGE['__method__.<callee>'] — the
+                                    # 167b widening of __method__.replace to
+                                    # ["this", 1] becomes live here.  Python-
+                                    # gated: PHP/Java tables keep their legacy
+                                    # walk-everything semantics (anchor-safe);
+                                    # callees without a knowledge entry are
+                                    # unfiltered (legacy behavior).
+                                    _bkpt_167g = None
+                                    if self.language == "python":
+                                        try:
+                                            _cal167 = self._resolve_callee_name(up_vid)
+                                            if _cal167:
+                                                _bk167 = self._load_builtin_knowledge(self.language)
+                                                if _bk167:
+                                                    _ent167 = None
+                                                    if utype == OperatorType.METHOD_CALL.value:
+                                                        # Fix 167i (CVE-2026-32871 FastMCP):
+                                                        # _resolve_callee_name renders method
+                                                        # calls receiver-qualified
+                                                        # ("path_params.items", "quote.replace"),
+                                                        # so the __method__.<name> lookup
+                                                        # missed for every non-bare resolution
+                                                        # and the passthrough filter + 167h
+                                                        # receiver walk never armed — the
+                                                        # empty-shell fallback then severed
+                                                        # loop-target binding (param_value
+                                                        # stayed inconclusive past a tainted
+                                                        # .items()) and hid the quote() repair
+                                                        # on chained calls.  Use the METHOD
+                                                        # TAIL segment: __method__.<tail> is
+                                                        # keyed by the bare method name.
+                                                        _mk167 = f"__method__.{_cal167.rsplit('.', 1)[-1]}"
+                                                        if _mk167 in _bk167:
+                                                            _ent167 = _bk167[_mk167]
+                                                    elif _cal167 in _bk167:
+                                                        _ent167 = _bk167[_cal167]
+                                                    if (isinstance(_ent167, dict)
+                                                            and not _ent167.get("safe")):
+                                                        _bkpt_167g = set(
+                                                            _ent167.get("passthrough", []))
+                                        except Exception:
+                                            _bkpt_167g = None
+                                    # Fix 167h (CVE-2026-32871 FastMCP): the
+                                    # passthrough index set may name the
+                                    # RECEIVER slot ('this') — the arg loop
+                                    # below only visits role=arg children,
+                                    # so the receiver channel was never
+                                    # walked even when the knowledge entry
+                                    # certifies the result embeds it.
+                                    # FastMCP's fixed tree:
+                                    # quote(str(param_value), safe="")
+                                    #   .replace(".", "%2E") — the receiver
+                                    # of the inner .replace IS the quote()
+                                    # repair call; skipping it made the
+                                    # body chain inconclusive and the afr
+                                    # deps fallback resurrected the taint
+                                    # past the sanitizer (fixed tree kept
+                                    # firing httpx.Request).  Resolve the
+                                    # receiver vid here, walk it after the
+                                    # args, and carry BOTH verdicts:
+                                    # code=1 (taint) into _pt_hit, code=2
+                                    # (proven repair) into _rep167h.
+                                    _recv167h = None
+                                    if (self.language == "python"
+                                            and utype == OperatorType.METHOD_CALL.value
+                                            and _bkpt_167g is not None
+                                            and "this" in _bkpt_167g):
+                                        try:
+                                            for _ae in self._edge_out(up_vid, "ast"):
+                                                if _vattr(_ae, "role", "") != "receiver":
+                                                    continue
+                                                _rv167h = _ae.target
+                                                if _vattr(self.graph.vs[_rv167h], "label", "") in (
+                                                        NodeLabel.IDENTIFIER.value,
+                                                        NodeLabel.OPERATOR.value):
+                                                    _recv167h = _rv167h
+                                                break
+                                        except Exception:
+                                            _recv167h = None
+                                    _rep167h = None
                                     try:
                                         for _ae in self._edge_out(up_vid, "ast"):
                                             if _vattr(_ae, "role", "") != "arg":
                                                 continue
+                                            if _bkpt_167g is not None:
+                                                _aidx167 = _vattr(_ae, "arg_index", None)
+                                                if isinstance(_aidx167, str):
+                                                    try:
+                                                        _aidx167 = int(_aidx167)
+                                                    except (TypeError, ValueError):
+                                                        _aidx167 = None
+                                                if (_aidx167 is not None
+                                                        and _aidx167 not in _bkpt_167g):
+                                                    continue
                                             _av = _ae.target
                                             if _vattr(self.graph.vs[_av], "label", "") in (
                                                     NodeLabel.IDENTIFIER.value, NodeLabel.OPERATOR.value):
@@ -6688,8 +6920,41 @@ class GraphAnalyzer:
                                                 if _pr.code == 1:
                                                     _pt_hit = (_av, _pr)
                                                     break
+                                                # Fix 167h: a proven repair on a
+                                                # passthrough member must not
+                                                # vanish into inconclusive (the
+                                                # empty-shell fallback below
+                                                # records inconclusive AFTER
+                                                # this block and beats any
+                                                # exhaustion-level repair).
+                                                # Collected here, decided after
+                                                # all members are walked.
+                                                if (_pr.code == 2
+                                                        and _rep167h is None
+                                                        and self.language == "python"):
+                                                    _rep167h = (_av, _pr)
                                     except Exception:
                                         _pt_hit = None
+                                    # Fix 167h: walk the receiver when the
+                                    # knowledge entry certifies 'this' flows
+                                    # into the result.  Bounded like every
+                                    # other recursive member walk; the loop
+                                    # phi cycle (url_path = url_path.replace(
+                                    # ...)) terminates via the max_depth
+                                    # floor, never recursion.
+                                    if (_recv167h is not None and _pt_hit is None):
+                                        try:
+                                            _prr167h = self.parameters_back(
+                                                _recv167h, context_vid=up_vid,
+                                                max_depth=max(max_depth - depth, 6))
+                                            if _prr167h is not None:
+                                                if _prr167h.code == 1:
+                                                    _pt_hit = (_recv167h, _prr167h)
+                                                elif (_prr167h.code == 2
+                                                        and _rep167h is None):
+                                                    _rep167h = (_recv167h, _prr167h)
+                                        except Exception:
+                                            pass
                                 if _pt_hit is not None:
                                     _av, _pr = _pt_hit
                                     return self._cached(cache_key, AnalysisResult(
@@ -6697,6 +6962,55 @@ class GraphAnalyzer:
                                         reason=f"unresolved call passthrough: arg traces to source ({_pr.reason[:60]})",
                                         chain=[{"step": "call_arg", "vid": _av,
                                                 "name": _vattr(self.graph.vs[_av], "name", ""), "code": 1}] + _pr.chain[:2],
+                                        path=new_path + [_av],
+                                        expr_lineno=_vattr(self.graph.vs[up_vid], "lineno", 0)))
+                                # Fix 167h (CVE-2026-32871 FastMCP): passthrough
+                                # algebra.  The passthrough index set (or, for
+                                # unfiltered callees, the walked args) IS the
+                                # certified dataflow into this call's return.
+                                # All members walked, none traces to a source
+                                # (no code=1), at least one carries a PROVEN
+                                # repair (code=2) — the return is repaired.
+                                # Without this, the repair died at the
+                                # empty-shell inconclusive fallback and the
+                                # caller-side channels (afr deps, 52k dep
+                                # chase) resurrected the taint past the
+                                # sanitizer: FastMCP's fixed tree kept
+                                # reporting httpx.Request because
+                                # quote(str(param_value), safe="") was
+                                # invisible once its member verdict turned
+                                # inconclusive.  code=1 always wins first
+                                # (checked above); this only fires on the
+                                # no-taint-found path.  Python-gated like
+                                # 167g (PHP/Java tables keep legacy
+                                # walk-everything semantics, anchor-safe).
+                                # Fix 167h2 (regression, 2026-12-02): the
+                                # comment above claimed python-gating but
+                                # the code was NOT gated (only
+                                # _bkpt_167g/_recv167h were) — PHP
+                                # unresolved-call passthroughs hitting ANY
+                                # arg code=2 short-circuited to "repaired"
+                                # BEFORE the 145c receiver passthrough and
+                                # the remaining PHP fallback channels could
+                                # establish controllability, killing TP
+                                # chains corpus-wide (anchor osticket task
+                                # 8564 -17 rows: 16x CVI 1000 XSS +
+                                # class.cli.php:104 1017 + i18n.php:314
+                                # 10003; repro CalDAVProvider 1008,
+                                # EmployerService 1006, MySQLi 1006 all
+                                # 1→0).  Both the recording above and this
+                                # return now carry the language gate;
+                                # MySQLi mini A/B (task 8569 HEAD=1 row,
+                                # 8572 ungated=0, 8573 gated=1) is the
+                                # causality proof.
+                                if (_rep167h is not None
+                                        and self.language == "python"):
+                                    _av, _pr = _rep167h
+                                    return self._cached(cache_key, AnalysisResult(
+                                        code=2,
+                                        reason=f"unresolved call passthrough: member repaired ({_pr.reason[:60]})",
+                                        chain=[{"step": "call_arg_repaired", "vid": _av,
+                                                "name": _vattr(self.graph.vs[_av], "name", ""), "code": 2}] + _pr.chain[:2],
                                         path=new_path + [_av],
                                         expr_lineno=_vattr(self.graph.vs[up_vid], "lineno", 0)))
                                 # Fix 145c (CVE-2026-124468 OpenEMR): php
@@ -8153,6 +8467,29 @@ class GraphAnalyzer:
 
         # Formal params: own children with label=parameter
         param_vids = self._find_own_children(func_vid, child_label=NodeLabel.PARAMETER.value)
+        # Fix 167j (CVE-2026-32871 FastMCP): python method `self` alignment.
+        # A python method's formal-param own-children include `self` as the
+        # first entry (param nodes carry no index attribute — enumeration
+        # order IS the numbering: self=0, first real param=1, ...), while the
+        # actual-arg list EXCLUDES the receiver (`self` binds to the call's
+        # receiver, whose ast edge is role=receiver; role=arg edges number
+        # 0,1,2 from the first real argument).  The positional map therefore
+        # bound every formal param one actual arg to the RIGHT:
+        # ``self._build_url(route.path, path_params, base_url)`` bound
+        # path_template→path_params, so a clean template param inherited the
+        # NEXT arg's taint.  In FastMCP's FIXED (quote-encoded) tree that
+        # poisoned the receiver-side walk (url_path ← path_template ←
+        # wrongly-bound path_params) into code=1, which outranked the quote()
+        # repair (167h algebra: code=1 wins first) and kept httpx.Request
+        # firing after the fix commit.  Skip the implicit receiver slot when
+        # the call HAS a receiver; `cls` (classmethod) is the same slot.
+        # PHP/Java/JS methods declare no receiver param, so the name check
+        # never matches them — python-scoped by construction.
+        _recv_167j = any(_vattr(e, "role", "") == "receiver"
+                         for e in self._edge_out(call_vid, "ast"))
+        if (_recv_167j and param_vids
+                and _vattr(self.graph.vs[param_vids[0]], "name", "") in ("self", "cls")):
+            param_vids = param_vids[1:]
         formal: dict[int, tuple[int, str]] = {}
         for pvid in param_vids:
             pv = self.graph.vs[pvid]
@@ -8164,8 +8501,15 @@ class GraphAnalyzer:
         arg_counter = 0
         for e in self._edge_out(call_vid, "ast"):
             if _vattr(e, "role") == "arg":
-                idx = _vattr(e, "index")
-                actual_args[int(idx) if idx else arg_counter] = e.target
+                # Fix 167j: ast arg edges carry ``arg_index`` (0,1,2...);
+                # ``index`` is empty on them, so the old read silently fell
+                # to the counter.  Read the canonical attribute first and
+                # treat 0 as a valid index (the legacy ``if idx`` idiom
+                # misread index-0 as unset).
+                idx = _vattr(e, "arg_index", None)
+                if idx in (None, ""):
+                    idx = _vattr(e, "index", None)
+                actual_args[int(idx) if idx not in (None, "") else arg_counter] = e.target
                 arg_counter += 1
 
         # Classify formal params by actual arg controllability
@@ -8281,6 +8625,35 @@ class GraphAnalyzer:
                         if arm.is_controllable:
                             return arm
             if sub.is_controllable:
+                return sub
+            # Fix 167k (CVE-2026-32871 FastMCP): the callee's OWN
+            # sanitization is authoritative.  When the return-expression
+            # walk concludes REPAIRED (code=2 — a registered sanitizer
+            # neutralized the flow inside the callee, e.g. FastMCP's fixed
+            # _build_url quote()-encoding its path params), surface that
+            # verdict instead of falling through to the caller_deps
+            # ladder: "Return depends on caller vars" is a data-dependency
+            # over-approximation, and the 52k caller-scope dep chase
+            # re-reports taint the callee already killed (the fixed tree
+            # kept firing httpx.Request through the tainted path_params
+            # arg even though quote() repaired it).  Controllable still
+            # wins (checked above); the consult gate at the call site
+            # already honors is_repaired (6700) — this only stops AFR from
+            # degrading a verified repair into "deps".
+            # Fix 167k2 (CVE-2026-32871, gates round2 anchor task 8620
+            # +0/-3): the repair-over-deps short-circuit is python-gated.
+            # Ungated it repeated the 167h/167h2 bug class — the verdict
+            # flip applied to PHP too and killed three baseline osticket
+            # rows (dynamic-form.inc.php:147, helptopic.inc.php:394,
+            # dynamic-form-fields-view.tmpl.php:35, all CVI 1000
+            # __()/get() echo chains), where the callee's own return walk
+            # concludes repaired while the caller-deps ladder was the
+            # channel that re-derived the taint (chain: echo <- __ <-
+            # getFieldType <- get <- $_GET/$_POST).  For PHP the
+            # caller_deps over-approximation is the historical, anchor-
+            # baselined behavior; the FastMCP fixed-tree kill that needs
+            # this short-circuit is python-only.
+            if sub.is_repaired and self.language == "python":
                 return sub
             if sub.has_deps:
                 caller_deps.extend(sub.deps)

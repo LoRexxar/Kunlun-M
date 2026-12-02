@@ -385,6 +385,30 @@ EXPECTATIONS = {
     # Negative control: CVE-2026-44181_jupyter_pod_name_ssti_fixed.py
     # (the 3.3.0 shape) is in FORBIDDEN and must stay 0.
     'k8s.py': {'7006': 1},
+    # Fix 167a/b/c/d/e/g/h/i/j/k (CVE-2026-32871 FastMCP <3.2.0,
+    # GHSA-vv7q-7jx5-f767, fix 40bdfb6b): the OpenAPI provider turns
+    # every OpenAPI operation into an MCP tool whose OpenAPITool.run
+    # ``arguments`` (client tool-call payload, framework boundary — no
+    # CG edge can bind it; Fix 167a entry-param source, fastmcp/
+    # requirements.txt marker) flow as flat_args → _unflatten_arguments
+    # path_params → _build_url substitutes them RAW into the URL
+    # template (`url_path.replace(placeholder, str(param_value))` — Fix
+    # 167b replace arg-1 passthrough, Fix 167k str-cast not a repair) →
+    # urljoin resolves ../ traversal → httpx.Request(url=...) sends it
+    # (CVI 7004 SSRF).  Engine chain: 167f/j python self-receiver arg
+    # alignment (positional binding was off-by-one), 167g/i
+    # builtin_knowledge passthrough-index filter on unresolved-call
+    # args (+ __method__ tail lookup), 167h receiver-channel walk +
+    # repair algebra, 167c quote/quote_plus/shlex.quote safe-table,
+    # 167d presence-veto when a sanitizer provably killed the flow,
+    # 167e httpx URL-position sinks (params/headers kwargs are
+    # httpx-encoded, not URL surface).  Byte-faithful pre-3.2.0
+    # src/fastmcp/utilities/openapi/director.py (md5 3b12819d…)+ server/
+    # providers/openapi/components.py; 1 row = httpx.Request:71.
+    # Negative control: CVE-2026-32871_fastmcp_build_url_fixed.py (the
+    # 3.2.0 quote-encoded shape, source armed by the same marker) is in
+    # FORBIDDEN and must stay 0.
+    'director.py': {'7004': 1},
     # Fix 117a/b/c/e/f/g/m (CVE-2026-110279 IBM ContextForge MCP Gateway):
     # request.headers → {k.lower(): v for k,v in headers.items()} dict-comp
     # → passthrough_headers["Authorization"]=v subscript write-back → await
@@ -1142,8 +1166,20 @@ EXPECTATIONS = {
     # reads; label_path(tag) summary taints constant-tag call sites)
     # and auth.py:39 requests.get 7004 (realm_uri from settings/env,
     # config-driven, not request-tainted).  Proof scans: mini task
-    # 7832/7833 14 rows; repro dry-run task 7834 rows 22373-22386:
-    'local.py': {'7005': 8},
+    # 7832/7833 14 rows; repro dry-run task 7834 rows 22373-22386.
+    # 2026-12-02 adjudication (CVE-2026-32871 Fix 167j):
+    # expected 8 -> 6.  The python method self-alignment fix (167j) binds
+    # the ``label_path(tag)`` formal ``tag`` to its ACTUAL constant argument
+    # (DefaultLabelTag.FINAL/ORIGINAL) instead of leaving it unbound at
+    # one-arg call sites — killing exactly local.py:143/:144, the
+    # "label_path(tag) summary taints constant-tag call sites" FP family
+    # documented at registration (source-verified: tag is a compile-time
+    # enum constant, no request input reaches :143/:144).  Causality proof:
+    # task 8576 (167j in) = 6 rows, task 8577 (167j reverted) = 8 rows.
+    # GT TP rows :445/:501/:502 and the :132/:673/:687 family intact;
+    # flicker row :232 also dies with 167j.  Per the CVE-2026-69134
+    # source-verified-FP expectation-correction precedent.
+    'local.py': {'7005': 6},
     'datastore.py': {'7005': 2},
     'generic.py': {'7005': 3},
 
@@ -1338,6 +1374,15 @@ FORBIDDEN = {
     # allowlist const-return semantics regressed (e.g. unresolved-call
     # passthrough turning the tainted arg into a tainted return).
     'CVE-2026-124467_esign_router_fixed.php': ('1007',),
+    # CVE-2026-32871 negative control (FastMCP 3.2.0 fixed shape, scoped
+    # to fastmcp/): same OpenAPITool.run(arguments) entry (Fix 167a
+    # source armed by the fastmcp/ marker) and the same
+    # _build_url → httpx.Request(url=…) chain, but path params go
+    # through ``quote(str(param_value), safe="").replace(".", "%2E")``
+    # — a 7004 row here means the sanitizer verdict regressed (Fix
+    # 167h repair algebra / 167k callee-authoritative repair / quote
+    # safe-table entry), not that the source went quiet.
+    'CVE-2026-32871_fastmcp_build_url_fixed.py': ('7004',),
     # Fix 139 (CVE-2026-128347) negative controls: non-streaming
     # ExcelJS.Workbook#addImage REJECTS parent-directory traversal and a
     # const filename is untainted — a 3101 row on either shape means the

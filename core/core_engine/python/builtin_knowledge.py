@@ -102,7 +102,14 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[Union[int, str]], bool, Dict[int, int]
         # tainted is exactly the CWE the MCP repro freezes.  Same
         # discipline as Fix 95: receiver passthrough never invents
         # taint, it only forwards what the receiver already carries.
-        "__method__.replace":      {"passthrough": ["this"], "safe": False},
+        # Fix 167b (CVE-2026-32871 FastMCP) widens replace: the
+        # REPLACEMENT (arg 1) is also embedded into the result —
+        # `url_path.replace(placeholder, tainted)` yields a string
+        # containing that value (same concatenation semantics as
+        # Fix 93c str.format "all").  Duplicated at the top of the
+        # table with the full comment; kept here so the Fix 165e
+        # receiver-block stays contiguous.
+        "__method__.replace":      {"passthrough": ["this", 1], "safe": False},
         "__method__.upper":        {"passthrough": ["this"], "safe": False},
         "__method__.lower":        {"passthrough": ["this"], "safe": False},
         "__method__.strip":        {"passthrough": ["this"], "safe": False},
@@ -422,6 +429,22 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[Union[int, str]], bool, Dict[int, int]
         "canonicalize":                   {"passthrough": [], "safe": True},
         "normalize":                      {"passthrough": [], "safe": True},
         "sanitize":                       {"passthrough": [], "safe": True},
+
+        # ===== URL / shell percent-encoders (Fix 167c, CVE-2026-32871
+        # FastMCP) — 公认编码函数: the output alphabet is re-encoded,
+        # so path traversal payloads ('../', '%2e', control chars)
+        # cannot survive.  Both urllib.parse.quote/quote_plus and
+        # shlex.quote are whitelisted encoders per the FP-governance
+        # rule (encoding functions only, never sinks/generic names).
+        # Bare 'quote' covers the `from urllib.parse import quote`
+        # call shape via the dotted→short fallback in lookup(). =====
+        "urllib.parse.quote":             {"passthrough": [], "safe": True},
+        "urllib.parse.quote_plus":        {"passthrough": [], "safe": True},
+        "urllib.parse.quote_from_bytes":  {"passthrough": [], "safe": True},
+        "quote":                          {"passthrough": [], "safe": True},
+        "quote_plus":                     {"passthrough": [], "safe": True},
+        "quote_from_bytes":               {"passthrough": [], "safe": True},
+        "shlex.quote":                    {"passthrough": [], "safe": True},
 }
 
 

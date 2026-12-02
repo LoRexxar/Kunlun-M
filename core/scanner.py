@@ -217,6 +217,29 @@ _PATH_SINK_INDEX = {
     "files.move": 1,
 }
 
+# Fix 167e (CVE-2026-32871 FastMCP): SSRF URL-position sinks.  The
+# httpx Request-family takes the raw URL plus STRUCTURED kwargs
+# (params/headers/json/content) that the client itself percent-encodes
+# into the query/body — only the URL argument is the SSRF/path-
+# traversal surface.  Without this, FastMCP's fixed 3.2.0 tree kept
+# reporting httpx.Request via the (legitimately tainted but encoded)
+# params/headers kwargs — the fix commit only encodes PATH params
+# because query/header params are httpx-encoded by construction.
+#   httpx.Request(method, url, ...) / httpx.request(method, url) → 1
+#   httpx.get(url, ...) → 0
+# (kw-form rescue: an arg explicitly bound to the ``url`` keyword is
+# always the URL surface regardless of enumeration position.)
+_URL_SINK_INDEX = {
+    "httpx.request": 1,
+    "httpx.get": 0,
+    "httpx.post": 0,
+    "httpx.put": 0,
+    "httpx.delete": 0,
+    "httpx.head": 0,
+    "httpx.patch": 0,
+    "httpx.options": 0,
+}
+
 # Fix 106 (CVE-2026-126482): OpenEMR SQL wrapper family (declared in
 # rules/tamper/php/openemr.py EXTRA_SINKS).  Only the QUERY-TEXT arg
 # (arg 0) is the injection surface; the array arg at position 1 is the
@@ -1476,6 +1499,32 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # not interpolable).
                     query_only_idx = _match_sink_arg_index(
                         _SQL_QUERY_TEXT_SINK_INDEX, sink_name_lower)
+                    # Fix 167e (CVE-2026-32871 FastMCP): URL-position sinks —
+                    # only the URL argument is the SSRF/path-traversal
+                    # surface.  params/headers/json/content kwargs are
+                    # percent-encoded into the query/body by the client
+                    # itself (httpx by construction), so a tainted
+                    # non-URL arg must NOT fire the sink: FastMCP's fixed
+                    # 3.2.0 tree kept reporting httpx.Request through the
+                    # decode-hijacked ``content`` kwarg (graph forensics
+                    # task 8518: dfg edge decode@pagination.py:28 ->
+                    # content@director.py:95, bare-name method hijack) even
+                    # though quote() had neutralized the URL.  kw-form
+                    # rescue: an arg explicitly bound to the ``url``
+                    # keyword is always the URL surface regardless of
+                    # enumeration position.
+                    url_only_idx = _match_sink_arg_index(
+                        _URL_SINK_INDEX, sink_name_lower)
+                    _url_kw_vids = set()
+                    if url_only_idx >= 0:
+                        try:
+                            for _ue167e in graph.es.select(
+                                    _source=sink.get('vid'), label='ast'):
+                                if (_vattr(_ue167e, 'role', '') == 'arg'
+                                        and _vattr(_ue167e, 'keyword', '') == 'url'):
+                                    _url_kw_vids.add(_ue167e.target)
+                        except Exception:
+                            _url_kw_vids = set()
                     # Fix 113: is this sink call INSIDE a SQL wrapper function?
                     # (delegation bodies — safety is decided at each caller,
                     # which is itself a registered sink line)
@@ -1586,6 +1635,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if query_only_idx >= 0 and i != query_only_idx:
                             if os.environ.get("KM_DBG_QO"):
                                 print(f"[qo-skip] {sink_name_lower} i={i} qoi={query_only_idx} vid={sink.get('vid')}")
+                            continue
+                        # Fix 167e (CVE-2026-32871 FastMCP): URL-position
+                        # gate — walk only the URL arg of httpx.* sinks
+                        # (params/headers/json/content are client-encoded,
+                        # not the SSRF surface).  The kw-form rescue set
+                        # keeps any arg explicitly bound to the ``url``
+                        # keyword walkable regardless of its enumeration
+                        # position.
+                        if (url_only_idx >= 0 and i != url_only_idx
+                                and arg_vid not in _url_kw_vids):
                             continue
                         if os.environ.get("KM_DBG_QO"):
                             print(f"[qo-run] {sink_name_lower} i={i} qoi={query_only_idx} vid={sink.get('vid')}")
@@ -2698,6 +2757,22 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # confirmed taint we still report -- the rule author
                     # accepted the FP surface by opting in.
                     if not found_controllable and getattr(matched_rule, 'require_taint', True) is False:
+                        # Fix 167d (CVE-2026-32871 FastMCP): verified-clean
+                        # beats presence.  Presence reporting exists for
+                        # sinks whose taint is UNVERIFIABLE ("no framework
+                        # source exists inside the library for back-trace").
+                        # When the arg walk DID run and a registered
+                        # sanitizer killed the flow (any_arg_repaired —
+                        # e.g. urllib.parse.quote on a path param), the
+                        # taint question is settled clean, and reporting
+                        # presence would contradict the analyzer's verdict
+                        # (FastMCP 3.2.0 fixed tree kept firing presence
+                        # on httpx.Request after quote() neutralized the
+                        # URL).  Same philosophy as the 2281 gate: sanitizer
+                        # found in args ends the story.
+                        if any_arg_repaired:
+                            matched_rule = None
+                            continue
                         # Fix 53b: presence mode only for the sink names the
                         # rule explicitly nominated.  require_taint=False used
                         # to apply to EVERY sink of the rule — for CVI_1011

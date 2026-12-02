@@ -48,6 +48,10 @@ class SourceRegistry:
         # enterprise_gateway/jupyter_server 时置 True — graph_analyzer 的
         # entry-param 源检查（_is_jupyter_kernel_env_param）以此为门。
         self.jupyter_kernel_env: bool = False
+        # Fix 167a (CVE-2026-32871 FastMCP): marker 检测到 fastmcp 时置
+        # True — graph_analyzer 的 MCP 工具入口源检查
+        # （_is_fastmcp_tool_run_param）以此为门。
+        self.fastmcp_openapi_tool: bool = False
 
     def add_source_member(self, name):
         """注册一个 source 变量/属性"""
@@ -629,6 +633,20 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         registry.jupyter_kernel_env = True
         logger.debug('[SourceDiscovery] Jupyter kernel-env entry params armed '
                      '(enterprise_gateway/jupyter_server marker)')
+
+    # 2e. Fix 167a (CVE-2026-32871 FastMCP): OpenAPI-provider MCP tool-call
+    #     arguments are client-controlled request data.  OpenAPITool.run
+    #     (server/providers/openapi/components.py) receives ``arguments``
+    #     straight from the MCP tool dispatch — the framework boundary, not
+    #     a scanned-code call site — so no CG edge can ever bind it.  The
+    #     registry flag arms graph_analyzer's entry-param source check
+    #     (_is_fastmcp_tool_run_param); a non-fastmcp scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('fastmcp',)):
+        registry.fastmcp_openapi_tool = True
+        logger.debug('[SourceDiscovery] FastMCP OpenAPI tool-call entry params '
+                     'armed (fastmcp marker)')
 
     # 3. 遍历 AST 发现用户自定义 source producer
     if tree and hasattr(tree, 'body'):
