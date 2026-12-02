@@ -1329,15 +1329,20 @@ EXPECTATIONS = {
     # → :232 $this->db->query($query).  The framework source leg is
     # CodeIgniter's CI_Input accessors (Fix 169c source registration).
     # Byte-faithful 3-file focus from 2.6.15 (md5-verified); line-locked so
-    # the bind-parameter sibling rows cannot mask GT loss (Fix 71 doctrine).
-    # Live: task 8842 rows 1004@232; the :14 model-level row and the
-    # User_options_model :15/:27 rows are the arg#1 bind-parameter
-    # over-approximation (documented debt, 69135 convention — not asserted).
-    # The :282 export_to_adif ORDER BY sibling (sortorder via xss_clean →
-    # explode → "ORDER BY $sortorder[1]") is the same family and also real;
-    # it needs the framework-source chain step that is still WIP, so it is
-    # not asserted here yet.
-    'cloudlog/application/models/Logbookadvanced_model.php': {'1004': {232}},
+    # sibling rows cannot mask GT loss (Fix 71 doctrine).
+    # Live: task 8842 rows 1004@232 (169a-d); task 8890 rows 1004@{232,282}
+    # with Fix 169e (framework request-source accessor callee judged inside
+    # the analyzer BFS, chain step `framework_source_member` accepted as
+    # request-origin evidence by the Fix 71c/149d DB-probe origin gate).
+    # The :282 export_to_adif ORDER BY sibling (ctrl:183 sortorder=
+    # xss_clean($this->input->post('sortorder')) → :186 getQsosForAdif arg3
+    # → getSortOrder explode → "ORDER BY ... $sortorder[1]" → :282
+    # db->query) is the same family and real; asserted since 169e.
+    # The former arg#1 bind-parameter rows (model :14, User_options_model
+    # :15/:27) are killed by Fix 169f (CodeIgniter BIND_ARGS: db->query arg1
+    # is the driver-escaped bind list) — User_options_model is locked to 0
+    # in FORBIDDEN below.
+    'cloudlog/application/models/Logbookadvanced_model.php': {'1004': {232, 282}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1348,6 +1353,14 @@ EXPECTATIONS = {
 # ServerShell et al.).  A regression here re-opens the whole CLI FP family.
 FORBIDDEN = {
     'ProbeShell.php': ('1011', '1002', '1006'),
+    # Fix 169f (CVE-2024-44065 Cloudlog): CodeIgniter `db->query($sql, $binds)`
+    # arg#1 is the driver-escaped bound-parameter list (compile_binds) — never
+    # an injection surface.  Every query in this byte-faithful file is a
+    # literal INSERT with a bind array (task 8845 rows :15/:27 were the FP).
+    # A 1004 row here means the BIND_ARGS skip regressed (arg loop or the
+    # args-present receiver fallback), or db.query re-entered the query-text
+    # table (which also flips the SuiteCRM SugarRelationship 1006 family).
+    'User_options_model.php': ('1004',),
     # CVE-2026-48939 negative control (joomla/, Fix 164c vocabulary
     # guard): Joomla typed/charset-filtered Input accessors must NOT be
     # XSS sources — getInt casts to int, plain get() defaults to the
