@@ -4032,6 +4032,15 @@ class GraphAnalyzer:
         if _vattr(sv, "label") == NodeLabel.OPERATOR.value \
                 and _vattr(sv, "type") in _CALL_TYPES:
             callee = self._qualify_callee(start_vid, self._resolve_callee_name(start_vid))
+            # Fix 169e (CVE-2024-44065): framework request-source accessor
+            # call.  See _framework_source_callee for why the registry hit
+            # is invisible to the member-chain lookup at a call operator.
+            if callee and self._framework_source_callee(callee):
+                return self._cached(cache_key, AnalysisResult(
+                    code=1, reason=f"framework source member '{callee}' (Fix 169e)",
+                    chain=[{"step": "framework_source_member", "vid": start_vid,
+                            "name": callee, "code": 1}],
+                    path=[start_vid], expr_lineno=_vattr(sv, "lineno", 0)))
             if callee and self._is_repair_function(callee):
                 return self._cached(cache_key, AnalysisResult(
                     code=2, reason=f"calls repair '{callee}'",
@@ -5853,6 +5862,14 @@ class GraphAnalyzer:
                         and not _js_prop_read:
                     callee = self._qualify_callee(
                         up_vid, self._resolve_callee_name(up_vid))
+                    # Fix 169e (CVE-2024-44065): framework request-source
+                    # accessor call — see _framework_source_callee.
+                    if callee and self._framework_source_callee(callee):
+                        return self._cached(cache_key, AnalysisResult(
+                            code=1, reason=f"framework source member '{callee}' (Fix 169e)",
+                            chain=[{"step": "framework_source_member", "vid": up_vid,
+                                    "name": callee, "code": 1}],
+                            path=new_path, expr_lineno=_vattr(uv, "lineno", 0)))
                     # Fix 52g: a repair call nested as an ARG of a non-safe
                     # outer call does not decide the outer return value
                     # (same semantics as the 52f safe short-circuit veto).
@@ -10195,6 +10212,62 @@ class GraphAnalyzer:
             return info is not None
         except Exception:
             return False
+
+    def _framework_source_callee(self, callee: str) -> bool:
+        """Fix 169e (CVE-2024-44065): is this resolved callee a framework
+        request-source accessor (``$this->input->post(...)`` → 'input.post')?
+
+        The framework cross-product (request_object_names x request_methods)
+        is registered in the SourceRegistry as *member* names, and the
+        member-chain walk only consults it for a VARIABLE read
+        (``_is_source_via_member_chain``).  A call operator node is not a
+        member read: the PHP normalizer gives it the bare method name
+        ('post') and the receiver chain (``$this->input``) is a separate
+        sibling path, so the walk at the call evaluates 'post' — no hit —
+        and the CI3 Input accessor returned code 3 (unresolved) at every
+        call site.  Passing the resolved qualified callee down the member
+        walk would match, but that walk also applies member-only semantics
+        (subscript-key guards, chain pruning) that a call node does not
+        share; ask the registry directly instead.
+
+        Framework-gated by the registry itself: ``is_framework_request_method``
+        returns False unless a framework config was applied, so a project
+        with no detected framework never matches here.
+
+        PHP-only (review note, 167h2 doctrine: every new short-circuit gets
+        an explicit language gate).  The PHP registry keys request
+        accessors by request-OBJECT name (``$this->input`` is the CI_Input
+        instance by framework convention, CI_Model::__get), so the
+        qualified callee alone is proof.  Java/JavaScript registries key by
+        bare ``(qualifier, member)`` pairs and their engines deliberately
+        require a typed-receiver proof before ``request.getParameter`` /
+        ``req.query`` counts as a source (Fix 133 / Fix 139a) — this
+        name-only short-circuit would bypass that precision gate there.
+        """
+        if not callee or self._source_registry is None:
+            return False
+        if self.language != 'php':
+            return False
+        clean = callee.replace("::", ".").lstrip("\\")
+        if "." not in clean:
+            return False
+        obj, _, method = clean.rpartition(".")
+        if not obj or not method:
+            return False
+        # The receiver may carry its own qualifier ('$this.input.post' /
+        # 'CI_Input.post'); the registry keys request objects by bare name.
+        tails = [obj.rsplit(".", 1)[-1].lstrip("$"), obj.lstrip("$")]
+        try:
+            is_req = getattr(self._source_registry,
+                             "is_framework_request_method", None)
+            if is_req is None:
+                return False
+            for tail in tails:
+                if tail and is_req(tail, method):
+                    return True
+        except Exception:
+            return False
+        return False
 
     def _is_source_variable(self, name: str, file_path: str = "") -> bool:
         if not name:

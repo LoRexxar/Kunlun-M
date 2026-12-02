@@ -1404,6 +1404,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         _rr = str(getattr(r_, "reason", "")).lower()
                         if "superglobal" in _rr:
                             return True
+                        # Fix 169e (CVE-2024-44065): a framework request-source
+                        # accessor verdict ($this->input->post() → 'input.post')
+                        # is engine-authored request-origin evidence, same as
+                        # the RPC/soap entry-parameter forms below.  Its chain
+                        # step says so; the path node itself is the CALL
+                        # operator, so the name tests below cannot see it.
+                        for _c in (getattr(r_, "chain", None) or []):
+                            try:
+                                if (isinstance(_c, dict)
+                                        and str(_c.get("step", "")).startswith(
+                                            "framework_source")):
+                                    return True
+                            except Exception:
+                                pass
                         _cand = []
                         _chn = getattr(r_, "chain", None) or []
                         for _c in _chn:
