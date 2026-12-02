@@ -184,6 +184,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if is_ext:
                 self._func_name_ext_idx[name].append(i)
         self._func_name_ext_idx = dict(self._func_name_ext_idx)
+        # Fix 169a (CVE-2024-44065): php corpus class-name index, lowercased
+        # (lazy, `$this->prop->method()` injected-model binding).
+        self._php_cls_lower_idx: dict[str, list[int]] | None = None
 
         # Fix 143c (CVE-2026-129448): corpus class-declaration names
         # (classes actually declared in the corpus — virtual-dispatch fan
@@ -489,6 +492,51 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             enc_cls = None
             if op_type == OperatorType.METHOD_CALL.value:
                 enc_cls = self._enclosing_class_name(graph, vid)
+
+            # ── Fix 169a (CVE-2024-44065 Cloudlog): PHP explicit-this
+            # receiver chains bind BEFORE the generic name path ──
+            # (a) `$this->method()` — own class method first.  The PHP
+            #     normalizer emits the BARE callee name for an explicit-this
+            #     call (op_name "searchDb", no "this." prefix), so the Fix
+            #     137f receiver-relative guard never fired and the call took
+            #     the generic path — where an earlier cross-file call with the
+            #     same bare name (controller
+            #     `$this->logbookadvanced_model->searchDb(...)`, receiver type
+            #     unresolved) had already created the synthetic external stub
+            #     keyed by that bare fullname.  The exact-match step then
+            #     handed that stub to the model's own `$this->searchDb()`: the
+            #     definition 240 lines down the same file lost its call edge,
+            #     and with it the whole LIMIT injection chain
+            #     (searchDb param $searchCriteria → $limit → db->query).
+            # (b) `$this->prop->method()` — CodeIgniter / CakePHP injected-
+            #     model convention: `$this->load->model('logbookadvanced_model')`
+            #     exposes the instance as `$this->logbookadvanced_model`
+            #     (CakePHP `$this->Foo` from loadModel).  The property is never
+            #     assigned in the corpus, so no receiver type exists and the
+            #     call bound a stub — the controller→model callgraph leg was
+            #     invisible.  Bind to the unique corpus class whose name
+            #     matches the property case-insensitively, only when that
+            #     class declares the method.
+            # Both paths bind corpus (file-backed) definitions only and fall
+            # through to the generic path on a miss, so stub creation for
+            # truly external callees is unchanged.
+            if (language == "php"
+                    and op_type == OperatorType.METHOD_CALL.value
+                    and resolved_type is None):
+                _this_tgt = self._php_this_chain_target(
+                    graph, vid, callee_name, enc_cls or "")
+                if _this_tgt is not None:
+                    if (vid, _this_tgt) not in self._use_pairs:
+                        self._use_pairs.add((vid, _this_tgt))
+                        use_edges.append((vid, _this_tgt))
+                        use_attrs.append({
+                            "label": "use",
+                            "call_type": cg_call_type,
+                            "lineno": lineno,
+                        })
+                        count += 1
+                    continue
+
             target_vid = self._find_or_create_function(
                 graph, func_name, fullname, lineno,
                 caller_file=caller_file, enclosing_class=enc_cls or ""
@@ -1239,6 +1287,79 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         if 1 < len(cands) <= 8:
             return cands
         return []
+
+    def _php_member_chain(self, graph: "ig.Graph", op_vid: int) -> list[int] | None:
+        """PHP: callee node walked back through ``member`` edges to the chain
+        root.  Returns ``[callee, ..., root]`` (root last) or None when the
+        call has no ast[callee] target.
+
+        ``$this->m()``            -> [property(m), this]
+        ``$this->prop->m()``      -> [property(m), property(prop), this]
+        ``$obj->m()``             -> [property(m), variable($obj)]
+        """
+        cur = None
+        for tgt, role in self._ast_src_from.get(op_vid, []):
+            if role == "callee":
+                cur = tgt
+                break
+        if cur is None:
+            return None
+        chain = [cur]
+        for _ in range(8):
+            preds = self._member_to.get(cur)
+            if not preds:
+                break
+            cur = preds[0]
+            chain.append(cur)
+        return chain
+
+    def _php_this_chain_target(self, graph: "ig.Graph", op_vid: int,
+                               callee_name: str, enc_cls: str) -> int | None:
+        """Fix 169a (CVE-2024-44065): corpus method for a PHP explicit-this
+        receiver chain, or None (caller falls through to the generic path).
+
+        (a) ``$this->method()``: the enclosing class's own method
+            ``{enc_cls}.{method}`` — must exist as a corpus definition.
+        (b) ``$this->prop->method()``: the unique corpus class whose name
+            equals *prop* case-insensitively (CI ``load->model('foo')`` →
+            ``$this->foo``; CakePHP ``$this->Foo``) — only if it declares
+            *method*.
+        """
+        chain = self._php_member_chain(graph, op_vid)
+        if not chain or len(chain) < 2:
+            return None
+        root = chain[-1]
+        if not (self._vtype[root] == "this" or self._vname[root] == "$this"):
+            return None
+        if len(chain) == 2:
+            if not enc_cls:
+                return None
+            t = self._func_fullname_idx.get(f"{enc_cls}.{callee_name}")
+            if t is not None and not self._vis_external[t]:
+                return t
+            return None
+        if len(chain) == 3:
+            prop = self._vname[chain[1]]
+            if not prop:
+                return None
+            idx = self._php_cls_lower_idx
+            if idx is None:
+                idx = defaultdict(list)
+                for v in graph.vs:
+                    i = v.index
+                    if (self._vlabel[i] == "class" and not self._vis_external[i]
+                            and self._vfile_path[i] and self._vname[i]):
+                        idx[self._vname[i].lower()].append(i)
+                idx = dict(idx)
+                self._php_cls_lower_idx = idx
+            cands = idx.get(prop.lstrip("$").lower())
+            if not cands or len(cands) != 1:
+                return None
+            cls_name = self._vname[cands[0]]
+            t = self._func_fullname_idx.get(f"{cls_name}.{callee_name}")
+            if t is not None and not self._vis_external[t]:
+                return t
+        return None
 
     def _find_or_create_function(self, graph: "ig.Graph",
                                 func_name: str, fullname: str,
