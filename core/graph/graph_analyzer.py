@@ -6788,6 +6788,25 @@ class GraphAnalyzer:
                                 # deliberately NOT in this set.
                                 _orm_builder = callee.rsplit(".", 1)[-1] in _ORM_QUERY_BUILDER_METHODS
                                 _pt_hit = None
+                                # Fix 167h3 (2026-12-02): _rep167h MUST be
+                                # initialized here, outside the
+                                # ``if not _orm_builder`` branch.  The 167h
+                                # repaired-algebra below is evaluated for
+                                # ORM-builder callees too (e.g. a plain
+                                # ``.update()`` matched by the Fix 92 set),
+                                # and an unbound local raised NameError
+                                # inside the enclosing try — the whole
+                                # unresolved-call analysis aborted and the
+                                # taint chain through it was lost.
+                                # Live proof: langflow repro
+                                # file_content_retriever.py:171
+                                # (txt_path.write_text) disappeared on
+                                # 6c204197 and returns with this line
+                                # (probe unbound167: "UNBOUND update
+                                # lang=python"); TREE2 FastMCP pair and
+                                # the full REPRO gate are the
+                                # regression guards.
+                                _rep167h = None
                                 # NOTE (Fix 130 investigation, 2026-11-20): do
                                 # NOT exclude 'array' pseudo-calls here.  The
                                 # array-literal arg scan is the ONLY channel
