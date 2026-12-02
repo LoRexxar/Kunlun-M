@@ -13,6 +13,10 @@ def detect(project_dir, language='php'):
 
 FILTER_FUNCTIONS = {
     '$this->security->xss_clean': {'safe_for': [1000, 1010]},
+    # Fix 169b (CVE-2024-44065): Cloudlog-style bare helper form.  builtin_knowledge
+    # no longer marks bare xss_clean svid-blind safe (it never sanitised SQL), so the
+    # XSS-family verdict must come from this registry binding.
+    'xss_clean': {'safe_for': [1000, 1010]},
     '$this->db->escape': {'safe_for': [1004]},
     '$this->db->escape_str': {'safe_for': [1004]},
 }
