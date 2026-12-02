@@ -624,6 +624,12 @@ class GraphAnalyzer:
         self.language = language
         # Fix 48a: per-svid repair context (None = svid-blind legacy mode)
         self._sink_svid = None
+        # Fix 169b2 (CVE-2024-44065): candidate svid set of the current sink
+        # when more than one rule claims it (PHP echo/print are claimed by
+        # both CVI_1000 and the legacy CVI_10002 — every PHP echo sink had
+        # _sink_svid None, so the per-svid registry was never consulted at
+        # the most common XSS sink; see _registry_safe_for_sink).
+        self._sink_svid_candidates: frozenset = frozenset()
         self._repair_registry = None
         self._decision_cache: dict[int, AnalysisResult] = {}
         self._builtin_knowledge_cache: dict | None = None
@@ -13000,9 +13006,21 @@ class GraphAnalyzer:
     # remains the fallback for functions the registry doesn't know (historic
     # FP fixes like cleanValue / Format.input stay effective, zero
     # regression).
-    def _set_sink_svid(self, svid):
-        """Scanner sets the current sink's CVI id before taint analysis."""
+    def _set_sink_svid(self, svid, candidates=None):
+        """Scanner sets the current sink's CVI id before taint analysis.
+
+        Fix 169b2: *candidates* carries every svid whose rule claims the
+        sink.  For a single candidate it equals ``svid``; when several rules
+        claim it (PHP echo → CVI_1000 + CVI_10002) ``svid`` is None and the
+        candidate set is what the registry consults (see
+        ``_registry_safe_for_sink``).
+        """
         self._sink_svid = svid
+        if candidates:
+            self._sink_svid_candidates = frozenset(
+                int(c) for c in candidates if str(c).lstrip('-').isdigit())
+        else:
+            self._sink_svid_candidates = frozenset()
 
     def _get_repair_registry(self):
         if self._repair_registry is None:
@@ -13039,16 +13057,51 @@ class GraphAnalyzer:
 
     def _registry_safe_for_sink(self, clean: str) -> bool | None:
         """None = registry has no binding (caller falls back to global set);
-        True/False = registry verdict for the current sink svid."""
+        True/False = registry verdict for the current sink svid.
+
+        Fix 169b2 (CVE-2024-44065 Cloudlog): multi-candidate sinks.  The
+        scanner's Fix 48j resolution yields a single svid only when exactly
+        one rule claims the sink name; PHP ``echo``/``print`` are claimed by
+        both CVI_1000 and the legacy CVI_10002 (``print_r``: 1000+1012,
+        ``eval``: 1009+10003), so for the most common XSS sink ``_sink_svid``
+        was always None and the per-svid registry — the only place a
+        framework registers its sanitizers with family scoping (Fix 69
+        sanitize_text_field, Fix 169b xss_clean) — was never consulted.
+        builtin_knowledge had masked this with a svid-blind safe=True for
+        xss_clean; once that entry became ``safe: False`` (it never
+        sanitised SQL) every ``echo xss_clean($_POST[..])`` in a
+        CodeIgniter corpus reported as XSS (probe task8730/8731: 3/3).
+
+        Semantics with a candidate set: a name the registry binds to ANY
+        candidate svid is a repair for this sink (the sink's families are
+        exactly the candidates; a sanitizer registered for one of them
+        sanitises the sink output for that family, and the reporting rule
+        is the first passing candidate).  A name the registry knows but
+        binds to none of the candidates returns None — the svid-blind
+        legacy fallback keeps deciding (global set / builtin_knowledge), so
+        the candidate mode is strictly ADDITIVE over the legacy behaviour:
+        it can only turn a trace into "repaired" when a framework
+        registered the sanitizer for this sink's family, never the reverse
+        (json_encode/addslashes/filter_var stay legacy-repaired at echo).
+        """
         svid = getattr(self, '_sink_svid', None)
-        if svid is None:
+        cands = getattr(self, '_sink_svid_candidates', None) or frozenset()
+        if svid is None and not cands:
             return None
         reg = self._get_repair_registry()
         lang = self.language or ''
         for store in (reg._rule, reg._summary, reg._builtin):
             if lang in store and clean in store[lang]:
-                if svid in store[lang][clean]:
+                bound = store[lang][clean]
+                if svid is not None:
+                    if svid in bound:
+                        return True
+                elif cands & set(bound):
                     return True
+        if svid is None:
+            # multi-candidate mode: no positive registry knowledge → leave
+            # the verdict to the legacy svid-blind fallback.
+            return None
         return False
 
     def _load_builtin_knowledge(self, language: str = None) -> dict:

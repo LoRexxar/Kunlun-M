@@ -1570,7 +1570,17 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     except Exception:
                         pass
                     _active_svid = next(iter(_g_sink_svids)) if len(_g_sink_svids) == 1 else None
-                    analyzer._set_sink_svid(_active_svid)
+                    # Fix 169b2 (CVE-2024-44065): hand the whole candidate set
+                    # to the analyzer — PHP echo/print are claimed by CVI_1000
+                    # AND the legacy CVI_10002, so _active_svid was None for
+                    # every PHP echo sink and the per-svid registry (Fix 69
+                    # sanitize_text_field / Fix 169b xss_clean bindings) was
+                    # never consulted at the most common XSS sink.  The
+                    # registry only ADDS repairs in candidate mode (see
+                    # GraphAnalyzer._registry_safe_for_sink).
+                    analyzer._set_sink_svid(
+                        _active_svid,
+                        _g_sink_svids if len(_g_sink_svids) > 1 else None)
                     for i, arg_vid in enumerate(arg_vids):
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
