@@ -493,21 +493,19 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if op_type == OperatorType.METHOD_CALL.value:
                 enc_cls = self._enclosing_class_name(graph, vid)
 
-            # ── Fix 169a (CVE-2024-44065 Cloudlog): PHP explicit-this
+            # ── Fix 169a/171 (CVE-2024-44065 Cloudlog): PHP explicit-this
             # receiver chains bind BEFORE the generic name path ──
-            # (a) `$this->method()` — own class method first.  The PHP
-            #     normalizer emits the BARE callee name for an explicit-this
-            #     call (op_name "searchDb", no "this." prefix), so the Fix
-            #     137f receiver-relative guard never fired and the call took
-            #     the generic path — where an earlier cross-file call with the
-            #     same bare name (controller
-            #     `$this->logbookadvanced_model->searchDb(...)`, receiver type
-            #     unresolved) had already created the synthetic external stub
-            #     keyed by that bare fullname.  The exact-match step then
-            #     handed that stub to the model's own `$this->searchDb()`: the
-            #     definition 240 lines down the same file lost its call edge,
-            #     and with it the whole LIMIT injection chain
-            #     (searchDb param $searchCriteria → $limit → db->query).
+            # (a) REMOVED by Fix 171 (see `_php_this_chain_target`): binding
+            #     `$this->method()` to the enclosing class's corpus method and
+            #     skipping the generic path also skipped the unresolved-call
+            #     passthrough that stood in for it, and let parameter-back
+            #     walk the real method body.  On the osticket anchor that is a
+            #     deterministic +8/-8 swap (3 osTicket/pear TPs lost: mimePart
+            #     fwrite 539/551/571/584, Imap fwrite 348/360, mime.php:503,
+            #     class.forms.php:4734; and 8 fabricated rows gained, four of
+            #     them the CVE-2024-44065 target FPs).  Cloudlog's LIMIT chain
+            #     does not need it — (b) alone carries the controller→model leg
+            #     (repro arm: Logbookadvanced_model.php:232 + :282).
             # (b) `$this->prop->method()` — CodeIgniter / CakePHP injected-
             #     model convention: `$this->load->model('logbookadvanced_model')`
             #     exposes the instance as `$this->logbookadvanced_model`
@@ -517,9 +515,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             #     invisible.  Bind to the unique corpus class whose name
             #     matches the property case-insensitively, only when that
             #     class declares the method.
-            # Both paths bind corpus (file-backed) definitions only and fall
-            # through to the generic path on a miss, so stub creation for
-            # truly external callees is unchanged.
+            # The remaining (b) path binds corpus (file-backed) definitions
+            # only and falls through to the generic path on a miss, so stub
+            # creation for truly external callees is unchanged.
             if (language == "php"
                     and op_type == OperatorType.METHOD_CALL.value
                     and resolved_type is None):
@@ -1318,8 +1316,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         """Fix 169a (CVE-2024-44065): corpus method for a PHP explicit-this
         receiver chain, or None (caller falls through to the generic path).
 
-        (a) ``$this->method()``: the enclosing class's own method
-            ``{enc_cls}.{method}`` — must exist as a corpus definition.
+        Fix 171 (CVE-2024-44065): case (a) — ``$this->method()`` bound to the
+        enclosing class's own/inherited corpus method — is REMOVED.  It was a
+        net loss for recall: skipping the generic path for those calls also
+        skipped the unresolved-call passthrough they used to ride, and let
+        parameter-back descend into the real method body (osticket anchor
+        anchor +8/-8: 8 baselined pear/laminas fwrite TPs lost, 8 fabricated
+        rows gained).  Both CVE-2024-44065 GT families stay green without it
+        (Cloudlog :232/:282 via (b); SugarRelationship 247/274/299/325 via the
+        passthrough).  Only case (b) remains:
+
         (b) ``$this->prop->method()``: the unique corpus class whose name
             equals *prop* case-insensitively (CI ``load->model('foo')`` →
             ``$this->foo``; CakePHP ``$this->Foo``) — only if it declares
@@ -1332,9 +1338,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         if not (self._vtype[root] == "this" or self._vname[root] == "$this"):
             return None
         if len(chain) == 2:
-            if not enc_cls:
-                return None
-            return self._php_method_in_class_chain(enc_cls, callee_name)
+            # Fix 171: `$this->method()` stays on the generic path — see the
+            # docstring.  (enc_cls is still used by the (b) arm below.)
+            return None
         if len(chain) == 3:
             prop = self._vname[chain[1]]
             if not prop:
