@@ -1504,6 +1504,83 @@ class GraphAnalyzer:
         except Exception:
             return None
 
+    # Fix 172d (CVE-2024-57521 RuoYi): Spring handler method parameters.
+    # Spring MVC binds an UN-ANNOTATED simple-type parameter of a
+    # @RequestMapping-family method straight from the HTTP request
+    # (implicit @RequestParam; POJO params are implicit @ModelAttribute,
+    # bound field by field).  RuoYi ``@PostMapping("/createTable")
+    # public AjaxResult create(String sql)`` takes the raw request
+    # parameter ``sql`` with no annotation anywhere, so the
+    # annotation-only source rule (``_has_user_controlled_annotation``)
+    # left the whole chain dead as "unresolved entry parameter 'sql'".
+    # Method-level mapping annotations only — a class-level
+    # @RequestMapping alone makes no handler.
+    _SPRING_HANDLER_MAPPING_ANNOS: frozenset[str] = frozenset({
+        "GetMapping", "PostMapping", "PutMapping", "DeleteMapping",
+        "PatchMapping", "RequestMapping",
+    })
+    # Parameters the framework injects (not request data) — never sources.
+    _SPRING_INJECTED_PARAM_TYPES: frozenset[str] = frozenset({
+        "HttpServletRequest", "ServletResponse", "HttpServletResponse",
+        "HttpSession", "Model", "ModelMap", "ModelAndView", "Map",
+        "RedirectAttributes", "Locale", "java.util.Locale", "Principal",
+        "Authentication", "UriComponentsBuilder", "WebRequest",
+        "NativeWebRequest", "BindingResult", "Errors", "SessionStatus",
+        "OutputStream", "Writer", "Reader", "HttpMethod", "TimeZone",
+        "ZoneId", "RequestScope", "ResponseEntity", "ServerHttpRequest",
+        "ServerHttpResponse", "ServerWebExchange", "MultipartRequest",
+    })
+    # Annotations that do not change where a parameter's value comes from
+    # (bean-validation hints on an implicit request param).
+    _SPRING_NEUTRAL_PARAM_ANNOS: frozenset[str] = frozenset({
+        "Valid", "Validated", "Size", "NotNull", "NotEmpty", "NotBlank",
+        "Pattern", "Min", "Max", "Length", "Email", "Positive",
+        "PositiveOrZero", "Negative", "Digits", "Range", "DateTimeFormat",
+        "NumberFormat", "SuppressWarnings", "Nullable", "NonNull",
+    })
+
+    def _spring_handler_param_source(self, param_vid: int) -> str | None:
+        """Fix 172d: name of the Spring mapping annotation that makes this
+        un-annotated (or validation-annotated) method parameter an HTTP
+        request source, or None.  Graph-local proof (own edges only):
+        param --own--> method(function) --own--> annotation in
+        _SPRING_HANDLER_MAPPING_ANNOS.  Framework-injected parameter types
+        (request/response/session/model/binding-result) are rejected, as are
+        parameters carrying an annotation that is neither a user-controlled
+        annotation nor a neutral validation hint (unknown semantics are
+        never claimed)."""
+        try:
+            pv = self.graph.vs[param_vid]
+            jt = str(_vattr(pv, "java_type", "") or "")
+            _short_t = jt.rsplit(".", 1)[-1].split("<", 1)[0].strip()
+            if _short_t in self._SPRING_INJECTED_PARAM_TYPES:
+                return None
+            for e in self._edge_out(param_vid, "own"):
+                tgt = self.graph.vs[e.target]
+                if _vattr(tgt, "label", "") != NodeLabel.ANNOTATION.value:
+                    continue
+                an = str(_vattr(tgt, "name", "") or "").lstrip("@")
+                if (an not in _USER_CONTROLLED_ANNOTATIONS
+                        and an not in self._SPRING_NEUTRAL_PARAM_ANNOS):
+                    return None
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == NodeLabel.FUNCTION.value:
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            for e in self._edge_out(method_vid, "own"):
+                tgt = self.graph.vs[e.target]
+                if _vattr(tgt, "label", "") != NodeLabel.ANNOTATION.value:
+                    continue
+                an = str(_vattr(tgt, "name", "") or "").lstrip("@")
+                if an in self._SPRING_HANDLER_MAPPING_ANNOS:
+                    return an
+            return None
+        except Exception:
+            return None
+
     def _soap_registered_names(self):
         """Fix 152 (CVE-2026-97377): handler names registered on a nusoap
         SOAP server in this scan.  Project-scoped pairing: the scan
@@ -4942,6 +5019,24 @@ class GraphAnalyzer:
                                 reason=(f"framework callback parameter '{uname}' "
                                         f"({_cb135[0]}.{_cb135[1]}, deserialized XML content)"),
                                 chain=[{"step": "callback_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                        # Fix 172d (CVE-2024-57521 RuoYi): un-annotated
+                        # parameter of a Spring handler method (@PostMapping/
+                        # @GetMapping/... on the method) is an implicit
+                        # @RequestParam / @ModelAttribute — HTTP input.
+                        _sp172d = (self._spring_handler_param_source(up_vid)
+                                   if self.language == "java" else None)
+                        if _sp172d is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (Spring handler %s param, controllable)",
+                                uname, up_vid, _sp172d,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=f"Spring handler parameter '{uname}' (@{_sp172d} request binding)",
+                                chain=[{"step": "spring_handler_source", "vid": up_vid,
                                         "name": uname, "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
