@@ -1343,6 +1343,40 @@ EXPECTATIONS = {
     # is the driver-escaped bind list) — User_options_model is locked to 0
     # in FORBIDDEN below.
     'cloudlog/application/models/Logbookadvanced_model.php': {'1004': {232, 282}},
+    # Fix 172 (CVE-2024-57521 RuoYi <=4.7.9 /tool/gen/createTable SQL
+    # injection, CVSS 10.0): POST parameter ``sql`` → GenController.create
+    # (@PostMapping, UN-ANNOTATED parameter — implicit @RequestParam, Fix
+    # 172d Spring handler parameter source) → SQLUtils.parseStatements(sql)
+    # → createTableStatement.toString() (Fix 81 zero-arg receiver
+    # passthrough) → GenTableServiceImpl.createTable:163
+    # ``genTableMapper.createTable(sql)`` → GenTableMapper.xml
+    # ``<update id="createTable">${sql}</update>`` (raw ``${}`` interpolation
+    # — Fix 172a MyBatis mapper discovery nominates the interface method as
+    # CVI 6071 and gates the walkable args to the ``${}``-referenced
+    # parameter; Fix 172c stops the 52t-2 bare-name fallback from binding
+    # the unrelated static ``WorkbookFactory.create(is)`` onto
+    # GenController.create).  SqlUtil.filterKeyword is a bypassable
+    # keyword blacklist (the CVE is its %0B bypass, upstream fix ddd858ca
+    # only adds \u000B to the regex) — never a taint sanitiser, so no
+    # fixed-shape FORBIDDEN exists for this CVE.  Byte-faithful 6-file
+    # focus from tag v4.7.9 (4f5bf990), line-locked.
+    # Live: task 8990 rows 6071@163; with Fix 172d disabled → 0 (task 8994).
+    'ruoyi/ruoyi-generator/src/main/java/com/ruoyi/generator/service/impl/GenTableServiceImpl.java': {'6071': {163}},
+    # Fix 172c live positive inside the hijack control tree: a Spring
+    # handler parameter reaching the same nominated ``${sql}`` mapper sink
+    # must report (proves the nomination is live in ruoyi-hijack/, so the
+    # HijackService.java zero below is not vacuous).  task 8992.
+    'ruoyi-hijack/generator/HijackController.java': {'6071': {18}},
+    # Fix 172a arg-position gate on a MULTI-parameter mapper (takeover
+    # control, 2026-12-04): GenArgsMapper.updateComment(comment, tableName)
+    # interpolates only the SECOND parameter (${tableName}); the first is a
+    # #{} bind.  Only the ${} argument is a SQL surface, so the tainted
+    # #{} argument in BindFirstController must NOT report (FORBIDDEN) while
+    # the ${} argument in DollarController must (line-locked 18).  The
+    # inherited gate was a silent no-op (FQ-key lookup + swallowed NameError):
+    # dead gate = BindFirst row (task 8997); live gate = Dollar only, tasks
+    # 8999/9000 deterministic.
+    'ruoyi-args/generator/DollarController.java': {'6071': {18}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1416,6 +1450,22 @@ FORBIDDEN = {
     # const filename is untainted — a 3101 row on either shape means the
     # typed-receiver candidate regressed to bare-name binding.
     'negatives.js': ('3101',),
+    # Fix 172 (CVE-2024-57521 RuoYi) negative controls.
+    # (a) ruoyi-bind/: identical chain shape to ruoyi/ but the mapper binds
+    #     through a prepared-statement ``#{sql}`` — only ``${}`` is raw
+    #     interpolation, so the Fix 172a mapper discovery must nominate
+    #     nothing and the service must stay at 0 (task 8991: 0 sinks).
+    'GenBindServiceImpl.java': ('6071',),
+    # (b) ruoyi-hijack/: HijackService.create(String sql) has NO callers;
+    #     before Fix 172c the 52t-2 same-name fallback bound the unrelated
+    #     static ``WorkbookFactory.create(is)`` (ExcelLikeUtil, InputStream
+    #     source) onto it and fabricated a 6071 row (A/B with 172c disabled:
+    #     row at HijackService.java:11, task 8993; 172c on: 0, task 8992).
+    'HijackService.java': ('6071',),
+    # (c) ruoyi-args/: the tainted argument is the #{} bind (arg0); the ${}
+    #     argument is a constant.  The Fix 172a arg-position gate must drop
+    #     arg0 from the walk — a 6071 row here means the gate is dead again.
+    'BindFirstController.java': ('6071',),
 }
 
 
