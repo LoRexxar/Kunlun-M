@@ -5078,7 +5078,58 @@ class GraphAnalyzer:
                                             and str(_vattr(v2, "name", "")).rsplit(".", 1)[-1]
                                                 .strip(chr(39) + chr(34)) == _short
                                             and _vattr(v2, "type", "") in _CALL_TYPES]
+                                        # Memo keeps the UNFILTERED same-name
+                                        # site list: the Fix 172c owner filter
+                                        # below is per bridge function, and two
+                                        # functions sharing a short name
+                                        # (A.create / B.create) must each see
+                                        # the full list — a filtered list in
+                                        # the memo would hide B's real call
+                                        # sites whenever A was traced first.
                                         _memo2[_short] = list(_sites)
+                                    # Fix 172c (CVE-2024-57521 RuoYi): java
+                                    # class-qualified call sites must name
+                                    # the OWNER class.  ``GenController.create
+                                    # (String sql)`` has no use-edge call
+                                    # sites (Spring dispatches it), and the
+                                    # bare-name scan bound
+                                    # ``WorkbookFactory.create(is)`` (ExcelUtil
+                                    # :334) onto it — the ExcelUtil InputStream
+                                    # parameter then "proved" the controller's
+                                    # ``sql`` controllable (a fabricated source;
+                                    # the direct PB returned code=1 "network
+                                    # stream parameter 'is'").  A Capitalized
+                                    # receiver segment is a class/static
+                                    # qualifier by Java convention, and a
+                                    # static-qualified call can only target a
+                                    # method of THAT class — a different
+                                    # class name is a structural mismatch, never
+                                    # a call site of this function.  ``this.``/
+                                    # ``super.`` qualifiers and lowercase
+                                    # variable receivers keep the legacy
+                                    # name-only binding.
+                                    if self.language == "java" and _sites:
+                                        _owner172 = ""
+                                        for _oe in self._edge_in(_bridge_fn, "own"):
+                                            if _vattr(self.graph.vs[_oe.source], "label", "") == "class":
+                                                _owner172 = str(_vattr(self.graph.vs[_oe.source], "name", "") or "").strip("'\"")
+                                                break
+                                        if not _owner172:
+                                            _fn172 = str(_vattr(self.graph.vs[_bridge_fn], "fullname", "") or "")
+                                            if "." in _fn172:
+                                                _owner172 = _fn172.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+                                        if _owner172:
+                                            _keep172 = []
+                                            for _sv in _sites:
+                                                _onm = str(_vattr(self.graph.vs[_sv], "name", "") or "")
+                                                if "." in _onm:
+                                                    _pre = _onm.rsplit(".", 1)[0].rsplit(".", 1)[-1].strip("'\"()")
+                                                    if (_pre and _pre[0].isupper()
+                                                            and _pre != _owner172):
+                                                        continue
+                                                _keep172.append(_sv)
+                                            _sites = _keep172
+                                    # (memo already holds the unfiltered list)
                                 for _csite in _sites:
                                     _cargs = [
                                         ae.target for ae in
