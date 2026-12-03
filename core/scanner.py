@@ -359,6 +359,102 @@ def _match_bind_arg_skip(table, sink_name_lower):
     return _out
 
 
+def _mybatis_dollar_arg_positions(graph, sink_vid, info, nargs, target_directory=None):
+    """Fix 172 (CVE-2024-57521 RuoYi): arg positions a MyBatis mapper call
+    interpolates through ``${}``.
+
+    ``info`` comes from ``mybatis_mapper.discover_mybatis_dollar_statements``
+    (tokens = the ``${...}`` roots of the statement).  The positions are
+    resolved against the mapper INTERFACE method the call site binds to
+    (use-edge function node): its ordered ``parameter`` children give the
+    actual Java parameter names, the declaration source line gives the
+    ``@Param("x")`` names.  Resolution order per token root:
+    ``@Param`` name → actual parameter name (MyBatis >=3.4.1
+    ``useActualParamName``) → ``param<N>`` (1-based legacy alias) → the
+    sole parameter when the method has exactly one (``${value}``,
+    ``${_parameter}``, or any property path of the single object param,
+    e.g. RuoYi ``${params.dataScope}`` on a ``SysRole`` argument).
+    Returns a sorted position list, or None when the mapping is unknown
+    (multi-param method with an unmapped root) — the caller then walks
+    every argument as before instead of guessing."""
+    from utils.igraph_compat import _vattr
+    if not info or nargs <= 0:
+        return None
+    fn_vid = None
+    try:
+        for _e in graph.es.select(_source=sink_vid, label="use"):
+            if _vattr(graph.vs[_e.target], "label", "") == "function":
+                fn_vid = _e.target
+                break
+    except Exception:
+        fn_vid = None
+    if fn_vid is None:
+        return None
+    params = []  # [(index, java_param_name)]
+    try:
+        for _e in graph.es.select(_source=fn_vid, label="own"):
+            if _vattr(graph.vs[_e.target], "label", "") == "parameter":
+                try:
+                    _pi = int(_vattr(_e, "index"))
+                except Exception:
+                    _pi = len(params)
+                params.append((_pi, str(_vattr(graph.vs[_e.target], "name", "") or "")))
+    except Exception:
+        params = []
+    params.sort()
+    if not params:
+        return None
+    # @Param("x") names in declaration order (interface source line).
+    at_param_names = []
+    try:
+        _fp = str(_vattr(graph.vs[fn_vid], "file_path", "") or "")
+        if _fp and not os.path.isabs(_fp) and target_directory:
+            _fp = os.path.join(target_directory, _fp)
+        _ln = int(_vattr(graph.vs[fn_vid], "lineno", 0) or 0)
+        if _fp and os.path.isfile(_fp) and _ln > 0:
+            with open(_fp, "r", encoding="utf-8", errors="ignore") as _sf:
+                _decl = "".join(
+                    _line for _i, _line in enumerate(_sf, 1)
+                    if _ln <= _i <= _ln + 4)
+            _decl = _decl.split("{", 1)[0]
+            at_param_names = re.findall(
+                r'@Param\(\s*(?:"([^"]+)"|value\s*=\s*"([^"]+)")\s*\)', _decl)
+            at_param_names = [(a or b) for a, b in at_param_names]
+    except Exception:
+        at_param_names = []
+    by_name = {}
+    for _pos, (_pi, _pn) in enumerate(params):
+        if _pn:
+            by_name.setdefault(_pn, _pi)
+        if _pos < len(at_param_names):
+            by_name.setdefault(at_param_names[_pos], _pi)
+    positions = set()
+    for _tok in info.get("tokens") or []:
+        _root = str(_tok).split(".", 1)[0].strip()
+        if not _root:
+            continue
+        if _root in by_name:
+            positions.add(by_name[_root])
+            continue
+        _pm = re.fullmatch(r"param(\d+)", _root)
+        if _pm:
+            _legacy = int(_pm.group(1)) - 1
+            if 0 <= _legacy < len(params):
+                positions.add(params[_legacy][0])
+                continue
+        if len(params) == 1:
+            # Sole parameter: ${value}/${_parameter}/actual name/property
+            # path of the object argument all denote it.
+            positions.add(params[0][0])
+            continue
+        # Multi-param method whose ${} root names neither a @Param nor an
+        # actual parameter (bean property of an object argument, or the
+        # ${value}/${_parameter} alias) — unmapped, do not guess.
+        return None
+    positions = sorted(p for p in positions if 0 <= p < nargs)
+    return positions or None
+
+
 def _match_rules_for_sink(sink_name, lang_rule_list, _get_rule_sink_names):
     """Collect every rule matching this sink.
 
@@ -1141,6 +1237,46 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                      db_probe_methods=_db_probe_methods,
                                      framework_static_sinks=_framework_static_sinks)
 
+            # Fix 172 (CVE-2024-57521 RuoYi): MyBatis mapper ${} statements
+            # nominate the mapper INTERFACE method as a CVI 6071 sink.  The
+            # graph has the interface method node (GenTableMapper.createTable
+            # + ordered parameter children) but nothing about the XML, so
+            # `genTableMapper.createTable(sql)` -> <update>${sql}</update>
+            # was never a sink.  Discovery is structural (expat over the
+            # mapper XML); the names join the 6071 rule's vul_function so
+            # find_sinks Path B (use-edge fullname, case-insensitive) and
+            # the rule-attribution pass see them like any rule-declared
+            # sink.  No MyBatis XML in the target => empty => zero effect.
+            _mybatis_dollar = {}
+            if lang == 'java' and target_directory:
+                try:
+                    from core.core_engine.java.mybatis_mapper import (
+                        discover_mybatis_dollar_statements as _mb_discover,
+                    )
+                    _mybatis_dollar = _mb_discover(target_directory)
+                except Exception as _mbe:
+                    logger.debug('[SCAN] mybatis mapper discovery failed: {e}'.format(e=_mbe))
+                    _mybatis_dollar = {}
+                if _mybatis_dollar:
+                    # Sink names are receiver-qualified by the CALL SITE
+                    # (``genTableMapper.createTable`` — receiver variable,
+                    # lowercased by the scanner) while discovery keys the
+                    # FQ ``namespace.id``; index the simple
+                    # ``<SimpleClass>.<id>`` form too so the gate can fire.
+                    _mybatis_simple = {
+                        str(_i['simple']).lower(): _i for _i in _mybatis_dollar.values()}
+                    for rule in lang_rule_list:
+                        if str(getattr(rule, 'svid', '')) != '6071':
+                            continue
+                        _vf = [str(_x) for _x in (getattr(rule, 'vul_function', None) or [])]
+                        for _info in _mybatis_dollar.values():
+                            if _info['simple'] not in _vf:
+                                _vf.append(_info['simple'])
+                        rule.vul_function = _vf
+                    logger.info('[SCAN] [GRAPH] MyBatis ${} statements: %d mapper methods nominated (CVI 6071): %s',
+                                len(_mybatis_dollar),
+                                ', '.join(i['simple'] for i in _mybatis_dollar.values()))
+
             # 收集该语言所有规则的 sink 函数名
             all_sink_names = []
             for rule in lang_rule_list:
@@ -1499,6 +1635,25 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 _hint_rule = _r
                                 break
                     callable_only = sink_name_lower in _CALLABLE_ONLY_SINK
+                    # Fix 172 (CVE-2024-57521 RuoYi): MyBatis ${} gate — only
+                    # the parameters the mapper statement interpolates are
+                    # the SQL surface; the other arguments are #{} binds.
+                    # The CVI 6071 main() veto (arg0 const) then sees the
+                    # ${} argument first, like every apply()/last() sink.
+                    # Sink names are receiver-qualified by the call site
+                    # (``genTableMapper.createTable`` → lowercased), which is
+                    # the ``<SimpleClass>.<id>`` index; the fully-qualified
+                    # ``namespace.id`` keys are kept as a fallback for
+                    # FQ-qualified call sites.
+                    _mb_info = (_mybatis_simple.get(sink_name_lower)
+                                or _mybatis_dollar.get(sink_name_lower)) if _mybatis_dollar else None
+                    if _mb_info is not None:
+                        _mb_pos = _mybatis_dollar_arg_positions(
+                            graph, sink.get('vid'), _mb_info,
+                            len(arg_vids), target_directory)
+                        if _mb_pos is not None:
+                            arg_vids = [_av for _i, _av in enumerate(arg_vids)
+                                        if _i in _mb_pos]
                     # Format-string functions: only the format string argument
                     # is dangerous if user-controlled (format string vulnerability).
                     # Value arguments (%s expansion) are NOT dangerous regardless
