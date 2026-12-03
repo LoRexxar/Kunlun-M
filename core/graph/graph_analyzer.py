@@ -7777,13 +7777,17 @@ class GraphAnalyzer:
 
         # 策略 3: 在 call 的 own/ast 父节点的子节点中查找 this/self identifier
         parent_vid = None
-        for e in self.graph.es.select(_target=call_vid):
+        # Fix 170 (perf): own/ast in-edges via the label adjacency index
+        # (merged in edge order) instead of an edge-table scan per call.
+        for e in sorted((e for _lb in ("own", "ast") for e in self._edge_in(call_vid, _lb)),
+                        key=lambda _e: _e.index):
             elabel = _vattr(e, "label", "")
             if elabel in ("own", "ast"):
                 parent_vid = e.source
                 break
         if parent_vid is not None:
-            for e in self.graph.es.select(_source=parent_vid):
+            for e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(parent_vid, _lb)),
+                            key=lambda _e: _e.index):
                 elabel = _vattr(e, "label", "")
                 if elabel not in ("own", "ast"):
                     continue
@@ -7943,6 +7947,72 @@ class GraphAnalyzer:
                 stack.append((e.target, d + 1))
         return False
 
+    # --- Fix 170 (perf): one-shot indexes replacing per-call whole-graph scans -----
+    # Measured 2026-12-03 on the osticket anchor (367k nodes / 855k edges):
+    # parameters_back spent 98% of a 40-minute sink loop in helpers that did
+    # ``for v in self.graph.vs`` / ``es.select(_source=...)`` per call (a Python
+    # level O(V)/O(E) scan each time).  Every lookup below is answered from an
+    # index built once per analyzer; the predicates are kept byte-for-byte.
+
+    def _php_class_children_index(self) -> dict[str, set[str]]:
+        """parent class name -> direct subclass names (built once)."""
+        idx = getattr(self, "_php_class_children", None)
+        if idx is None:
+            idx = {}
+            for cvi in self._nlbl.get("class", ()):
+                cv = self.graph.vs[cvi]
+                if _vattr(cv, "type", "") != "class":
+                    continue
+                _parent = _vattr(cv, "inherits_from", "")
+                _cn = _vattr(cv, "name", "")
+                if _parent and _cn:
+                    idx.setdefault(_parent, set()).add(_cn)
+            self._php_class_children = idx
+        return idx
+
+    def _php_file_class_order_index(self) -> dict[str, list[tuple[int, str]]]:
+        """file -> [(lineno, class name), ...] sorted by lineno (built once).
+        External stub classes carry lineno 0 and are skipped, exactly as the
+        legacy line-order fallback did."""
+        idx = getattr(self, "_php_file_class_order", None)
+        if idx is None:
+            idx = {}
+            for cvi in self._nlbl.get("class", ()):
+                cv = self.graph.vs[cvi]
+                if _vattr(cv, "type", "") != "class":
+                    continue
+                _f = _vattr(cv, "file_path", "") or _vattr(cv, "path", "")
+                _cl = _vattr(cv, "lineno", 0) or 0
+                _cn = _vattr(cv, "name", "") or ""
+                if _f and _cl > 0 and _cn:
+                    idx.setdefault(_f, []).append((_cl, _cn))
+            for _f in idx:
+                idx[_f].sort()
+            self._php_file_class_order = idx
+        return idx
+
+    def _type_name_index(self) -> dict[tuple[str, str], list[int]]:
+        """(type, name) -> [vid, ...] (built once) for guard lookups that
+        previously walked every vertex looking for e.g. assign nodes with a
+        given name."""
+        idx = getattr(self, "_tname", None)
+        if idx is None:
+            idx = {}
+            for v in self.graph.vs:
+                _vn = _vattr(v, "name", "") or ""
+                if _vn:
+                    idx.setdefault((_vattr(v, "type", "") or "", _vn), []).append(v.index)
+            self._tname = idx
+        return idx
+
+    def _successors_all(self, vid: int) -> list[int]:
+        """Out-neighbours over ALL edge labels in O(deg) (igraph native),
+        falling back to the legacy edge scan only if the binding lacks it."""
+        try:
+            return self.graph.successors(vid)
+        except AttributeError:
+            return [e.target for e in self.graph.es.select(_source=vid)]
+
     def _php_class_closure(self, class_name: str) -> set[str]:
         """Fix 76c: class_name plus all TRANSITIVE subclass names
         (``inherits_from`` records the direct parent only).  Memoized per
@@ -7953,14 +8023,7 @@ class GraphAnalyzer:
             self._php_class_closure_memo = _memo
         if class_name in _memo:
             return _memo[class_name]
-        children: dict[str, set[str]] = {}
-        for cv in self.graph.vs:
-            if (_vattr(cv, "label", "") == "class"
-                    and _vattr(cv, "type", "") == "class"):
-                _parent = _vattr(cv, "inherits_from", "")
-                _cn = _vattr(cv, "name", "")
-                if _parent and _cn:
-                    children.setdefault(_parent, set()).add(_cn)
+        children = self._php_class_children_index()
         result = {class_name}
         frontier = [class_name]
         while frontier:
@@ -8012,17 +8075,9 @@ class GraphAnalyzer:
             _memo = {}
             self._php_file_class_order_memo = _memo
         if fkey not in _memo:
-            lst = []
-            for clsv in self.graph.vs:
-                if (_vattr(clsv, "label", "") == "class"
-                        and _vattr(clsv, "type", "") == "class"
-                        and (_vattr(clsv, "file_path", "") or _vattr(clsv, "path", "")) == fkey):
-                    _cl = _vattr(clsv, "lineno", 0) or 0
-                    _cn = _vattr(clsv, "name", "") or ""
-                    if _cl > 0 and _cn:
-                        lst.append((_cl, _cn))
-            lst.sort()
-            _memo[fkey] = lst
+            # Fix 170 (perf): per-file class order from the one-shot index
+            # instead of walking every vertex once per file.
+            _memo[fkey] = list(self._php_file_class_order_index().get(fkey, ()))
         best = ""
         for _cl, _cn in _memo[fkey]:
             if _cl <= lno:
@@ -8043,7 +8098,16 @@ class GraphAnalyzer:
             return []
         pfile = _vattr(v, "file_path", "") or _vattr(v, "path", "")
         results: list[tuple[int, int]] = []
-        for sib in self._nname.get(("identifier", pname), []):
+        # Fix 170 (perf): the loop keeps same-file (or file-less stub)
+        # candidates only — start from the Fix 128 same-file bucket instead
+        # of the whole-graph name bucket (vertex order preserved).
+        if pfile:
+            _nf = self._ensure_nfile()
+            _sibs = sorted(set(_nf.get(("identifier", pname, pfile), ()))
+                           | set(_nf.get(("identifier", pname, ""), ())))
+        else:
+            _sibs = self._nname.get(("identifier", pname), [])
+        for sib in _sibs:
             sv = self.graph.vs[sib]
             if _vattr(sv, "type", "") not in ("field", "property"):
                 continue
@@ -8343,14 +8407,9 @@ class GraphAnalyzer:
         if wname in _memo:
             names = _memo[wname]
         else:
-            names = {wname}
-            for cv in self.graph.vs:
-                if (_vattr(cv, "label", "") == "class"
-                        and _vattr(cv, "type", "") == "class"
-                        and _vattr(cv, "inherits_from", "") == wname):
-                    _cn = _vattr(cv, "name", "")
-                    if _cn:
-                        names.add(_cn)
+            # Fix 170 (perf): direct subclasses from the one-shot children
+            # index instead of walking every vertex on every memo miss.
+            names = {wname} | set(self._php_class_children_index().get(wname, ()))
             _memo[wname] = names
         # Fix 76c: restrict to the reader's own instance set when known.
         if reader_class_name:
@@ -8601,9 +8660,10 @@ class GraphAnalyzer:
                 if (_x != func_vid
                         and _vattr(self.graph.vs[_x], "label", "") == NodeLabel.RETURN.value):
                     return_vids.append(_x)
-                for _e in self.graph.es.select(_source=_x):
-                    if _vattr(_e, "label", "") in ("own", "ast"):
-                        _stk.append(_e.target)
+                # Fix 170 (perf): own/ast out-edges in edge order via the index
+                for _e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(_x, _lb)),
+                                 key=lambda _e2: _e2.index):
+                    _stk.append(_e.target)
         if not return_vids:
             return AnalysisResult(code=3,
                                   reason=f"No return in func vid={func_vid}",
@@ -8713,7 +8773,9 @@ class GraphAnalyzer:
                 depth_guard_43g.add(ename)
                 fn_fp = _vattr(self.graph.vs[func_vid], "file_path", "") or ""
                 fn_ln0 = _vattr(self.graph.vs[func_vid], "lineno", 0)
-                for sib in self._nname.get(("identifier", ename), []):
+                # Fix 170 (perf): same-file bucket (Fix 128 index); the
+                # file filter below is kept, so the admitted set is unchanged.
+                for sib in self._ensure_nfile().get(("identifier", ename, fn_fp), ()):
                     svv = self.graph.vs[sib]
                     if (_vattr(svv, "file_path", "") or "") != fn_fp:
                         continue
@@ -9043,11 +9105,17 @@ class GraphAnalyzer:
         reader_file_classes = self._file_class_names(reader_fp)
 
         # Iterate same-name property nodes across the whole graph.
-        for cand in self._nname.get(("identifier", prop_name), []):
+        # Fix 170 (perf): only field/property nodes are admitted below, so pull
+        # them from the one-shot (type, name) index instead of walking every
+        # same-name identifier in the graph (vertex order preserved).
+        _cands = sorted(set(self._type_name_index().get(("field", prop_name), ()))
+                        | set(self._type_name_index().get(("property", prop_name), ())))
+        for cand in _cands:
             if cand == start_vid:
                 continue
             cv = self.graph.vs[cand]
-            if _vattr(cv, "type", "") not in ("field", "property"):
+            if (_vattr(cv, "label", "") != "identifier"
+                    or _vattr(cv, "type", "") not in ("field", "property")):
                 continue
             cand_fp = _vattr(cv, "file_path", "") or _vattr(cv, "path", "")
             if not cand_fp:
@@ -9426,7 +9494,8 @@ class GraphAnalyzer:
         base_fp = _vattr(self.graph.vs[base_vid], "file_path", "") or ""
         cand_bases = [base_vid]
         if base_name and base_fp:
-            for sib in self._nname.get(("identifier", base_name), []):
+            # Fix 170 (perf): same-file bucket (Fix 128 index); filters kept.
+            for sib in self._ensure_nfile().get(("identifier", base_name, base_fp), ()):
                 if sib == base_vid:
                     continue
                 svv = self.graph.vs[sib]
@@ -9751,12 +9820,12 @@ class GraphAnalyzer:
         rfp = _vattr(rv, "file_path", "") or _vattr(rv, "path", "")
         if not rname or not rfp:
             return ""
-        for cand2 in self._nname.get((rlabel, rname), []):
+        # Fix 170 (perf): same-file same-name bucket from the Fix 128 index
+        # instead of the whole-graph name bucket + per-candidate Vertex/file
+        # compare (common names such as $this/$row carry thousands of
+        # foreign-file entries, and this runs once per PB frame).
+        for cand2 in self._ensure_nfile().get((rlabel, rname, rfp), ()):
             if cand2 == rhs_vid:
-                continue
-            c2 = self.graph.vs[cand2]
-            c2_fp = _vattr(c2, "file_path", "") or _vattr(c2, "path", "")
-            if c2_fp != rfp:
                 continue
             # cand2 must be an assign lhs
             for e in self._edge_in(cand2, "ast"):
@@ -9980,6 +10049,27 @@ class GraphAnalyzer:
 
     def _trace_dfg_direct(self, start_vid: int, max_depth: int = 20,
                           file_path: str = "") -> AnalysisResult | None:
+        """Fix 170d (perf): memoized wrapper for the no-source case.
+
+        The trace is a pure function of (start node, depth, file filter); the
+        graph is frozen during the sink loop.  Without the memo, every reader
+        of the same property re-traces the same stored value from scratch
+        (osticket anchor: BigInteger.php ``is_negative`` — 36 stores x every
+        reader sink = minutes of identical BFS work)."""
+        _cache = getattr(self, "_trace_dfg_memo", None)
+        if _cache is None:
+            _cache = self._trace_dfg_memo = {}
+        _key = (start_vid, max_depth, file_path)
+        if _key in _cache:
+            return _cache[_key]
+        _r = self._trace_dfg_direct_uncached(start_vid, max_depth, file_path)
+        if len(_cache) >= 30000:
+            _cache.clear()
+        _cache[_key] = _r
+        return _r
+
+    def _trace_dfg_direct_uncached(self, start_vid: int, max_depth: int = 20,
+                                   file_path: str = "") -> AnalysisResult | None:
         """Simplified DFG backward trace for def-chain resolution.
 
         Unlike parameters_back(), this does NOT trigger def-chain recursion,
@@ -10551,7 +10641,7 @@ class GraphAnalyzer:
         For ``$_GET['dl']`` — given the ``$_GET`` vid — returns ``"dl"``.
         Returns ``""`` if no member child is found.
         """
-        for e in self.graph.es.select(_source=vid, label=EdgeLabel.MEMBER.value):
+        for e in self._edge_out(vid, EdgeLabel.MEMBER.value):  # Fix 170 (perf)
             _mn = _vattr(self.graph.vs[e.target], "name", "")
             if _mn:
                 return _mn.strip("'\"")
@@ -10652,7 +10742,7 @@ class GraphAnalyzer:
             return False
 
         # 2. Branch body must contain die/exit (terminate on blacklisted path).
-        for oe in self.graph.es.select(_source=branch_vid, label=EdgeLabel.OWN.value):
+        for oe in self._edge_out(branch_vid, EdgeLabel.OWN.value):  # Fix 170 (perf)
             body_vid = oe.target
             body_stack = [body_vid]
             body_visited = set()
@@ -10669,7 +10759,7 @@ class GraphAnalyzer:
                 for e in self._edge_out(bv, "ast"):
                     body_stack.append(e.target)
                 # own edges cover nested blocks
-                for e in self.graph.es.select(_source=bv, label=EdgeLabel.OWN.value):
+                for e in self._edge_out(bv, EdgeLabel.OWN.value):  # Fix 170 (perf)
                     body_stack.append(e.target)
                 # don't descend into nested branches' conditions — handled by
                 # their own branch nodes (stop at first level of die search)
@@ -10758,7 +10848,9 @@ class GraphAnalyzer:
                 _queue = [bvid]
                 while _queue:
                     _cur = _queue.pop(0)
-                    for _ae in self.graph.es.select(_source=_cur):
+                    # Fix 170 (perf): ast/own out-edges in edge order via the index
+                    for _ae in sorted((e for _lb in ("ast", "own") for e in self._edge_out(_cur, _lb)),
+                                      key=lambda _e: _e.index):
                         _el = _vattr(_ae, "label", "")
                         if _el not in ("ast", "own"):
                             continue
@@ -11409,16 +11501,11 @@ class GraphAnalyzer:
                         ctor_fn = None
                     if ctor_fn is None and class_name:
                         want_fullname = f"{class_name.lstrip(chr(39)).rstrip(chr(39))}.__construct"
-                        for fv in self.graph.vs:
-                            if (_vattr(fv, "label")
-                                    == NodeLabel.FUNCTION.value
-                                    and _vattr(fv, "fullname", "")
-                                    == want_fullname
-                                    and any(True for _ in
-                                            self.graph.es.select(
-                                                _source=fv.index,
-                                                label="own"))):
-                                ctor_fn = fv.index
+                        # Fix 170 (perf): exact-fullname function bucket from
+                        # the Fix 63 index instead of walking every vertex.
+                        for fvi in self._ffull.get(want_fullname, ()):
+                            if any(True for _ in self._edge_out(fvi, "own")):
+                                ctor_fn = fvi
                                 break
             if ctor_fn is not None:
                 break
@@ -11529,12 +11616,11 @@ class GraphAnalyzer:
             return False
         ctor_fn = None
         want_fullname = f"{class_name.strip(chr(39)).strip(chr(34))}.__construct"
-        for fv in self.graph.vs:
-            if (_vattr(fv, "label") == NodeLabel.FUNCTION.value
-                    and _vattr(fv, "fullname", "") == want_fullname
-                    and any(True for _ in self.graph.es.select(
-                        _source=fv.index, label="own"))):
-                ctor_fn = fv.index
+        # Fix 170 (perf): exact-fullname function bucket from the Fix 63
+        # index instead of walking every vertex per call.
+        for fvi in self._ffull.get(want_fullname, ()):
+            if any(True for _ in self._edge_out(fvi, "own")):
+                ctor_fn = fvi
                 break
         if ctor_fn is None:
             return False
@@ -11608,16 +11694,16 @@ class GraphAnalyzer:
                    and str(_vattr(v, "name", "")).lower() == "curl_setopt"]
         for c in setopts:
             rel.add(c)
-            for e in self.graph.es.select(_source=c, label="ast"):
+            for e in self._edge_out(c, "ast"):  # Fix 170 (perf)
                 rel.add(e.target)
         frontier = list(rel)
         for _ in range(5):
             nxt = []
             for u in frontier:
-                for e in self.graph.es.select(_target=u, label="dfg"):
+                for e in self._edge_in(u, "dfg"):  # Fix 170 (perf)
                     if e.source not in rel:
                         rel.add(e.source); nxt.append(e.source)
-                for e in self.graph.es.select(_source=u, label="dfg"):
+                for e in self._edge_out(u, "dfg"):  # Fix 170 (perf)
                     if e.target not in rel:
                         rel.add(e.target); nxt.append(e.target)
             if not nxt:
@@ -11712,45 +11798,44 @@ class GraphAnalyzer:
             or _vattr(self.graph.vs[setopt_vid], "path", "")
         setopt_line = int(_vattr(self.graph.vs[setopt_vid], "lineno", 0)
                           or 0)
-        for v in self.graph.vs:
-            _via_db_probe = False
-            if (_vattr(v, "type", "") == "assign"
-                    and _vattr(v, "name", "") == url_name):
-                vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
-                vln = int(_vattr(v, "lineno", 0) or 0)
-                if setopt_file and vf != setopt_file:
-                    continue
-                if setopt_line and vln and vln > setopt_line:
-                    continue
-                kids = [e.target for e in self.graph.es.select(
-                    _source=v.index, label="ast")]
-                rhs = None
-                for k in kids:
-                    if _vattr(self.graph.vs[k], "label", "") !=                             NodeLabel.IDENTIFIER.value:
-                        rhs = k
-                        break
-                if rhs is None:
-                    continue
-                rv = self.graph.vs[rhs]
-                if _vattr(rv, "type", "") != "binary_op":
-                    continue
-                # leftmost ast child of the concat (earliest ast edge =
-                # leftmost operand in phply insertion order)
-                subs = sorted(((e.index, e.target) for e in
-                               self.graph.es.select(
-                                   _source=rhs, label="ast")))
-                if not subs:
-                    continue
-                left = self.graph.vs[subs[0][1]]
-                if _vattr(left, "type", "") not in ("const", "constant",
-                                                    "string"):
-                    continue
-                # const node names carry their PHP quotes ('...' or "...")
-                lit = (_vattr(left, "name", "") or "").strip("'\u0022")
-                if re.match(
-                        r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s<>()"
-                        u"\u005c\u005c]+", lit):
-                    return True
+        # Fix 170 (perf): candidate assigns from the one-shot (type, name)
+        # index; the file/line filters below are unchanged.  ast kids via the
+        # label adjacency index instead of an edge-table scan per candidate.
+        for vi in self._type_name_index().get(("assign", url_name), ()):
+            v = self.graph.vs[vi]
+            vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
+            vln = int(_vattr(v, "lineno", 0) or 0)
+            if setopt_file and vf != setopt_file:
+                continue
+            if setopt_line and vln and vln > setopt_line:
+                continue
+            kids = [e.target for e in self._edge_out(vi, "ast")]
+            rhs = None
+            for k in kids:
+                if _vattr(self.graph.vs[k], "label", "") !=                             NodeLabel.IDENTIFIER.value:
+                    rhs = k
+                    break
+            if rhs is None:
+                continue
+            rv = self.graph.vs[rhs]
+            if _vattr(rv, "type", "") != "binary_op":
+                continue
+            # leftmost ast child of the concat (earliest ast edge =
+            # leftmost operand in phply insertion order)
+            subs = sorted(((e.index, e.target) for e in
+                           self._edge_out(rhs, "ast")))
+            if not subs:
+                continue
+            left = self.graph.vs[subs[0][1]]
+            if _vattr(left, "type", "") not in ("const", "constant",
+                                                "string"):
+                continue
+            # const node names carry their PHP quotes ('...' or "...")
+            lit = (_vattr(left, "name", "") or "").strip("'\u0022")
+            if re.match(
+                    r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s<>()"
+                    u"\u005c\u005c]+", lit):
+                return True
         return False
 
     def _fixed_host_location_guard(self, header_vid: int) -> bool:
@@ -11792,37 +11877,36 @@ class GraphAnalyzer:
             url_name = _vattr(a0, "name", "")
             hfile = _vattr(hv, "file_path", "") or _vattr(hv, "path", "")
             hline = int(_vattr(hv, "lineno", 0) or 0)
-            for v in self.graph.vs:
-                if (_vattr(v, "type", "") == "assign"
-                        and _vattr(v, "name", "") == url_name):
-                    vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
-                    vln = int(_vattr(v, "lineno", 0) or 0)
-                    if hfile and vf != hfile:
-                        continue
-                    if hline and vln and vln > hline:
-                        continue
-                    kids = [e.target for e in self.graph.es.select(
-                        _source=v.index, label="ast")]
-                    rhs = None
-                    for k in kids:
-                        if _vattr(self.graph.vs[k], "label", "") != \
-                                NodeLabel.IDENTIFIER.value:
-                            rhs = k
-                            break
-                    if rhs is None:
-                        continue
-                    rv = self.graph.vs[rhs]
-                    if _vattr(rv, "type", "") != "binary_op":
-                        continue
-                    subs = sorted(((e.index, e.target) for e in
-                                   self.graph.es.select(
-                                       _source=rhs, label="ast")))
-                    if not subs:
-                        continue
-                    left = self.graph.vs[subs[0][1]]
-                    if _vattr(left, "label", "") == NodeLabel.CONST.value:
-                        if _lit_pinned(_vattr(left, "name", "") or ""):
-                            return True
+            # Fix 170 (perf): candidate assigns from the one-shot (type, name)
+            # index; the file/line filters below are unchanged.
+            for vi in self._type_name_index().get(("assign", url_name), ()):
+                v = self.graph.vs[vi]
+                vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
+                vln = int(_vattr(v, "lineno", 0) or 0)
+                if hfile and vf != hfile:
+                    continue
+                if hline and vln and vln > hline:
+                    continue
+                kids = [e.target for e in self._edge_out(vi, "ast")]
+                rhs = None
+                for k in kids:
+                    if _vattr(self.graph.vs[k], "label", "") != \
+                            NodeLabel.IDENTIFIER.value:
+                        rhs = k
+                        break
+                if rhs is None:
+                    continue
+                rv = self.graph.vs[rhs]
+                if _vattr(rv, "type", "") != "binary_op":
+                    continue
+                subs = sorted(((e.index, e.target) for e in
+                               self._edge_out(rhs, "ast")))
+                if not subs:
+                    continue
+                left = self.graph.vs[subs[0][1]]
+                if _vattr(left, "label", "") == NodeLabel.CONST.value:
+                    if _lit_pinned(_vattr(left, "name", "") or ""):
+                        return True
         return False
 
     def _isset_dim_literal_whitelist(self, call_vid: int,
@@ -11859,17 +11943,16 @@ class GraphAnalyzer:
         if not dim_ok:
             return False
         # base must be assigned an array literal somewhere
-        for v in self.graph.vs:
+        # Fix 170 (perf): same-name assigns from the one-shot (type, name) index
+        for v in (self.graph.vs[_vi] for _vi in self._type_name_index().get(("assign", base_name), ())):
             av = v.attributes()
-            if (_vattr(v, "type", "") == "assign"
-                    and _vattr(v, "name", "") == base_name):
-                for ae in self._edge_out(v.index, "ast"):
-                    if _vattr(ae, "role", "") != "rhs":
-                        continue
-                    rv = self.graph.vs[ae.target]
-                    if (_vattr(rv, "type", "") == "call"
-                            and _vattr(rv, "name", "") == "array"):
-                        return True
+            for ae in self._edge_out(v.index, "ast"):
+                if _vattr(ae, "role", "") != "rhs":
+                    continue
+                rv = self.graph.vs[ae.target]
+                if (_vattr(rv, "type", "") == "call"
+                        and _vattr(rv, "name", "") == "array"):
+                    return True
         return False
 
     def _negated_whitelist_guard_before(self, sink_vid: int,
@@ -12032,14 +12115,13 @@ class GraphAnalyzer:
             return None
         best = None
         best_ln = -1
-        for ve in self.graph.vs:
-            if (_vattr(ve, "type", "") == "assign"
-                    and _vattr(ve, "name", "") == v_name):
-                ve_file = _vattr(ve, "file_path", "") or _vattr(ve, "path", "")
-                ve_line = int(_vattr(ve, "lineno", 0) or 0)
-                if ve_file == v_file and 0 < ve_line < v_line and ve_line > best_ln:
-                    best = ve.index
-                    best_ln = ve_line
+        # Fix 170 (perf): same-name assigns from the one-shot (type, name) index
+        for ve in (self.graph.vs[_vi] for _vi in self._type_name_index().get(("assign", v_name), ())):
+            ve_file = _vattr(ve, "file_path", "") or _vattr(ve, "path", "")
+            ve_line = int(_vattr(ve, "lineno", 0) or 0)
+            if ve_file == v_file and 0 < ve_line < v_line and ve_line > best_ln:
+                best = ve.index
+                best_ln = ve_line
         return best
 
     def _subtree_has_superglobal(self, vid: int, depth: int = 0) -> bool:
@@ -12294,15 +12376,16 @@ class GraphAnalyzer:
                 b_file = (_vattr(self.graph.vs[bvid], "file_path", "")
                           or _vattr(self.graph.vs[bvid], "path", ""))
                 if a0_name and b_file:
-                    for ve in self.graph.vs:
-                        if (_vattr(ve, "type", "") == "assign"
-                                and _vattr(ve, "name", "") == a0_name
+                    # Fix 170 (perf): same-file same-name assigns before the
+                    # guard line come from the one-shot (type, name) index
+                    # instead of a whole-graph walk; ast kids via the label
+                    # adjacency index.  Predicate unchanged.
+                    for vei in self._type_name_index().get(("assign", a0_name), ()):
+                        ve = self.graph.vs[vei]
+                        if (0 < int(_vattr(ve, "lineno", 0) or 0) < b_line
                                 and (_vattr(ve, "file_path", "")
-                                     or _vattr(ve, "path", "")) == b_file
-                                and 0 < int(_vattr(ve, "lineno", 0) or 0)
-                                < b_line):
-                            for ke in self.graph.es.select(
-                                    _source=ve.index, label="ast"):
+                                     or _vattr(ve, "path", "")) == b_file):
+                            for ke in self._edge_out(vei, "ast"):
                                 if (_vattr(ke, "role", "") == "rhs"
                                         and self._is_one_way_digest_of(
                                             ke.target, var_name)):
@@ -12343,7 +12426,7 @@ class GraphAnalyzer:
             return False
         if str(_vattr(ev, "name", "")) not in self._ONE_WAY_DIGEST_FUNCS:
             return False
-        for ae in self.graph.es.select(_source=expr_vid, label="ast"):
+        for ae in self._edge_out(expr_vid, "ast"):  # Fix 170 (perf)
             if _vattr(ae, "role", "") == "arg":
                 if self._subtree_contains_name(
                         ae.target, var_name, depth=0, follow_dfg=False):
@@ -12507,7 +12590,8 @@ class GraphAnalyzer:
                 # full-node linear scan (O(V) per call, igraph seq select).
                 # The _nname index already buckets identifiers by name —
                 # iterate only same-name candidates instead.
-                for ov_vid in self._nname.get((NodeLabel.IDENTIFIER.value, name), []):
+                # Fix 170 (perf): same-file bucket (Fix 128 index); filter kept.
+                for ov_vid in self._ensure_nfile().get((NodeLabel.IDENTIFIER.value, name, fp), ()):
                     ov = self.graph.vs[ov_vid]
                     if _vattr(ov, "file_path", "") == fp and _vattr(ov, "taint_type", "") == "source":
                         found = True
@@ -12644,7 +12728,10 @@ class GraphAnalyzer:
                 # property read on the same variable").
                 read_fn = self._owning_function(vid)
                 read_ln = _vattr(self.graph.vs[vid], "lineno", 0) or 0
-                for ov_vid in self._nname.get((NodeLabel.IDENTIFIER.value, name), []):
+                # Fix 170 (perf): same-file bucket (Fix 128 index); filter kept.
+                _ov_bucket = (self._ensure_nfile().get((NodeLabel.IDENTIFIER.value, name, fp), ())
+                              if fp else self._nname.get((NodeLabel.IDENTIFIER.value, name), []))
+                for ov_vid in _ov_bucket:
                     ov = self.graph.vs[ov_vid]
                     if _vattr(ov, "file_path", "") != fp:
                         continue
@@ -13581,10 +13668,12 @@ class GraphAnalyzer:
             cur = queue.pop(0)
             if cur == vid:
                 return True
-            for e in self.graph.es.select(_source=cur):
-                if e.target not in visited:
-                    visited.add(e.target)
-                    queue.append(e.target)
+            # Fix 170 (perf): igraph-native out-neighbours (O(deg)) instead
+            # of a Python-level scan of the whole edge table per BFS step.
+            for tgt in self._successors_all(cur):
+                if tgt not in visited:
+                    visited.add(tgt)
+                    queue.append(tgt)
         return False
 
     def _get_condition_root(self, branch_vid: int) -> int | None:
@@ -13866,7 +13955,7 @@ class GraphAnalyzer:
         # If file_path is empty (e.g. for property/member nodes), try
         # to inherit it from the member-chain parent or AST owner.
         if not _gv_file:
-            for me in self.graph.es.select(_target=_guard_vid, label=EdgeLabel.MEMBER.value):
+            for me in self._edge_in(_guard_vid, EdgeLabel.MEMBER.value):  # Fix 170 (perf)
                 _pf = _vattr(self.graph.vs[me.source], "file_path", "") or _vattr(self.graph.vs[me.source], "path", "")
                 if _pf:
                     _gv_file = _pf
@@ -13874,7 +13963,7 @@ class GraphAnalyzer:
                         _gv_lineno = _vattr(self.graph.vs[me.source], "lineno", 0)
                     break
         if not _gv_file:
-            for oe in self.graph.es.select(_target=_guard_vid, label=EdgeLabel.OWN.value):
+            for oe in self._edge_in(_guard_vid, EdgeLabel.OWN.value):  # Fix 170 (perf)
                 _pf = _vattr(self.graph.vs[oe.source], "file_path", "") or _vattr(self.graph.vs[oe.source], "path", "")
                 if _pf:
                     _gv_file = _pf
@@ -14353,7 +14442,9 @@ class GraphAnalyzer:
                            index: int | None = None) -> list[int]:
         """Vertex IDs of children linked via own or ast edges."""
         children: list[int] = []
-        for e in self.graph.es.select(_source=parent_vid):
+        # Fix 170 (perf): own/ast out-edges in edge order via the index
+        for e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(parent_vid, _lb)),
+                        key=lambda _e: _e.index):
             elabel = _vattr(e, "label")
             if elabel not in ("own", "ast"):
                 continue

@@ -14,7 +14,9 @@
 
 import os
 import codecs
+import logging
 import pprint
+import sys
 import traceback
 from prettytable import PrettyTable
 
@@ -183,6 +185,16 @@ def display_result(scan_id, is_ask=False):
             table.add_row(row)
 
             # show Vuls Chain
+            # Fix 170 (perf): the per-step context printout reads the source
+            # file and writes to the console for EVERY taint-chain row
+            # (osticket anchor: 25.7k rows, single chains up to 510 steps ->
+            # 39 minutes in a batch run nobody reads).  An interactive TTY or
+            # KUNLUN_LOG_LEVEL=DEBUG keeps the full printout; batch runs keep
+            # the result table only.
+            _show_chain = (getattr(sys.stdout, "isatty", lambda: False)()
+                           or logger.isEnabledFor(logging.DEBUG))
+            if not _show_chain:
+                continue
             from web.index.models import TaintChain
             chains = TaintChain.objects.filter(vul_result=sr.id).order_by('chain_index', 'step_order')
 
