@@ -8806,6 +8806,17 @@ class GraphAnalyzer:
                 if (_x != func_vid
                         and _vattr(self.graph.vs[_x], "label", "") == NodeLabel.RETURN.value):
                     return_vids.append(_x)
+                # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its
+                # own returns — do not descend into it.  Without this gate
+                # the route handler's `return Response(...)` became a return
+                # of the app-factory `_create_app`, and `serve(self._app)`
+                # inherited the handler's request.* member-chain taint.
+                # Mirrors the function_summary.py gate (Fix 173).
+                if (_x != func_vid
+                        and _vattr(self.graph.vs[_x], "label", "") == NodeLabel.FUNCTION.value
+                        and _vattr(self.graph.vs[_x], "language", "") == "python"
+                        and _vattr(self.graph.vs[_x], "raw_type", "") in ("FunctionDef", "AsyncFunctionDef")):
+                    continue
                 # Fix 170 (perf): own/ast out-edges in edge order via the index
                 for _e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(_x, _lb)),
                                  key=lambda _e2: _e2.index):

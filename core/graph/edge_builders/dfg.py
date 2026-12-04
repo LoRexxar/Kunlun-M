@@ -1497,6 +1497,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
             seen.add(x)
             if x != resolved_vid and self._vlabel[x] == NodeLabel.RETURN.value:
                 result.append(x)
+            # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its own
+            # returns — do not descend into it.  Without this gate the route
+            # handler's `return Response(...)` was bound as a return value of
+            # the app-factory `_create_app` (dfg Response@174 → `self._app`),
+            # and every consumer of the returned Flask app inherited the
+            # handler's request.* taint.  Mirrors the gates in
+            # function_summary.py and graph_analyzer.analyze_function_return.
+            if (x != resolved_vid
+                    and self._vlabel[x] == NodeLabel.FUNCTION.value
+                    and self._vraw_type[x] in ("FunctionDef", "AsyncFunctionDef")
+                    and _vattr(self.graph.vs[x], "language", "") == "python"):
+                continue
             stack.extend(self._edges_from(x, EdgeLabel.OWN.value))
             stack.extend(self._edges_from(x, EdgeLabel.AST.value))
         result = list(dict.fromkeys(result))

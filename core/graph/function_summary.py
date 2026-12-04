@@ -305,6 +305,22 @@ def _collect_ast_descendants(graph: ig.Graph, start_vid: int, result: set[int],
     while queue:
         vid = queue.popleft()
         src_label = _vattr(graph.vs[vid], "label", "")
+        # Fix 173 (CVE-2026-45568 zrok): a nested python def is its own
+        # function with its own summary — its parameters and returns are
+        # NOT return flows of the enclosing function.  Expanding the nested
+        # FUNCTION node pulled the route handler's `return Response(...)`
+        # (← requests.request(url=urljoin(self.target, path)) ← Fix 91
+        # source param `path`) into the app-factory's return flows, so
+        # `_create_app` was summarised 'source' and every consumer of the
+        # returned Flask app (`serve(self._app)`) inherited a taint verdict.
+        # The nested def node itself stays in the enclosing function's own
+        # set; only its subtree is left to its own summary pass.  Python
+        # only: PHP closures / Java anonymous bodies rely on the expansion
+        # (98a-gate precedent), and lambdas are not FUNCTION nodes.
+        if (src_label == NodeLabel.FUNCTION.value
+                and _vattr(graph.vs[vid], "language", "") == "python"
+                and _vattr(graph.vs[vid], "raw_type", "") in ("FunctionDef", "AsyncFunctionDef")):
+            continue
         for tgt_vid in eidx["out"].get("ast", {}).get(vid, []):
             if tgt_vid not in result:
                 result.add(tgt_vid)
