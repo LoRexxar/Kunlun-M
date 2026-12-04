@@ -1490,6 +1490,21 @@ FORBIDDEN = {
     # the handler's request.* taint.  A/B on this very file: Fix 173 off →
     # 7015 row at proxy.py:191 (task 9057); on → 0 (task 9056).
     'proxy.py': ('7015',),
+    # Fix 174 (CVE-2026-45568 zrok) negative controls, zrok/: byte-faithful
+    # zrok2/environment/{__init__,dirs,enable,root}.py (v2.0.2, md5
+    # 84c2dcd6 root / 1d0d8653 enable).  zrok's `@dataclass class
+    # Environment` (root.py:27) is NOT the jinja2 SSTI sink that CVI 7006
+    # lists as bare `Environment`; before Fix 174 the short name alone
+    # nominated both constructions — root.py:214 (same-file binding, ←
+    # json.load of ~/.zrok/environment.json) and enable.py:81 (from-import
+    # of the corpus module, ← json.loads of the API error body).  A/B on
+    # this very case: Fix 174 off → 7006 at root.py:214 + enable.py:81
+    # (CI-DB task 1); on → 0 (task 214), proxy.py:157 unchanged.  The
+    # library symbol stays nominated: `from jinja2 import Environment`
+    # and a corpus `__init__.py` re-export both keep their 7006 rows
+    # (dev A/B /tmp/cve-2026-45568/fx174/{v_jinja,v_reexport}).
+    'root.py': ('7006',),
+    'enable.py': ('7006',),
 }
 
 
