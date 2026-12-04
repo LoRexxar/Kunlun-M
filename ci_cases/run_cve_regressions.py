@@ -418,6 +418,19 @@ EXPECTATIONS = {
     # override.  Engine chain: comprehension+receiver-passthrough summaries,
     # subscript write-back DFG, await flow, CVI_7016 sink.
     'CVE-2026-110279_mcp_passthrough_headers.py': {'7016': 1},
+    # CVE-2026-45568 (zrok 0.4.47–2.0.2, GHSA-jh67-hwqw-m5r7, fix 7c1dc3ec
+    # = v2.0.3, CVSS 9.9): the Python SDK ProxyShare Flask app factory
+    # registers `@app.route('/<path:path>')` and the nested handler does
+    # `url = urllib.parse.urljoin(self.target, path)` →
+    # `requests.request(method=..., url=url, ...)`.  An absolute URL in the
+    # request path makes urljoin drop the configured target host, so the
+    # proxy fetches an attacker-chosen URL (CVI 7004 SSRF).  Native chain:
+    # Fix 91 Flask route path-param source + Fix 134 session sinks — the
+    # GT needed no engine change.  Byte-faithful v2.0.2
+    # sdk/python/src/zrok2/proxy.py (md5 0ccf0284bd36d140d62397786eb8fad2)
+    # + examples/proxy/requirements.txt marker.  Frozen from repro dry-run
+    # task 9056 (proxy.py:157, 7004:1).
+    'zrok/proxy.py': {'7004': {157}},
     # Fix 134 (CVE-2026-64849 MLflow <3.15.0, GHSA-7gwp-5pfp-969j): stored
     # second-order webhook SSRF.  store.get_webhook row read is a source
     # (mlflow app overlay, Fix 114a doctrine); webhook.url flows through
@@ -1466,6 +1479,17 @@ FORBIDDEN = {
     #     argument is a constant.  The Fix 172a arg-position gate must drop
     #     arg0 from the walk — a 6071 row here means the gate is dead again.
     'BindFirstController.java': ('6071',),
+    # Fix 173 (CVE-2026-45568 zrok) negative control, zrok/: the route
+    # handler is a nested def inside the app-factory `_create_app`; its
+    # `return Response(...)` (← requests.request(url=urljoin(self.target,
+    # path)) ← Fix 91 source param `path`) must NOT be a return flow of the
+    # factory.  Before Fix 173 the nested return leaked through three
+    # channels (function_summary own-set, analyze_function_return return
+    # DFS, dfg return-value binding), the factory became a source-summary
+    # function and `serve(self._app)` (waitress, proxy.py:191) inherited
+    # the handler's request.* taint.  A/B on this very file: Fix 173 off →
+    # 7015 row at proxy.py:191 (task 9057); on → 0 (task 9056).
+    'proxy.py': ('7015',),
 }
 
 
