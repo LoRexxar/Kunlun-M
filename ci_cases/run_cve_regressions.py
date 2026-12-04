@@ -1414,6 +1414,51 @@ EXPECTATIONS = {
     # 24148 (1545 java files, the only 6083 row); mini task 9123 row 24093;
     # gate-layout dry run task 9126 row 24161.
     'geoserver/src/wms/src/main/java/org/geoserver/sld/SLDXmlRequestReader.java': {'6083': {42}},
+    # CVE-2026-120705 (GeoServer <2.27.7, GHSA-39mw-5chv-jh47 / GEOS-12199,
+    # CVSS 8.6): WFS 2.0 stored-query compilation hands attacker text to the
+    # GeoTools XSD parser without an EntityResolver.  KVP GetFeature
+    # ``storedquery_id=...&id=<payload>`` → GetFeatureKvpRequestReader
+    # .buildStoredQueries:261 copies the raw ``id`` into the StoredQueryType
+    # parameter → DefaultWebFeatureService.getFeature → GetFeature.run →
+    # processStoredQueries:950 ``storedQuery.compile(sq)`` →
+    # StoredQuery.compile(StoredQueryType query):241-263: ``sb = new
+    # StringBuffer(qe.getValue())`` then ``sb.replace(i, i+len, p.getValue())``
+    # for every ``query.getParameter()`` and finally
+    # ``Parser p = new Parser(new WFSConfiguration()); p.parse(new InputSource(
+    # new StringReader(sb.toString())))`` with no setEntityResolver — external
+    # entities / xi:include resolve with the parser defaults (file read, SSRF).
+    # Upstream fix be516f34 (PR #9928, 2.27.7) adds
+    # ``p.setEntityResolver(getEntityResolver())`` right after ``new Parser``
+    # (and the same in StoredQueryProvider.parseStoredQuery(Resource, Parser)).
+    # New rule CVI 6084: QUALIFIED org.geotools.xsd.Parser.parse sink (bare
+    # parse never matches; DocumentBuilder/SAXParser stay with 6083/6007) +
+    # a receiver-repair gate keyed on the receiver identifier: silent only when
+    # the same receiver got ``setEntityResolver(<non-null>)`` before the sink
+    # line (``setEntityResolver(null)`` literal = still vulnerable); a const
+    # arg0 is not reported.  Receiver type gate: the scanner compares
+    # qualified sink names case-insensitively (PHP semantics), so a variable
+    # merely NAMED ``parser`` (ElevationParser / TimeParser / SAXParser) also
+    # reaches this rule — the rule only accepts a receiver that is a Parser
+    # constructed in the same method body (``Parser <recv> = new Parser(...)``
+    # before the sink); a Parser-typed PARAMETER receiver is the caller's
+    # responsibility (WfsXmlReader.read installs the resolver before handing
+    # the instance to WFSXmlUtils.parseRequest) and is not reported.  Engine
+    # unchanged: the taint reaches ``sb`` through StringBuffer.replace
+    # writeback from ``p.getValue()`` ← loop var ←
+    # ``query.getParameter()`` (framework call source, servlet registry).
+    # Byte-faithful 5-file focus from tag 2.27.6 (StoredQuery / GetFeature /
+    # DefaultWebFeatureService / WebFeatureService / WfsXmlReader + real
+    # gs-wfs pom.xml marker), line-locked: dev mini task 12 (row 9 at :263,
+    # the only 6084 row; HEAD engine, rule only).  Gate-off A/B task 10 also
+    # fires the hardened WfsXmlReader.java:76 (row 7) — the gate is live, not
+    # vacuous.  Full-tree evidence: /tmp/cve-2026-120705 baseline task 9221
+    # (HEAD, no rule) 0 rows in StoredQuery.java; first full rescan with the
+    # rule (worktree task 9, 66 rows = baseline 62 + 5) fired 6084 at five
+    # sites — the GT plus 4 FPs (ElevationKvpParser:35, TimeKvpParser:38,
+    # ReaderUtils:600 which stole the 6007 SAXParser.parse row,
+    # WFSXmlUtils:95 parameter receiver) — which is what the receiver type
+    # gate removes.
+    'geoserver-wfs/src/wfs/src/main/java/org/geoserver/wfs/StoredQuery.java': {'6084': {263}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1540,6 +1585,51 @@ FORBIDDEN = {
     # quiet.  Live control, not vacuous: with the gate disabled the file
     # fires 6083 at :59 (A/B task 9127); gate on → 0 (task 9126).
     'SLDXmlRequestReaderFixed.java': ('6083',),
+    # CVE-2026-120705 negative controls (geoserver-wfs/ and geoserver-wfs-fixed/).
+    # (a) WfsXmlReader.java (geoserver-wfs/, byte-faithful 2.27.6): the WFS
+    #     POST body reader parses the request Reader with the SAME qualified
+    #     org.geotools.xsd.Parser.parse sink, but installs the catalog's
+    #     EntityResolver on the parser first (``parser.setEntityResolver(...)``
+    #     before ``parser.parse(new InputSource(reader))`` at :76) — the CVI
+    #     6084 receiver-repair gate must keep this silent while StoredQuery
+    #     .java:263 in the same scan keeps firing.  Live control: gate
+    #     disabled → 6084 at WfsXmlReader.java:76 (dev task 10 row 7); gate on
+    #     → only the StoredQuery row (task 12).
+    # (b) StoredQueryFixed.java (geoserver-wfs-fixed/, byte-faithful 2.27.7
+    #     tag files, class/ctor/DEFAULT renamed StoredQueryFixed so the fixed
+    #     shape can coexist; GetFeature.java:940 declaration type adjusted;
+    #     real 2.27.7 gs-wfs pom.xml marker): compile() now calls
+    #     ``p.setEntityResolver(getEntityResolver())`` after ``new Parser`` —
+    #     a 6084 row here means the receiver gate stopped recognising the
+    #     repair (or matched the null literal).  Live control: gate disabled →
+    #     6084 at StoredQueryFixed.java:268 (dev task 11 row 8); gate on → 0
+    #     (task 13).  Scoped to the fixed subdir scan (Fix 122 rule); the
+    #     marker matters — with an empty pom the servlet source registry is
+    #     not armed and the control would be vacuous.
+    'WfsXmlReader.java': ('6084',),
+    'StoredQueryFixed.java': ('6084',),
+    # CVE-2026-120705 receiver-type-gate negative controls (geoserver-wfs/,
+    # byte-faithful 2.27.6 files).  The scanner compares qualified sink names
+    # case-insensitively, so ``<var named parser>.parse(`` reaches CVI 6084
+    # whatever the variable's type is; the full-tree rescan (worktree task 9)
+    # fired four such FPs next to the GT.
+    # (c) WFSXmlUtils.java: parseRequest(Parser parser, Reader reader, ...) is
+    #     the PARAMETER-receiver leg — both callers (v1_1_0/v2_0 WfsXmlReader)
+    #     call ``parser.setEntityResolver(...)`` on the instance before passing
+    #     it in, outside the rule's ±15-line window.  Live control: type gate
+    #     disabled → 6084 at WFSXmlUtils.java:95 (dev task 16 row 78); gate on
+    #     → silent while StoredQuery.java:263 keeps firing (task 14 row 76).
+    # (d) ElevationKvpParser.java: the NOT-A-Parser leg — the receiver is an
+    #     ``ElevationParser`` (KVP list parser, not XML at all); full-tree task
+    #     9 fired 6084 at :35 via ``parser.parse(value)``.  In this 5-file
+    #     focus the ``value`` parameter is not a source (no KvpParser base /
+    #     servlet callback registry here), so the file is silent with the gate
+    #     on AND off (dev tasks 14/16) — the leg's falsification is the
+    #     offline unit check on the byte-faithful file
+    #     (/tmp/cve-2026-120705/unit_typegate.py: old rule reports, new rule
+    #     silent) plus the full-tree rescan.
+    'WFSXmlUtils.java': ('6084',),
+    'ElevationKvpParser.java': ('6084',),
 }
 
 
