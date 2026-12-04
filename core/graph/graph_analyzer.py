@@ -1919,6 +1919,39 @@ class GraphAnalyzer:
         cache[gvar_bare] = result
         return result
 
+    def _java_fuzzy_receiver_type_conflicts(self, call_vid: int, cand: str) -> bool:
+        """Fix 176 (CVE-2026-120705): does the receiver's DECLARED java type
+        contradict the receiver-VARIABLE segment of a fuzzy (case-insensitive)
+        qualified sink candidate?
+
+        ``cand`` is ``<variable>.<method>`` (``parser.parse``) that only
+        matched a class-qualified rule name (``Parser.parse``) through the
+        case-insensitive fallback.  The nomination is legitimate when the
+        variable is named after its class (``DocumentBuilder documentBuilder``)
+        or when the declared type is unknown; it is false when the declared
+        type is known and its simple name differs (``SAXParser parser`` /
+        ``ElevationParser parser``), so the exact typed candidate
+        (``SAXParser.parse``) must be tried instead of being pre-empted.
+        Receiver segments that are not a single identifier (``this.parser``,
+        chains) carry no declared-type lookup and never conflict.
+        """
+        recv_seg, _sep, short = cand.rpartition(".")
+        if not recv_seg or not short or "." in recv_seg or "::" in recv_seg:
+            return False
+        try:
+            from core.graph.knowledge_bridge import (
+                _receiver_typed_lookup_name as _rtln176,
+            )
+            typed = _rtln176(self.graph, call_vid, short)
+        except Exception:
+            return False
+        if not typed or "." not in typed:
+            return False
+        _type_simple = typed.rsplit(".", 1)[0].rsplit(".", 1)[-1].split("[")[0].strip()
+        if not _type_simple:
+            return False
+        return _type_simple.lower() != recv_seg.lower()
+
     def find_sinks(self, sink_names: list[str] | None = None) -> list[dict]:
         """Locate sink operator nodes (call/static_call/method_call matching
         *sink_names*, defaulting to built-in _SINK_FUNCTIONS).
@@ -2086,10 +2119,29 @@ class GraphAnalyzer:
                         _is_qualified_match = True
                         break
                     if _cand.lower() in normalized_lower:
-                        matched_name = _cand
-                        callee_name = _cand
-                        _is_qualified_match = True
-                        break
+                        # Fix 176 (CVE-2026-120705): a receiver-VARIABLE-
+                        # qualified candidate (``parser.parse``) is only a
+                        # fuzzy stand-in for a class-qualified rule name
+                        # (``Parser.parse``).  When the receiver's declared
+                        # java type is known and differs from the receiver
+                        # segment (``SAXParser parser`` / ``ElevationParser
+                        # parser``), the nomination is false — accept it only
+                        # when the type is unknown or agrees (``DocumentBuilder
+                        # documentBuilder``).  The declared type then gets its
+                        # own exact try in the Fix 135c block below
+                        # (``SAXParser.parse`` → CVI 6007), which the fuzzy
+                        # match used to pre-empt: adding rule CVI 6084 made
+                        # ``parser.parse`` on a javax SAXParser bind to 6084,
+                        # the rule declined it in main() and the line lost its
+                        # 6007 row (GeoServer ReaderUtils.java:600).
+                        if not (self.language == "java"
+                                and call_type in (OperatorType.METHOD_CALL.value,
+                                                  OperatorType.STATIC_CALL.value)
+                                and self._java_fuzzy_receiver_type_conflicts(v.index, _cand)):
+                            matched_name = _cand
+                            callee_name = _cand
+                            _is_qualified_match = True
+                            break
 
             # Fix 93 (CVE-2026-29080): python `from sqlalchemy import text`
             # makes the sink a BARE call `text(...)` — the callee at the call

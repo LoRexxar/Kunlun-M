@@ -1457,7 +1457,14 @@ EXPECTATIONS = {
     # sites — the GT plus 4 FPs (ElevationKvpParser:35, TimeKvpParser:38,
     # ReaderUtils:600 which stole the 6007 SAXParser.parse row,
     # WFSXmlUtils:95 parameter receiver) — which is what the receiver type
-    # gate removes.
+    # gate removes.  Engine side, Fix 176 then stopped find_sinks from
+    # nominating ``<var>.parse`` for a class-qualified rule when the
+    # receiver's declared java type contradicts the variable name: the
+    # javax SAXParser at ReaderUtils.java:600 had been shadowed by the 6084
+    # nomination (rule declined -> the line lost its 6007 row); focused
+    # A/B (6-file focus, HEAD engine vs Fix 176): HEAD -> only the StoredQuery
+    # row, Fix 176 -> + 6007 SAXParser.parse at ReaderUtils.java:600 (dev
+    # tasks 17/18).
     'geoserver-wfs/src/wfs/src/main/java/org/geoserver/wfs/StoredQuery.java': {'6084': {263}},
 }
 

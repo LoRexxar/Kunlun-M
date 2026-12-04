@@ -53,7 +53,10 @@
     全树复扫 task 9：门加入前 6084 共 5 行（GT StoredQuery:263 + 4 行 FP：
     ElevationKvpParser:35 / TimeKvpParser:38 / ReaderUtils:600（抢绑了原
     6007 SAXParser.parse 行）/ WFSXmlUtils:95（参数接收者））；门加入后
-    期望只剩 GT。
+    期望只剩 GT。引擎侧 Fix 176 随后补上 find_sinks 的声明类型否决：接收者
+    声明类型与变量名不符（``SAXParser parser``）的模糊提名不再成立，该行
+    回到 6007 ``SAXParser.parse``；本门保留为第二道闸（参数接收者形态
+    WFSXmlUtils:95 与声明类型未知的接收者仍靠它）。
 
     :author:    KunLun-M
     :homepage:  https://github.com/LoRexxar/Kunlun-M
