@@ -1390,6 +1390,30 @@ EXPECTATIONS = {
     # dead gate = BindFirst row (task 8997); live gate = Dollar only, tasks
     # 8999/9000 deterministic.
     'ruoyi-args/generator/DollarController.java': {'6071': {18}},
+    # CVE-2025-58360 (GeoServer <2.25.6 / 2.26.0-2.26.2, GEOS-11682 /
+    # GHSA-fjf5-xgmq-5525, CVSS 9.8): the WMS POST SLD body reader
+    # SLDXmlRequestReader.read(request, reader, kvp) hands the request-body
+    # Reader to ``Styles.handler(fmt).parse(reader, version, null, null)``.
+    # GeoServer's StyleHandler contract (org.geoserver.catalog.StyleHandler)
+    # only installs an EntityResolver on the underlying GeoTools parser when
+    # the LAST argument is non-null — a null literal there parses external
+    # entities (XXE: file read / SSRF / DoS).  New rule CVI 6083: QUALIFIED
+    # StyleHandler.parse/validate sink names (bare parse/validate never
+    # match: SLDHandler's own SLDParser/SAXParser calls and
+    # ResourcePool's Schemas.parse stay out) + a parameter-position gate —
+    # report only when the EntityResolver argument is the null literal and
+    # arg0 is not a constant.  Sibling readers in this tree already pass the
+    # catalog resolver (GetMapXmlReader:187 / CapabilitiesXmlReader:52 /
+    # GetMapKvpRequestReader:1129); non-request inputs with a null resolver
+    # (StyleGenerator:153 template string, GeoServerDataDirectory:692
+    # catalog file) carry no taint and stay out.  Upstream fix ebe34ef8
+    # (PR #8192, 2.25.6) passes
+    # ``wms.getCatalog().getResourcePool().getEntityResolver()``.
+    # Byte-faithful 8-file focus from tag 2.25.5 (sparse tree, real maven
+    # paths + module poms), line-locked: full-tree evidence task 9125 row
+    # 24148 (1545 java files, the only 6083 row); mini task 9123 row 24093;
+    # gate-layout dry run task 9126 row 24161.
+    'geoserver/src/wms/src/main/java/org/geoserver/sld/SLDXmlRequestReader.java': {'6083': {42}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1505,6 +1529,17 @@ FORBIDDEN = {
     # (dev A/B /tmp/cve-2026-45568/fx174/{v_jinja,v_reexport}).
     'root.py': ('7006',),
     'enable.py': ('7006',),
+    # CVE-2025-58360 negative control (GeoServer 2.25.6 fixed shape,
+    # geoserver/): byte-faithful 2.25.6 SLDXmlRequestReader (class/ctor
+    # renamed SLDXmlRequestReaderFixed so the fixed shape can share the scan
+    # with the vulnerable 2.25.5 sibling without a duplicate FQN).  Same
+    # entry (XmlRequestReader.read, request-body Reader), same qualified
+    # StyleHandler.parse sink, but the last argument is the catalog's
+    # EntityResolver (a local fed by wms.getCatalog().getResourcePool()
+    # .getEntityResolver()) — the CVI 6083 parameter-position gate must stay
+    # quiet.  Live control, not vacuous: with the gate disabled the file
+    # fires 6083 at :59 (A/B task 9127); gate on → 0 (task 9126).
+    'SLDXmlRequestReaderFixed.java': ('6083',),
 }
 
 
