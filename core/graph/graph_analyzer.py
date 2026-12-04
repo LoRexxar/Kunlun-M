@@ -673,6 +673,12 @@ class GraphAnalyzer:
         # bare calls like `text(...)` (from sqlalchemy import text) to their
         # library-qualified sink name.
         self._py_import_aliases: dict[str, dict[str, str]] | None = None
+        # Fix 174 (CVE-2026-45568 zrok): {file_path: {module-level def/class
+        # name}} for python corpus definitions — a bare call bound to one of
+        # these is the corpus symbol, never the library sink of the same
+        # short name (see _python_bare_name_corpus_bound).
+        self._py_corpus_defs: dict[str, set[str]] | None = None
+        self._py_corpus_bound_memo: dict[tuple[str, str], bool] = {}
 
         # --- 预构建 O(1) 索引 ---
         # 边索引: label → {src_vid: [tgt_vid, ...]}
@@ -862,6 +868,106 @@ class GraphAnalyzer:
             pass
         self._py_import_aliases = amap
         return amap
+
+    def _python_corpus_defs(self) -> dict[str, set[str]]:
+        """Fix 174: {file_path: {MODULE-LEVEL def/class name}} over python
+        corpus definition nodes (once per graph).
+
+        Only module-level definitions count: a def nested in a function or
+        a method inside a class shadows nothing at module scope, so it must
+        not veto a same-file bare call elsewhere (the same-file-first call
+        binding of Fix 156b applies to calls, this index is about names a
+        bare call can actually resolve to).
+        """
+        if self._py_corpus_defs is not None:
+            return self._py_corpus_defs
+        idx: dict[str, set[str]] = {}
+        try:
+            for lbl in (NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                for dv in self._nlbl.get(lbl, []):
+                    vtx = self.graph.vs[dv]
+                    if _vattr(vtx, "language", "") != "python":
+                        continue
+                    fp = _vattr(vtx, "file_path", "") or ""
+                    nm = _vattr(vtx, "name", "") or ""
+                    if not fp or not nm:
+                        continue
+                    nested = False
+                    for e in self._edge_in(dv, "own"):
+                        if _vattr(self.graph.vs[e.source], "label", "") in (
+                                NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                            nested = True
+                            break
+                    if not nested:
+                        for e in self._edge_in(dv, "ast"):
+                            if _vattr(self.graph.vs[e.source], "label", "") in (
+                                    NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                                nested = True
+                                break
+                    if not nested:
+                        idx.setdefault(fp, set()).add(nm)
+        except Exception:
+            pass
+        self._py_corpus_defs = idx
+        return idx
+
+    def _python_module_is_corpus(self, mod: str, defs: dict[str, set[str]]) -> bool:
+        sfx = mod.replace(".", "/")
+        return any(cf.endswith(sfx + ".py") or cf.endswith(sfx + "/__init__.py")
+                   for cf in defs)
+
+    def _python_bare_name_corpus_bound(self, vid: int, name: str) -> bool:
+        """Fix 174 (CVE-2026-45568 zrok): does a python BARE call ``name(...)``
+        resolve to a corpus definition instead of the library sink that
+        shares the short name?
+
+        The 7006 SSTI rule lists bare ``Environment`` (jinja2).  zrok's
+        ``@dataclass class Environment`` (zrok2/environment/root.py:27) was
+        constructed bare at enable.py:81 / root.py:214 and nominated as an
+        SSTI sink on the strength of the short name alone — a config/API
+        response flowing into a dataclass.  Resolution:
+
+        1. same-file module-level ``def/class name`` — the corpus symbol
+           shadows the library name for the whole module (156b precedent).
+        2. the file's ``from <module> import name`` map (Fix 93 index): when
+           <module> is a corpus module (``zrok2.environment.root`` → a file
+           in the graph) that defines ``name`` at module level, the bare call
+           is that corpus symbol.  A corpus module that merely RE-EXPORTS the
+           library symbol (``from jinja2 import Environment`` in a corpus
+           ``__init__.py``) does not veto.
+
+        Anything unresolved (external module, alias chains, relative imports
+        the index does not normalise) returns False — the library sink stays
+        nominated, preserving every existing TP.  The jupyter GT
+        (``env.from_string(pod_name)``, k8s.py:236) is a qualified
+        ``.from_string`` sink and is untouched.
+        """
+        key = (_vattr(self.graph.vs[vid], "file_path", "") or "", name)
+        if key in self._py_corpus_bound_memo:
+            return self._py_corpus_bound_memo[key]
+        res = False
+        try:
+            defs = self._python_corpus_defs()
+            fp, nm = key
+            if nm in defs.get(fp, ()):
+                res = True
+            else:
+                mod = self._import_alias_map().get(fp, {}).get(nm)
+                if mod:
+                    sfx = mod.replace(".", "/")
+                    for cf, names in defs.items():
+                        if not (cf.endswith(sfx + ".py") or cf.endswith(sfx + "/__init__.py")):
+                            continue
+                        rexp = self._import_alias_map().get(cf, {}).get(nm)
+                        if rexp and rexp != mod and not self._python_module_is_corpus(rexp, defs):
+                            continue  # corpus re-export of an external symbol
+                        if nm in names:
+                            res = True
+                            break
+        except Exception:
+            res = False
+        self._py_corpus_bound_memo[key] = res
+        return res
 
     def _python_receiver_typed_candidate(self, vid: int, short_name: str) -> str:
         """Fix 134 (CVE-2026-64849): receiver-typed qualified name for a
@@ -2401,6 +2507,20 @@ class GraphAnalyzer:
                     continue
 
             if not matched_name:
+                continue
+            # Fix 174 (CVE-2026-45568 zrok): a python BARE call whose name
+            # matched a bare sink entry is NOT that library sink when the
+            # name resolves to a corpus definition (same-file module-level
+            # def/class, or `from <corpus module> import name`).  zrok's
+            # `@dataclass class Environment` built at enable.py:81 /
+            # root.py:214 was nominated as the jinja2 SSTI sink `Environment`
+            # on the strength of the short name alone (rows 24082/24083,
+            # task 9055).  Qualified matches (sqlalchemy.text via Fix 93,
+            # `.from_string`, typed receivers) never reach this gate.
+            if (self.language == "python"
+                    and _is_bare_call
+                    and "." not in matched_name and "::" not in matched_name
+                    and self._python_bare_name_corpus_bound(v.index, matched_name)):
                 continue
             # Fix 71f: db-probe provenance rides on the sink dict so the
             # scanner-side matcher (71b) binds ONLY probe-originated sinks
