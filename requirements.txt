@@ -30,7 +30,10 @@ rarfile>=4.2
 # >=2.1.1: contextual keywords 'to'/'with' no longer reserved — required for
 # Fix 53 (CVE-2026-15564): 'with' reservation broke whole-file parsing of
 # Elytron AuthenticationContext..with(..) call sites (EjbCorbaServant.java)
-ljavalang>=2.1.4,<3
+# >=2.1.5: `record` as a plain identifier inside method bodies (Fix 64) — required
+# for CVE-2025-58360 GeoServer 2.25.5: Log4JFormatter.java `record.getMessage()`
+# was routed to a record declaration -> whole-file JavaSyntaxError (1101/1102)
+ljavalang>=2.1.5,<3
 
 # Graph engine
 python-igraph>=1.0,<2
