@@ -217,6 +217,9 @@ def enrich_taint(
     # 4. 注解标注（Java @RequestParam/@PathVariable 等标记参数为 source）
     annotated_param_count = _enrich_annotated_params(graph)
     count += annotated_param_count
+    # 4b. Fix 179a (CVE-2026-64618 Apache Fineract): accessors of DTO types
+    #     that are bound from the HTTP request body somewhere in the graph.
+    count += _enrich_request_bound_dto_accessors(graph, language)
     mbean_param_count = _enrich_jmx_mbean_params(graph)
     count += mbean_param_count
 
@@ -1589,6 +1592,195 @@ def _enrich_annotated_params(graph: ig.Graph) -> int:
                 graph.vs[v.index]["taint_origin"] = f"@{ann_name}"
                 count += 1
                 break
+    return count
+
+
+# ---------------------------------------------------------------------------
+# Fix 179a (CVE-2026-64618 Apache Fineract): request-body-bound DTO types
+# ---------------------------------------------------------------------------
+# Parameter annotations that bind a whole DTO from the request body/form.
+_REQUEST_BOUND_PARAM_ANNOS: frozenset[str] = frozenset({
+    "RequestBody", "ModelAttribute", "BeanParam",
+})
+# JAX-RS resource methods whose un-annotated parameter IS the message body
+# (a GET has no entity parameter).
+_JAXRS_BODY_METHOD_ANNOS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
+_JAXRS_IMPORT_PREFIXES: tuple[str, ...] = ("jakarta.ws.rs.", "javax.ws.rs.")
+# Spring handler mapping annotations: an un-annotated POJO parameter of a
+# handler method is an implicit @ModelAttribute (Fix 172d doctrine).
+_SPRING_HANDLER_MAPPING_ANNOS: frozenset[str] = frozenset({
+    "GetMapping", "PostMapping", "PutMapping", "DeleteMapping",
+    "PatchMapping", "RequestMapping",
+})
+# Parameter annotations that do not change where a parameter's value comes
+# from: bean-validation hints on an implicit request param, and Swagger /
+# OpenAPI documentation annotations (Fineract: `@Parameter(description = ...)
+# RetrieveLoansPointInTimeRequest request` on a JAX-RS @POST entity parameter —
+# 17 such parameters in the 1.15.0 portfolio subtree; the annotation only
+# documents the body, it never rebinds the parameter).
+_REQUEST_BOUND_NEUTRAL_PARAM_ANNOS: frozenset[str] = frozenset({
+    "Valid", "Validated", "Size", "NotNull", "NotEmpty", "NotBlank",
+    "Pattern", "Min", "Max", "Length", "Email", "Positive",
+    "PositiveOrZero", "Negative", "Digits", "Range", "DateTimeFormat",
+    "NumberFormat", "SuppressWarnings", "Nullable", "NonNull",
+    "Parameter", "Schema", "Example", "Examples", "Hidden",
+    "ApiParam", "ApiModel", "ApiModelProperty", "ApiImplicitParam",
+})
+# Object-identity methods never return request data.
+_DTO_NON_ACCESSOR_NAMES: frozenset[str] = frozenset({
+    "toString", "hashCode", "getClass", "equals", "wait", "notify",
+    "notifyAll",
+})
+
+
+def _request_bound_dto_types(graph: ig.Graph) -> set[str]:
+    """Fix 179a: simple names of DTO classes that some parameter in the
+    graph binds from the HTTP request body.
+
+    Evidence is graph-local (own edges only, Fix 172d doctrine):
+      * the parameter carries @RequestBody / @ModelAttribute / @BeanParam; or
+      * the parameter is un-annotated (or only validation-annotated) and its
+        owner method is a JAX-RS @POST/@PUT/@PATCH resource method (the file
+        imports jakarta.ws.rs./javax.ws.rs.) — the un-annotated parameter of
+        such a method IS the message-body entity; or
+      * the parameter is un-annotated and its owner method is a Spring
+        handler mapping method (implicit @ModelAttribute POJO binding).
+
+    The type must be a class declared in the corpus (label 'class'), which
+    excludes every JDK/servlet/framework-injected type (String, Map,
+    HttpServletRequest, UriInfo, BindingResult, ...) without listing them.
+    """
+    corpus_classes: set[str] = set()
+    file_imports: dict[str, list[str]] = {}
+    for v in graph.vs:
+        lbl = _vattr(v, "label", "")
+        if lbl == "import":
+            fp = str(_vattr(v, "file_path", "") or "")
+            if fp:
+                file_imports.setdefault(fp, []).append(str(_vattr(v, "name", "") or ""))
+        elif (lbl == "class" and _vattr(v, "type", "") == "class"
+              and _vattr(v, "language", "") == "java"):
+            nm = str(_vattr(v, "name", "") or "")
+            if nm:
+                corpus_classes.add(nm.rsplit(".", 1)[-1].split("<", 1)[0].strip())
+    if not corpus_classes:
+        return set()
+
+    def _own_children(vid: int, label: str):
+        for e in graph.es.select(_source=vid, label="own"):
+            tgt = graph.vs[e.target]
+            if _vattr(tgt, "label", "") == label:
+                yield tgt
+
+    types: set[str] = set()
+    for v in graph.vs:
+        if _vattr(v, "label", "") != NodeLabel.PARAMETER.value:
+            continue
+        if _vattr(v, "language", "") != "java":
+            continue
+        jt = str(_vattr(v, "java_type", "") or "")
+        jt = jt.rsplit(".", 1)[-1].split("<", 1)[0].strip()
+        if not jt or jt not in corpus_classes:
+            continue
+        param_annos = {
+            str(_vattr(a, "name", "") or "").lstrip("@")
+            for a in _own_children(v.index, NodeLabel.ANNOTATION.value)
+            if _vattr(a, "scope", "") in ("", "param-annotation")
+        }
+        if param_annos & _REQUEST_BOUND_PARAM_ANNOS:
+            types.add(jt)
+            continue
+        if any(a not in _REQUEST_BOUND_NEUTRAL_PARAM_ANNOS for a in param_annos):
+            # Bound by some other annotation (@QueryParam/@PathParam/
+            # @AuthenticationPrincipal/...) — not the body.
+            continue
+        method_vid = None
+        for e in graph.es.select(_target=v.index, label="own"):
+            if _vattr(graph.vs[e.source], "label", "") == NodeLabel.FUNCTION.value:
+                method_vid = e.source
+                break
+        if method_vid is None:
+            continue
+        method_annos = {
+            str(_vattr(a, "name", "") or "").lstrip("@")
+            for a in _own_children(method_vid, NodeLabel.ANNOTATION.value)
+        }
+        if not method_annos:
+            continue
+        bound = False
+        if method_annos & _JAXRS_BODY_METHOD_ANNOS:
+            imports = file_imports.get(str(_vattr(v, "file_path", "") or ""), ())
+            if any(imp.startswith(p) for imp in imports for p in _JAXRS_IMPORT_PREFIXES):
+                bound = True
+        if not bound and method_annos & _SPRING_HANDLER_MAPPING_ANNOS:
+            bound = True
+        if bound:
+            types.add(jt)
+    return types
+
+
+def _enrich_request_bound_dto_accessors(graph: ig.Graph, language: str) -> int:
+    """Fix 179a: zero-arg accessor calls on a receiver DECLARED as a
+    request-body-bound DTO type are sources.
+
+    ``advancedSearch(final AdHocQuerySearchRequest request)`` (JAX-RS
+    @POST entity parameter) → ``searchReadService.retrieveAdHocQueryMatchingData(
+    request)`` → ``request.getOutStandingAmountPercentageCondition()``.  The
+    framework deserialises the body into the DTO's fields and the accessors
+    are usually Lombok-generated (absent from the source), so no summary or
+    receiver trace can ever prove the getter's return derives from the
+    request; the request binding itself is the proof.  Receiver type is
+    resolved with the Fix 79/133c typed-receiver lookup (declared java_type
+    of the receiver identifier/parameter), so only receivers DECLARED as the
+    DTO qualify — bare same-name getters on other types never match.
+    Setters and Object identity methods are excluded; positional-argument
+    calls are not accessors.
+    """
+    if language != "java":
+        return 0
+    try:
+        types = _request_bound_dto_types(graph)
+    except Exception as e:
+        logger.debug("[KnowledgeBridge] Fix 179a: request-bound type scan failed: %s", e)
+        return 0
+    if not types:
+        return 0
+    # operator vids owning at least one positional ast arg (one linear pass;
+    # EdgeSeq.select per node is O(E) on the big Java corpora).
+    has_positional_arg: set[int] = set()
+    for e in graph.es:
+        if e["label"] == "ast" and e.attributes().get("role") == "arg":
+            has_positional_arg.add(e.source)
+    count = 0
+    for v in graph.vs:
+        if _vattr(v, "label", "") != NodeLabel.OPERATOR.value:
+            continue
+        if _vattr(v, "type", "") not in ("call", "method_call", "static_call"):
+            continue
+        if _vattr(v, "language", "") != "java":
+            continue
+        if _vattr(v, "taint_type", ""):
+            continue
+        name = str(_vattr(v, "name", "") or "")
+        if "." not in name:
+            continue
+        short = name.rsplit(".", 1)[-1]
+        if short.startswith("set") or short in _DTO_NON_ACCESSOR_NAMES:
+            continue
+        if v.index in has_positional_arg:
+            continue
+        typed = _receiver_typed_lookup_name(graph, v.index, short)
+        if not typed:
+            continue
+        recv_type = typed.rsplit(".", 1)[0]
+        if recv_type not in types:
+            continue
+        graph.vs[v.index]["taint_type"] = "source"
+        graph.vs[v.index]["taint_origin"] = f"request_body_bound_dto:{recv_type}"
+        count += 1
+    if count:
+        logger.info("[KnowledgeBridge] Fix 179a: marked %d accessor calls as source "
+                    "(request-body-bound DTO types: %s)", count, sorted(types))
     return count
 
 
