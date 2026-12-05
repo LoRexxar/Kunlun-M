@@ -1564,6 +1564,34 @@ EXPECTATIONS = {
     # this call site's argument binding; full-arm task 22) never appear here: the
     # case dir has no xwork2 sources.
     'struts2-bean-validation/plugins/bean-validation/src/main/java/org/apache/struts/beanvalidation/validation/interceptor/BeanValidationInterceptor.java': {'6086': {141}},
+    # CVE-2026-64618 (Apache Fineract <=1.15.0, CVSS 9.8): POST /v1/search/advance
+    # SearchApiResource.advancedSearch(AdHocQuerySearchRequest request) (JAX-RS @POST
+    # entity parameter) -> retrieveAdHocQueryMatchingData -> convertToSearchConditions
+    # (:252) -> sqlValidator.validate(request.getOutStandingAmountPercentageCondition())
+    # (:257, DefaultSqlValidator regex profile accepted SQL metacharacters) ->
+    # AdHocQuerySearchConditions.instance(...) -> rm.schema(searchConditions, params)
+    # appends the condition straight into the SQL text (:345 `sql.append(" a.percentOut
+    # ").append(searchConditions.getOutStandingAmountPercentageCondition())`) ->
+    # namedParameterJdbcTemplate.query(rm.schema(...), params, rm) :249.  Fix PR #6153
+    # (1.16.1) replaces SqlValidator with the allowlist validateSearchCondition (throws
+    # on anything but =,>,>=,<,<=,between).
+    # Source side = Fix 179a: a parameter whose declared type is a request-body-bound
+    # DTO (@RequestBody / @ModelAttribute / @BeanParam, or the un-annotated entity
+    # parameter of a JAX-RS @POST/@PUT/@PATCH method) makes every typed zero-arg
+    # accessor call of that type (request.getX(), Lombok-generated, absent from the
+    # source) a source; convertToSearchConditions' return then summarises as source.
+    # Sink = the existing rule CVI 6043 (JdbcTemplate.query).  Correct line numbers
+    # need ljavalang >= 2.1.6 (Ljavalang Fix 65: token positions after a Java 15
+    # text block; 2.1.5 reported this sink at :187, every declaration after the
+    # swagger `"""` description shifted).  A/B at 2.1.6 on byte-identical copies
+    # (dev tasks 9395 HEAD / 9396 Fix 179a): HEAD = :77 only; Fix 179a = :77 + :249.
+    # :77 retriveMatchingData -> query(searchSchema(searchConditions), params, rm) is
+    # a PRE-EXISTING FP (fires on HEAD too): the tainted @QueryParam "query" reaches
+    # only the :search/:hierarchy bind values (params.addValue), searchSchema appends
+    # static text blocks — documented, not forbidden (same basename as the GT file).
+    # The 1.16.1 tree is NOT negative-control material: the fix is an allowlist gate
+    # (data flow intact), the fixed file reports the same shape at :347.
+    'fineract-advance-search/fineract-provider/src/main/java/org/apache/fineract/portfolio/search/service/SearchReadServiceImpl.java': {'6043': {249}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
