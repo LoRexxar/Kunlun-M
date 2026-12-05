@@ -1466,6 +1466,74 @@ EXPECTATIONS = {
     # row, Fix 176 -> + 6007 SAXParser.parse at ReaderUtils.java:600 (dev
     # tasks 17/18).
     'geoserver-wfs/src/wfs/src/main/java/org/geoserver/wfs/StoredQuery.java': {'6084': {263}},
+    # CVE-2025-30220 (GeoTools gt-xsd-core, GHSA-826p-4gcg-35vw, CVSS 9.1):
+    # org.geotools.xsd.Schemas loaded schemas through Eclipse XSD / EMF
+    # (XSDResourceImpl over JAXP) with NO EntityResolver — external entities
+    # fully enabled on the schema parser.  org.geotools.xsd.Parser hands the
+    # request XML to ParserHandler (a DefaultHandler2); a
+    # ``parser.setEntityResolver(allowList)`` on the main document does not
+    # cover the schema load that the root element's ``xsi:schemaLocation``
+    # triggers: ParserHandler.startElement(uri, localName, qName, attrs):336
+    # → loadSchemas(uri, attrs):341 → getSchemaLocations(attrs):529 →
+    # ``attrs.getValue(i).split(" +")``:724 → ``location = locations[i+1]``:543
+    # → ``Schemas.validateImportsIncludes(location, locators, resolvers)``:579
+    # and ``Schemas.parse(location, locators, resolvers, uriHandlers)``:587.
+    # Upstream fix fb60f28c1b (32.3 / 31.7 / 28.6.1) adds an EntityResolver
+    # parameter to Schemas.parse / validateImportsIncludes / findSchemas and
+    # passes the handler's own entityResolver field at both call sites
+    # (XSD.buildSchema passes its injected field too).
+    # New rule CVI 6085: QUALIFIED Schemas.parse / validateImportsIncludes /
+    # findSchemas sinks (bare parse never matches; JDK SAXParser.parse /
+    # DocumentBuilder stay with 6007, org.geotools.xsd.Parser.parse with 6084)
+    # + a fix-shape gate keyed on the resolver argument position of the
+    # post-fix overload (parse #4 / validateImportsIncludes #3 /
+    # findSchemas #1): a non-null expression there = hardened, silent; a
+    # ``null`` literal = still vulnerable; a const arg0 (hard-coded schema
+    # location) is not reported.  Engine side, three gaps closed: Fix 177a
+    # registers SAX ContentHandler callbacks (startElement/endElement/
+    # characters/processingInstruction on classes implementing ContentHandler
+    # or extending DefaultHandler/DefaultHandler2/HandlerBase) as
+    # request-content sources — the ``Attributes`` argument is the document;
+    # Fix 177b resolves java chained String transforms
+    # (``attrs.getValue(i).split(" +")`` has a call-expression receiver, no
+    # declared type) through the typed ``String.<method>`` receiver-flow
+    # entry instead of the bare positional ``split`` entry (whose arg0 is the
+    # separator) — the chain previously died as code=3 at :724; Fix 177c
+    # stops the dfg return-value walk from descending into java nested
+    # methods / lambdas (anonymous-class bodies own their returns): before
+    # it, ``dependency.createSchemaLocationResolver()`` absorbed the
+    # anonymous SchemaLocationResolver's ``return locationUri`` and every
+    # LHS of that factory call (XSD.buildSchema ``resolver`` → the
+    # ``resolvers`` list argument of Schemas.parse :238) inherited a
+    # parameter taint — a 6085 row on a class-constant schema location.
+    # Byte-faithful single file from tag 32.2 (ParserHandler.java), line-
+    # locked: dev mini task 5 (rule + 177a/b, HEAD dfg) rows :579/:587;
+    # task 11 after Fix 177c = the same two rows.  Falsification legs:
+    # rule only → 0 rows (task 1: Attributes is not a source); rule + 177a
+    # → 0 (task 2: split returns inconclusive); rule + 177a + 177b → 0
+    # (task 3: PB reaches code=1 'receiver attributes.getValue (split)' but
+    # the rule main() declined on the scanner's resolved_value picking the
+    # ``String location = null;`` initialiser — rule fixed to trust only
+    # quoted literals / const nodes); A/B with 177a removed → 0 (task 7).
+    # Full-tree evidence (/tmp/cve-2025-30220): baseline task 9272 (HEAD,
+    # no rule) 13 rows, Schemas.* zero; first full scan with the rule
+    # (worktree task 9, 16 rows) fired 6085 at three sites — the two GT
+    # rows plus XSD.java:238 (``Schemas.parse(getSchemaLocation(),
+    # locators, resolvers)``, class-constant location) whose chain ran
+    # through ``resolvers`` ← the anonymous-class return leak — the Fix
+    # 177c row.  After 177c (task 13): 14 rows = 12 baseline + the two GT
+    # rows; the 13th baseline row Schemas.java:483 6007 (``parser.parse(
+    # location, validator)`` in validateImportsIncludes) was found ONLY via
+    # the same leak (arg1 ``validator`` ← ``new SchemaImportIncludeValidator
+    # (locators, resolvers)``; arg0 ``location`` was code=3 before and
+    # after) — a historical FP-chain row on a TP line whose legitimate path
+    # (param ← ParserHandler:579 → ``q.add(location)`` → ``q.removeFirst()
+    # `` → :483) is cut by the java LinkedList collection write-back gap
+    # (separate campaign).  Fixed arm gt-32.3 (task 10 / v2 task 14): 13
+    # owned rows, 0 × 6085 — the same :579/:587 lines pass the handler's
+    # entityResolver field (active negative: debug shows sink bound + source
+    # reachable, main() False on the non-null resolver argument).
+    'geotools-xsd/modules/extension/xsd/xsd-core/src/main/java/org/geotools/xsd/impl/ParserHandler.java': {'6085': {579, 587}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1637,6 +1705,21 @@ FORBIDDEN = {
     #     silent) plus the full-tree rescan.
     'WFSXmlUtils.java': ('6084',),
     'ElevationKvpParser.java': ('6084',),
+    # CVE-2025-30220 negative control (geotools-xsd-fixed/, byte-faithful
+    # 32.3 tag ParserHandler.java with class / ctor / logger literal renamed
+    # ParserHandlerFixed so the fixed shape has a basename of its own — the
+    # FORBIDDEN scope resolves per subdir and the vulnerable twin must keep
+    # firing in geotools-xsd/).  The same :579/:587 call sites now pass the
+    # handler's ``entityResolver`` field
+    # (``Schemas.validateImportsIncludes(location, locators, resolvers,
+    # entityResolver)`` / ``Schemas.parse(location, locators, resolvers,
+    # uriHandlers, entityResolver)``) — a 6085 row here means the CVI 6085
+    # resolver-position gate stopped recognising the hardened overload (or
+    # matched the ``null`` literal).  Live control: the vulnerable twin
+    # fires both lines (dev tasks 5/11) while this file stays at 0 (dev
+    # tasks 6/12; debug run shows the sink bound and the source reachable,
+    # main() declining on the non-null resolver argument).
+    'ParserHandlerFixed.java': ('6085',),
 }
 
 
