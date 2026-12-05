@@ -50,6 +50,19 @@ _BUILTIN_SOURCE_MEMBERS = frozenset({
     "getParameter", "getHeader", "getInputStream", "getReader",
     "getQueryString", "getCookies", "getParameterValues", "getParameterMap",
     "getPart", "getParts",
+    # Fix 178a (CVE-2026-133637, Apache Struts S2-081): the Bean Validation
+    # provider interpolates the SUBMITTED value into the constraint-violation
+    # message whenever the constraint's message template embeds it
+    # (Hibernate Validator's standard messages for @LuhnCheck / @Mod10Check /
+    # @EAN / @ISBN carry `${validatedValue}`), so
+    # `ConstraintViolation.getMessage()` returns attacker-derived text.
+    # Struts' BeanValidationInterceptor (<= 6.12.0 / 7.4.0) handed that text to
+    # `ValidatorContext.getText(key)`, which evaluates `${...}` as OGNL when
+    # the key misses the resource bundles.  TYPE-qualified only: hits go
+    # through the Fix 79 typed-receiver arm (receiver DECLARED as
+    # `ConstraintViolation`); the bare name `getMessage` never matches
+    # (Throwable/Exception messages are not user input).
+    "ConstraintViolation.getMessage",
     # 注意：以下方法已移除，它们不是用户可控输入：
     # getSession, getAttribute - 服务端 session/attribute，非用户直接输入
     # getContextPath, getPathInfo - 路径信息，服务端配置
