@@ -6394,6 +6394,35 @@ class GraphAnalyzer:
                                         # Fix 99 veto — source receiver; the
                                         # same-name safe def is a hijack.
                                         break
+                                    # Fix 178c (CVE-2026-133637, Apache Struts
+                                    # S2-081): java OWN-SOURCE veto.  The call
+                                    # op carries its own taint_type="source"
+                                    # from enrich_taint — for
+                                    # `constraintViolation.getMessage()` that is
+                                    # the Fix 79/178a typed-receiver proof
+                                    # (receiver DECLARED as ConstraintViolation,
+                                    # a registered type-qualified source member).
+                                    # A same-NAME def that is not even a use
+                                    # target of this call (here
+                                    # ValidatorSupport.getMessage, summarised
+                                    # "safe" because its body returns a field)
+                                    # is a bare-name coincidence, not callee
+                                    # identity (Fix 101 doctrine: a bare-name
+                                    # 'safe' is a veto that needs identity
+                                    # proof).  Letting it preempt Rule 3c killed
+                                    # the GT chain on the full 6.12.0 tree
+                                    # (BeanValidationInterceptor :138 → :141)
+                                    # while the plugin-only mini fired — the
+                                    # enrich annotation is the more specific
+                                    # evidence for THIS call and wins.  The
+                                    # direct use-target branch above is left
+                                    # as is (its def IS bound to the call); the
+                                    # python-scoped 99/142h vetoes keep their
+                                    # own semantics.  Java-gated on purpose:
+                                    # the PHP bare-name calibration (Fix 97/131)
+                                    # is anchor-tested separately.
+                                    if self.language == "java" and up_taint == "source":
+                                        break
                                     # Fix 142h: same identity proof as the
                                     # direct branch — a different-class
                                     # same-name safe def may not veto a
