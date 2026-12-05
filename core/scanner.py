@@ -1204,6 +1204,38 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     return True
             return False
 
+        def _sink_is_arg_only_taint(sink, rule_list):
+            """Fix 178b (CVE-2026-133637, Apache Struts S2-081): True when EVERY
+            rule whose qualified sink name ends in this call's bare method
+            name declares ``arg_only_taint = True`` — the RECEIVER of the call
+            is never the tainted party for that vulnerability, so the whole-node
+            receiver fallback must not run for this sink.
+
+            Live case: ``TextProvider.getText(key)`` (OGNL evaluation happens
+            on the key / default-message text; the TextProvider handle is
+            framework infrastructure).  On the FIXED tree the key is
+            ``violation.getMessageTemplate()`` (inconclusive), the arg walk
+            finds nothing, and the receiver fallback walks the fluent back-edge
+            (dfg call→receiver emitted for ``validatorContext.addActionError(
+            message)``) into an unresolved-call passthrough → "return of
+            source-summary function 'resolveMessage'" → the fixed tree reported
+            through a channel unrelated to the sink argument.  Opt-in per rule,
+            default off: sinks no rule opts in for keep the legacy behavior."""
+            _nm = (sink.get('name', '') or '').lower().replace("::", ".")
+            if not _nm or "." not in _nm:
+                return False
+            _bare = _nm.rsplit(".", 1)[-1]
+            _owners = []
+            for _r in rule_list:
+                for _vf in (getattr(_r, 'vul_function', None) or []):
+                    _vfs = str(_vf).lower()
+                    if "." in _vfs and _vfs.rsplit(".", 1)[-1] == _bare:
+                        _owners.append(_r)
+                        break
+            if not _owners:
+                return False
+            return all(getattr(_r, 'arg_only_taint', False) is True for _r in _owners)
+
         for lang, lang_rule_list in lang_rules.items():
             # Rule-declared method-call sinks: short names that must match
             # ANY receiver (Path C in find_sinks).  Must run BEFORE the
@@ -2478,7 +2510,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # 对 callable_only sink 不追踪 receiver。
                             # Path-only sinks also skip: receiver tracing would
                             # find content data flow, not path flow.
-                            if callable_only or path_only_idx >= 0:
+                            # Fix 178b (CVE-2026-133637): rule-declared
+                            # arg-only taint — the receiver is never the
+                            # tainted party (see _sink_is_arg_only_taint).
+                            if (callable_only or path_only_idx >= 0
+                                    or _sink_is_arg_only_taint(sink, lang_rule_list)):
                                 continue
                             # Fix 106b (CVE-2026-126482): SQL wrapper family
                             # (sqlQuery/sqlStatement/...) — the bare function
@@ -2557,6 +2593,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # not controllable. Receiver tracing would re-discover
                             # the content arg flow, which is NOT a path traversal.
                             if path_only_idx >= 0:
+                                continue
+                            # Fix 178b (CVE-2026-133637): same rule-declared
+                            # arg-only skip on the args-present fallback — this
+                            # is the branch the FIXED BeanValidationInterceptor
+                            # (6.13.0 :176, key = getMessageTemplate()) reaches.
+                            if _sink_is_arg_only_taint(sink, lang_rule_list):
                                 continue
                             # Fix 106b (CVE-2026-126482): same SQL-wrapper
                             # receiver-skip on the args-present fallback (see
