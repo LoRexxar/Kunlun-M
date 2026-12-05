@@ -33,7 +33,11 @@ rarfile>=4.2
 # >=2.1.5: `record` as a plain identifier inside method bodies (Fix 64) — required
 # for CVE-2025-58360 GeoServer 2.25.5: Log4JFormatter.java `record.getMessage()`
 # was routed to a record declaration -> whole-file JavaSyntaxError (1101/1102)
-ljavalang>=2.1.5,<3
+# >=2.1.6: token positions after a Java 15+ text block (Fix 65) — required
+# for CVE-2026-64618 Apache Fineract 1.15.0: every declaration after a swagger
+# `"""` description was reported `inner newlines` lines too early
+# (advancedSearch 109->84, the JdbcTemplate sink 249->187)
+ljavalang>=2.1.6,<3
 
 # Graph engine
 python-igraph>=1.0,<2
