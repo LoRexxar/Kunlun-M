@@ -1509,6 +1509,25 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     and self._vraw_type[x] in ("FunctionDef", "AsyncFunctionDef")
                     and _vattr(self.graph.vs[x], "language", "") == "python"):
                 continue
+            # Fix 177c (CVE-2025-30220 GeoTools): a java nested method (an
+            # anonymous / local class body, `new SchemaLocationResolver(this)
+            # { resolveSchemaLocation(...) { ... return locationUri; } }`) and
+            # a lambda own their returns exactly like a python nested def.
+            # The deep walk above descended into the anonymous class method
+            # and bound ITS `return locationUri` as a return value of the
+            # factory `createSchemaLocationResolver()`, so every LHS of that
+            # factory call (`resolver` in XSD.buildSchema, feeding the
+            # `resolvers` list argument of Schemas.parse :238) inherited the
+            # anonymous method's parameter taint -> a 6085 row on a schema
+            # location nobody controls.  Java census on the GeoTools graph:
+            # nested FUNCTION nodes are only MethodDeclaration (anonymous /
+            # local class methods) and LambdaExpression — both own their
+            # returns.  Java only: the PHP closure expansion is a 98a-gate
+            # precedent left to its own campaign.
+            if (x != resolved_vid
+                    and self._vlabel[x] == NodeLabel.FUNCTION.value
+                    and _vattr(self.graph.vs[x], "language", "") == "java"):
+                continue
             stack.extend(self._edges_from(x, EdgeLabel.OWN.value))
             stack.extend(self._edges_from(x, EdgeLabel.AST.value))
         result = list(dict.fromkeys(result))
