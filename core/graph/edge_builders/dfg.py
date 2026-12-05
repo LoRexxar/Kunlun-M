@@ -2984,17 +2984,33 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 continue
             file_fields.setdefault(fp, {})[self._vname[v.index]] = v.index
 
+        # Fix 179b (perf, CVE-2026-64618 Fineract 1.15.0: 2454 java / 1.4G RSS spent
+        # 27+ min in this function — py-spy leaf frame constant at the per-field
+        # scan): the two walks below used to rescan the WHOLE vertex sequence
+        # once per file (uses/defs) and once per FIELD (143g-b operators), i.e.
+        # O(sum(fields) x N).  One pass buckets the identifier / operator vids
+        # per file (vertex order preserved), so each walk only touches its own
+        # file's candidates.  Same vertices in the same order -> same edges in
+        # the same order (result-neutral; verified on the Fineract portfolio
+        # subtree by full graph.pkz edge-multiset comparison).
+        file_identifiers: dict[str, list[int]] = {}
+        file_operators: dict[str, list[int]] = {}
+        _ident_lbl = NodeLabel.IDENTIFIER.value
+        _oper_lbl = NodeLabel.OPERATOR.value
+        for v in self.graph.vs:
+            lbl = self._vlabel[v.index]
+            if lbl == _ident_lbl:
+                file_identifiers.setdefault(self._vfile_path[v.index], []).append(v.index)
+            elif lbl == _oper_lbl:
+                file_operators.setdefault(self._vfile_path[v.index], []).append(v.index)
+
         for fp, fields in file_fields.items():
             uses: dict[str, list[int]] = {f: [] for f in fields}
             defs: dict[str, list[int]] = {f: [] for f in fields}
-            for v in self.graph.vs:
-                if self._vfile_path[v.index] != fp:
-                    continue
+            for vid in file_identifiers.get(fp, ()):
+                v = self.graph.vs[vid]
                 nm = self._vname[v.index]
                 if nm not in fields:
-                    continue
-                lbl = self._vlabel[v.index]
-                if lbl not in (NodeLabel.IDENTIFIER.value,):
                     continue
                 # skip the declaration node itself
                 if v.index == fields[nm]:
@@ -3027,11 +3043,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 # flows (consumed by the stream writeback / passthrough
                 # receiver semantics downstream).
                 prefix = f"{fname}."
-                for v2 in self.graph.vs:
-                    if self._vfile_path[v2.index] != fp:
-                        continue
-                    if self._vlabel[v2.index] != NodeLabel.OPERATOR.value:
-                        continue
+                for vid2 in file_operators.get(fp, ()):
+                    v2 = self.graph.vs[vid2]
                     nm2 = self._vname[v2.index] or ""
                     if not nm2.startswith(prefix) or len(nm2) <= len(prefix):
                         continue
