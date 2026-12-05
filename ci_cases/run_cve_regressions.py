@@ -1534,6 +1534,36 @@ EXPECTATIONS = {
     # entityResolver field (active negative: debug shows sink bound + source
     # reachable, main() False on the non-null resolver argument).
     'geotools-xsd/modules/extension/xsd/xsd-core/src/main/java/org/geotools/xsd/impl/ParserHandler.java': {'6085': {579, 587}},
+    # CVE-2026-133637 (Apache Struts S2-081, CVSS 8.8): struts2-bean-validation-plugin's
+    # BeanValidationInterceptor.addBeanValidationErrors (6.12.0, byte-faithful)
+    # handed the Bean Validation provider message to the Struts text lookup:
+    #   :139  String key = constraintViolation.getMessage();   // provider interpolates
+    #                                                             the SUBMITTED value
+    #                                                             (${validatedValue})
+    #   :141  message = validatorContext.getText(key);        // bundle miss → default
+    #                                                             message = key →
+    #                                                             TextParseUtil.translateVariables
+    #                                                             OGNL evaluation → RCE
+    # Source side = Fix 178a: `ConstraintViolation.getMessage()` is a TYPE-qualified
+    # builtin source member (Fix 79 typed-receiver arm; the bare name never matches,
+    # so `exception.getMessage()` stays clean).  Sink = rule CVI 6086 (qualified
+    # ValidatorContext/TextProvider/... .getText, arg0 key must be non-constant).
+    # Fix 178b: the rule declares arg_only_taint — the receiver is never the tainted
+    # party, so the scanner's whole-node receiver fallback is skipped (it walked the
+    # fluent back-edge of `validatorContext.addActionError(message)` into an
+    # unresolved-call passthrough on the FIXED tree).  The GT is framework-independent
+    # (builtin typed source member): the case dir carries only the plugin pom and
+    # detects as Unknown Framework, while the full 6.12.0 corpus detects Struts2.
+    # Fix 178c: on the FULL tree the source call op was vetoed by the analyzer's
+    # bare same-name safe route (core's ValidatorSupport.getMessage is summarised
+    # "safe"; the op's own taint_type="source" annotation now wins, java-gated) —
+    # without it this case fires alone but the plugin call site is lost when
+    # xwork2 core is in the same scan.  The 26 framework-internal getText
+    # delegation rows the full 6.12.0 tree adds (CompositeTextProvider / TextProviderSupport /
+    # DelegatingValidatorContext / ActionSupport / TextProviderHelper, reached through
+    # this call site's argument binding; full-arm task 22) never appear here: the
+    # case dir has no xwork2 sources.
+    'struts2-bean-validation/plugins/bean-validation/src/main/java/org/apache/struts/beanvalidation/validation/interceptor/BeanValidationInterceptor.java': {'6086': {141}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1720,6 +1750,22 @@ FORBIDDEN = {
     # tasks 6/12; debug run shows the sink bound and the source reachable,
     # main() declining on the non-null resolver argument).
     'ParserHandlerFixed.java': ('6085',),
+    # CVE-2026-133637 negative control (struts2-bean-validation-fixed/,
+    # byte-faithful 6.13.0 tag BeanValidationInterceptor.java — WW-5757 /
+    # a6cc073c02 — with the class + logger literal renamed
+    # BeanValidationInterceptorFixed so the fixed shape has a basename of its
+    # own: the FORBIDDEN scope resolves per subdir through the FIRST glob hit,
+    # and a twin with the vulnerable basename would be scoped to
+    # struts2-bean-validation/ and fail on the GT itself).  The fix routes the
+    # lookup through resolveMessage(): key = violation.getMessageTemplate()
+    # (provider key template, never the submitted value) and only
+    # validatorContext.hasKey(key) reaches getText (:176) — the provider
+    # message violation.getMessage() is displayed as plain text.  A 6086 row
+    # here means the arg-only taint declaration (Fix 178b) stopped holding and
+    # the receiver fallback resurrected the fluent back-edge channel (dev
+    # tasks 4/7/8 all reported :176 without it; task 6 / fixed repro task 2
+    # stay at 0 with it).
+    'BeanValidationInterceptorFixed.java': ('6086',),
 }
 
 
