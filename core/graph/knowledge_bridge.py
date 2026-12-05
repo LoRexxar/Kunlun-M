@@ -339,6 +339,26 @@ def _recv_declared_type_index(graph: ig.Graph) -> dict:
     return idx
 
 
+def _receiver_is_expression(graph: ig.Graph, call_vid: int) -> bool:
+    """Fix 177b (CVE-2025-30220): is the call's receiver segment an
+    EXPRESSION rather than a plain identifier?  ``attributes.getValue(
+    i).split(" +")`` carries the name ``attributes.getValue().split`` — the
+    receiver ``attributes.getValue()`` is a call, so no declared type can
+    ever be looked up for it (Fix 79/133 need a single-identifier
+    receiver).  True for any receiver segment that is not a bare java
+    identifier (``a.getValue()``, ``this.x``); a single-identifier
+    receiver (``x.split``) keeps the legacy path (typed lookup / 133c
+    declared-type index / bare entry)."""
+    try:
+        nm = str(_vattr(graph.vs[call_vid], "name", "") or "")
+        if "." not in nm:
+            return False
+        seg = nm.rsplit(".", 1)[0]
+        return re.fullmatch(r"[A-Za-z_$][\w$]*", seg) is None
+    except Exception:
+        return False
+
+
 def _receiver_typed_lookup_name(graph: ig.Graph, call_vid: int, short_name: str) -> str:
     """Fix 79 (CVE-2026-32613): derive ``<ReceiverType>.<method>`` from the
     call node's receiver identifier java_type (declared type).
@@ -756,6 +776,31 @@ def _enrich_from_builtin(graph: ig.Graph, func_vid: int, short_name: str, full_n
         _typed = _receiver_typed_lookup_name(graph, func_vid, short_name)
         if _typed:
             knowledge = trace_cache.lookup_builtin(_typed)
+    # Fix 177b (CVE-2025-30220 GeoTools gt-xsd-core): java CHAINED-receiver
+    # String transforms.  ``attributes.getValue(i).split(" +")`` has no
+    # declared receiver type (the receiver is a call expression), so the
+    # Fix 79/133 typed lookup returns "" and the lookup below falls through
+    # to the BARE positional entry ("split" passthrough=[0]) — which for a
+    # java arg-bearing instance method points at the WRONG argument (arg0
+    # is the separator, the content flows from the receiver; the very
+    # mis-model Fix 133 corrected for typed receivers with the
+    # "String.<method>" entries).  The result was annotated as a positional
+    # passthrough of a const, every consumer saw no taint, and the schema
+    # location chain died as code=3 'unresolved method split' (mini
+    # replay: ParserHandler.java:724 → :529 → :543 → Schemas.parse :587).
+    # When the receiver segment is an EXPRESSION (not a single identifier)
+    # and the catalog carries a typed "String.<method>" receiver-flow
+    # entry for the name, that entry is the specific form and wins (Fix
+    # 78k qualified-wins discipline).  Exact-key check: lookup_builtin's
+    # dotted→short fallback must not hand back the bare entry here.
+    if (not knowledge and node_type == "method_call"
+            and _vattr(graph.vs[func_vid], "language", "") == "java"
+            and _receiver_is_expression(graph, func_vid)):
+        _typed177 = f"String.{short_name}"
+        _k177 = trace_cache.lookup_builtin(_typed177)
+        if _k177 and any(isinstance(x, str) and x in _RECEIVER_PT_NAMES
+                         for x in (_k177.get("passthrough") or [])):
+            knowledge = _k177
     if not knowledge and full_name and full_name != short_name:
         knowledge = trace_cache.lookup_builtin(full_name)
     if not knowledge:
