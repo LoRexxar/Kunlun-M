@@ -454,6 +454,32 @@ _JAVA_CALLBACK_SOURCE_INTERFACES: dict[str, dict[str, tuple[tuple[int, ...], int
     "Callback": {"setValue": ((0,), 2)},
 }
 
+# Fix 177a (CVE-2025-30220 GeoTools gt-xsd-core): SAX ContentHandler
+# callbacks.  A server that feeds request XML to a SAX parser hands the
+# parsed document to the handler's callback methods: ``startElement(uri,
+# localName, qName, atts)`` receives the element's attributes (an
+# ``xsi:schemaLocation`` pair in the root element is exactly what
+# ParserHandler.loadSchemas turns into a schema URL), ``characters(ch,
+# start, length)`` the element text, ``processingInstruction(target,
+# data)`` the PI payload.  Those params are remote-content sources for
+# every handler class, exactly like the Axis Callback contract above.
+# Handler classes implement org.xml.sax.ContentHandler directly or — the
+# overwhelmingly common form — extend one of the SAX adapter base classes
+# (DefaultHandler / DefaultHandler2 / HandlerBase), which the graph
+# records as a crg "extends" edge to a class node named after the base.
+# Keyed by callback method -> (source positions, min param count); the
+# min param count pins the SAX shapes (an unrelated ``startElement(
+# String)`` can never satisfy them).
+_JAVA_SAX_CALLBACK_METHODS: dict[str, tuple[tuple[int, ...], int]] = {
+    "startElement": ((3,), 4),
+    "endElement": ((3,), 4),
+    "characters": ((0,), 3),
+    "processingInstruction": ((0, 1), 2),
+}
+_JAVA_SAX_HANDLER_BASES: frozenset[str] = frozenset({
+    "ContentHandler", "DefaultHandler", "DefaultHandler2", "HandlerBase",
+})
+
 # Go types that carry user-controlled HTTP request data.
 # Parameters with these types in Go handler functions are SOURCES (controllable),
 # unlike Java where HttpServletRequest is framework-injected (uncontrollable).
@@ -1365,6 +1391,13 @@ class GraphAnalyzer:
         parameter children is a configured source position, and the
         method's parameter count meets the configured minimum (pins the
         (value, hint) shape).  Returns (interface, method) or None.
+
+        Fix 177a (CVE-2025-30220): the same chain admits the SAX
+        ContentHandler contract (_JAVA_SAX_CALLBACK_METHODS): handler
+        classes ``extends DefaultHandler2`` (GeoTools ParserHandler) —
+        the crg edge is an *extends* to a configured SAX base class node
+        (_JAVA_SAX_HANDLER_BASES) instead of an implements to an
+        interface; ``implements ContentHandler`` is accepted too.
         """
         try:
             g = self.graph
@@ -1385,9 +1418,10 @@ class GraphAnalyzer:
                 if mname in _methods:
                     _cfg_hit = (_iface, _methods[mname])
                     break
-            if _cfg_hit is None:
+            _sax_hit = _JAVA_SAX_CALLBACK_METHODS.get(mname) if _cfg_hit is None else None
+            if _cfg_hit is None and _sax_hit is None:
                 return None
-            iface_name, (positions, min_params) = _cfg_hit
+            iface_name, (positions, min_params) = _cfg_hit if _cfg_hit is not None else ("", _sax_hit)
             # param position among the method's parameter children
             param_order: list[int] = []
             for e in self._edge_out(method_vid, "own"):
@@ -1409,9 +1443,14 @@ class GraphAnalyzer:
             if class_vid is None:
                 return None
             for e in self._edge_out(class_vid, "crg"):
-                if (_vattr(e, "type", "") == "implements"
-                        and _vattr(g.vs[e.target], "name", "") == iface_name):
+                _et = _vattr(e, "type", "")
+                _tn = _vattr(g.vs[e.target], "name", "")
+                if (_cfg_hit is not None and _et == "implements"
+                        and _tn == iface_name):
                     return (iface_name, mname)
+                if (_sax_hit is not None and _et in ("implements", "extends")
+                        and _tn in _JAVA_SAX_HANDLER_BASES):
+                    return (_tn, mname)
             return None
         except Exception:
             return None
@@ -5182,6 +5221,13 @@ class GraphAnalyzer:
                         # _JAVA_CALLBACK_SOURCE_INTERFACES).
                         _cb135 = self._is_framework_callback_param(up_vid)
                         if _cb135 is not None:
+                            # Fix 177a: SAX adapter bases report themselves as
+                            # the contract holder (DefaultHandler2.startElement);
+                            # the content there is the parsed XML document,
+                            # not an Axis deserialized value.
+                            _cb_kind135 = ("SAX-parsed document content"
+                                           if _cb135[0] in _JAVA_SAX_HANDLER_BASES
+                                           else "deserialized XML content")
                             logger.debug(
                                 "entry parameter '%s' vid=%d (framework callback %s.%s, controllable)",
                                 uname, up_vid, _cb135[0], _cb135[1],
@@ -5189,7 +5235,7 @@ class GraphAnalyzer:
                             return self._cached(cache_key, AnalysisResult(
                                 code=1,
                                 reason=(f"framework callback parameter '{uname}' "
-                                        f"({_cb135[0]}.{_cb135[1]}, deserialized XML content)"),
+                                        f"({_cb135[0]}.{_cb135[1]}, {_cb_kind135})"),
                                 chain=[{"step": "callback_source", "vid": up_vid,
                                         "name": uname, "code": 1}],
                                 path=new_path,
