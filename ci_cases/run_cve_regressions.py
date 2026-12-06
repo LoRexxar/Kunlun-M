@@ -1592,6 +1592,30 @@ EXPECTATIONS = {
     # The 1.16.1 tree is NOT negative-control material: the fix is an allowlist gate
     # (data flow intact), the fixed file reports the same shape at :347.
     'fineract-advance-search/fineract-provider/src/main/java/org/apache/fineract/portfolio/search/service/SearchReadServiceImpl.java': {'6043': {249}},
+
+    # CVE-2026-65874 (CVSS 8.8, Apache Fineract <= 1.15.0): GET /api/v1/centers
+    # concatenates the caller-supplied `orderBy`/`sortOrder` @QueryParams into
+    # the SQL ORDER BY clause (fix 1.16.1 PR#6230/#6277 swaps the bypassable
+    # ColumnValidator regex for an InputValidator allowlist + strict ASC/DESC).
+    # Chain: CentersApiResource:194-216 @QueryParam orderBy ->
+    # SearchParameters.builder()...orderBy(orderBy).sortOrder(sortOrder).build()
+    # -> this.centerReadPlatformService.retrieveAll(searchParameters, ...) ->
+    # CenterReadPlatformServiceImpl.retrieveAll :356 `order by
+    # getOrderBy()` -> :371 jdbcTemplate.query(sqlBuilder.toString(), ...).
+    # Two engine blind spots held it at 0 rows (dev tasks 9455/9456 = 0 rows,
+    # 9457 = +1 with both fixes): Fix 180a — `this.<field>.<method>()` was
+    # claimed by the Fix 154d own-class lookup and hijacked to the ENCLOSING
+    # method CentersApiResource.retrieveAll (field/method name collision), so
+    # the tainted arg bound to that method's `uriInfo` parameter and the
+    # service never received it; Fix 180b — the builder terminal `.build()`
+    # is a zero-arg stub-bound call and the unresolved-call passthrough only
+    # consults positional args, so builder-carried taint died as
+    # "unresolved method — return inconclusive" (java builtin `build` -> [0]
+    # = receiver passthrough, Fix 81 doctrine).  The 1.16.1 tree is NOT a
+    # negative control (data flow intact, only the validator changes).
+    # Only the retrieveAll leg reaches a JdbcTemplate sink directly; the paged
+    # leg (:336 paginationHelper.fetchPage) is a separate sink shape.
+    'fineract-centers-orderby/fineract-provider/src/main/java/org/apache/fineract/portfolio/group/service/CenterReadPlatformServiceImpl.java': {'6043': {371}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
