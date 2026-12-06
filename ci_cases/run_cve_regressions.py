@@ -1710,6 +1710,27 @@ EXPECTATIONS = {
     'money-pos-orderby/qk-money-app/money-app-biz/src/main/java/com/money/service/impl/UmsMemberServiceImpl.java': {'6071': {46}},
     'money-pos-orderby/qk-money-app/money-app-system/src/main/java/com/money/service/impl/SysRoleServiceImpl.java': {'6071': {82}},
     'money-pos-orderby/qk-money-app/money-app-system/src/main/java/com/money/service/impl/SysUserServiceImpl.java': {'6071': {97}},
+    # Fix 183 (CVE-2025-55343 Quipux 4.0.1 through e1774acd, CVSS 9.9): the
+    # ADODB ADOConnection SQL-executing API (Execute/GetAll/GetRow/GetOne/
+    # GetCol/GetAssoc/SelectLimit/PageExecute + Cache* twins) was invisible
+    # — the Fix 71 generic-DB probe only knew query/exec and the unknown-
+    # framework tamper set contributed no EXTRA_SINKS, so every page-level
+    # $db->conn->Execute("... $id") sank without a verdict.  The adodb-quipux/
+    # subdir vendors the byte-faithful adodb/adodb.inc.php marker (Fix 122
+    # discipline: the root pass is framework-agnostic, the subdir scan is
+    # where the ADODB tamper resolves).  Four GT lines locked: tx_realizar_tx
+    # :36 / tx_seguridad_documentos :33 (limpiar_sql($_POST['txt_radicados'])
+    # → `in ($radicados)`, numeric context, quote-neutraliser irrelevant),
+    # revertir_firma_digital_grabar :75 ($radi_nume), cargar_doc_
+    # digitalizado_paginador :54 (trim(limpiar_sql($_GET['txt_depe_codi']))).
+    # Fix 71 control in the same tree: formArea_ajax :31 $db->conn->query()
+    # (2-hop member chain) keeps firing.  Mini A/B (tasks 9654/9655): the
+    # identical page files WITHOUT the adodb/ marker yield 0 Execute rows.
+    'adodb-quipux/tx/tx_realizar_tx.php': {'1005': {36}},
+    'adodb-quipux/tx/tx_seguridad_documentos.php': {'1005': {33}},
+    'adodb-quipux/tx/revertir_firma_digital_grabar.php': {'1005': {75}},
+    'adodb-quipux/uploadFiles/cargar_doc_digitalizado_paginador.php': {'1005': {54}},
+    'adodb-quipux/radicacion/formArea_ajax.php': {'1005': {31}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1936,6 +1957,21 @@ FORBIDDEN = {
     # no-bare-name discipline regressed or a loose suffix match crept into
     # the fluent-chain / typed-receiver candidates (Fix 182a / 79 / 133c).
     'OSSDelegate.java': ('6071',),
+    # Fix 183 (CVE-2025-55343 Quipux) negative controls (adodb-quipux/, scope
+    # = the subdir scan where the ADODB tamper resolves):
+    #  * ConnectionHandler::query($sql) → $this->conn->Execute($sql) and the
+    #    library's own Execute/GetAll passthrough wrappers: the SQL arg is an
+    #    entry parameter whose safety is decided at each caller.  A 1005 row
+    #    here means the Fix 71e/84 in-function gate stopped covering the
+    #    tamper-declared probe names (structural-FP family reopened).
+    #  * CVE-2025-55343_pdo_execute_control.php: ADOConnection::Execute($sql,
+    #    $inputarr) bound array, and PDOStatement::execute($params) — the
+    #    case-insensitive short-name collision with ADODB Execute.  A 1005
+    #    row at :5/:8/:10 means the statement-receiver veto (prepare() result)
+    #    or the bind-array handling regressed.
+    'ConnectionHandler.php': ('1005',),
+    'adodb.inc.php': ('1005',),
+    'CVE-2025-55343_pdo_execute_control.php': ('1005',),
 }
 
 
