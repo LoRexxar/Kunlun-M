@@ -1616,6 +1616,60 @@ EXPECTATIONS = {
     # Only the retrieveAll leg reaches a JdbcTemplate sink directly; the paged
     # leg (:336 paginationHelper.fetchPage) is a separate sink shape.
     'fineract-centers-orderby/fineract-provider/src/main/java/org/apache/fineract/portfolio/group/service/CenterReadPlatformServiceImpl.java': {'6043': {371}},
+
+    # CVE-2025-51742 (CVSS 9.8, jshERP 2.3.1, fastjson 1.2.55, no upstream
+    # fix): GET /material/getMaterialEnableSerialNumberList @RequestParam
+    # search -> MaterialController:388 JSON.parseObject(search) — an untyped
+    # parse, native hit on HEAD (CVI 6037 sink family JSON.parseObject/parse/
+    # parseArray).  Same-family blind spot closed by Fix 181
+    # (rules/java/CVI_6037.py): 181a — com.alibaba.fastjson.JSONObject and
+    # JSONArray extend JSON and inherit the very same static parse API;
+    # application code reaches the untyped parse through the subclass name as
+    # often as through JSON itself (AccountItemService:197-199
+    # JSONArray.parseArray(inserted/deleted/updated) <- POST
+    # /accountItem/saveDetials @RequestParam inserted/deleted/updated;
+    # DepotItemService:319 JSONArray.parseArray(rows) <- POST
+    # /depotHead/addDepotHeadAndDetail|updateDepotHeadAndDetail @RequestBody
+    # DepotHeadVo4Body.getRows()).  Those calls were never nominated (first
+    # full-tree scan task9515: CVI 6037 = MaterialController:388 only).  181b
+    # — the typed-parse veto (parseObject(text, Foo.class) has no autoType
+    # surface) is evaluated on the sink call ONLY; matching it against the
+    # ±15-line context window killed every untyped parse sitting near a typed
+    # one — jshERP's own idiom MaterialService :155 typed
+    # parseObject(beanJson, Material.class) then :165 untyped
+    # JSON.parseObject(beanJson) lost :165.  181a's veto pattern also lets
+    # arg0 carry one level of parentheses (parseObject(map.get("k"), Foo.class)).
+    # Three rows come through jshERP's generic dispatcher: ResourceController
+    # /{apiName}/add|update (apiName=material) -> CommonQueryManager ->
+    # InterfaceContainer.getCommonQuery(apiName) (Spring @Autowired
+    # ICommonQuery[] registry keyed by the @ResourceInfo meta-annotation) ->
+    # MaterialComponent.insert/update -> materialService.insertMaterial/
+    # updateMaterial -> MaterialService:165/:199 JSON.parseObject(beanJson)
+    # where beanJson = @RequestParam("info"); GET /{apiName}/list?search= ->
+    # *Component.select -> StringUtil.getInfo(search, key) -> StringUtil:217
+    # JSONObject.parseObject(search).  The *Component classes have no static
+    # call site (Spring collects them by type), so a reference grep misreads
+    # them as dead code — they are the runtime dispatch targets.
+    # Full-tree A/B on byte-identical 2.3.1 copies: baseline task9515 (HEAD
+    # 0c34ba0f) target-domain 190 rows -> fix arm task9522 197 rows, ADDED 7
+    # / REMOVED 0 (cmp_mirror.py); dev repro scan task9523 = exactly these 8
+    # rows.  The typed parses in UserController (:306/:345 UserEx.class),
+    # MaterialCategoryController (:115/:134 MaterialCategory.class) and
+    # SerialNumberController (:66/:84 SerialNumberEx.class) stay at 0 — see
+    # FORBIDDEN (the CVE-2025-51743/51744/51746 "typed parse" endpoints;
+    # fastjson 1.2.55 checkAutoType forces expectClass.isAssignableFrom and
+    # the POJOs have no Object/Map/List field -> no autoType path).
+    # The second-order parses JSONObject.parseObject(x.getString(i))
+    # (AccountItemService:203/:227/:238, DepotItemService:323) read back the
+    # array the outer parse produced — same text, same exposure, not a
+    # separate sink.  JSON.toJSONString(node) -> parseObject(str) round-trips
+    # (UserController:371, MaterialCategoryController:98) serialise stored
+    # tree nodes, not request text — 0 rows by design.
+    'jsherp-fastjson/src/main/java/com/jsh/erp/controller/MaterialController.java': {'6037': {388}},
+    'jsherp-fastjson/src/main/java/com/jsh/erp/service/accountItem/AccountItemService.java': {'6037': {197, 198, 199}},
+    'jsherp-fastjson/src/main/java/com/jsh/erp/service/depotItem/DepotItemService.java': {'6037': {319}},
+    'jsherp-fastjson/src/main/java/com/jsh/erp/service/material/MaterialService.java': {'6037': {165, 199}},
+    'jsherp-fastjson/src/main/java/com/jsh/erp/utils/StringUtil.java': {'6037': {217}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1818,6 +1872,21 @@ FORBIDDEN = {
     # tasks 4/7/8 all reported :176 without it; task 6 / fixed repro task 2
     # stay at 0 with it).
     'BeanValidationInterceptorFixed.java': ('6086',),
+    # Fix 181 (CVE-2025-51742 jshERP) negative controls (jsherp-fastjson/):
+    # typed fastjson parses JSON.parseObject(beanJson, X.class) carry no
+    # autoType surface (fastjson 1.2.55 ParserConfig.checkAutoType forces
+    # expectClass.isAssignableFrom; UserEx / MaterialCategory /
+    # SerialNumberEx declare no Object/Map/List field), so the three
+    # CVE-2025-51743/51744/51746 endpoints must stay at 0 while the untyped
+    # siblings in the same scan keep firing (MaterialController:388,
+    # AccountItemService:197-199, DepotItemService:319).  A 6037 row here
+    # means the typed-parse veto regressed — the veto stopped looking at the
+    # call itself, or its one-level-parenthesis arg0 pattern broke on
+    # parseObject(map.get("k"), Foo.class) (dev probe typed2 task9519: L18/
+    # L22/L26-27 typed skip, L19-21/L24 untyped fire).
+    'UserController.java': ('6037',),
+    'MaterialCategoryController.java': ('6037',),
+    'SerialNumberController.java': ('6037',),
 }
 
 
