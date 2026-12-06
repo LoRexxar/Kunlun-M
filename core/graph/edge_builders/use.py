@@ -325,12 +325,30 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # identically in Java.  On lookup MISS the block falls
             # through to the generic path, preserving the 137f
             # same-file fallback for nested-class receivers.
+            # ── Fix 180a (CVE-2026-65874 Apache Fineract): only a DIRECT
+            # `this.method()` receiver takes this path.  The 154d gate was a
+            # bare `startswith("this.")`, so `this.<field>.<method>()` calls
+            # joined it too and the own-class lookup hijacked every call
+            # whose method name also exists on the ENCLOSING class:
+            # CentersApiResource.retrieveAll calls
+            # `this.centerReadPlatformService.retrieveAll(searchParameters,
+            # parameters)` (field declared `CenterReadPlatformService`, which
+            # is exactly what _resolve_receiver_type returns) — the lookup
+            # hit the enclosing method ITSELF, the tainted `searchParameters`
+            # arg bound positionally to that method's `uriInfo` parameter, and
+            # CenterReadPlatformServiceImpl.retrieveAll (order by
+            # getOrderBy() → jdbcTemplate.query, the CVE sink) was never
+            # reached.  A field/method-name collision is required, which is
+            # why the shape went unnoticed.  `this.<field>.<method>()` now
+            # goes to the generic path: the field's declared type drives the
+            # exact-fullname bind plus the 137g interface / 143c subtype
+            # fans.  Direct `this.method()` is unchanged (Jpom 154d case).
             _explicit_this = (
                 language == "java"
                 and callee_name != "super"
                 and op_name
-                and op_name.startswith("this.")
                 and op_type == OperatorType.METHOD_CALL.value
+                and op_name == f"this.{callee_name}"
             )
             _implicit_this = (
                 language == "java"
