@@ -62,6 +62,27 @@ class CVI_6071(SingleRuleMixin):
             # MyBatis-Plus Wrapper — 直接拼 SQL 片段
             "apply",
             "last",
+            # Fix 182b (CVE-2025-63689 money-pos): the same two raw-SQL-fragment
+            # methods as QUALIFIED receiver-typed names.  Under the engine's
+            # no-bare-name discipline the bare ``apply``/``last`` entries never
+            # bind a method call (receiver must be resolved to a type), so
+            # ``wrapper.last(sql)`` / ``this.lambdaQuery().eq().last(sql)`` —
+            # the MyBatis-Plus ORDER-BY / raw-fragment injection shape — was
+            # never nominated.  Resolved receiver types: declared wrapper
+            # variables (Fix 79/133c/135c) and fluent chains rooted at a
+            # factory call or typed variable (Fix 182a).  ``having``/``inSql``/
+            # ``setSql`` stay out: they are not in the match regex and no GT
+            # needs them yet.
+            "QueryWrapper.last", "LambdaQueryWrapper.last",
+            "UpdateWrapper.last", "LambdaUpdateWrapper.last",
+            "QueryChainWrapper.last", "LambdaQueryChainWrapper.last",
+            "UpdateChainWrapper.last", "LambdaUpdateChainWrapper.last",
+            "AbstractWrapper.last", "AbstractChainWrapper.last",
+            "QueryWrapper.apply", "LambdaQueryWrapper.apply",
+            "UpdateWrapper.apply", "LambdaUpdateWrapper.apply",
+            "QueryChainWrapper.apply", "LambdaQueryChainWrapper.apply",
+            "UpdateChainWrapper.apply", "LambdaUpdateChainWrapper.apply",
+            "AbstractWrapper.apply", "AbstractChainWrapper.apply",
         ]
 
     def main(self, regex_string, sink_args=None):
