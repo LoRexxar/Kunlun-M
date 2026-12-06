@@ -1670,6 +1670,46 @@ EXPECTATIONS = {
     'jsherp-fastjson/src/main/java/com/jsh/erp/service/depotItem/DepotItemService.java': {'6037': {319}},
     'jsherp-fastjson/src/main/java/com/jsh/erp/service/material/MaterialService.java': {'6037': {165, 199}},
     'jsherp-fastjson/src/main/java/com/jsh/erp/utils/StringUtil.java': {'6037': {217}},
+
+    # CVE-2025-63689 (CVSS 10.0, ycf1998/money-pos 59765267,麦尼收银系统
+    # MyBatis-Plus ORDER-BY SQL injection; upstream fix 11f276bd adds a
+    # sortKeyMap whitelist + @Pattern on the sort options): GET /gms/brand,
+    # /gms/goods, /oms/order, /ums/member, /roles, /users bind a
+    # XxxQueryDTO (extends PageQueryRequest -> String orderBy, request
+    # parameter "createTime,desc;id,asc;") -> ISortRequest.getOrderBySql()
+    # default method splits on ";" / "," and concatenates
+    # "ORDER BY " + StrUtil.toUnderlineCase(prop) + " " + dir.toUpperCase()
+    # (no identifier/direction validation) -> the service list() methods
+    # append it raw with the MyBatis-Plus Wrapper.last(condition, sql)
+    # fluent-chain call:
+    #   this.lambdaQuery().like(...).last(StrUtil.isNotBlank(queryDTO.getOrderBy()), queryDTO.getOrderBySql()).page(...)
+    #   queryChainWrapper.eq(...).last(..., queryDTO.getOrderBySql()).page(...)
+    # Two gaps held it at 0 rows on HEAD (full-tree dev task9579 = 6 rows,
+    # none of them the GT; mini HEAD arm task9589 = 1 row): Fix 182b — CVI
+    # 6071 only carried the BARE `apply` / `last` names, which never bind a
+    # method call under the no-bare-name discipline, so the wrapper chain
+    # was never nominated (rule-only arm task9581: 164 sink patterns, still
+    # 20 sinks / 0 GT); Fix 182a (core/graph/graph_analyzer.py) — the chain
+    # call's op name is `this.lambdaQuery().like().last` / `queryChainWrapper
+    # .eq().last`, i.e. the receiver segment is a call expression, so the
+    # single-identifier declared-type candidates (Fix 79/133c/135c) never
+    # fire; `_java_fluent_chain_typed_candidates` derives the chain HEAD's
+    # type (declared type of the root variable, or the known return types of
+    # a MyBatis-Plus factory call lambdaQuery/lambdaUpdate/query/update) and
+    # offers `<Type>.<method>` for the LAST call only — it binds solely when
+    # a rule names it (engine-only arm task9587: 144 patterns, 20 sinks /
+    # 0 GT).  Both arms together: full tree task9586 = 12 rows = the 6
+    # baseline rows + exactly these 6 GT lines, REMOVED 0 (natural negatives
+    # in the same tree stay silent: OSSDelegate:70 fileNameStrategy.apply()
+    # is java.util.function.Function.apply, CronExpression:615
+    # daysOfMonth.last() is a SortedSet).  The post-fix tree is NOT a
+    # negative control (the whitelist is a map lookup the data flow keeps).
+    'money-pos-orderby/qk-money-app/money-app-biz/src/main/java/com/money/service/impl/GmsBrandServiceImpl.java': {'6071': {48}},
+    'money-pos-orderby/qk-money-app/money-app-biz/src/main/java/com/money/service/impl/GmsGoodsServiceImpl.java': {'6071': {66}},
+    'money-pos-orderby/qk-money-app/money-app-biz/src/main/java/com/money/service/impl/OmsOrderServiceImpl.java': {'6071': {64}},
+    'money-pos-orderby/qk-money-app/money-app-biz/src/main/java/com/money/service/impl/UmsMemberServiceImpl.java': {'6071': {46}},
+    'money-pos-orderby/qk-money-app/money-app-system/src/main/java/com/money/service/impl/SysRoleServiceImpl.java': {'6071': {82}},
+    'money-pos-orderby/qk-money-app/money-app-system/src/main/java/com/money/service/impl/SysUserServiceImpl.java': {'6071': {97}},
 }
 
 # Fix 119g (CVE-2026-44381): negative expectations — these files MUST stay
@@ -1887,6 +1927,15 @@ FORBIDDEN = {
     'UserController.java': ('6037',),
     'MaterialCategoryController.java': ('6037',),
     'SerialNumberController.java': ('6037',),
+    # Fix 182 (CVE-2025-63689 money-pos) negative control (money-pos-orderby/):
+    # OSSDelegate:70 `fileNameStrategy.apply(rawFileName, fileType)` is
+    # java.util.function.Function.apply through the FileNameStrategy
+    # functional interface — the receiver-declared-type candidate is
+    # `FileNameStrategy.apply`, which no rule names, and the bare `apply`
+    # entry of CVI 6071 must stay inert.  A 6071 row here means the
+    # no-bare-name discipline regressed or a loose suffix match crept into
+    # the fluent-chain / typed-receiver candidates (Fix 182a / 79 / 133c).
+    'OSSDelegate.java': ('6071',),
 }
 
 
