@@ -851,6 +851,78 @@ class GraphAnalyzer:
         except Exception:
             return False
 
+    def _db_probe_receiver_is_statement(self, call_vid: int) -> bool:
+        """Fix 183 (CVE-2025-55343 Quipux): veto the generic-DB probe on
+        statement objects.
+
+        The ADODB tamper adds ADOConnection::Execute($sql) to the db-probe
+        set under the case-insensitive short-name match, which also captures
+        PDOStatement::execute($params) / mysqli_stmt::execute() — the
+        bound-parameter EXECUTOR whose argument is the params array, never
+        raw SQL ($stmt = $pdo->prepare($sql); $stmt->execute([$_GET['id']])
+        lit up as CVI 1005 the moment an ADODB marker was present).  A
+        statement object is obtained ONLY from a ->prepare() call, so the
+        receiver identifier's reaching definition (assign RHS) names its
+        class: when that RHS is a prepare() call, this is the executor, not
+        the connection.  Receiver resolution follows the member chain from
+        the callee property identifier ($db->conn->Execute: Execute <-member-
+        conn <-member- $db) to the nearest VARIABLE identifier — that is the
+        USE-SITE node, which carries no assign edge of its own — then a
+        bounded backward dfg walk over variable identifiers reaches the
+        assignment LHS whose ast edge names the RHS call op.
+        """
+        try:
+            callee_props = [e.target for e in self._edge_out(call_vid, "ast")
+                            if _vattr(e, "role", "") == "callee"]
+            frontier = list(callee_props)
+            seen: set[int] = set(callee_props)
+            receivers: list[int] = []
+            for _ in range(4):
+                if not frontier:
+                    break
+                nxt: list[int] = []
+                for p in frontier:
+                    for me in self._edge_in(p, "member"):
+                        r = me.source
+                        if r in seen:
+                            continue
+                        seen.add(r)
+                        if _vattr(self.graph.vs[r], "type", "") == "variable":
+                            receivers.append(r)
+                        else:
+                            nxt.append(r)
+                frontier = nxt
+            frontier = list(receivers)
+            for _ in range(3):
+                if not frontier:
+                    return False
+                nxt = []
+                for vid in frontier:
+                    rhs = self._find_assign_rhs_call(vid)
+                    if rhs is not None:
+                        rn = (_vattr(self.graph.vs[rhs], "name", "") or "")
+                        if rn.lower().rsplit(".", 1)[-1] == "prepare":
+                            return True
+                    for de in self._edge_in(vid, "dfg"):
+                        s = de.source
+                        if s in seen:
+                            continue
+                        seen.add(s)
+                        sv = self.graph.vs[s]
+                        if (_vattr(sv, "label", "") == NodeLabel.OPERATOR.value
+                                and _vattr(sv, "type", "") in _CALL_TYPES):
+                            cn = (_vattr(sv, "name", "") or "")
+                            if cn.lower().rsplit(".", 1)[-1] == "prepare":
+                                return True
+                            continue
+                        if (_vattr(sv, "label", "") == NodeLabel.IDENTIFIER.value
+                                and _vattr(sv, "type", "") == "variable"):
+                            nxt.append(s)
+                frontier = nxt
+            return False
+        except Exception:
+            return False
+
     def _sprintf_sql_template_guard(self, vid: int) -> bool:
         try:
             args = [e.target for e in self._edge_out(vid, "ast")
@@ -2569,7 +2641,8 @@ class GraphAnalyzer:
                 _via_db_probe = (_short_lower in self._db_probe_methods
                                  and _short_lower not in self._framework_method_sinks
                                  and (not _in_function
-                                      or self._db_probe_arg_has_internal_source(v.index)))
+                                      or self._db_probe_arg_has_internal_source(v.index))
+                                 and not self._db_probe_receiver_is_statement(v.index))
                 if (_short_lower in self._framework_method_sinks or _via_db_probe):
                     matched_name = normalized_callee
                     _is_qualified_match = False

@@ -539,6 +539,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     # Fix 169f (CVE-2024-44065): bound-parameter arg positions declared by the
     # detected framework's tamper (BIND_ARGS), keyed by normalised sink name.
     _framework_bind_arg_skip: dict[str, set] = {}
+    # Fix 183 (CVE-2025-55343 Quipux): DB-probe method names declared by the
+    # detected framework/library tamper (DB_PROBE_METHODS), per language.
+    # These join the Fix 71 {'query','exec'} generic-DB probe set, so a
+    # library's SQL-executing API (ADODB ADOConnection::Execute/GetAll/...)
+    # gets the same 71e/84 in-function gate + 71c/149d origin gate + 71h
+    # exclusive SQLi binding instead of a receiver-agnostic EXTRA_SINK.
+    _framework_db_probe_methods: dict[str, set] = {}
     if language and target_directory:
         try:
             from rules.tamper._loader import detect_frameworks, merge_framework_config, load_base_config
@@ -559,6 +566,17 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                         int(_x) for _x in (_bidx or ()))
                         except Exception as _bke:
                             logger.debug('[SCAN] tamper BIND_ARGS load failed: {e}'.format(e=_bke))
+                        try:
+                            for _pm in (getattr(_fw_mod, 'DB_PROBE_METHODS', None) or []):
+                                _pms = str(_pm).strip().lower()
+                                if _pms:
+                                    _framework_db_probe_methods.setdefault(_lang_lower, set()).add(_pms)
+                        except Exception as _pme:
+                            logger.debug('[SCAN] tamper DB_PROBE_METHODS load failed: {e}'.format(e=_pme))
+                        if _framework_db_probe_methods.get(_lang_lower):
+                            logger.info('[TAMPER] {} DB_PROBE_METHODS: {}'.format(
+                                getattr(_fw_mod, 'FRAMEWORK_NAME', '?'),
+                                sorted(_framework_db_probe_methods[_lang_lower])))
                         # Fix 108 (CVE-2026-126482): merge_framework_config
                         # also folds the framework's FILTER_FUNCTIONS into
                         # _repair_tmp, but the dict used to be discarded after
@@ -1263,7 +1281,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _sqli_rules_present = any(
                 str(getattr(rule, 'svid', '')) in ('1005', '1006')
                 for rule in lang_rule_list)
-            _db_probe_methods = {'query', 'exec'} if (lang == 'php' and _sqli_rules_present) else set()
+            # Fix 183 (CVE-2025-55343 Quipux): union in the detected
+            # library tamper's DB_PROBE_METHODS (ADODB ADOConnection
+            # Execute/GetAll/...), marker-gated so non-ADODB projects keep
+            # the exact Fix 71 set (PDOStatement::execute never probes).
+            _db_probe_methods = ({'query', 'exec'}
+                                 | set(_framework_db_probe_methods.get(lang, set()))
+                                 ) if (lang == 'php' and _sqli_rules_present) else set()
             analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
                                      framework_method_sinks=_framework_method_sinks,
                                      db_probe_methods=_db_probe_methods,
@@ -2693,8 +2717,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # 'query' short name captured the drs probe sink as
                         # CVI 1004 before the 1005/1006 binding ran, flipping
                         # the CVE-gate expectation.
+                        # Fix 183: the bare-name test follows the LIVE probe
+                        # set (Fix 71 {'query','exec'} + tamper
+                        # DB_PROBE_METHODS), not a second hardcoded tuple —
+                        # a probe sink named 'execute' must bind the same way.
                         _probe_sink71h = (pass_name == "exact"
-                                          and _sn_bare in ("query", "exec")
+                                          and _sn_bare in _db_probe_methods
                                           and bool(sink.get('via_db_probe')))
                         for rule in lang_rule_list:
                             if _probe_sink71h:
