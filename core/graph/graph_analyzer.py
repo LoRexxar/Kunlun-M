@@ -590,6 +590,24 @@ _CALL_TYPES = {
     OperatorType.NEW.value,
 }
 
+# Fix 182a (CVE-2025-63689): known return types of java FLUENT-CHAIN FACTORY
+# calls, keyed by the factory method name.  Only consulted by
+# GraphAnalyzer._java_fluent_chain_typed_candidates for the LAST call of a
+# pure fluent chain rooted at a factory call (``this.lambdaQuery()`` /
+# ``Wrappers.lambdaQuery()``), and only ever binds when a rule names the
+# resulting ``<Type>.<method>`` — the table itself nominates nothing.
+# MyBatis-Plus (com.baomidou.mybatisplus): ServiceImpl.query()/lambdaQuery()/
+# update()/lambdaUpdate() return the *ChainWrapper* variants, the static
+# Wrappers.* factories return the plain wrappers; both families inherit the
+# raw-SQL-fragment methods (last/apply/having/inSql/setSql) from
+# AbstractWrapper, so one candidate set covers both shapes.
+_JAVA_FLUENT_CHAIN_FACTORY_TYPES: dict[str, tuple[str, ...]] = {
+    "lambdaQuery": ("LambdaQueryChainWrapper", "LambdaQueryWrapper"),
+    "lambdaUpdate": ("LambdaUpdateChainWrapper", "LambdaUpdateWrapper"),
+    "query": ("QueryChainWrapper", "QueryWrapper"),
+    "update": ("UpdateChainWrapper", "UpdateWrapper"),
+}
+
 # ---------------------------------------------------------------------------
 # AnalysisResult
 # ---------------------------------------------------------------------------
@@ -1090,6 +1108,63 @@ class GraphAnalyzer:
             return ""
         except Exception:
             return ""
+
+    def _java_fluent_chain_typed_candidates(self, vid: int, callee: str) -> list[str]:
+        """Fix 182a (CVE-2025-63689): qualified ``<Type>.<method>`` candidates
+        for the LAST call of a java fluent chain.
+
+        ``callee`` is the operator name ``root.m1()...mk()`` (every middle
+        segment is a call).  Two sources for the chain head's type:
+
+        * ``root`` is a bare identifier (local/parameter) — its declared
+          java_type through the Fix 133c file-scoped declared-type index
+          (nearest declaration line in the same file).  Builders/chain
+          wrappers return their own type, so the head type is the type of
+          every later link.
+        * the chain is rooted at a FACTORY call — ``this.lambdaQuery()`` or
+          ``Wrappers.lambdaQuery()`` — the factory name's known return types
+          (``_JAVA_FLUENT_CHAIN_FACTORY_TYPES``, MyBatis-Plus chain/wrapper
+          factories).  ``query``/``update`` are generic names, so this only
+          ever matters when a rule names the wrapper type (CVI 6071).
+
+        Returns ``[]`` for anything that is not a pure fluent chain.
+        """
+        try:
+            segs = callee.split(".")
+            if len(segs) < 3:
+                return []
+            root, method = segs[0], segs[-1]
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", root or ""):
+                return []
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", method or ""):
+                return []
+            if not all(re.fullmatch(r"[A-Za-z_$][\w$]*\(\)", s) for s in segs[1:-1]):
+                return []
+            out: list[str] = []
+            if root != "this":
+                from core.graph.knowledge_bridge import (
+                    _recv_declared_type_index as _rdti182,
+                )
+                _call_fp = str(_vattr(self.graph.vs[vid], "file_path", "") or "")
+                _call_ln = _vattr(self.graph.vs[vid], "lineno", 0) or 0
+                _best_t = None
+                for (_dvid, _djt, _dfp, _dln) in _rdti182(self.graph).get(root, ()):
+                    if _dfp != _call_fp:
+                        continue
+                    _dist = abs((_dln or 0) - _call_ln)
+                    if (_best_t is None or _dist < _best_t[0]
+                            or (_dist == _best_t[0] and _dvid < _best_t[1])):
+                        _best_t = (_dist, _dvid, _djt)
+                if _best_t is not None and _best_t[2]:
+                    out.append(f"{_best_t[2]}.{method}")
+            factory = segs[1][:-2]
+            for _t182 in _JAVA_FLUENT_CHAIN_FACTORY_TYPES.get(factory, ()):
+                _cand182 = f"{_t182}.{method}"
+                if _cand182 not in out:
+                    out.append(_cand182)
+            return out
+        except Exception:
+            return []
 
     def _js_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
         """Fix 139 (CVE-2026-128347): receiver-typed qualified candidates for
@@ -2284,6 +2359,51 @@ class GraphAnalyzer:
                             matched_name = _typed135
                             callee_name = _typed135
                             _is_qualified_match = True
+
+            if not matched_name:
+                # Fix 182a (CVE-2025-63689, money-pos / MyBatis-Plus): java
+                # FLUENT-CHAIN typed-receiver sink candidate.  A builder-style
+                # chain ``queryChainWrapper.eq().like().last(sql)`` or
+                # ``this.lambdaQuery().eq().last(sql)`` carries the op name
+                # ``root.m1().m2().last`` — the receiver segment is a call
+                # expression, so Fix 79/133c/135c (single-identifier receiver
+                # with a declared java_type) never fire and the chain's raw
+                # SQL append (MyBatis-Plus Wrapper.last / apply) was never
+                # nominated: CVI 6071's bare ``last``/``apply`` entries are
+                # inert under the no-bare-name discipline, and the rule had
+                # no qualified wrapper names.  Derive the chain HEAD's type
+                # — the declared type of the root variable/parameter (Fix
+                # 133c index), and for a chain rooted at a factory call
+                # (``this.lambdaQuery()`` / ``Wrappers.lambdaQuery()``) the
+                # factory's known return types — and try ``<Type>.<method>``
+                # for THIS call.  The candidate stays QUALIFIED and only
+                # binds when a rule names it, so unrelated chains
+                # (``daysOfMonth.last()``, ``sb.append(x).toString()``) are
+                # untouched.  Only pure fluent chains are considered: every
+                # middle segment must be a call.
+                if (self.language == "java"
+                        and call_type in (OperatorType.METHOD_CALL.value,
+                                          OperatorType.STATIC_CALL.value)):
+                    # The chain text lives in op_name (the resolved callee is
+                    # the bare ``last``); try both spellings.
+                    _chains182 = []
+                    for _nm182 in (op_name.replace("::", ".") if op_name else "",
+                                   normalized_callee):
+                        if "." in _nm182 and _nm182 not in _chains182:
+                            _chains182.append(_nm182)
+                    _hit182 = False
+                    for _ch182 in _chains182:
+                        for _typed182 in self._java_fluent_chain_typed_candidates(
+                                v.index, _ch182):
+                            if (_typed182 in normalized_set
+                                    or _typed182.lower() in normalized_lower):
+                                matched_name = _typed182
+                                callee_name = _typed182
+                                _is_qualified_match = True
+                                _hit182 = True
+                                break
+                        if _hit182:
+                            break
 
             if not matched_name:
                 # Fix 139 (CVE-2026-128347, ExcelJS): javascript
