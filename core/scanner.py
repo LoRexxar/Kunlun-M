@@ -588,7 +588,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # analysis runs.
                         try:
                             from core.filter_functions import load_builtin as _load_repair_l1
-                            _load_repair_l1(_lang_lower, _repair_tmp)
+                            # Fix 183b (CVE-2025-55343 Quipux): this eager load
+                            # exists for the FRAMEWORK's FILTER_FUNCTIONS.  It
+                            # also puts the whole base table (trim/md5/intval/
+                            # get/where/...) into L1 ahead of
+                            # build_function_summaries, whose Fix 144c tracer
+                            # reads L1 svid-blind and stamps 'safe' every
+                            # function whose return calls ANY registered name
+                            # (quipux buscar_datos_usuario -> trim($tmp): the
+                            # SQLi AND XSS chains through it died the moment a
+                            # repair-less library tamper (ADODB, sink-only) was
+                            # detected: mini 36 rows -> 9, full tree -3 SQLi).
+                            # Non-framework scans never load the base table
+                            # eagerly (lazy _get_repair_registry bootstrap
+                            # after summaries), so a tamper contributing no
+                            # FILTER_FUNCTIONS must not advance that timing.
+                            if getattr(_fw_mod, 'FILTER_FUNCTIONS', None):
+                                _load_repair_l1(_lang_lower, _repair_tmp)
                         except Exception as _l1e:
                             logger.debug('[SCAN] framework repair L1 load failed: {e}'.format(e=_l1e))
                         if _extra:
