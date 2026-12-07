@@ -1,2 +1,0 @@
-fastapi>=0.100
-langflow>=1.0.0

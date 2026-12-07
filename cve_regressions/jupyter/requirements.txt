@@ -1,4 +1,0 @@
-jupyter_server==2.0
-tornado>=6.1
-kubernetes
-jinja2
