@@ -764,6 +764,9 @@ class GraphAnalyzer:
         # 文件级索引：(label, file) → [(lineno, vid), ...] sorted by lineno
         # 用于 _has_function_level_guard 等函数的快速局部查找
         self._nfile_lineno: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        # Fix 184 (perf)：file → [(lineno, vid, name)]，只含 type-validation 调用节点，
+        # 延迟按文件构建（_has_function_level_guard step 4 原来每次扫全文件 operator）
+        self._val_call_ops_by_file: dict[str, list[tuple[int, int, str]]] = {}
         for v in graph.vs:
             _via_db_probe = False
             vl = _vattr(v, 'label', '') or ''
@@ -14416,6 +14419,29 @@ class GraphAnalyzer:
                 return True
         return False
 
+    def _validation_call_ops(self, file_path: str) -> list[tuple[int, int, str]]:
+        """Fix 184 (perf)：按文件缓存 type-validation 调用节点索引。
+
+        `_has_function_level_guard` step 4 原先对 guard 行之前的**所有**
+        operator 节点逐个做两次 ``graph.vs[]`` 属性取（3000 行 PHP 文件动辄
+        上万节点），而该函数被 ``_parameters_back_impl`` 的 10 处调用点反复
+        触发 —— CI 扫描因此退化成二次复杂度（php-only 400 秒级 → 小时级）。
+        这里只保留与原逻辑完全相同的判据（type ∈ _CALL_TYPES 且
+        name ∈ _TYPE_VALIDATION_FUNCS），每文件构建一次。
+        """
+        ops = self._val_call_ops_by_file.get(file_path)
+        if ops is None:
+            ops = []
+            for _ln, _vid in self._nfile_lineno.get((NodeLabel.OPERATOR.value, file_path), []):
+                _v = self.graph.vs[_vid]
+                if _vattr(_v, "type", "") not in _CALL_TYPES:
+                    continue
+                _nm = _vattr(_v, "name", "")
+                if _nm in _TYPE_VALIDATION_FUNCS:
+                    ops.append((_ln, _vid, _nm))
+            self._val_call_ops_by_file[file_path] = ops
+        return ops
+
     def _has_function_level_guard(self, vid: int, var_name: str) -> bool:
         """Check if *any* branch in the same function contains a guard
         function call (from ``_TYPE_VALIDATION_FUNCS``) that references
@@ -14567,14 +14593,13 @@ class GraphAnalyzer:
                     break
         if _gv_file:
             import bisect as _bisect2
-            op_list = self._nfile_lineno.get((NodeLabel.OPERATOR.value, _gv_file), [])
+            # Fix 184 (perf)：只遍历本文件里的 type-validation 调用点（原实现扫
+            # 全文件 operator 且每次切片复制），判据与过滤保持原样。
+            op_list = self._validation_call_ops(_gv_file)
             _gv_ln_int = int(_gv_lineno or 0)
             idx = _bisect2.bisect_left(op_list, (_gv_ln_int, 0))
-            for _, ov in op_list[:idx]:
-                ov_type = _vattr(self.graph.vs[ov], "type", "")
-                ov_name = _vattr(self.graph.vs[ov], "name", "")
-                if ov_type not in _CALL_TYPES or ov_name not in _TYPE_VALIDATION_FUNCS:
-                    continue
+            for i in range(idx):
+                _, ov, ov_name = op_list[i]
                 if self._check_validation_call_matches(ov, ov_name, var_name):
                     return True
         return False
