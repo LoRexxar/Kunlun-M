@@ -1824,6 +1824,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     try:
                         _sn_bare_g = sink_name_lower.replace("::", ".").rsplit(".", 1)[-1]
                         for _gr in lang_rule_list:
+                            # Fix 187 (CVE-2026-111223): the config-injection
+                            # rule nominates the SAME sinks as CVI_1017
+                            # (file_put_contents/fwrite/fputs).  It must not
+                            # join the per-svid candidate set: a second
+                            # nominator flips _active_svid to None
+                            # (candidate mode = svid-blind taint walk with
+                            # ADDITIVE repairs), which silently downgraded
+                            # two baseline path-traversal chains
+                            # (pfSense certs.inc:2650, config.lib.inc:249 —
+                            # 1017 rows present in the baseline arm, absent
+                            # in the Fix-184 arm with no 6087 replacement).
+                            # The rule still wins at rule-match time.
+                            if getattr(_gr, 'config_injection', False) is True:
+                                continue
                             _gms = [str(_x).lower() for _x in (getattr(_gr, 'method_sinks', None) or [])]
                             if _gms and _sn_bare_g in _gms:
                                 _g_sink_svids.add(_gr.svid)
@@ -1849,6 +1863,25 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     analyzer._set_sink_svid(
                         _active_svid,
                         _g_sink_svids if len(_g_sink_svids) > 1 else None)
+                    # Fix 187 (CVE-2026-111223): PHP file-write sink whose
+                    # target is a daemon/system config file -> the CONTENT
+                    # arg (index 1) is the injection surface (CWE-74) and the
+                    # hit binds to the config-injection rule (attribute
+                    # ``config_injection``).  file_put_contents: predicate on
+                    # the path arg; fwrite/fputs: on the fopen() that defined
+                    # the handle (no path at the sink).
+                    _cfg_content_idx = -1
+                    _cfg_content_hit = False
+                    if (lang == 'php' and len(arg_vids) >= 2
+                            and sink_name_lower == 'file_put_contents'
+                            and path_only_idx == 0
+                            and analyzer._php_daemon_config_target_in_subtree(arg_vids[0])):
+                        _cfg_content_idx = 1
+                    elif (lang == 'php' and len(arg_vids) >= 2
+                            and sink_name_lower in ('fwrite', 'fputs')
+                            and path_only_idx < 0
+                            and analyzer._php_write_handle_daemon_config(arg_vids[0])):
+                        _cfg_content_idx = 1
                     for i, arg_vid in enumerate(arg_vids):
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
@@ -1894,8 +1927,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                          and sink_name_lower == 'file_put_contents'
                                          and i == 1
                                          and path_only_idx < len(arg_vids)
-                                         and analyzer._php_exec_target_in_subtree(
-                                             arg_vids[path_only_idx]))):
+                                         and (analyzer._php_exec_target_in_subtree(
+                                                  arg_vids[path_only_idx])
+                                              # Fix 187: daemon config target —
+                                              # content is the CWE-74 surface.
+                                              or _cfg_content_idx == 1))):
                             continue
                         # Fix 106 (CVE-2026-126482): OpenEMR SQL wrapper
                         # family — only the query-text arg can inject; the
@@ -2344,6 +2380,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                         continue
                                     found_controllable = True
                                     result = r
+                                    if i == _cfg_content_idx:
+                                        _cfg_content_hit = True
                                     break
                                 # Repair/safe result — sanitizer found, this arg is safe.
                                 # code=3 (inconclusive, e.g. `a ?? b` binary_op whose
@@ -2459,6 +2497,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     continue
                                 found_controllable = True
                                 result = r
+                                if i == _cfg_content_idx:
+                                    _cfg_content_hit = True
                                 break
                             elif r.is_inconclusive and not found_unconfirmed:
                                 # Only INCONCLUSIVE results (code 3) count as
@@ -2776,6 +2816,29 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
                     if not matched_rules:
                         continue
+                    # Fix 187 (CVE-2026-111223): a CONTENT-arg hit on a
+                    # daemon-config target is configuration injection
+                    # (CWE-74), not path traversal — bind to the rule that
+                    # declares ``config_injection`` (CVI 6087) instead of
+                    # the path-only family (CVI 1017) that also nominates
+                    # file_put_contents/fwrite/fputs.  Path-arg hits keep
+                    # the legacy binding.
+                    if _cfg_content_hit:
+                        # Fix 187: try the config-injection rule FIRST on a
+                        # content-arg hit, but KEEP the path-only family as a
+                        # fallback.  A hard filter silently dropped real
+                        # findings when the config rule's own gate (rule
+                        # acceptance / arg shape) declined the sink: the
+                        # baseline 1017 row disappeared with nothing in its
+                        # place (pfSense certs.inc:2650, config.lib.inc:249
+                        # in the Fix-184 A/B).  Ordering keeps the intended
+                        # CWE-74 binding for the strongswan.conf GT while
+                        # guaranteeing no path-traversal row is lost.
+                        matched_rules = (
+                            [_r for _r in matched_rules
+                             if getattr(_r, 'config_injection', False) is True]
+                            + [_r for _r in matched_rules
+                               if getattr(_r, 'config_injection', False) is not True])
 
                     # ════════ sink-loop segment 5/6: RULE EXECUTION ════════
                     # (try each matched rule's main() · structured arg

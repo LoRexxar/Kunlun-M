@@ -8536,6 +8536,85 @@ class GraphAnalyzer:
                 stack.append((e.target, d + 1))
         return False
 
+    # Fix 187 (CVE-2026-111223): PHP file-write sinks whose target is a
+    # daemon/system configuration file.  The CONTENT argument is then an
+    # injection surface (CWE-74): the file is consumed by a privileged
+    # daemon/interpreter (strongswan charon, mpd, php-fpm, cron, sshd ...),
+    # so user-controlled text placed in it — even in a "data" key — can
+    # restructure the directive stream (pfSense ipsec.inc:1844 login_banner
+    # -> :1858 file_put_contents("{$g['varetc_path']}/ipsec/strongswan.conf")
+    # -> `}' closes attr{} and plants charon.start-scripts, root exec on
+    # restart).  Evidence-based extension list: the three pfSense CVEs of
+    # the family (strongswan.conf / mpd.secret / php.ini) plus the daemon
+    # config shapes named in the same advisory series (sshguard, Unbound,
+    # OpenVPN *.ovpn, crontab, *_script.sh).  `.php` targets stay with the
+    # Fix 77 predicate (reported under CVI 1017 as before).
+    _PHP_DAEMON_CONFIG_EXTS = (
+        ".conf", ".ini", ".cnf", ".cfg", ".secret", ".secrets", ".ovpn", ".sh")
+    _PHP_DAEMON_CONFIG_NAMES = (
+        "crontab", "sshd_config", "sudoers", "authorized_keys",
+        "hosts", "fstab", "rc.conf", "sysctl.conf")
+
+    def _php_daemon_config_leaf(self, raw: str) -> bool:
+        """True when a const string leaf names a daemon config file."""
+        s = str(raw or "").strip().strip("'\"").lower()
+        if not s or s.endswith(".php"):
+            return False
+        base = s.rsplit("/", 1)[-1]
+        return (base.endswith(self._PHP_DAEMON_CONFIG_EXTS)
+                or base in self._PHP_DAEMON_CONFIG_NAMES)
+
+    def _php_daemon_config_target_in_subtree(self, vid: int) -> bool:
+        """Fix 187: True when a const string leaf in this (path) subtree
+        names a daemon/system configuration file (see the table above).
+        Same depth-limited AST walk as _php_exec_target_in_subtree."""
+        stack = [(vid, 0)]
+        seen: set[int] = set()
+        while stack:
+            cur, d = stack.pop()
+            if cur in seen or d > 8:
+                continue
+            seen.add(cur)
+            cv = self.graph.vs[cur]
+            if _vattr(cv, "label", "") == "const":
+                raw = str(_vattr(cv, "name", "") or _vattr(cv, "value", "") or "")
+                if self._php_daemon_config_leaf(raw):
+                    return True
+                continue
+            for e in self._edge_out(cur, "ast"):
+                stack.append((e.target, d + 1))
+        return False
+
+    def _php_write_handle_daemon_config(self, handle_vid: int) -> bool:
+        """Fix 187 (fwrite/fputs form): follow the handle identifier's
+        incoming dfg edges (<= 3 hops) to the ``fopen(<path>, "w")`` call
+        that defined it and apply the daemon-config predicate to the
+        fopen path argument.  pfSense vpn.inc:266 ``$fd = fopen(
+        ".../mpd.secret", "w")`` -> :285 ``fwrite($fd, $mpdsecret)``."""
+        frontier = [handle_vid]
+        seen: set[int] = {handle_vid}
+        for _ in range(3):
+            nxt: list[int] = []
+            for fv in frontier:
+                for e in self._edge_in(fv, "dfg"):
+                    sv = self.graph.vs[e.source]
+                    if _vattr(sv, "label", "") != "operator":
+                        if e.source not in seen:
+                            seen.add(e.source)
+                            nxt.append(e.source)
+                        continue
+                    if _vattr(sv, "type", "") != "call":
+                        continue
+                    _cn = str(_vattr(sv, "name", "") or "")
+                    if _cn.rsplit("\\", 1)[-1].rsplit("::", 1)[-1].lower() not in ("fopen", "fopen_wr"):
+                        continue
+                    args = [ae.target for ae in self._edge_out(e.source, "ast")
+                            if _vattr(ae, "role", "") == "arg"]
+                    if args and self._php_daemon_config_target_in_subtree(args[0]):
+                        return True
+            frontier = nxt
+        return False
+
     # --- Fix 170 (perf): one-shot indexes replacing per-call whole-graph scans -----
     # Measured 2026-12-03 on the osticket anchor (367k nodes / 855k edges):
     # parameters_back spent 98% of a 40-minute sink loop in helpers that did
