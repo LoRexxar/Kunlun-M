@@ -149,6 +149,20 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool, Dict]]] = {
         "outerHTML":                {"passthrough": [0], "safe": False},
         "insertAdjacentHTML":       {"passthrough": [1], "safe": False},
         "location.href":            {"passthrough": [0], "safe": False},
+        # Fix 186: the controlled-input containers themselves.  dfg's
+        # _is_safe_callee falls back to the BARE TAIL when no qualified
+        # entry exists, so `location.search` hit String.prototype.search
+        # ("search": safe=True) and the RHS→binding dfg edge was severed —
+        # `var x = location.search; document.write(x)` produced 0 findings
+        # in a javascript-only scan (ci_cases/xss.js CVI-3002 missing;
+        # the old multi-language scan only found it through cross-language
+        # edges).  Register the qualified names so the exact entry wins.
+        "location.search":          {"passthrough": [0], "safe": False},
+        "location.hash":            {"passthrough": [0], "safe": False},
+        "location.pathname":        {"passthrough": [0], "safe": False},
+        "window.name":              {"passthrough": [0], "safe": False},
+        "document.cookie":          {"passthrough": [0], "safe": False},
+        "document.referrer":        {"passthrough": [0], "safe": False},
         "location.assign":          {"passthrough": [0], "safe": False},
         "location.replace":         {"passthrough": [0], "safe": False},
         "XMLHttpRequest.open":      {"passthrough": [1], "safe": False},
