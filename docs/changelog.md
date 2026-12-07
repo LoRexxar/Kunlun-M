@@ -3,7 +3,7 @@
   - KunLun-M 3.1.0
   - **CVE 复现战役驱动的引擎加固（Fix 31 → 146，137 个 commit，2026-10-12 → 11-23）**
     - 全部修复由真实 CVE 复现驱动：情报 → 源码 → ground truth → 首扫 → 修引擎 → 回归 repro 冻结 → commit，覆盖 PHP / Java / JS·TS / Python 四大语言的真实项目（OpenEMR、pfSense、SuiteCRM、OpenAM、Apache OFBiz / Axis1 / Roller、JumpServer、Craft CMS、Symfony、Laravel、CakePHP、froxlor、Spinnaker、n8n、MLflow、langflow、rucio、MISP、Yeti、GeoTools、WildFly 等）
-    - 每场战役以 `ci_cases/cve_regressions/<lang>/CVE-*` 最小 repro 落盘，期望值冻结进 `run_cve_regressions.py`，成为后续每次推送的回归门禁
+    - 每场战役以 `cve_regressions/<lang>/CVE-*`（仓根，2026-12-07 起移出 `ci_cases`）最小 repro 落盘，期望值冻结进 `run_cve_regressions.py`，成为后续每次推送的回归门禁
 
   - **PHP**
     - Fix 34：callgraph 标签 + 嵌套调用边 + 污点路由（CVE-2026-108970 过程间 SQLi）

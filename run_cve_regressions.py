@@ -3,12 +3,12 @@
 
 Six CVE campaigns kept rediscovering the same engine blind spots because
 each fix's minimal repro lived in /tmp and vanished. This gate freezes
-those repros under ci_cases/cve_regressions/ with their EXPECTED findings
-and asserts them after every engine change — an accident becomes an
-invariant.
+those repros under cve_regressions/ (repo root, deliberately OUTSIDE
+ci_cases) with their EXPECTED findings and asserts them after every engine
+change — an accident becomes an invariant.
 
 Usage (from the Kunlun-M repo root, venv active):
-    python3 ci_cases/run_cve_regressions.py
+    python3 run_cve_regressions.py
 
 Each case declares: file → expected (rule, count) pairs. A scan of the
 whole cve_regressions dir runs once; results are read back from the DB by
@@ -25,8 +25,14 @@ from pathlib import Path
 import subprocess
 import sys
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CASES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cve_regressions')
+# 2026-12-07: the CVE repro suite lives at the repo root, NOT under ci_cases.
+# ci_cases must stay the FIXED smoke target (a handful of fixture files that
+# only change when the fixture contract changes); folding a growing corpus
+# into it made the push gate grow by one corpus per CVE battle and turned a
+# 4-second CI into ~11 minutes.  This suite is a separate, growing gate: run
+# it for engine changes and before a CVE campaign closes, not from ci_scan.
+REPO = os.path.dirname(os.path.abspath(__file__))
+CASES_DIR = os.path.join(REPO, 'cve_regressions')
 
 # 文件名对应最低命中数；指定相对路径时也可直接锁定应命中的行号。
 EXPECTATIONS = {
@@ -1993,7 +1999,7 @@ def _finding_sites(scan_dir, rows):
 
 
 def main() -> int:
-    # sys.path[0] is the script's dir (ci_cases/), not the repo root —
+    # sys.path[0] is the script's dir (repo root), so it must be added explicitly —
     # django needs the repo root importable for Kunlun_M.settings.
     if REPO not in sys.path:
         sys.path.insert(0, REPO)
