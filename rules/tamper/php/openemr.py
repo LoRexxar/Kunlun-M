@@ -176,3 +176,49 @@ FILTER_FUNCTIONS = {
 # option_id -> dynamic_finder.php :458).  Both need a stored-identifier second-order source,
 # which is a different primitive from the request->SQL-structure chains re-proven above.
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Second-order adjudication — OpenEMR "before 8.5.0" batch, part 2 (2026-12-08)
+# The two stored-identifier targets left open by the block above.  Zero engine change in
+# Kunlun-M: both GT sinks are reached through the registered second-order source
+# (`source function 'sqlFetchArray'` / `'fetchRecords'`, Fix 144a family); the only change
+# that made them reachable was parser coverage (Lphply 2.2.14-2.2.16, KM requirements
+# 8fc7ce7e / ee804d01 / d04a4b40) — the v8_2_0 sparse tree parses 1403/1403 with 0 errors.
+#
+# Proof run: real v8_2_0 sparse tree (/tmp/cve-2026-124450/oe-sparse @ 6125a2f, 1384 php before
+# src/Events was added to the sparse set, composer.json marker at scan root) full scan task 9873
+# @ HEAD d04a4b40 / lphply 2.2.16 (PYTHONHASHSEED=0 --no-cache, 668 rows, 00:07-02:13 CST);
+# osticket anchor 719/719 exact (task 9874) on the same parser.
+#
+#   CVE-2026-126431  "second-order SQL injection via Carecoordination CCDA mapper" (GHSA-8rgh-38j4-6pxf 7.6)
+#     SetupController::savedataAction $request->getPost('tosave') -> SetupTable::insertMaster/insertChild
+#     stores the field identifier in ccda_field_mapping.ccda_field (bound) -> EncounterccdadispatchTable::
+#     fetchFields :3538-3543 (select ... ccda_field_mapping) -> fetchFormValues type-1 :3641 `"select " .
+#     $formTables_details[3]` -> :3645 QueryUtils::fetchRecords  [row 26309];  type-3 :3680 explode ->
+#     implode(array_map(fn($v) => "'$v'", ...)) -> IN ({$fields_str}) -> :3689 fetchRecords  [row 26310].
+#     Mini proof task 9870 (/tmp/cve-2026-126431/mini, lphply 2.2.15) rows 26301/26302.  Fix 8.5.0 allowlists
+#     the field identifiers.  Same file, NOT the advisory vector: :3500 getAge($pid,$row['begdate']) ->
+#     "DATEDIFF('$date',DOB)/365.25" [row 26308, tp of another second-order path, unlinked];
+#     9 rows :2007/:2046/:2128/:2244/:3072/:4260/:4627/:4687/:4764 [26303-26307, 26311-26314] = fp
+#     (`framework source member '$request.getQuery' (Fix 169e)` through $this->encounterFilterList ->
+#     implode(",", array_map(intval(...), ...)) into $wherCon; list is int-cast at :4896/:138 — only
+#     integers can reach the SQL structure position.  Precision debt: array_map(intval(...), $list)
+#     first-class callable is not modelled as a sanitizer.)
+#   CVE-2026-126492  "second-order SQL injection via addlistitem option_id" (GHSA-hrf6-qx6w-vgh9 7.1)
+#     library/ajax/addlistitem.php :43 $option_id = trim($_GET['newitem_abbr']) -> :70-71 INSERT INTO
+#     list_options (bound; list_id 'recent_patient_columns' via $_GET['listid']) -> dynamic_finder.php rp()
+#     :397-401 sqlStatement/sqlFetchArray -> :425 $col_name = $v['option_id'] -> :452 $pd_sql .= $col_name
+#     -> :455 " FROM patient_data WHERE pid = ?" -> :458 sqlQuery  [row 26072].  Fix 8.5.0:
+#     src/Services/PatientFinder/PatientFinderColumnList::isValidColumnId() strict in_array against a
+#     column registry (master's dynamic_finder.php no longer concatenates option_id).
+#     Neighbour file dynamic_finder_ajax.php (CVE-2026-126443, CWE-862 missing ACL on sColumns — logic
+#     closure, not a taint target): rows :233/:239/:260 [26073-26075] = fp — every direct use of a
+#     $_GET['sColumns'] element passes escape_sql_column_name (FILTER_FUNCTIONS above); the flagged leg is
+#     :205 PatientFinderFilterEvent(new BoundFilter(), $aColumns, ...) -> :207-208 getFilterClause(), and
+#     BoundFilter::$filterClause stays "1" because no 'patientFinder.customFilter' listener exists in the
+#     v8_2_0 tree (receiver passthrough inferred taint through the event object).
+#
+# linked_cve after adjudication (mark126431.py / mark126492.py --apply, READBACK):
+#   126431 n=4 tp (9870: 26301 26302; 9873: 26309 26310)   126492 n=1 tp (9873: 26072)
+# ---------------------------------------------------------------------------
