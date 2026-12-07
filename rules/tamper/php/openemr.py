@@ -121,3 +121,58 @@ FILTER_FUNCTIONS = {
     # intervalValue 收窄为 (int)，返回值对 1006 安全（防御 builder，非攻击面）
     "sql_interval_string": [1006],
 }
+
+
+# ---------------------------------------------------------------------------
+# Same-vuln multi-advisory adjudication — OpenEMR "before 8.5.0" batch (2026-12-07)
+# Secondary adjudication (precedents: CVE-2026-124450 3cbb5f0d / CVE-2026-124446
+# 5e49f273 / 124457 20472ad8; the per-case expectation comments that used to live in
+# ci_cases/run_cve_regressions.py were removed with that runner on 2026-12-07, so the
+# block lives here next to the sink/repair registrations it re-proofs).
+# Zero engine change, ci_cases expectations unchanged.
+#
+# Proof run: real v8_2_0 sparse tree (/tmp/cve-2026-124450/oe-sparse @ 6125a2f, 1384 php,
+# composer.json marker at scan root) focused scan task 9868 @ HEAD 05157163 / lphply 2.2.13
+# (PYTHONHASHSEED=0 --no-cache, 656 rows, parse coverage 1395/1403).  Every family row
+# below re-appeared on task 9868 at HEAD; the already-closed sibling numbers are appended
+# to the same rows (linked_cve comma append).
+#
+#   CVE-2026-126430  "SQL Injection via CCR revandapprove Field Names"
+#     ≡ CVE-2026-126480 (Fix 111/113b).  CcrController::revandapproveAction -> raw POST to
+#     CcrTable::insertApprovedData :299 foreach($data as $key=>$val) -> substr($key) column
+#     name -> :365 "UPDATE patient_data SET $patient_data_fields WHERE pid=?" -> :366
+#     QueryUtils::sqlStatementThrowException  [row 26091];  identical construction in the
+#     Carecoordination module (CarecoordinationTable :1389 -> :1937 -> :1938)  [row 26089].
+#   CVE-2026-126460  "Persistent SQL Injection via ERA File Reprocessing"
+#     ≡ CVE-2026-126482 (Fix 106/108).  SLEOB::slInvoiceNumber :28 preg_split of the uploaded
+#     X12 835 CLP01 -> $pid interpolated :41 sqlQuery("... pid = '$pid' AND encounter = ?")
+#     [row 22567];  upload leg era_payments.php rename($tmp_name,$erafullname)  [row 22515 —
+#     v8_2_0 line :170; the pre-8.2 tree carried it at :158 as move_uploaded_file].
+#   CVE-2026-126463  "SQL Injection via billing parser, reports, Zend modules" (aggregate)
+#     V1 = the 126460/126482 ERA CLP01 rows above;  V2 = NEW injection point
+#     interface/reports/ippf_statistics.php :47 $_POST['form_facility'] -> :1456
+#     "AND fe.facility_id = '$form_facility'" -> :1461 sqlStatement($query,$sqlBindArray)
+#     [row 26189; sibling :1289 binds '?'];  V3 = CVE-2026-126478 (Fix 115c)
+#     SyndromicsurveillanceTable form_icd_codes[] implode -> fetchRecords :147/:153
+#     [rows 26092/26093];  V4/V5 = the 126430/126480 Ccr + Carecoordination rows above.
+#   CVE-2026-126488  "SQL Injection via OnsiteDocument.Query _BitwiseAnd"
+#     ≡ CVE-2026-124444 (Fix 157b-k/158a-b).  foreach(array_keys($_REQUEST)) assigns
+#     RequestUtil::Get onto Criteria properties; Criteria::Prepare :269-271 _BitwiseAnd emits
+#     $this->Escape($val) UNQUOTED -> QueryBuilder -> MySQLi.php:109 mysqli_query  [row 22702].
+#   CVE-2026-126465  "SQL Injection via OnsiteActivityView _BitwiseAnd Criteria"
+#     sibling controller of 126488: OnsiteActivityViewController::Query :67 same loop, same
+#     Criteria::_BitwiseAnd leg, same sink MySQLi.php:109 (one row per sink/cvi, shared).
+#     Isolated proof: mini /tmp/cve-2026-126463/mini126465 (OnsiteActivityViewController +
+#     Phreeze only) flags MySQLi.php:109 cvi1006 (ci db row 22718) — no OnsiteDocument in graph.
+#
+# linked_cve after adjudication (readback mark126463.py DRY, VERIFY_OK):
+#   126463 n=12 (9868: 22515 22567 26089 26091 26092 26093 26189 + old 15728 15729 15733 15870 15871)
+#   126430 n=3 (26091 26089 + 15733)   126460 n=4 (22567 22515 + 15728 15729)
+#   126488 n=3 / 126465 n=3 (22702 + 22678 22682)   126480 n=2  126482 n=4  126478 n=4  124444 n=3
+#
+# NOT covered by this batch (second-order, 0 rows on task 9868 → separate five-step targets,
+# not adjudicated here):  CVE-2026-126431 (Carecoordination savedata -> fetchFormValues IN
+# clause, EncounterccdadispatchTable :3645/:3689) and CVE-2026-126492 (ajax/addlistitem
+# option_id -> dynamic_finder.php :458).  Both need a stored-identifier second-order source,
+# which is a different primitive from the request->SQL-structure chains re-proven above.
+# ---------------------------------------------------------------------------
