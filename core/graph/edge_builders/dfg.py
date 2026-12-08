@@ -3298,6 +3298,73 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """
         if self._language != "python":
             return
+
+        # Fix 194a (CVE-2026-5366 Prefect 3.6.23): per-target buckets for
+        # the two write-back sweeps below (this mutator sweep + the Fix 117a
+        # subscript sweep).  Every mutator call / subscript store used to
+        # re-scan the WHOLE edge list (``graph.es.select``) and the WHOLE
+        # pending dfg set — O(E) per write-back, i.e. quadratic in the
+        # corpus: Prefect (788 py files, thousands of ``x.append(...)`` and
+        # ``d["k"] = v``) sat 7+ minutes pinned on the two genexprs with
+        # zero output (py-spy: dfg.py:3332 / :3425, 100% CPU).  Same result:
+        #   * the graph's edges are not modified during this pass (dfg edges
+        #     are pending and only applied by _apply_dfg_edges at the end),
+        #     so ONE sweep in edge-id order — the order ``es.select``
+        #     returned — reproduces both graph lookups exactly;
+        #   * the pending set is snapshotted once in its own iteration order;
+        #     edges first added DURING this pass are recorded per target in
+        #     insertion order (the old live re-scan saw them too);
+        #   * so the sequence of _add_dfg_edge calls is unchanged (graph
+        #     hits, then pending hits, then this pass's hits) and the dedupe
+        #     set fills in the same order as before.
+        _IDENT = NodeLabel.IDENTIFIER.value
+        _PARAM = NodeLabel.PARAMETER.value
+        _MEMBER_LBL = EdgeLabel.MEMBER.value
+        _DFG_LBL = EdgeLabel.DFG.value
+        _vl = self._vlabel
+        _member_first: dict[int, int] = {}
+        _g_ids: dict[int, list[int]] = {}   # graph dfg in-edges: identifier sources
+        _g_defs: dict[int, list[int]] = {}  # graph dfg in-edges: identifier|parameter sources
+        _glabels = (self.graph.es["label"]
+                    if (self.graph.ecount() and "label" in self.graph.es.attributes()) else [])
+        if _glabels:
+            for _i, (_s, _t) in enumerate(self.graph.get_edgelist()):
+                _l = _glabels[_i]
+                if _l == _MEMBER_LBL:
+                    _member_first.setdefault(_t, _s)
+                elif _l == _DFG_LBL:
+                    _sl = _vl[_s]
+                    if _sl == _IDENT:
+                        _g_ids.setdefault(_t, []).append(_s)
+                    if _sl == _IDENT or _sl == _PARAM:
+                        _g_defs.setdefault(_t, []).append(_s)
+        _p_ids: dict[int, list[int]] = {}
+        _p_defs: dict[int, list[int]] = {}
+        for _s, _t, _ty in self._dfg_edges:
+            _sl = _vl[_s]
+            if _sl == _IDENT:
+                _p_ids.setdefault(_t, []).append(_s)
+            if _sl == _IDENT or _sl == _PARAM:
+                _p_defs.setdefault(_t, []).append(_s)
+        _FS = DfgType.FORWARD_SLICE.value
+        _added_defs: dict[int, list[int]] = {}  # target -> [src] added during this pass
+
+        def _add_fs(_a: int, _d: int) -> None:
+            if (_a, _d, _FS) not in self._dfg_edges:
+                self._add_dfg_edge(_a, _d, _FS)
+                _added_defs.setdefault(_d, []).append(_a)
+
+        def _defs_of(use_vid: int, want_param: bool) -> list[int]:
+            """Reaching definitions of a use: graph hits, pending hits, then
+            the ones this pass added (identifier sources; + parameter sources
+            when *want_param*)."""
+            _srcs = _vl
+            out = list((_g_defs if want_param else _g_ids).get(use_vid, ()))
+            out.extend((_p_defs if want_param else _p_ids).get(use_vid, ()))
+            out.extend(_s for _s in _added_defs.get(use_vid, ())
+                       if _srcs[_s] == _IDENT or (want_param and _srcs[_s] == _PARAM))
+            return out
+
         for v in self.graph.vs:
             if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
                 continue
@@ -3311,11 +3378,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             callee_vids = self._get_ast_children(vid, role=AstRole.CALLEE.value)
             recv_use = None
             for cv in callee_vids:
-                for e in self.graph.es.select(_target=cv,
-                                              label=EdgeLabel.MEMBER.value):
-                    recv_use = e.tuple[0]
-                    break
-                if recv_use is not None:
+                if cv in _member_first:
+                    recv_use = _member_first[cv]
                     break
             if recv_use is None:
                 continue
@@ -3323,23 +3387,14 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # passes' dfg edges are still PENDING in self._dfg_edges (they
             # are only written into the graph by _apply_dfg_edges at the
             # end), so consult both the graph and the pending set.
-            def_vids = [
-                e.tuple[0] for e in self.graph.es.select(
-                    _target=recv_use, label=EdgeLabel.DFG.value)
-                if self._vlabel[e.tuple[0]] == NodeLabel.IDENTIFIER.value
-            ]
-            def_vids.extend(
-                src for src, tgt, _t in self._dfg_edges
-                if tgt == recv_use and self._vlabel[src] == NodeLabel.IDENTIFIER.value
-            )
+            def_vids = _defs_of(recv_use, False)
             if not def_vids:
                 continue
             arg_vids = self._get_ast_children(vid, role=AstRole.ARG.value)
             for a in arg_vids:
                 for d in def_vids:
                     if a != d:
-                        self._add_dfg_edge(
-                            a, d, DfgType.FORWARD_SLICE.value)
+                        _add_fs(a, d)
             # Fix 142f: for dict-literal arguments the member reads inside
             # the literal (asset.address etc.) aggregate onto the CALL
             # operator node, not onto the collapsed const argument node —
@@ -3347,8 +3402,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # the container (no-op for the plain-identifier append form).
             for d in def_vids:
                 if vid != d:
-                    self._add_dfg_edge(
-                        vid, d, DfgType.FORWARD_SLICE.value)
+                    _add_fs(vid, d)
 
         # Fix 117a (CVE-2026-110279): subscript write-back.
         # ``d[key] = tainted`` — the python normalizer emits the write as
@@ -3414,21 +3468,12 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                                NodeLabel.CONST.value,
                                                NodeLabel.OPERATOR.value):
                 continue
-            def_vids = [
-                e.tuple[0] for e in self.graph.es.select(
-                    _target=cont_use, label=EdgeLabel.DFG.value)
-                if self._vlabel[e.tuple[0]] in (
-                    NodeLabel.IDENTIFIER.value, NodeLabel.PARAMETER.value)
-            ]
-            def_vids.extend(
-                src for src, tgt, _t in self._dfg_edges
-                if tgt == cont_use and self._vlabel[src] in (
-                    NodeLabel.IDENTIFIER.value, NodeLabel.PARAMETER.value)
-            )
+            # Fix 194a: bucketed lookup (graph hits, pending hits, then the
+            # ones this pass added) instead of two full scans per store.
+            def_vids = _defs_of(cont_use, True)
             for d in def_vids:
                 if value_vid != d:
-                    self._add_dfg_edge(
-                        value_vid, d, DfgType.FORWARD_SLICE.value)
+                    _add_fs(value_vid, d)
 
     def _analyze_lambda_dispatch_flows(self) -> None:
         """Fix 79d (CVE-2026-32613): collection/stream higher-order dispatch.
