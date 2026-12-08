@@ -14,7 +14,16 @@ class CVI_7001(SingleRuleMixin):
         self.level = 8
         self.match_mode = "function-param-regex"
         self.match = r"eval|exec|compile|__import__|ast\.literal_eval|importlib\.import_module"
-        self.vul_function = ["eval", "exec", "compile", "__import__", "import_module"]
+        # Fix 195a (CVE-2026-10561 Langflow): langchain_experimental's
+        # PythonREPL.run is the exec sink behind Langflow's "Python
+        # Interpreter" component (``python_repl = PythonREPL(_globals=...)``
+        # then ``python_repl.run(self.python_code)``); the engine derives the
+        # module-qualified name from the call file's from-import (Fix 134/195a
+        # typed receiver).  Qualified-only: a bare ``run`` never binds.
+        self.vul_function = [
+            "eval", "exec", "compile", "__import__", "import_module",
+            "langchain_experimental.utilities.PythonREPL.run",
+        ]
 
     def main(self, regex_string, sink_args=None):
         pass

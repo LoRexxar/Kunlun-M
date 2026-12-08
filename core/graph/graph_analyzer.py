@@ -1145,9 +1145,30 @@ class GraphAnalyzer:
         return res
 
     def _python_receiver_typed_candidate(self, vid: int, short_name: str) -> str:
+        cands = self._python_receiver_typed_candidates(vid, short_name)
+        return cands[0] if cands else ""
+
+    def _python_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
         """Fix 134 (CVE-2026-64849): receiver-typed qualified name for a
         python method call — ``requests.Session.post`` for
         ``session.post(...)``.
+
+        Fix 195a (CVE-2026-10561 Langflow): returns EVERY candidate, and a
+        CONSTRUCTOR stub imported through ``from <module> import <Class>``
+        is qualified through the call file's from-import map.  The use-edge
+        stub of ``python_repl = PythonREPL(_globals=globals_)`` carries only
+        the bare class name (stub ``PythonREPL``, alias resolved_name
+        ``PythonREPL`` — the Fix 72b two-hop chain qualifies attribute-chain
+        callees like ``requests.Session``, not from-imported names), so the
+        qualified-only test rejected it and ``python_repl.run(self.python_code)``
+        (langchain_experimental PythonREPL, the Python Interpreter component's
+        exec sink) never produced a candidate.  Fix 93's map gives
+        ``PythonREPL -> langchain_experimental.utilities``; the same
+        module-prefix-boundary candidates are tried (full path first,
+        shortest last): ``<module...>.<Class>.<method>``.  The candidate is
+        still QUALIFIED and only binds when a rule names it (CVI 7001 names
+        ``langchain_experimental.utilities.PythonREPL.run``); a name the
+        file does not import (locally defined class) yields no candidate.
 
         The receiver identifier is the member-edge source of the callee
         identifier (``session`` --member--> ``post``).  Its type comes from
@@ -1174,6 +1195,12 @@ class GraphAnalyzer:
             g = self.graph
             op = g.vs[vid]
             op_fp = str(_vattr(op, "file_path", "") or "")
+            out: list[str] = []
+            _amap195: dict[str, str] | None = None
+
+            def _add195(c: str) -> None:
+                if c and c not in out:
+                    out.append(c)
             # callee identifier (ast role=callee)
             callee_vid = None
             for e in self._edge_out(vid, "ast"):
@@ -1209,7 +1236,7 @@ class GraphAnalyzer:
                         if ("." in th
                                 and str(_vattr(rnode, "file_path", "") or "")
                                 == op_fp):
-                            return f"{th}.{short_name}"
+                            return [f"{th}.{short_name}"]
                         continue
                     if rlbl == "operator":
                         # constructor reaching def: qualified callee via the
@@ -1226,8 +1253,22 @@ class GraphAnalyzer:
                                 stub_names.append(
                                     str(_vattr(g.vs[ae.target], "name", "") or ""))
                             for nm in stub_names:
+                                nm = str(nm or "")
+                                if not nm:
+                                    continue
                                 if "." in nm:
-                                    return f"{nm}.{short_name}"
+                                    _add195(f"{nm}.{short_name}")
+                                    continue
+                                # Fix 195a: bare from-imported class name —
+                                # qualify through the file's import map.
+                                if _amap195 is None:
+                                    _amap195 = self._import_alias_map().get(op_fp) or {}
+                                _mod195 = _amap195.get(nm)
+                                if _mod195:
+                                    _parts195 = _mod195.split(".")
+                                    for _i195 in range(len(_parts195), 0, -1):
+                                        _add195(".".join(_parts195[:_i195] + [nm])
+                                                + f".{short_name}")
                         continue
                     # identifier: keep walking its own reaching defs
                     for e in self._edge_in(rvid, "dfg"):
@@ -1236,9 +1277,9 @@ class GraphAnalyzer:
                 frontier = nxt
                 if not frontier:
                     break
-            return ""
+            return out
         except Exception:
-            return ""
+            return out
 
     def _java_fluent_chain_typed_candidates(self, vid: int, callee: str) -> list[str]:
         """Fix 182a (CVE-2025-63689): qualified ``<Type>.<method>`` candidates
@@ -2494,13 +2535,16 @@ class GraphAnalyzer:
                         and call_type == OperatorType.METHOD_CALL.value
                         and "." in normalized_callee
                         and "." not in normalized_callee.rsplit(".", 1)[0]):
-                    _typed = self._python_receiver_typed_candidate(
-                        vid, normalized_callee.rsplit(".", 1)[-1])
-                    if _typed and (_typed in normalized_set
-                                   or _typed.lower() in normalized_lower):
-                        matched_name = _typed
-                        callee_name = _typed
-                        _is_qualified_match = True
+                    for _typed in self._python_receiver_typed_candidates(
+                            vid, normalized_callee.rsplit(".", 1)[-1]):
+                        # Fix 195a: several candidates (alias-qualified stub
+                        # names, Fix 93 import-map module prefixes) — bind
+                        # the first one a rule names.
+                        if _typed in normalized_set or _typed.lower() in normalized_lower:
+                            matched_name = _typed
+                            callee_name = _typed
+                            _is_qualified_match = True
+                            break
 
             if not matched_name:
                 # Fix 135c (CVE-2026-90436, Apache Axis1): java
