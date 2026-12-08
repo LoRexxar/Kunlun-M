@@ -61,6 +61,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
     def build(self, graph: "ig.Graph", language: str = "", **kwargs) -> int:
         if graph.vcount() == 0:
             return 0
+        # Fix 190e: language for the receiver-type helpers (java-gated
+        # factory-call receiver resolution in _resolve_chain_receiver_type).
+        self._lang = language or ""
 
         # ── 预构建边索引：O(E) 一次遍历，替代后续所有 es.select() ──
         self._ast_src_from: dict[int, list[tuple[int, str]]] = defaultdict(list)
@@ -1016,6 +1019,30 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             )
             if not inner_callee:
                 continue
+
+            # Fix 190e (CVE-2025-56316 MCMS): java implicit-this factory call
+            # as the receiver — ``getDao().excuteSql(sql)`` inside
+            # BaseBizImpl.  The inner op name is ``.getDao`` (no qualifier),
+            # so the generic fullname below was ``".getDao"`` and the lookup
+            # missed; the outer call then fell to the same-file name
+            # fallback and bound BaseBizImpl.excuteSql to ITSELF (a
+            # recursive mis-bind), so the mapper call site never carried the
+            # interface-qualified name the MyBatis ${} nomination (Fix 172a
+            # Path B) needs.  Resolve the factory through the enclosing
+            # class + extends chain (Fix 143b resolver) and use its declared
+            # return type (generic arguments stripped: ``IBaseDao<T>``).
+            if (getattr(self, "_lang", "") == "java"
+                    and inner_type != OperatorType.NEW.value):
+                _q190 = inner_op_name.split(".")[0] if "." in inner_op_name else ""
+                if not _q190 or _q190.lstrip("$") in ("this", "super"):
+                    _enc190 = self._enclosing_class_name_ast(graph, op_vid)
+                    if _enc190:
+                        _iv190 = self._java_lookup_method(
+                            graph, _enc190, inner_callee)
+                        if _iv190 is not None:
+                            _rt190 = (self._vreturn_type[_iv190] or "").split("<")[0].strip()
+                            if _rt190 and _rt190 != "void":
+                                return _rt190
 
             if inner_type == OperatorType.STATIC_CALL.value and \
                     "." in inner_op_name:
