@@ -1872,6 +1872,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # the handle (no path at the sink).
                     _cfg_content_idx = -1
                     _cfg_content_hit = False
+                    # Fix 187b (CVE-2026-111219): fwrite/fputs handle form —
+                    # arg0 is the file HANDLE, not a path; its PB passthrough
+                    # through the fopen() path is a heuristic that must not
+                    # pre-empt the content-arg check (see the deferral below).
+                    _cfg_handle_form = False
                     if (lang == 'php' and len(arg_vids) >= 2
                             and sink_name_lower == 'file_put_contents'
                             and path_only_idx == 0
@@ -1882,6 +1887,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             and path_only_idx < 0
                             and analyzer._php_write_handle_daemon_config(arg_vids[0])):
                         _cfg_content_idx = 1
+                        _cfg_handle_form = True
                     for i, arg_vid in enumerate(arg_vids):
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
@@ -2382,6 +2388,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     result = r
                                     if i == _cfg_content_idx:
                                         _cfg_content_hit = True
+                                    elif _cfg_handle_form and i == 0:
+                                        # Fix 187b: found_controllable/result already
+                                        # hold the handle hit (the 1017 fallback);
+                                        # keep looping so the content arg (i == 1)
+                                        # is still evaluated for the CWE-74 binding.
+                                        continue
                                     break
                                 # Repair/safe result — sanitizer found, this arg is safe.
                                 # code=3 (inconclusive, e.g. `a ?? b` binary_op whose
@@ -2499,6 +2511,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 result = r
                                 if i == _cfg_content_idx:
                                     _cfg_content_hit = True
+                                elif _cfg_handle_form and i == 0:
+                                    # Fix 187b: same deferral on the PB path —
+                                    # evaluate the content arg before binding.
+                                    continue
                                 break
                             elif r.is_inconclusive and not found_unconfirmed:
                                 # Only INCONCLUSIVE results (code 3) count as
