@@ -5277,6 +5277,52 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
         # safe 函数：返回值是安全的，不应有 DFG passthrough 边
         safe = entry.get("safe", False)
+
+        # Fix 189a (CVE-2026-126429): param_flow (by-reference OUTPUT argument
+        # written from an input argument) is independent of the return value.
+        # ``preg_match`` is ``safe`` (int return) with ``param_flow {2: 1}``
+        # — the ``$matches`` array holds substrings of ``$subject`` — and the
+        # old early ``return`` on ``safe`` never applied it, so every
+        # ``preg_match(..., $m)`` → ``$m[1]`` extraction chain was dead at the
+        # matches use (OpenEMR PatientPortalPDFDocumentCreator: the raw
+        # ``<style>`` block snatched via preg_match before HTMLPurifier and
+        # re-attached after it never carried the request taint).  Only the
+        # return-value passthrough is suppressed for safe functions.
+        #
+        # Scoped to php: in the php KNOWLEDGE table ``preg_match`` is the ONE
+        # safe+param_flow entry.  The other languages' safe+param_flow entries
+        # (java PreparedStatement.setString / HttpServletRequest.setAttribute /
+        # ArrayList.add, python setattr, c mysql_real_escape_string &
+        # PQescapeString conn) stay dormant on purpose — for the C escape
+        # family the "output" arg holds the ENCODED string (applying the flow
+        # would re-taint sanitized output), and the java bound-parameter
+        # setters would taint the whole statement object from a safely bound
+        # value.  Those need per-entry semantics, not this gate.
+        if safe and self._language == "php":
+            # param_flow: 参数间数据流映射 {输出参数索引: 输入参数索引或列表}
+            # (safe entries only — non-safe entries go through the original
+            # block below after the ``safe`` return)
+            param_flow = entry.get("param_flow", {})
+            if isinstance(param_flow, dict):
+                for output_idx_str, input_idx in param_flow.items():
+                    try:
+                        output_idx = int(output_idx_str)
+                        # input_idx 可以是 int（单参数）或 list/tuple（多参数合并）
+                        if isinstance(input_idx, (list, tuple)):
+                            input_vids = [arg_children.get(int(i)) for i in input_idx]
+                        else:
+                            input_vids = [arg_children.get(int(input_idx))]
+                        output_vid = arg_children.get(output_idx)
+                        if output_vid is None:
+                            continue
+                        for input_vid in input_vids:
+                            if input_vid is not None and input_vid != output_vid:
+                                self._add_dfg_edge(
+                                    input_vid, output_vid, DfgType.FORWARD_SLICE.value
+                                )
+                    except (ValueError, TypeError):
+                        continue
+
         if safe:
             return
 
