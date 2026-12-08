@@ -44,6 +44,16 @@ class SourceRegistry:
         # knowledge_bridge._enrich_fastapi_upload_params 以此为语义门：
         # 显式检测到其他框架时不再把 UploadFile 注解参数当 FastAPI 源。
         self.framework: "str | None" = None
+        # Fix 192c (CVE-2026-40114 PraisonAI): EVERY framework declared by the
+        # project's markers (requirements.txt / setup.py / pyproject.toml),
+        # in _FRAMEWORK_CONFIGS order; ``framework`` stays the primary (first)
+        # for legacy readers.  PraisonAI ships a Flask app (api.py) AND a
+        # FastAPI app (jobs/server.py) — requirements.txt lists flask,
+        # pyproject.toml lists fastapi; single-select detection stopped at
+        # 'flask' and every FastAPI enrichment (Fix 85/118/156a) was gated
+        # off for the FastAPI handlers.  knowledge_bridge gates consult this
+        # set via _py_framework_applies().
+        self.frameworks: list = []
         # Fix 165a (CVE-2026-44181 Jupyter EG): marker 检测到
         # enterprise_gateway/jupyter_server 时置 True — graph_analyzer 的
         # entry-param 源检查（_is_jupyter_kernel_env_param）以此为门。
@@ -460,6 +470,56 @@ def detect_framework(project_dir):
     return None
 
 
+def detect_frameworks(project_dir):
+    """Fix 192c (CVE-2026-40114 PraisonAI): EVERY web framework the project
+    declares, not just the first match.
+
+    ``detect_framework`` is single-select: it returns the first
+    ``_FRAMEWORK_CONFIGS`` entry found in requirements.txt and never looks
+    at pyproject.toml once requirements.txt matched anything.  A project
+    that ships two apps (PraisonAI: Flask ``api.py`` + FastAPI
+    ``jobs/server.py``; flask in requirements.txt, fastapi in pyproject.toml)
+    was therefore pinned to 'flask', and the FastAPI source enrichments
+    (Fix 85/118/156a) were gated off for its FastAPI handlers — the
+    ``body: JobSubmitRequest`` param of the jobs router was never a source.
+
+    Same markers and the same 5-level upward walk as ``detect_framework``;
+    the result is the ordered, de-duplicated union (``_FRAMEWORK_CONFIGS``
+    order first, so ``detect_frameworks(x)[0] == detect_framework(x)``).
+    Returns [] when nothing is declared.
+    """
+    found: list = []
+    search_dir = project_dir
+    for _ in range(5):
+        if not search_dir or search_dir == '/':
+            break
+
+        for marker in ('requirements.txt', 'setup.py', 'pyproject.toml'):
+            path = os.path.join(search_dir, marker)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                    content = f.read().lower()
+            except Exception:
+                continue
+            for fw_name, fw_config in _FRAMEWORK_CONFIGS.items():
+                if fw_name in found:
+                    continue
+                for pkg in fw_config['detect_packages']:
+                    if pkg in content:
+                        found.append(fw_name)
+                        break
+
+        # 向上一级
+        parent = os.path.dirname(search_dir)
+        if parent == search_dir:
+            break
+        search_dir = parent
+
+    return found
+
+
 # ---------------------------------------------------------------------------
 # AST 遍历：source producer 发现
 # ---------------------------------------------------------------------------
@@ -584,13 +644,20 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         registry.add_source_member(sm)
 
     # 2. 检测框架
-    framework = detect_framework(project_dir)
+    # Fix 192c (CVE-2026-40114 PraisonAI): collect EVERY declared framework
+    # (multi-app projects: Flask + FastAPI), register the source members of
+    # all of them, keep ``framework`` = primary (first) for legacy readers.
+    frameworks = detect_frameworks(project_dir)
+    framework = frameworks[0] if frameworks else None
     registry.framework = framework
-    if framework and framework in _FRAMEWORK_CONFIGS:
-        fw_config = _FRAMEWORK_CONFIGS[framework]
-        for sm in fw_config['source_members']:
-            registry.add_source_member(sm)
-        logger.debug('[SourceDiscovery] Detected framework: {}'.format(framework))
+    registry.frameworks = list(frameworks)
+    for _fw in frameworks:
+        if _fw in _FRAMEWORK_CONFIGS:
+            fw_config = _FRAMEWORK_CONFIGS[_fw]
+            for sm in fw_config['source_members']:
+                registry.add_source_member(sm)
+    if frameworks:
+        logger.debug('[SourceDiscovery] Detected framework(s): {}'.format(', '.join(frameworks)))
     else:
         logger.debug('[SourceDiscovery] No Python framework detected')
 

@@ -300,6 +300,33 @@ def enrich_taint(
 # receiver passthrough 的字符串标记 ("this"/"self")
 _RECEIVER_PT_NAMES: frozenset[str] = frozenset({"this", "self"})
 
+
+def _py_framework_applies(source_registry, fw_name: str) -> bool:
+    """Fix 192c (CVE-2026-40114 PraisonAI): does the python framework
+    enrichment for ``fw_name`` (Fix 85/91/118/156a gates) apply to this
+    project?
+
+    Same truth table as the pre-192c single-select gate
+    (``fw is not None and fw != fw_name`` -> skip), evaluated over the
+    multi-framework registry filled by source_discovery.discover_sources:
+
+      * no registry / no framework attribute / None / ''  -> apply (unknown)
+      * ``frameworks`` list declared (non-empty)          -> apply iff
+        fw_name is one of them (PraisonAI declares flask AND fastapi:
+        the Flask gate and the FastAPI gate both apply, each to its own
+        handlers — the discriminators inside each enrichment keep them
+        apart)
+      * legacy single ``framework`` only                  -> apply iff equal
+    """
+    if source_registry is None:
+        return True
+    fw_list = getattr(source_registry, "frameworks", None)
+    if isinstance(fw_list, (list, tuple, set, frozenset)) and fw_list:
+        return fw_name in fw_list
+    fw = getattr(source_registry, "framework", None)
+    return (not fw) or fw == fw_name
+
+
 # igraph 的图对象不可哈希。用弱引用核对对象身份，并在图释放时回收索引。
 _GRAPH_INDEXES: dict = {}
 
@@ -1906,8 +1933,9 @@ def _enrich_fastapi_upload_params(graph: ig.Graph, source_registry) -> int:
     parameter is more likely an unrelated user class — skip.  Unknown /
     fastapi / no marker → apply (the annotation is strong evidence).
     """
-    fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "fastapi":
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
         return 0
 
     import re as _re
@@ -1971,8 +1999,9 @@ def _enrich_fastapi_body_params(graph: ig.Graph, source_registry) -> int:
     Semantic gate mirrors Fix 85: skip when requirements declare a
     DIFFERENT framework.  Unknown / fastapi → apply.
     """
-    fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "fastapi":
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
         return 0
 
     import re as _re
@@ -2095,8 +2124,9 @@ def _enrich_fastapi_query_params(graph: ig.Graph, source_registry) -> int:
     Semantic gate mirrors Fix 85/118: skip when the project declares a
     DIFFERENT framework.  Unknown / fastapi → apply.
     """
-    fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "fastapi":
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
         return 0
 
     import re as _re
@@ -2195,8 +2225,16 @@ def _enrich_flask_route_params(graph: ig.Graph, source_registry) -> int:
     view parameter is URL-bound.
     """
     fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "flask":
+    # Fix 192c: multi-framework registry — 'flask' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "flask"):
         return 0
+    # "explicit Flask detection" for the mark-all-params fallback below:
+    # the pre-192c single ``framework == 'flask'`` or, with the multi
+    # registry, flask being one of the declared frameworks (unknown /
+    # no marker still refuses the fallback).
+    _fw_list = getattr(source_registry, "frameworks", None) or []
+    flask_declared = ("flask" in _fw_list) if _fw_list else (fw == "flask")
 
     import re as _re
     _route_name = _re.compile(r"(?:^|\.)route$")
@@ -2230,7 +2268,7 @@ def _enrich_flask_route_params(graph: ig.Graph, source_registry) -> int:
         rule = _vattr(v, "signature", "") or ""
         if rule:
             varnames = set(_url_var.findall(rule))
-        elif fw == "flask":
+        elif flask_declared:
             varnames = None  # explicit Flask: every view param is URL-bound
         else:
             continue
