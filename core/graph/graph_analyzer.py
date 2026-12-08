@@ -102,6 +102,20 @@ _JS_SOURCE_ROOTS: frozenset[str] = frozenset()
 _PY_CONTAINER_MUTATORS_142J: frozenset[str] = frozenset({
     "append", "extend", "insert", "update", "add", "setdefault"})
 
+# Fix 193a (CVE-2026-57308 Apache Syncope): java unresolved-call RECEIVER
+# passthrough (the Fix 145c php doctrine).  JDK instance accessors whose
+# return is a boolean / int / Class — never request VALUE — are excluded so a
+# proven-tainted receiver cannot leak through `tainted.length()` into a
+# string sink.  Everything else (`getSort`, `stream`, `map`, `collect`,
+# `trim`, `toString`...) carries the receiver's verdict across the hop.
+_JAVA_RECEIVER_PT_NON_VALUE_TAILS: frozenset[str] = frozenset({
+    "length", "size", "isEmpty", "isBlank", "isPresent", "hashCode",
+    "indexOf", "lastIndexOf", "compareTo", "compareToIgnoreCase",
+    "equals", "equalsIgnoreCase", "contentEquals", "contains",
+    "startsWith", "endsWith", "matches", "getClass", "getClassLoader",
+    "canEqual",
+})
+
 _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # PHP — well-known sanitizer/encoding functions
     "htmlspecialchars", "htmlentities", "strip_tags", "urlencode",
@@ -7875,6 +7889,103 @@ class GraphAnalyzer:
                                             chain=[{"step": "container_read", "vid": _rsrc,
                                                     "name": _vattr(self.graph.vs[_rsrc], "name", ""),
                                                     "code": 1}] + _rr.chain[:2],
+                                            path=new_path + [_rsrc],
+                                            expr_lineno=_vattr(uv, "lineno", 0)))
+                                # Fix 193a (CVE-2026-57308 Apache Syncope): java
+                                # receiver passthrough on unresolved method
+                                # calls — the 145c php doctrine.  JPAAuditEventDAO
+                                # builds `queryString += " ORDER BY " +
+                                # pageable.getSort().stream().map(clause ->
+                                # ...).collect(Collectors.joining(","))` and
+                                # hands it to createNativeQuery; `pageable` is
+                                # a proven-tainted parameter (cg-bound from
+                                # the REST handler), but every hop is an
+                                # external Spring Data / JDK stream method
+                                # bound to an empty-shell stub and none takes
+                                # a tainted ARG, so the arg walk found nothing
+                                # and the chain parked at `collect` while the
+                                # receiver was provably tainted.  Walk the
+                                # receiver (dfg in-edge that is not an ast arg
+                                # of this op) and carry its code=1.  Gate:
+                                # receiver must itself resolve code=1 — this
+                                # never manufactures a verdict, it only carries
+                                # one across the accessor hop; boolean/int/
+                                # Class accessors (length, isEmpty, ...) are
+                                # excluded (_JAVA_RECEIVER_PT_NON_VALUE_TAILS).
+                                if (self.language == "java"
+                                        and utype in (OperatorType.METHOD_CALL.value,
+                                                      OperatorType.STATIC_CALL.value)
+                                        and callee.rsplit(".", 1)[-1]
+                                        not in _JAVA_RECEIVER_PT_NON_VALUE_TAILS):
+                                    _arg_vids193 = set()
+                                    try:
+                                        for _ae in self._edge_out(up_vid, "ast"):
+                                            if _vattr(_ae, "role", "") == "arg":
+                                                _arg_vids193.add(_ae.target)
+                                    except Exception:
+                                        _arg_vids193 = set()
+                                    # Fix 193b (CVE-2026-57308 Apache Syncope):
+                                    # the java receiver DFG is bidirectional
+                                    # (call op ↔ receiver param), so this walk
+                                    # must not re-enter a node that an
+                                    # ENCLOSING receiver frame is still
+                                    # resolving.  `pageable.getSort().
+                                    # stream().map().collect()`'s receiver
+                                    # walk reached the `pageable` parameter,
+                                    # whose BFS walked straight back into the
+                                    # same call op, whose receiver walk
+                                    # re-entered `pageable` — 691 nested
+                                    # queries until the hop budget died and
+                                    # the real call-site binding (code=1 from
+                                    # `pageable(auditQuery)`) was never
+                                    # dequeued.  The outer frame owns that
+                                    # question and keeps exploring its other
+                                    # branches, so a re-entry adds nothing.
+                                    _rs_stack193 = getattr(self, "_pb_recv_stack", None)
+                                    if _rs_stack193 is None:
+                                        _rs_stack193 = set()
+                                        self._pb_recv_stack = _rs_stack193
+                                    _recv_hit193 = None
+                                    try:
+                                        _tail193 = str(callee).rsplit(".", 1)[-1]
+                                        for _re in self._edge_in(up_vid, "dfg"):
+                                            _rsrc = _re.source
+                                            if _rsrc in _arg_vids193:
+                                                continue
+                                            _rl = _vattr(self.graph.vs[_rsrc], "label", "")
+                                            if _rl not in (NodeLabel.IDENTIFIER.value,
+                                                           NodeLabel.PARAMETER.value,
+                                                           NodeLabel.OPERATOR.value):
+                                                continue
+                                            if (_rl == NodeLabel.IDENTIFIER.value
+                                                    and str(self.graph.vs[_rsrc]["name"] or "")
+                                                    == _tail193):
+                                                continue  # the callee identifier itself
+                                            if _rsrc in _rs_stack193:
+                                                continue  # receiver cycle (Fix 193b)
+                                            # Full frame budget (like 137h): the
+                                            # receiver may sit several cg hops
+                                            # from the source (handler → logic
+                                            # → DAO), a 6-frame floor parks it.
+                                            _rs_stack193.add(_rsrc)
+                                            try:
+                                                _rr = self.parameters_back(
+                                                    _rsrc, context_vid=up_vid)
+                                            finally:
+                                                _rs_stack193.discard(_rsrc)
+                                            if _rr.code == 1:
+                                                _recv_hit193 = (_rsrc, _rr)
+                                                break
+                                    except Exception:
+                                        _recv_hit193 = None
+                                    if _recv_hit193 is not None:
+                                        _rsrc, _rr = _recv_hit193
+                                        return self._cached(cache_key, AnalysisResult(
+                                            code=1,
+                                            reason=f"receiver passthrough (java): ({_rr.reason[:70]})",
+                                            chain=[{"step": "call_receiver", "vid": _rsrc,
+                                                    "name": _vattr(self.graph.vs[_rsrc], "name", ""),
+                                                    "code": 1}] + (_rr.chain or [])[:2],
                                             path=new_path + [_rsrc],
                                             expr_lineno=_vattr(uv, "lineno", 0)))
                                 # Empty shell: no return, no params, no taint
