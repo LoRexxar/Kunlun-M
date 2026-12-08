@@ -680,6 +680,13 @@ class GraphAnalyzer:
         # Fix 106: depth of nested parameters_back calls that walk the PATH
         # argument of a _FILE_CONTENT_READERS builtin (fopen etc.).
         self._file_read_arg_depth = 0
+        # Fix 191c (CVE-2025-67325): >0 while parameters_back walks the
+        # DESTINATION-path argument of an upload sink (scanner sets it around
+        # the per-arg PB call for a path-only sink, php only).  In that
+        # context $_FILES[...]['name'] — the client-supplied original
+        # filename — IS a source (the extension the attacker picked is the
+        # CWE-434 payload); outside it 'name' stays a server non-source.
+        self._upload_dst_arg_depth = 0
         self._call_stack: list[str] = []
         # Fix 83 (CVE-2026-32613 anchor FP root-cause): call-site bindings
         # for inline return traces.  While analyze_function_return recurses
@@ -4114,6 +4121,13 @@ class GraphAnalyzer:
             # re-traces exclude one variable name; their verdicts must
             # never collide with normal-trace cache entries.
             cache_key = cache_key + (tuple(sorted(_pb_excl)),)
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            # Fix 191c (CVE-2025-67325): a verdict computed inside an upload
+            # DESTINATION-path walk can rest on $_FILES[...]['name'] being a
+            # source; it must neither leak into normal-context traces (where
+            # 'name' is a non-source) nor be pre-empted by a normal-context
+            # entry cached earlier for the same (vid, ctx).
+            cache_key = cache_key + ("__upload_dst__",)
         if cache_key in self._decision_cache:
             return self._decision_cache[cache_key]
 
@@ -4367,7 +4381,7 @@ class GraphAnalyzer:
             # this specific member access returns a server-generated value.
             # Fix 106: tmp_name inside a file-content reader's path arg is an
             # uploaded-file source — fall through instead of rejecting.
-            if sname in _FILES_NON_SOURCE_MEMBERS and not (
+            if sname in self._files_non_source_members() and not (
                     sname == "tmp_name" and self._file_read_arg_depth > 0):
                 return self._cached(cache_key, AnalysisResult(
                     code=-1,
@@ -4628,7 +4642,7 @@ class GraphAnalyzer:
             # this specific member access returns a server-generated value.
             # Fix 106: tmp_name inside a file-content reader's path arg is an
             # uploaded-file source — fall through instead of rejecting.
-            if sname in _FILES_NON_SOURCE_MEMBERS and not (
+            if sname in self._files_non_source_members() and not (
                     sname == "tmp_name" and self._file_read_arg_depth > 0):
                 return self._cached(cache_key, AnalysisResult(
                     code=-1,
@@ -4669,7 +4683,7 @@ class GraphAnalyzer:
                     # Fix 106: but inside a file-content reader's path arg the
                     # tmp_name chain IS an uploaded-file content source.
                     _files_ns = [n for n in chain_names_pre
-                                 if n in _FILES_NON_SOURCE_MEMBERS]
+                                 if n in self._files_non_source_members()]
                     _files_blocked = (obj_name == "$_FILES" and _files_ns)
                     if (_files_blocked and obj_name == "$_FILES"
                             and self._file_read_arg_depth > 0
@@ -4866,6 +4880,30 @@ class GraphAnalyzer:
                                     "name": _rhs_callee or "", "code": -1}],
                             path=path + [_rhs],
                             expr_lineno=_vattr(self.graph.vs[cur_vid], "lineno", 0)))
+                    # Fix 191i (CVE-2025-67325): context-neutralised extractor.
+                    # ``enrich_taint`` is svid-blind, so the pathinfo call is
+                    # marked taint=safe at graph-enrich time and the DFG
+                    # builder drops the call→LHS edge; the LHS identifier
+                    # (``$ext``) is left with no upstream at all, which is why
+                    # the destination path of the upload sink fell back to the
+                    # sibling arithmetic leg.  Inside an upload DESTINATION
+                    # walk the extractor is a passthrough of its arg0 (Fix
+                    # 191f), so bridge the missing edge explicitly: seed arg0
+                    # and let the ordinary walk decide its verdict.
+                    if self._is_upload_dst_filename_extractor(_rhs_callee):
+                        for _ae191i in self._edge_out(_rhs, "ast"):
+                            if _vattr(_ae191i, "role", "") != "arg":
+                                continue
+                            _ai191i = _vattr(_ae191i, "arg_index", 0)
+                            try:
+                                _ai191i = int(_ai191i)
+                            except (TypeError, ValueError):
+                                _ai191i = 0
+                            if _ai191i != 0:
+                                continue
+                            queue.append((_ae191i.target, depth + 1,
+                                          path + [_rhs, _ae191i.target]))
+                        continue
             # Fix 49d-v3: JS/TS member-chain operator (e.g. operator
             # 'settings.dataset.name') typically has NO dfg in-edges — its
             # value flows from the chain's base identifier.  When the BFS
@@ -6243,6 +6281,14 @@ class GraphAnalyzer:
                     # hook name in arg0 when only arg1 flows to return).
                     _bk_passthrough = None
                     _is_safe_call = False
+                    # Fix 191f (CVE-2025-67325): inside an upload DESTINATION
+                    # walk, extension/filename extractors are NOT sanitizers —
+                    # the extension they return IS the client-chosen payload.
+                    # ``$ext = pathinfo($file['rename'], PATHINFO_EXTENSION);
+                    #  $imgPath = $dir.($key+1).'.'.$ext;`` must stay tainted
+                    # (QloApps qlohotelreview GT); outside this context both
+                    # keep the builtin_knowledge safe=True verdict.
+                    _extract191 = False
                     if utype == "call":
                         _callee = self._resolve_callee_name(up_vid)
                         if _callee:
@@ -6250,14 +6296,17 @@ class GraphAnalyzer:
                             if _bk and _callee in _bk:
                                 _entry = _bk[_callee]
                                 if isinstance(_entry, dict):
-                                    if _entry.get("safe"):
+                                    _extract191 = self._is_upload_dst_filename_extractor(_callee)
+                                    if _extract191:
+                                        _bk_passthrough = {0}
+                                    elif _entry.get("safe"):
                                         _is_safe_call = True
                                     elif not _entry.get("safe"):
                                         _bk_passthrough = set(_entry.get("passthrough", []))
                         # Also check function summary (user-defined functions
                         # whose return value was determined safe by
                         # build_function_summaries, e.g. checkbox→h→htmlspecialchars)
-                        if not _is_safe_call:
+                        if not _is_safe_call and not _extract191:
                             _up_taint = _vattr(uv, "taint_type", "")
                             if _up_taint == "safe":
                                 _is_safe_call = True
@@ -7784,6 +7833,53 @@ class GraphAnalyzer:
                                     and _vattr(uv, "type", "") == "method_call"
                                     and str(callee).rsplit(".", 1)[-1]
                                     in _PY_CONTAINER_MUTATORS_142J)
+                                # Fix 191g (CVE-2025-67325): inside the
+                                # DESTINATION-path walk of an upload sink an
+                                # unresolved method is a filename TRANSFORM,
+                                # not a fresh-object accessor.  QloApps
+                                # qlohotelreview builds the extension through
+                                # ``Tools::strtolower(Tools::substr(
+                                # $_FILES[$k]['name'][$i], -5))``; PrestaShop
+                                # generates the ``Tools extends ToolsCore``
+                                # alias at runtime, so only ToolsCore is on
+                                # disk and the static call never resolves —
+                                # the extension leg died inconclusive and the
+                                # whole destination path fell back to "safe"
+                                # through a sibling arithmetic leg.  The 4d-2
+                                # doctrine (``$repo->find($id)`` returns a
+                                # fresh object) governs general code; this
+                                # walk is already scoped to an upload
+                                # DESTINATION path, where a transform of the
+                                # client filename keeps the attacker-chosen
+                                # extension.  Proven taint only: the arg must
+                                # itself resolve code=1, so the rule can
+                                # never manufacture a verdict.
+                                if (self.language == "php"
+                                        and getattr(self, "_upload_dst_arg_depth", 0) > 0):
+                                    for _ae191g in self._edge_out(up_vid, "ast"):
+                                        if _vattr(_ae191g, "role", "") != "arg":
+                                            continue
+                                        _av191g = _ae191g.target
+                                        if _vattr(self.graph.vs[_av191g], "label", "") not in (
+                                                NodeLabel.IDENTIFIER.value,
+                                                NodeLabel.OPERATOR.value):
+                                            continue
+                                        _pr191g = self.parameters_back(
+                                            _av191g, context_vid=up_vid,
+                                            max_depth=max(max_depth - depth, 6))
+                                        if _pr191g is not None and _pr191g.code == 1:
+                                            return self._cached(cache_key, AnalysisResult(
+                                                code=1,
+                                                reason=(f"upload-dst transform '{callee}' "
+                                                        f"passes arg taint "
+                                                        f"({_pr191g.reason[:60]})"),
+                                                chain=[{"step": "upload_dst_transform",
+                                                        "vid": _av191g,
+                                                        "name": _vattr(self.graph.vs[_av191g],
+                                                                       "name", ""),
+                                                        "code": 1}] + (_pr191g.chain or [])[:2],
+                                                path=new_path + [_av191g],
+                                                expr_lineno=_vattr(uv, "lineno", 0)))
                                 if callee == "array" or _py_mut_142j:
                                     pass
                                 elif inconclusive_fallback is None:
@@ -11233,10 +11329,30 @@ class GraphAnalyzer:
                 return False
             if parent_name == "$_FILES":
                 has_source_member = False
-                for key in chain_names:
-                    if key in _FILES_SOURCE_MEMBERS:
+                # Fix 191c (CVE-2025-67325): the PHP normalizer flattens
+                # ``$_FILES[$k]['name'][$i]`` into the ``$k`` property node
+                # with 'name' / $i as member-OUT children and the call-arg
+                # edge lands on the ``$k`` node — in the upload DESTINATION
+                # walk the source member ('name') therefore sits BELOW vid,
+                # so the key scan must include that bounded subtree (same
+                # shape Fix 106 handled in _uploaded_file_tmp_name_source).
+                # Legacy context keeps the upward-chain-only verdict.
+                _keys191 = list(chain_names)
+                if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+                    _stack191 = [vid]
+                    for _ in range(16):
+                        if not _stack191:
+                            break
+                        _c191 = _stack191.pop()
+                        for _e191 in self._edge_out(_c191, "member"):
+                            _n191 = str(_vattr(self.graph.vs[_e191.target], "name", "")).strip("'\"")
+                            if _n191:
+                                _keys191.append(_n191)
+                            _stack191.append(_e191.target)
+                for key in _keys191:
+                    if key in self._files_source_members():
                         has_source_member = True
-                    if key in _FILES_NON_SOURCE_MEMBERS:
+                    if key in self._files_non_source_members():
                         return True
                 # $_FILES requires a source member (name/type) in the chain.
                 # Bare $_FILES[key] with a dynamic key is not a scalar source.
@@ -11245,6 +11361,50 @@ class GraphAnalyzer:
                 return False
             cur_vid = parent_vid
         return False
+
+    def _is_upload_dst_filename_extractor(self, callee: str) -> bool:
+        """Fix 191f/191i (CVE-2025-67325): inside the DESTINATION-path walk of
+        an upload sink, ``pathinfo()`` / ``basename()`` are NOT sanitizers —
+        the extension / trailing name they return IS the client-chosen
+        payload (QloApps qlohotelreview ``$ext = pathinfo($file['rename'],
+        PATHINFO_EXTENSION); $imgPath = $dir.($key+1).'.'.$ext`` →
+        ``ImageManager::resize``).  Outside this context both keep the
+        builtin_knowledge ``safe=True`` verdict, where they are ordinary
+        filename juggling for XSS/path sinks.  Single source of truth for
+        every site that has to make this decision (call-site knowledge gate,
+        repair-function gate, assign-RHS bridge)."""
+        if self.language != "php":
+            return False
+        if getattr(self, "_upload_dst_arg_depth", 0) <= 0:
+            return False
+        if not callee:
+            return False
+        tail = str(callee).replace("::", ".").lstrip("\\").rsplit(".", 1)[-1]
+        return tail.lower() in ("pathinfo", "basename")
+
+    def _files_non_source_members(self) -> frozenset:
+        """Fix 191c (CVE-2025-67325): the $_FILES keys treated as
+        server-generated non-sources, context-sensitively.  Inside the
+        DESTINATION-path walk of an upload sink (``_upload_dst_arg_depth >
+        0``) the client-supplied original filename 'name' is a SOURCE — it
+        is the CWE-434 payload (the extension the attacker picked lands
+        under the web root: QloApps qlohotelreview ``$ext = pathinfo(
+        Tools::substr($_FILES[$input]['name'][$key], -5), ...); $imgPath =
+        $dir.($key+1).'.'.$ext; ImageManager::resize($tmp, $imgPath)``).
+        Outside that context the module default applies unchanged: 'name'
+        is a client filename, not a server path, and must not fire path
+        traversal / RFI / XSS sinks (the pre-Fix-191c doctrine)."""
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            return _FILES_NON_SOURCE_MEMBERS - {"name"}
+        return _FILES_NON_SOURCE_MEMBERS
+
+    def _files_source_members(self) -> frozenset:
+        """Fix 191c: the $_FILES member keys that ARE user-controlled — see
+        ``_files_non_source_members`` ('name' joins only inside an upload
+        destination walk)."""
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            return _FILES_SOURCE_MEMBERS | {"name"}
+        return _FILES_SOURCE_MEMBERS
 
     def _is_server_member_blocked(self, vid: int) -> bool:
         return self._is_superglobal_member_blocked(vid)
@@ -11610,6 +11770,14 @@ class GraphAnalyzer:
         """
         # 1. builtin_knowledge
         _callee = self._resolve_callee_name(call_vid)
+        # Fix 191f (CVE-2025-67325): in an upload DESTINATION walk the
+        # extension/filename extractors are passthrough, never sanitizers
+        # (the extracted extension is the client-chosen payload).
+        if (_callee and self.language == "php"
+                and getattr(self, "_upload_dst_arg_depth", 0) > 0
+                and _callee.replace("::", ".").rsplit(".", 1)[-1]
+                in ("pathinfo", "basename")):
+            return False
         _reg_verdict = None
         _reg_knows = False
         if _callee:
@@ -13744,6 +13912,14 @@ class GraphAnalyzer:
         clean = clean.replace("::", ".")
         if "\\" in clean:
             clean = clean.rsplit("\\", 1)[-1]
+        # Fix 191f (CVE-2025-67325): extension/filename extractors are NOT
+        # repairs inside an upload DESTINATION walk — the extension they
+        # extract from the client filename is the CWE-434 payload itself.
+        # Outside that context they keep their repair verdict.
+        if (self.language == "php"
+                and getattr(self, "_upload_dst_arg_depth", 0) > 0
+                and clean.rsplit(".", 1)[-1] in ("pathinfo", "basename")):
+            return False
         # Fix 48a: registry-first semantics.  If the L1/L2/L3 registry has a
         # binding for this function, its per-svid verdict is authoritative —
         # the svid-blind global set must NOT override it (strip_tags is
