@@ -222,3 +222,59 @@ FILTER_FUNCTIONS = {
 # linked_cve after adjudication (mark126431.py / mark126492.py --apply, READBACK):
 #   126431 n=4 tp (9870: 26301 26302; 9873: 26309 26310)   126492 n=1 tp (9873: 26072)
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Adjudication — CVE-2026-126428 "RCE via Stored ERA Upload and Background Services"
+# (GHSA-r6wm-8m2j-c3q9, CVSS 7.7, CWE-434, OpenEMR < 8.5.0) — 2026-12-08
+# Zero engine change.  Same upload leg as the 126460/126482 entry of the first block
+# (era_payments.php rename($tmp_name,$erafullname) :170), re-proven at HEAD 8d3d1f7c:
+#
+#   interface/billing/era_payments.php :55 `$eraname = ''` -> :144 ParseERA::parseERA returns an
+#   error string for a malformed 835 (the callback never runs, $eraname stays empty) -> :156
+#   `$erafullname = "$eraDir/$eraname.edi"` -> :170 rename($tmp_name, $erafullname) stores the
+#   raw upload as sites/default/documents/era/.edi — a plain file inside the project tree; PHP
+#   ignores the extension.  :160-:161 `$pending_era_temp = "$eraDir/.pending_$eraname.edi";
+#   rename(...)` is the "file already exists" branch of the same statement (the second upload
+#   lands as .pending_.edi).  Both rows are the CWE-434 finding carried by the 1017 sink family
+#   (uploaded tmp_name source, "file content is attacker-controlled"); CVI 1016 does not fire
+#   because OpenEMR moves the upload with rename(), not move_uploaded_file.  Fix 8.5.0:
+#   EraFilenameValidator::resolveWithinDirectory returns null for the empty name ->
+#   "Invalid ERA file name" -> no rename.
+#
+#   RCE leg NOT modelled (beyond model, documented — not a rider engine change):
+#   BackgroundServiceRunner::executeService :515 `$requireOnce = $service['require_once']`
+#   <- getServices :355/:364 QueryUtils::fetchRecordsNoLog('SELECT * FROM background_services ...')
+#   (a registered second-order source above) -> :518 SafeIncludeResolver::resolve($projectDir,
+#   ltrim($requireOnce, '/')) -> :526 require_once($resolvedPath).  The sink IS a candidate
+#   (KM_DBG_SINKS) and parameters_back returns code=1 for the :526 argument via the
+#   fetchRecordsNoLog return (workspace/9901 pkz), but scanner._import_gate (Fix 73b/73c)
+#   admits include/require constructs only for direct request origins (superglobal /
+#   framework source with path evidence); a DB-registry include carries neither.  A
+#   DB-registry include is a cross-process second injection that needs an external
+#   database-write primitive (GHSA: "requires a write-capable SQL injection"; no in-app
+#   request path writes background_services), and the vendor fix leaves the registry
+#   include by design.  Admitting second-order DB origins at import sinks is a
+#   language-level gate change (every `include $row[...]`), so it is a separate campaign.
+#   0 rows on BackgroundServiceRunner.php in every proof scan.
+#
+# Proof (HEAD 8d3d1f7c / lphply 2.2.16, PYTHONHASHSEED=0 --no-cache, KM_DISABLE_AI_TRIAGE=1):
+#   focused real-tree subset /tmp/cve-2026-126428/focus (28 php: v8_2_0 era_payments.php md5
+#   b58ed9d9 + src/Billing + src/Common/Database + library/sql.inc.php + raw v8_2_0
+#   BackgroundServiceRunner.php md5 859558c2, composer.json marker at root) task 9901:
+#     29451 :170 tp, linked CVE-2026-126428 (GT — the advisory's storage statement)
+#     29450 :161 tp, unlinked (sibling storage point; the reason cites the :47 file-scope
+#           $_POST['pending_era_temp'] leg that :160 overrides before use = precision debt on
+#           the reason, verdict correct)
+#     29452 ParseERA.php:91 fp (parsing the upload is the intended read; the same line is tp on
+#           the full tree through the 124457 sl_eob_process read arm, row 22565)
+#     29453 SLEOB.php:41 tp (126460/126482 CLP01 chain, same as row 22567 on the full tree)
+#     29454 QueryUtils.php:431 fp (querySingleRow wrapper-body duplicate of 29453; Fix 113
+#           doctrine keeps the verdict on the caller line)
+#   Isolated minis carry the same verdicts: task 9899/9900 (29448 :170 tp linked, 29447 :161 tp,
+#   29449 ParseERA:91 fp) and task 9898 (29446 :161 tp).  Previous-campaign rows comma-appended:
+#   22515 (full tree task 9873, :170) += CVE-2026-126428; 22514 (:161) tp.
+#
+# linked_cve after adjudication (mark126428.py --apply, READBACK): 126428 n=3 tp
+#   (22515 full tree, 29451 focus 9901, 29448 mini 9900).
+# ---------------------------------------------------------------------------
