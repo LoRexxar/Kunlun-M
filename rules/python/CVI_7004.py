@@ -34,8 +34,16 @@ class CVI_7004(SingleRuleMixin):
         # analyzer resolves the receiver's constructor/annotation type
         # (graph_analyzer Fix 134 typed-receiver).  Enumerated explicitly
         # (no (?:...) grouping) so parse_sink_names yields clean qualified
-        # names without bare 'post'/'get' fragments entering the sink set.
-        self.match = r"requests\.get|requests\.post|requests\.put|requests\.delete|requests\.head|requests\.patch|requests\.options|requests\.request|requests\.Session\.get|requests\.Session\.post|requests\.Session\.put|requests\.Session\.delete|requests\.Session\.head|requests\.Session\.patch|requests\.Session\.options|requests\.Session\.request|requests\.Session\.send|urllib\.request\.urlopen|urllib\.request\.urlretrieve|urlopen|http\.client\.HTTPConnection|http\.client\.HTTPSConnection|aiohttp\.ClientSession|httpx\.Client|httpx\.get|httpx\.post|httpx\.request|treq\.get|treq\.post|fetch_token|fetch_token_from|request_token"
+        #     without bare 'post'/'get' fragments entering the sink set.
+        # Fix 192b (CVE-2026-40114 PraisonAI jobs API SSRF): httpx client
+        # INSTANCE methods.  `async with httpx.AsyncClient(timeout=30.0) as
+        # client: await client.post(job.webhook_url, ...)` is the same SSRF
+        # sink family as module-level httpx.post, but the method call only
+        # carries the receiver-qualified 'client.post' until the analyzer
+        # types the receiver from the with-binding (Fix 134 typed-receiver
+        # over the Fix 192a `<async with>` binding edge).  Both the sync
+        # Client and the AsyncClient verb set, enumerated explicitly.
+        self.match = r"requests\.get|requests\.post|requests\.put|requests\.delete|requests\.head|requests\.patch|requests\.options|requests\.request|requests\.Session\.get|requests\.Session\.post|requests\.Session\.put|requests\.Session\.delete|requests\.Session\.head|requests\.Session\.patch|requests\.Session\.options|requests\.Session\.request|requests\.Session\.send|urllib\.request\.urlopen|urllib\.request\.urlretrieve|urlopen|http\.client\.HTTPConnection|http\.client\.HTTPSConnection|aiohttp\.ClientSession|httpx\.Client|httpx\.get|httpx\.post|httpx\.request|httpx\.Client\.get|httpx\.Client\.post|httpx\.Client\.put|httpx\.Client\.delete|httpx\.Client\.head|httpx\.Client\.patch|httpx\.Client\.options|httpx\.Client\.request|httpx\.Client\.send|httpx\.AsyncClient\.get|httpx\.AsyncClient\.post|httpx\.AsyncClient\.put|httpx\.AsyncClient\.delete|httpx\.AsyncClient\.head|httpx\.AsyncClient\.patch|httpx\.AsyncClient\.options|httpx\.AsyncClient\.request|httpx\.AsyncClient\.send|treq\.get|treq\.post|fetch_token|fetch_token_from|request_token"
 
     def main(self, regex_string, sink_args=None):
         if sink_args:
