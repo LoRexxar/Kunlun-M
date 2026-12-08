@@ -377,6 +377,21 @@ class Normalizer:
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
 
+        # ---- Starred expression (Fix 194f, CVE-2026-5366 Prefect) ------
+        # ``f(*argv)`` / ``["git", "fetch", *self._paths]``: the unpacked
+        # operand carries the taint.  ast.Starred has no dedicated walker
+        # and used to hit the generic fallback, which creates the operand
+        # node but returns None — so the call never got an ast[arg] edge to
+        # it and the operand stayed an edge-less orphan (the terminal
+        # ``asyncio.create_subprocess_exec(*command, ...)`` sink of the
+        # Prefect chain could never see the tainted argv; neither could
+        # ``["git", "sparse-checkout", "set", *self._directories]``).
+        # Unwrap to the operand.
+        if isinstance(ast_node, ast.Starred):
+            return self._walk_node(
+                ast_node.value, add_node, add_edge, ctx_stack, file_path, depth,
+            )
+
         # ---- Leaf nodes -----------------------------------------------
         if isinstance(ast_node, ast.Name):
             return self._walk_name(
