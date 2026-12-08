@@ -1434,8 +1434,16 @@ def _trace_return_value(
             _pidx = _property_name_index(graph)
             for _pn in _seed_names:
                 _prop_seed.update(_pidx.get(_pn, ()))
+            # Fix 194d (CVE-2026-5366 Prefect 3.6.23 scan): the bounded BFS
+            # below seeds from ONE node — the last element of the set's
+            # iteration order (pre-existing semantics, kept exactly).  The
+            # loop that establishes it used to re-fetch ``graph.vs[fv]`` for
+            # EVERY seed AFTER the same-name union (common property names
+            # have thousands of occurrence nodes) into an ``fnode`` that was
+            # never read — 35% of the whole scan (py-spy: this line +
+            # igraph Graph.vs).  Iterating the ints keeps ``fv`` identical.
             for fv in _prop_seed:
-                fnode = graph.vs[fv]
+                pass
             # BFS the foreign node's dfg ancestry (bounded) for a source
             # annotation — the __init__ chain: prop ← config ← json.load.
             _stack, _seen = [fv], set()
