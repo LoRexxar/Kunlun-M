@@ -19,6 +19,8 @@ enables:
 from __future__ import annotations
 
 import logging
+import os
+import re
 import sys
 from collections import defaultdict
 from typing import TYPE_CHECKING
@@ -30,6 +32,7 @@ from core.graph.edge_builders.base import BaseEdgeBuilder
 from core.graph.node_edge_schema import (
     EdgeLabel,
     FunctionType,
+    ImportType,
     NodeLabel,
     OperatorType,
     CgCallType,
@@ -76,6 +79,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._use_pairs: set[tuple[int, int]] = set()
         # Fix 97: python 同名有体函数索引（懒构建，duck-typing 虚分发）
         self._py_dispatch_idx: dict[str, list[int]] | None = None
+        # Fix 192d (CVE-2026-40114): python 每文件「外部 import 绑定名」索引（懒构建）
+        self._py_ext_import_names: dict[str, set[str]] | None = None
         # Fix 155c (CVE-2026-61649): php 同名类方法索引（懒构建，
         # dynamic-new 接收者虚拟分发 fan）
         self._php_dynnew_idx: dict[str, list[int]] | None = None
@@ -417,6 +422,49 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # candidate is already found by the normal single-bind
             # path); <=8 candidates (utility-name storms like `get`/
             # `run` across a big corpus keep the old behavior).
+            #
+            # ── Fix 192d (CVE-2026-40114 PraisonAI): module-qualified
+            # receivers are library calls, never corpus duck-type targets.
+            # `subprocess.run(cmd)` / `os.environ.get(...)` have
+            # resolved_type None (the receiver is an imported stdlib
+            # module, not an instance), so the fan bound them to every
+            # corpus METHOD named `run`/`get` (PraisonAI: train.py /
+            # train_vision.py / setup.py `run`, InMemoryJobStore.get) —
+            # parameter-back then walked those bodies, their `job_id` /
+            # `key` params bound to the FastAPI route params, and a
+            # CONSTANT shell-argument list in deploy.py came out "tainted
+            # parameter 'idempotency_key'" (4 false CVI 7000 rows).  The
+            # receiver chain root (``subprocess``, ``os``) is a name this
+            # file binds from a module the corpus does not provide → the
+            # call can only be an external library call: bind the
+            # qualified external stub ('subprocess.run') and skip both the
+            # fan and the generic bare-name path (python method nodes are
+            # not class-qualified in the fullname index, so 'run' would
+            # still hit a corpus method there).
+            _ext192d_vid: int | None = None
+            if (language == "python"
+                    and op_type == OperatorType.METHOD_CALL.value
+                    and resolved_type is None):
+                _chain192d = self._py_receiver_chain(vid)
+                _root192d = _chain192d.split(".", 1)[0] if _chain192d else ""
+                _caller_fp192d = self._vfile_path[vid]
+                if (_root192d and _root192d in self._py_external_import_roots(
+                        graph).get(_caller_fp192d, ())):
+                    _ext_full192d = f"{_chain192d}.{callee_name}"
+                    _ext192d_vid = self._func_fullname_idx.get(_ext_full192d)
+                    if _ext192d_vid is None or not self._vis_external[_ext192d_vid]:
+                        _ext192d_vid = self._create_external_function(
+                            graph, callee_name, _ext_full192d)
+                    if (vid, _ext192d_vid) not in self._use_pairs:
+                        self._use_pairs.add((vid, _ext192d_vid))
+                        use_edges.append((vid, _ext192d_vid))
+                        use_attrs.append({
+                            "label": "use",
+                            "call_type": cg_call_type,
+                            "lineno": lineno,
+                        })
+                        count += 1
+                    continue
             if (language == "python"
                     and op_type == OperatorType.METHOD_CALL.value
                     and resolved_type is None):
@@ -717,7 +765,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             values = self._collect_const_values(
                 graph, enc, param_idx, callers_of)
             if not values:
-                import os
                 if os.environ.get("KM_DBG_CB"):
                     print(f"[cb-dbg] op {vid} enc={enc} pidx={param_idx}: "
                           f"no values (callers={callers_of.get(enc, [])})")
@@ -1331,6 +1378,89 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return cands
         return []
 
+    def _py_external_import_roots(self, graph: "ig.Graph") -> dict[str, set[str]]:
+        """Fix 192d (CVE-2026-40114 PraisonAI): per python file, the names
+        bound by an ``import`` whose target module the corpus does NOT
+        provide (stdlib / site-packages: ``subprocess``, ``os``,
+        ``load_dotenv`` from ``dotenv``…).
+
+        Built from the normalizer's ``import`` nodes (``type`` =
+        import / from_import, ``module``, ``names``).  A module root
+        counts as corpus-provided when a scanned ``.py`` file or package
+        directory carries that name — so ``from .models import Job`` and
+        ``from praisonai.deploy import CloudDeployer`` stay internal, while
+        ``import subprocess`` / ``from dotenv import load_dotenv`` are
+        external.  ``import x.y`` binds the root ``x``; ``import x as y``
+        only records ``x`` (the alias is not on the node) and therefore
+        never vetoes — conservative by construction.
+        """
+        if self._py_ext_import_names is not None:
+            return self._py_ext_import_names
+        corpus_mods: set[str] = set()
+        for fp in self._vfile_path:
+            if not fp or not fp.endswith(".py"):
+                continue
+            corpus_mods.add(os.path.basename(fp)[:-3])
+            corpus_mods.add(os.path.basename(os.path.dirname(fp.rstrip("/"))))
+        result: dict[str, set[str]] = {}
+        for i in range(graph.vcount()):
+            if self._vlabel[i] != NodeLabel.IMPORT.value:
+                continue
+            fp = self._vfile_path[i]
+            if not fp.endswith(".py"):
+                continue
+            itype = self._vtype[i]
+            names = _vattr(graph.vs[i], "names", []) or []
+            if isinstance(names, str):
+                # igraph stringified the list attribute
+                names = re.findall(r"[A-Za-z_]\w*", names)
+            bound: set[str] = set()
+            if itype == ImportType.IMPORT.value:
+                for n in names:
+                    root = n.split(".", 1)[0]
+                    if root and root not in corpus_mods:
+                        bound.add(root)
+            elif itype == ImportType.FROM_IMPORT.value:
+                module = _vattr(graph.vs[i], "module", "") or ""
+                root = module.split(".", 1)[0] if module else ""
+                if root and root not in corpus_mods:
+                    bound.update(n for n in names if n and n != "*")
+            if bound:
+                result.setdefault(fp, set()).update(bound)
+        self._py_ext_import_names = result
+        return result
+
+    def _py_receiver_chain(self, vid: int) -> str:
+        """Fix 192d: the dotted receiver chain (root first, e.g.
+        'os.environ' / 'subprocess') of a python method call whose callee
+        identifier is reached through ``member`` edges; '' when the chain
+        roots at ``self``/``cls`` or has no identifier root."""
+        chain: list[str] = []
+        for cv, role in self._ast_src_from.get(vid, ()):
+            if role != "callee":
+                continue
+            cur = cv
+            seen: set[int] = set()
+            while cur not in seen:
+                seen.add(cur)
+                if self._vlabel[cur] != NodeLabel.IDENTIFIER.value:
+                    break
+                chain.append(self._vname[cur])
+                nxt = None
+                for src in self._member_to.get(cur, ()):
+                    if self._vlabel[src] == NodeLabel.IDENTIFIER.value:
+                        nxt = src
+                        break
+                if nxt is None:
+                    break
+                cur = nxt
+            break
+        if not chain:
+            return ""
+        if chain[-1] in ("self", "cls"):
+            return ""
+        return ".".join(reversed(chain))
+
     def _php_member_chain(self, graph: "ig.Graph", op_vid: int) -> list[int] | None:
         """PHP: callee node walked back through ``member`` edges to the chain
         root.  Returns ``[callee, ..., root]`` (root last) or None when the
@@ -1531,6 +1661,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return vid
 
         # 4. Create new external function node
+        return self._create_external_function(graph, func_name, fullname)
+
+    def _create_external_function(self, graph: "ig.Graph",
+                                  func_name: str, fullname: str) -> int:
+        """Step 4 of _find_or_create_function: add an external stub node
+        (no corpus definition) and register it in the indexes."""
         new_v = graph.add_vertex(
             label=NodeLabel.FUNCTION.value,
             name=func_name,
