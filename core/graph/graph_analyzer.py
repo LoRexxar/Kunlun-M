@@ -8293,11 +8293,11 @@ class GraphAnalyzer:
                                 # Check ALL branches in the node's chain,
                                 # not just the innermost one. A variable can
                                 # be protected by a parent branch constraint.
+                                _bg195_skip = False
                                 for branch_vid in cur_branch_chain:
                                     if self.check_branch_constraint(
                                             branch_vid, uname):
-                                        return self._cached(cache_key,
-                                        AnalysisResult(
+                                        _bg195 = AnalysisResult(
                                             code=-1,
                                             reason=f"branch constraint on "
                                                    f"'{uname}' in "
@@ -8308,7 +8308,36 @@ class GraphAnalyzer:
                                                     "name": uname,
                                                     "code": -1}],
                                             path=new_path,
-                                            expr_lineno=_vattr(uv, "lineno", 0)))
+                                            expr_lineno=_vattr(uv, "lineno", 0))
+                                        # Fix 195b (CVE-2026-9198 Langflow): the guarded node may be
+                                        # ONE caller's actual of a formal parameter reached over a function
+                                        # boundary.  The param's dfg in-edges are per-caller bindings, so
+                                        # the branch guard is a PER-CALLER verdict and must not decide the
+                                        # parameter for every other caller: lfx/custom/validate.py
+                                        # `exec(code_obj)` takes `code` from api/v1/validate.py
+                                        # `validate_code(code.code)` (request body) AND from
+                                        # template_validation.py `validate_code(code_value)` inside
+                                        # `if code_value and isinstance(code_value, str)`.  The guarded
+                                        # caller, reached first, returned -1 for the whole walk while PB
+                                        # started AT the parameter still said code=1 (same definition, two
+                                        # verdicts).  Keep the -1 as the exhausted fallback and let the
+                                        # sibling callers' actuals be explored like any other BFS branch;
+                                        # a controllable sibling wins, an all-guarded parameter still ends
+                                        # at the same -1 (single-caller Fix 20a outcome unchanged).
+                                        # python-gated: validated on python corpora only.
+                                        if (crossed_function_boundary
+                                                and self.language == "python"
+                                                and _vattr(self.graph.vs[cur_vid], "label", "")
+                                                == NodeLabel.PARAMETER.value):
+                                            if (param_fallback is None
+                                                    or str(param_fallback.reason or "").startswith(
+                                                        "unresolved entry parameter")):
+                                                param_fallback = _bg195
+                                            _bg195_skip = True
+                                            break
+                                        return self._cached(cache_key, _bg195)
+                                if _bg195_skip:
+                                    continue
 
                 # Continue BFS
                 if ulabel in (NodeLabel.IDENTIFIER.value,
