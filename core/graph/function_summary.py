@@ -1083,9 +1083,17 @@ def _trace_return_value(
                         _cname = _vattr(_cnode, "name", "")
                         if not _cname:
                             continue
-                        _seeds = {v3.index for v3 in graph.vs
-                                  if _vattr(v3, "type", "") == "property"
-                                  and _vattr(v3, "name", "") == _cname}
+                        # Fix 194g (CVE-2026-5366 Prefect 3.6.23 scan): the
+                        # same-name property seed set through the Fix 87
+                        # name→vids index.  This set comprehension re-scanned
+                        # ALL graph vertices on every call (Fix 72c-2's union
+                        # had the same bug and was fixed the same way; this
+                        # 72d-2 site was missed): 73% of every py-spy sample
+                        # of the Prefect scan (371k nodes) sat on this line,
+                        # 12+ minutes in build_function_summaries with no
+                        # end in sight.  Same predicate (type == "property"
+                        # and name == _cname), same graph insertion order.
+                        _seeds = set(_property_name_index(graph).get(_cname, ()))
                         _stack, _seen = list(_seeds), set()
                         _hop = 0
                         while _stack and _hop < 12:
