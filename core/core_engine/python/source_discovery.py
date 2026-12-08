@@ -62,6 +62,10 @@ class SourceRegistry:
         # True — graph_analyzer 的 MCP 工具入口源检查
         # （_is_fastmcp_tool_run_param）以此为门。
         self.fastmcp_openapi_tool: bool = False
+        # Fix 194c (CVE-2026-5366 Prefect): marker 检测到 prefect 时置 True —
+        # graph_analyzer 的部署 pull-step 入口参数源检查
+        # （_is_prefect_pull_step_param）以此为门。
+        self.prefect_pull_steps: bool = False
 
     def add_source_member(self, name):
         """注册一个 source 变量/属性"""
@@ -714,6 +718,21 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         registry.fastmcp_openapi_tool = True
         logger.debug('[SourceDiscovery] FastMCP OpenAPI tool-call entry params '
                      'armed (fastmcp marker)')
+
+    # 2f. Fix 194c (CVE-2026-5366 Prefect 3.1.11-3.6.24): deployment
+    #     pull-step entry params.  A deployment's ``pull_steps`` is tenant
+    #     configuration (REST DeploymentCreate); the worker dispatches each
+    #     step by its dotted NAME (run_step: _get_function_for_step +
+    #     Call.new(step_func, **inputs)) — the name is data, so no CG edge
+    #     from scanned code can ever bind those kwargs.  The registry flag
+    #     arms graph_analyzer's entry-param source check
+    #     (_is_prefect_pull_step_param); a non-prefect scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('prefect',)):
+        registry.prefect_pull_steps = True
+        logger.debug('[SourceDiscovery] Prefect deployment pull-step entry '
+                     'params armed (prefect marker)')
 
     # 3. 遍历 AST 发现用户自定义 source producer
     if tree and hasattr(tree, 'body'):

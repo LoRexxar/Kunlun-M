@@ -1774,6 +1774,55 @@ class GraphAnalyzer:
         except Exception:
             return None
 
+    def _is_prefect_pull_step_param(self, param_vid: int) -> str | None:
+        """Fix 194c (CVE-2026-5366 Prefect 3.1.11-3.6.24): is this entry
+        parameter an argument of a Prefect deployment pull-step function?
+
+        A deployment's ``pull_steps`` (REST DeploymentCreate, stored on the
+        deployment record) is a list of ``{"module.func": {kwargs}}``
+        entries.  The worker runs them through ``run_step``
+        (deployments/steps/core.py): ``step_func = _get_function_for_step(
+        fqn, ...)`` — an import by the dotted NAME taken from the
+        deployment data — then ``Call.new(step_func, **inputs)``.  The
+        name is data, so no CG edge from scanned code can ever bind those
+        kwargs; they are the tenant's deployment configuration (any user
+        with deployment-create permission).  ``git_clone(commit_sha=
+        "--upload-pack=<program>")`` lands in ``GitRepository._commit_sha``
+        -> ``git fetch/checkout`` argv -> worker RCE
+        (GHSA-7pm4-56h2-5rxr).
+
+        Graph-local proof (own edges + module path): param --own--> a
+        module-level function with a public name, defined in a
+        ``deployments/steps/`` module — the pull-step plugin contract
+        (prefect's own ``prefect.deployments.steps`` and every provider
+        package's ``deployments/steps``).  Armed by the
+        ``prefect_pull_steps`` registry flag (marker: prefect in the
+        project config) — a non-prefect scan never enters.
+        Returns '<func>@<basename>' or None.
+        """
+        try:
+            g = self.graph
+            func_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    func_vid = e.source
+                    break
+            if func_vid is None:
+                return None
+            fname = _vattr(g.vs[func_vid], "name", "") or ""
+            if not fname or fname.startswith("_"):
+                return None
+            fpath = str(_vattr(g.vs[func_vid], "file_path", "") or "")
+            parts = [p for p in re.split(r"[\\/]+", fpath) if p]
+            if not any(parts[i] == "deployments" and parts[i + 1] == "steps"
+                       for i in range(len(parts) - 1)):
+                return None
+            if (_vattr(g.vs[param_vid], "name", "") or "") in ("self", "cls"):
+                return None
+            return f"{fname}@{parts[-1]}"
+        except Exception:
+            return None
+
     def _extends_closure_reaches(self, class_name: str, roots: tuple) -> bool:
         """Bounded BFS over the NAME-keyed extends map: does the class's
         extends closure reach any of ``roots`` (bare names)?
@@ -5445,6 +5494,37 @@ class GraphAnalyzer:
                                         f"'{uname}' ({_fm167}, OpenAPI "
                                         f"provider entry)"),
                                 chain=[{"step": "fastmcp_tool_arg_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 194c (CVE-2026-5366 Prefect): deployment pull-step
+                    # arguments.  The parameters of the pull-step functions
+                    # (``deployments/steps/*.py``: git_clone,
+                    # set_working_directory, ...) carry the tenant's
+                    # deployment configuration — ``run_step`` imports the
+                    # function by its dotted name from the stored
+                    # ``pull_steps`` and calls it with ``**inputs``, a
+                    # data-driven dispatch where no CG edge from scanned
+                    # code can ever bind them (mirrors 165a / 167a).
+                    # Armed only by the prefect_pull_steps registry flag
+                    # (project marker), so non-prefect scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "prefect_pull_steps", False)):
+                        _pf194 = self._is_prefect_pull_step_param(up_vid)
+                        if _pf194 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (Prefect deployment pull-step entry %s, controllable)",
+                                uname, up_vid, _pf194,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"deployment pull-step parameter "
+                                        f"'{uname}' ({_pf194}, Prefect "
+                                        f"step entry)"),
+                                chain=[{"step": "prefect_pull_step_source",
                                         "vid": up_vid, "name": uname,
                                         "code": 1}],
                                 path=new_path,
