@@ -334,6 +334,41 @@ _TYPE_CAST_SAFE: frozenset[str] = frozenset({
     "bool", "boolean", "array", "object",
 })
 
+# Fix 191d (CVE-2025-67325): PHP arithmetic binary operators.  ``+ - * / %
+# **`` on NUMERIC operands always produce an int/float, so no path / query /
+# markup content survives through the operator.  QloApps 1.8.0
+# qlohotelreview saveReviewImages:
+#   foreach ($files as $key => $file) {
+#       $ext = pathinfo($file['rename'], PATHINFO_EXTENSION);
+#       if (!in_array($ext, $allowedExtensions, true)) { continue; }
+#       $imgPath = $dir.($key + 1).'.'.$ext;
+#       ImageManager::resize($file['tmp_name'], $imgPath);
+#   }
+# The foreach key (tainted as a member of the $_FILES-derived array)
+# reached the upload sink through ``$key + 1`` and kept the Fix 141c
+# re-trace alive, so the whitelist guard on the real payload leg ($ext)
+# could not veto — the PATCHED tree was reported at the resize call.
+# PHP only: Java/Python ``+`` concatenates strings and must keep flowing.
+#
+# Fix 191d2 (osticket anchor regression): ``+`` is ALSO array union in PHP
+# (``$fields = array(...) + $cdata``, ``$queues = array(0=>..) + $queues``)
+# and a union keeps every element of BOTH operands — the element taint
+# survives and the template echoes it.  Pruning ``+`` unconditionally
+# silently dropped six CVI 1000 rows on the osticket anchor
+# (advanced-search.tmpl.php:56/58, queue-fields.tmpl.php:71/73,
+# ticket-print.tmpl.php:204/267).  Every site therefore prunes only when
+# the result is PROVABLY a number — an operand is a numeric literal (see
+# ``GraphAnalyzer._php_arith_yields_number``).  Anything else stays
+# conservative and keeps flowing.
+_PHP_ARITH_BINARY_OPS: frozenset[str] = frozenset({
+    "+", "-", "*", "/", "%", "**",
+})
+
+# Node ``type`` values the PHP front end uses for a numeric literal.
+_PHP_NUMERIC_LITERAL_TYPES: frozenset[str] = frozenset({
+    "number", "int", "float", "double", "integer",
+})
+
 # Fix 21b-2: PHP functions whose result elements pass through a caller-
 # supplied CALLBACK (arg0).  If the callback is provably safe, the whole
 # result is sanitized (code=2) regardless of the passthrough annotation.
@@ -3538,6 +3573,27 @@ class GraphAnalyzer:
                             "name": _vattr(_sv109, "name", ""), "code": 2}],
                     path=[start_vid],
                     expr_lineno=_vattr(_sv109, "lineno", 0)))
+        # Fix 191d (CVE-2025-67325): same for the START node being a PHP
+        # arithmetic binary operator — the mid-walk check below never sees
+        # the start node, and the walk would pierce ``$a + 1`` to $a.
+        # Fix 191d2: only when the result is provably numeric (array union
+        # keeps its element taint).
+        if (self.language == "php"
+                and _vattr(_sv109, "label", "") == NodeLabel.OPERATOR.value
+                and _vattr(_sv109, "type", "") == "binary_op"
+                and _vattr(_sv109, "name", "") in _PHP_ARITH_BINARY_OPS
+                and self._php_arith_yields_number(start_vid)):
+            return self._cached(
+                "pb_arith_start:%s" % start_vid,
+                AnalysisResult(
+                    code=2,
+                    reason=("start node is an arithmetic operator "
+                            "(%s) — the result is a number"
+                            % _vattr(_sv109, "name", "")),
+                    chain=[{"step": "arith_start", "vid": start_vid,
+                            "name": _vattr(_sv109, "name", ""), "code": 2}],
+                    path=[start_vid],
+                    expr_lineno=_vattr(_sv109, "lineno", 0)))
         # Fix 26: argument sanitized inside the callee (param re-assigned
         # Fix 26: argument sanitized inside the callee (param re-assigned
         # with a repair function in the function body) — no need to trace.
@@ -5154,6 +5210,25 @@ class GraphAnalyzer:
                 # Fix 14: type cast operators also sanitize taint.
                 # (int), (float), (bool) etc. destroy string content.
                 if _vattr(uv, "type", "") == "type_cast" and _vattr(uv, "name", "") in _TYPE_CAST_SAFE:
+                    continue
+                # Fix 191d (CVE-2025-67325): PHP arithmetic operators yield a
+                # number — prune like a sanitizer.  ``$key + 1`` must not
+                # carry the foreach key's taint into a path / query.
+                # Fix 191d2: only with numeric-literal evidence; array
+                # union (``array(...) + $cdata``) keeps its element taint.
+                if (self.language == "php"
+                        and _vattr(uv, "type", "") == "binary_op"
+                        and _vattr(uv, "name", "") in _PHP_ARITH_BINARY_OPS
+                        and self._php_arith_yields_number(up_vid)):
+                    if repaired_result is None:
+                        repaired_result = AnalysisResult(
+                            code=2,
+                            reason=(f"arithmetic operator "
+                                    f"'{_vattr(uv, 'name', '')}' — the result is a number"),
+                            chain=[{"step": "arith_op", "vid": up_vid,
+                                    "name": _vattr(uv, "name", ""), "code": 2}],
+                            path=path + [up_vid],
+                            expr_lineno=_vattr(uv, "lineno", 0))
                     continue
                 # Format-string sanitizer call node on the BFS path
                 # (e.g. echo sprintf('%d', $x)): prune like a sanitizer when
@@ -9757,6 +9832,63 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    # ── Fix 191d2 (CVE-2025-67325) ──
+    def _php_arith_yields_number(self, op_vid: int) -> bool:
+        """Is this PHP ``+ - * / % **`` operator PROVABLY producing a number?
+
+        PHP ``+`` is overloaded: ``array + array`` is a UNION that keeps
+        every element of both operands, so element taint survives and may
+        be echoed / concatenated downstream (osticket anchor:
+        ``$fields = array(...) + $cdata`` → ``echo $path`` /
+        ``echo $label``; ``$queues = array(0 => '…') + $queues`` →
+        ``echo $id`` / ``echo $name``).  Pruning such a node as "the
+        result is a number" silently dropped six CVI 1000 rows.
+
+        The prune is only sound when an operand is a numeric literal:
+        PHP coerces ``"…" + 1`` to int/float, so a literal guarantees the
+        result is a number and no string payload survives.  That keeps the
+        QloApps case (``$key + 1``) and stays conservative everywhere else
+        — an operator between two unproven operands keeps flowing.
+
+        Every channel that prunes arithmetic (start node, main BFS, weak
+        def-chain walker) must consult this same predicate (Fix 105
+        discipline).
+        """
+        _cache = getattr(self, "_arith_num_cache", None)
+        if _cache is None:
+            _cache = self._arith_num_cache = {}
+        hit = _cache.get(op_vid)
+        if hit is not None:
+            return hit
+
+        def _numeric(vid: int, depth: int = 0) -> bool:
+            v = self.graph.vs[vid]
+            if _vattr(v, "label", "") == "const" and \
+                    _vattr(v, "type", "") in _PHP_NUMERIC_LITERAL_TYPES:
+                return True
+            # (int)/(float) casts and unary +/- over a numeric literal are
+            # numeric too (``-1`` arrives as unary over the literal).
+            if depth >= 2:
+                return False
+            vtype = _vattr(v, "type", "")
+            if vtype == "type_cast" and _vattr(v, "name", "") in (
+                    "int", "integer", "float", "double", "real"):
+                return True
+            if _vattr(v, "label", "") == NodeLabel.OPERATOR.value and \
+                    vtype in ("unary_op", "binary_op"):
+                for e in self._edge_out(vid, "ast"):
+                    if _vattr(e, "role", "") in ("left", "right", "operand", "expr"):
+                        if _numeric(e.target, depth + 1):
+                            return True
+            return False
+
+        verdict = any(
+            _numeric(e.target)
+            for e in self._edge_out(op_vid, "ast")
+            if _vattr(e, "role", "") in ("left", "right", "operand", "expr"))
+        _cache[op_vid] = verdict
+        return verdict
+
     # ── Fix 142h (CVE-2026-104126 JumpServer): safe-veto identity proof ──
     #
     # Rule 3a2's safe-defer treats the FIRST function use-target's (or any
@@ -10893,6 +11025,16 @@ class GraphAnalyzer:
                 # Fix 14: type cast operators also sanitize taint.
                 # (int), (float), (bool) etc. destroy string content.
                 if _vattr(uv, "type", "") == "type_cast" and _vattr(uv, "name", "") in _TYPE_CAST_SAFE:
+                    continue
+                # Fix 191d (CVE-2025-67325): PHP arithmetic operators yield a
+                # number — prune like a sanitizer (weak walker must share the
+                # main BFS verdicts, Fix 105 discipline).
+                # Fix 191d2: numeric-literal evidence only (array union keeps
+                # its element taint).
+                if (self.language == "php"
+                        and _vattr(uv, "type", "") == "binary_op"
+                        and _vattr(uv, "name", "") in _PHP_ARITH_BINARY_OPS
+                        and self._php_arith_yields_number(up_vid)):
                     continue
                 # Format-string sanitizer call node on the BFS path
                 # (e.g. echo sprintf('%d', $x)): prune like a sanitizer when
