@@ -8553,7 +8553,17 @@ class GraphAnalyzer:
         ".conf", ".ini", ".cnf", ".cfg", ".secret", ".secrets", ".ovpn", ".sh")
     _PHP_DAEMON_CONFIG_NAMES = (
         "crontab", "sshd_config", "sudoers", "authorized_keys",
-        "hosts", "fstab", "rc.conf", "sysctl.conf")
+        "hosts", "fstab", "rc.conf", "sysctl.conf",
+        # Fix 188 (CVE-2026-111222): pfSense /var/db/zoneinfo — the web UI
+        # timezone (system.php:288, validation = is_timezone() "does not end
+        # in '/'") is written there by system_timezone_configure()
+        # (system.inc:2380 file_put_contents("/var/db/zoneinfo", $timezone
+        # . "\n")) and read back by the root shell script rc.php_ini_setup
+        # (:164-165 TIMEZONE=$(cat /var/db/zoneinfo)) into the php.ini
+        # heredoc (:220 date.timezone="${TIMEZONE}") — a quote + newline
+        # injects directives (auto_prepend_file -> PHP as root on php-fpm
+        # restart; Netgate SA-26_29).
+        "zoneinfo")
 
     def _php_daemon_config_leaf(self, raw: str) -> bool:
         """True when a const string leaf names a daemon config file."""
