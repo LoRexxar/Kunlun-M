@@ -14677,7 +14677,31 @@ class GraphAnalyzer:
             op_list = self._validation_call_ops(_gv_file)
             _gv_ln_int = int(_gv_lineno or 0)
             idx = _bisect2.bisect_left(op_list, (_gv_ln_int, 0))
-            for i in range(idx):
+            # Fix 187c (CVE-2026-111219 pfSense): when the use site sits
+            # inside a function and the name is a function-local variable,
+            # the standalone-guard scan is bounded to the ENCLOSING function.
+            # PHP/Python locals are per-function: an ``is_numeric($x['k'])``
+            # in an earlier function of the same file says nothing about a
+            # same-named local of a later function.  Observed: vpn.inc:148
+            # ``is_numeric($pppoecfg['n_pppoe_maxlogin'])`` (vpn_pppoe_configure)
+            # was credited as a post-guard for the ``&$pppoecfg`` parameter of
+            # vpn_pppoe_updatesecret (:261) — the ``$pppoecfg['username']``
+            # leg of the mpd.secret write (:285) resolved code=-1 and the
+            # explode() passthrough fell to "return inconclusive".  Superglobals
+            # ($_GET/$_POST/...) are request-scoped, not function-scoped — they
+            # keep the whole-file window (pre-existing behaviour, anchor-safe).
+            # So do attribute / subscript chains (``self.url``, ``$this->x``,
+            # ``$arr['k']``): object state is shared across methods, and the
+            # old window is the only thing that credits a guard in a sibling
+            # method.  Only a plain local gets the function-bounded window.
+            _lo_int = 0
+            _vn = str(var_name)
+            if (func_vid is not None
+                    and not _vn.startswith("$_")
+                    and not any(_c in _vn for _c in (".", "->", "["))):
+                _lo_int = int(_vattr(self.graph.vs[func_vid], "lineno", 0) or 0)
+            i0 = _bisect2.bisect_left(op_list, (_lo_int, 0))
+            for i in range(i0, idx):
                 _, ov, ov_name = op_list[i]
                 if self._check_validation_call_matches(ov, ov_name, var_name):
                     return True
