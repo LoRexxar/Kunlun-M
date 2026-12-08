@@ -43,8 +43,25 @@ class CVI_7000(SingleRuleMixin):
         if sink_args:
             if len(sink_args) >= 1:
                 arg0 = sink_args[0]
+                # Fix 194e (CVE-2026-5366 Prefect <=3.6.24): a python argv
+                # LIST literal is flattened by the normalizer — every
+                # element of ``run_process(["git", "checkout",
+                # self._commit_sha], cwd=...)`` is its own sink_args entry
+                # carrying the SAME positional index.  The first element
+                # ('git', const) is not "the command": veto as hardcoded
+                # only when the WHOLE first positional argument is const.
+                # Entries without an index (non-scanner callers) keep the
+                # legacy first-entry check.
+                if any('arg_index' in _a for _a in sink_args):
+                    _pos0 = ([_a for _a in sink_args
+                              if str(_a.get('arg_index', '')) == '0']
+                             or [arg0])
+                else:
+                    _pos0 = [arg0]
                 # const/string literal → hardcoded command, not dangerous
-                if arg0.get('label') == 'const' or arg0.get('type') in ('string', 'constant'):
+                if all(_a.get('label') == 'const'
+                       or _a.get('type') in ('string', 'constant')
+                       for _a in _pos0):
                     return False
             return None
 

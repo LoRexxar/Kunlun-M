@@ -2962,6 +2962,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             return None
                         return ''.join(_parts) if _parts else None
 
+                    # Fix 194e (CVE-2026-5366 Prefect <=3.6.24): positional
+                    # index of each argument node.  The python normalizer
+                    # FLATTENS a list-literal argument — every element of
+                    # ``run_process(["git", "checkout", self._commit_sha],
+                    # cwd=...)`` is its own ast[role=arg] child carrying
+                    # the SAME arg_index — so a rule that vets "the first
+                    # argument" (CVI 7000 hardcoded-command veto) needs the
+                    # index to tell the first ELEMENT from the first
+                    # ARGUMENT; without it a tainted element behind a const
+                    # program name was vetoed as a hardcoded command (the
+                    # ``["git", "checkout", self._commit_sha]`` GT lines
+                    # never became rows although PB returned code=1).
+                    _arg_idx_194e = {}
+                    for _ae in graph.es.select(_source=sink.get('vid'), label='ast'):
+                        if _vattr(_ae, 'role', '') == 'arg':
+                            _arg_idx_194e[_ae.target] = str(_vattr(_ae, 'arg_index', ''))
+
                     for _av in arg_vids:
                         _avn = _vattr(graph.vs[_av], 'name', '')
                         _avt = _vattr(graph.vs[_av], 'type', '')
@@ -3079,6 +3096,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
+                            'arg_index': _arg_idx_194e.get(_av, ''),
                         })
 
                     main_input = sink_name  # default: sink function name
