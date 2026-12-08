@@ -155,6 +155,10 @@ class BranchType(str, Enum):
     CATCH = "catch"
     FINALLY = "finally"
     MATCH = "match"
+    # Fix 192a (CVE-2026-40114): python With/AsyncWith statement node
+    # (`<with>` / `<async with>`), carries ast[RHS] context expr and
+    # ast[LHS] `as` targets plus the binding dfg edge.
+    WITH = "with"
 
 
 class ImportType(str, Enum):

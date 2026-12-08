@@ -245,6 +245,11 @@ class Normalizer:
             return self._walk_try(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
+        # Fix 192a (CVE-2026-40114): With / AsyncWith statement
+        if isinstance(ast_node, (ast.With, ast.AsyncWith)):
+            return self._walk_with(
+                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
+            )
         if isinstance(ast_node, ast.Match):
             return self._walk_match(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -1142,6 +1147,91 @@ class Normalizer:
                 )
             ctx_stack.pop()
 
+        ctx_stack.pop()
+        return pos
+
+    # ===================================================================
+    # Branch: With / AsyncWith  (Fix 192a, CVE-2026-40114)
+    # ===================================================================
+
+    def _walk_with(self, node, add_node, add_edge,
+                   ctx_stack, file_path, depth) -> int:
+        """With / AsyncWith statement.
+
+        Before Fix 192a (CVE-2026-40114 PraisonAI jobs API SSRF) the
+        statement had no handler and fell through ``_walk_children``:
+        the context expression, the ``as`` target and the body were
+        emitted as orphans of the enclosing scope — no ``<with>``
+        node, no own edge, and above all NO definition edge from the
+        context expression to the bound name.  ``async with
+        httpx.AsyncClient(timeout=30.0) as client: await
+        client.post(job.webhook_url, ...)`` therefore left ``client``
+        with zero dfg in-edges, so the Fix 134 typed-receiver
+        resolution (constructor reaching def → use stub → qualified
+        alias) could never type it, the call stayed an unqualified
+        ``client.post`` and the SSRF sink family (CVI 7004) never saw
+        it (first scan task 9952: ``httpx.AsyncClient(...)`` itself
+        was the only sink candidate in the chain).
+
+        Shape mirrors ``<for>``: ast[RHS] → context expression,
+        ast[LHS] → every ``as`` target leaf, plus the BINDING dfg edge
+        (context expr → target) — the same definition edge the
+        assignment form ``client = httpx.AsyncClient()`` carries.
+        Multiple ``withitem``s (``with a() as x, b() as y:``) are
+        each bound; a context-only item (no ``as``) gets no target.
+        """
+        lineno = node.lineno if hasattr(node, "lineno") else 0
+        end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
+        is_async = isinstance(node, ast.AsyncWith)
+
+        pos = add_node({
+            "label": NodeLabel.BRANCH.value,
+            "name": "<async with>" if is_async else "<with>",
+            "lineno": lineno,
+            "end_lineno": end_lineno,
+            "language": self.language,
+            "attrs": {
+                "type": BranchType.WITH.value,
+                "condition": "",
+                "raw_type": "AsyncWith" if is_async else "With",
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        for item in node.items:
+            ctx_pos = self._walk_node(
+                item.context_expr, add_node, add_edge, ctx_stack,
+                file_path, 0,
+            )
+            if ctx_pos is not None:
+                self._ast_edge(add_edge, pos, ctx_pos, AstRole.RHS.value)
+            if item.optional_vars is None:
+                continue
+            # tuple targets (`with a() as (x, y):`) — walk each leaf like
+            # the Fix 94 for-target handling so every bound name gets the
+            # ast[LHS] edge and the binding dfg edge.
+            _targets = [item.optional_vars]
+            if isinstance(item.optional_vars, (ast.Tuple, ast.List)):
+                _targets = list(item.optional_vars.elts)
+            for _tgt in _targets:
+                target_pos = self._walk_node(
+                    _tgt, add_node, add_edge, ctx_stack, file_path, 0,
+                )
+                if target_pos is None:
+                    continue
+                self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
+                if ctx_pos is not None:
+                    add_edge({
+                        "label": EdgeLabel.DFG.value,
+                        "source": ctx_pos,
+                        "target": target_pos,
+                    })
+
+        # body
+        ctx_stack.append((pos, NodeLabel.BRANCH.value))
+        for idx, child in enumerate(node.body):
+            self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
         ctx_stack.pop()
         return pos
 
