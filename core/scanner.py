@@ -253,6 +253,23 @@ _PATH_SINK_INDEX = {
     "files.copy": 1,
     # Java Files.move(source, target): target is arg1.
     "files.move": 1,
+    # Fix 191b (CVE-2025-67325): upload-destination wrappers — the DESTINATION
+    # path argument is the unrestricted-upload surface (CVI 1016); the source
+    # argument is the server-generated tmp path (or a GD resource) and must
+    # never fire the sink.  PrestaShop ImageManager (classes/ImageManager.php
+    # @ QloApps 1.7.0): resize($src_file, $dst_file, ...) :142, cut($src_file,
+    # $dst_file, ...) :436, thumbnail($image, $cache_image, ...) :49 (writes
+    # _PS_TMP_IMG_DIR_.$cache_image), write($type, $resource, $filename) :514.
+    "imagemanager.resize": 1,
+    "imagemanager.cut": 1,
+    "imagemanager.thumbnail": 1,
+    "imagemanager.write": 2,
+    # move_uploaded_file($from, $to): arg1 is the destination path — the
+    # canonical unrestricted-upload shape ``move_uploaded_file($tmp, $dir .
+    # $_FILES['f']['name'])`` was invisible before Fix 191c/191b (BOTH
+    # $_FILES members are non-sources; no path-only context ever activated
+    # the client-filename source).  arg0 is the server tmp path.
+    "move_uploaded_file": 1,
 }
 
 # Fix 167e (CVE-2026-32871 FastMCP): SSRF URL-position sinks.  The
@@ -1977,6 +1994,25 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # If arg is an operator (e.g. new InputSource(...)),
                         # recursively trace sub-args for controllable data
                         if arg_label == 'operator':
+                            # Fix 191c (CVE-2025-67325): the path argument of a
+                            # php path-only (upload-destination) sink may be an
+                            # operator (``$dir . $name`` with $name =
+                            # $_FILES['f']['name']) — every parameters_back on
+                            # its sub-args runs under the upload-dst context so
+                            # the client filename is a source there (and only
+                            # there).
+                            _up191_op = (path_only_idx >= 0 and i == path_only_idx
+                                         and lang == 'php')
+
+                            def _pb191(_v):
+                                if _up191_op:
+                                    analyzer._upload_dst_arg_depth += 1
+                                try:
+                                    return analyzer.parameters_back(_v)
+                                finally:
+                                    if _up191_op:
+                                        analyzer._upload_dst_arg_depth -= 1
+
                             def _deep_trace_args(op_vid, depth=0, max_depth=3):
                                 """Recursively trace operator sub-args for controllable data."""
                                 if depth >= max_depth:
@@ -2185,7 +2221,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     for _re80b in graph.es.select(_target=op_vid, label="dfg"):
                                         _rv80b = graph.vs[_re80b.source]
                                         if _vattr(_rv80b, "label", "") in ("identifier", "parameter"):
-                                            _sr80b = analyzer.parameters_back(_re80b.source)
+                                            _sr80b = _pb191(_re80b.source)
                                             if _sr80b is not None and _sr80b.is_controllable:
                                                 return _sr80b, None
                                 _tp80b = _vattr(graph.vs[op_vid], "taint_passthrough", []) or []
@@ -2216,7 +2252,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                             if _r80b is not None and _r80b.is_controllable:
                                                 return _r80b, None
                                         else:
-                                            _sr80b = analyzer.parameters_back(_ae80b.target)
+                                            _sr80b = _pb191(_ae80b.target)
                                             if _sr80b is not None and _sr80b.is_controllable:
                                                 return _sr80b, None
                                 _all_use_targets_empty = True
@@ -2356,7 +2392,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                                     chain=[{"step": "repair", "vid": _rhs_call,
                                                             "name": _rhs_callee, "code": 2}],
                                                     path=[_rhs_call]), None
-                                        sr = analyzer.parameters_back(sub_vid)
+                                        sr = _pb191(sub_vid)
                                         if sr is not None and sr.is_controllable:
                                             return sr, None
                                         if sr is not None and not sr.is_uncontrollable and u is None:
@@ -2433,7 +2469,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # sentinel context — everywhere else it is None and PB
                         # collapsed to zero findings.  Reverted.)
                         _pb_an = _probe_an if (sink.get('rule_hint') and lang == 'php') else analyzer
-                        r = _pb_an.parameters_back(arg_vid)
+                        # Fix 191c (CVE-2025-67325): while walking the
+                        # DESTINATION-path argument of an upload sink
+                        # (path-only index), $_FILES[...]['name'] — the
+                        # client-supplied original filename — is the CWE-434
+                        # source (the extension the attacker picked is what
+                        # lands under the web root).  Everywhere else it
+                        # stays the server-non-source it always was
+                        # (graph_analyzer._FILES_NON_SOURCE_MEMBERS).
+                        _up191 = (path_only_idx >= 0 and i == path_only_idx
+                                  and lang == 'php')
+                        if _up191:
+                            _pb_an._upload_dst_arg_depth += 1
+                        try:
+                            r = _pb_an.parameters_back(arg_vid)
+                        finally:
+                            if _up191:
+                                _pb_an._upload_dst_arg_depth -= 1
                         if r is not None:
                             if r.is_controllable:
                                 # callable_only sink: 检查 callable 参数是否有 null/空
@@ -3088,6 +3140,50 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             pass
 
                     matched_rule = None
+
+                    # Fix 191e (CVE-2025-67325): CVI 1016 = unrestricted
+                    # UPLOAD.  On a path-only upload sink (ImageManager.*,
+                    # move_uploaded_file) the surface is the client-chosen
+                    # FILENAME/extension carried by $_FILES, so the verdict
+                    # must carry $_FILES-origin evidence.  A destination path
+                    # tainted only by unrelated request/property/DB data
+                    # (cross-file property store → $_POST, unresolved-call
+                    # passthrough, getAssoShop source-summary) is a write to
+                    # a tainted path (CVI 1017's surface), not an upload:
+                    # after Fix 191a/191b those chains would have produced 9
+                    # FPs on QloApps' own framework (ImageManager.php:83/261,
+                    # FileUploader.php:244/254, AdminTab.php:1734,
+                    # WebserviceSpecificManagementImages.php:1048/1230/1246/
+                    # 1251) while the GT chain's reason is "superglobal
+                    # '$_FILES'".  The 1017 candidate for the same sink (e.g.
+                    # move_uploaded_file with a $_POST path) is unaffected:
+                    # this veto only skips the 1016 nomination.
+                    _upload_sink_191 = (lang == 'php' and path_only_idx >= 0)
+                    _files_origin_191 = None
+                    if _upload_sink_191 and result is not None:
+                        _files_origin_191 = False
+                        _rr191 = str(getattr(result, 'reason', '') or '')
+                        if '$_FILES' in _rr191 or '$_files' in _rr191.lower():
+                            _files_origin_191 = True
+                        if not _files_origin_191:
+                            for _c191e in (getattr(result, 'chain', None) or []):
+                                try:
+                                    _c191s = str(_c191e)
+                                    if '$_FILES' in _c191s or '$_files' in _c191s.lower():
+                                        _files_origin_191 = True
+                                        break
+                                except Exception:
+                                    pass
+                        if not _files_origin_191:
+                            for _p191e in (getattr(result, 'path', None) or []):
+                                try:
+                                    _p191n = str(_vattr(graph.vs[_p191e], 'name', '') or '').strip()
+                                    if _p191n.startswith('$_FILES'):
+                                        _files_origin_191 = True
+                                        break
+                                except Exception:
+                                    pass
+
                     # ════════ sink-loop segment 6/6: PRESENCE RULES ════════
                     # (require_taint=False family · Fix 35d/60 gating)
 
@@ -3100,6 +3196,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     matched_rules.sort(
                         key=lambda _r: 0 if getattr(_r, 'require_taint', True) is False else 1)
                     for candidate_rule in matched_rules:
+                        # Fix 191e: CVI 1016 nomination requires $_FILES
+                        # origin evidence on a path-only upload sink (see
+                        # _files_origin_191 above); fall through to any
+                        # other matched rule (CVI 1017 for the same sink).
+                        if (str(getattr(candidate_rule, 'svid', '')) == '1016'
+                                and _upload_sink_191
+                                and getattr(candidate_rule, 'require_taint', True) is not False
+                                and _files_origin_191 is False):
+                            logger.debug(
+                                '[CVI-1016] upload sink %s vid=%s has no '
+                                '$_FILES origin evidence (%s) — not an '
+                                'unrestricted upload', sink_name,
+                                sink.get('vid'), getattr(result, 'reason', ''))
+                            continue
                         if hasattr(candidate_rule, 'main') and callable(candidate_rule.main):
                             try:
                                 # All rules use unified signature:
