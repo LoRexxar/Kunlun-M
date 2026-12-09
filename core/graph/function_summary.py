@@ -432,6 +432,7 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
             # favour detection).
             _safe_classes158a = None
             _safe_src_langs_166b: set[str] = set()
+            _safe_py_class_vids_199a: set[int] | None = None
             if best == "safe":
                 _safe_classes158a = {
                     _cls158a(fn_full)
@@ -531,7 +532,93 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
                             and _lang166b
                             and _lang166b not in _safe_src_langs_166b):
                         continue
+                    # Fix 199a (CVE-2026-7873 / GT CVE-2026-10561): the 158a
+                    # identity gate is BLIND on python — a python def's
+                    # fullname is the bare name ('run', no class part) — so
+                    # by the calibrated propagation ONE own-safe method
+                    # stamped 'safe' onto EVERY same-named real python def.
+                    # Langflow 1.9.3 full tree: GleanAPIWrapper.run /
+                    # NeedleComponent.run / WikidataAPIWrapper.run are
+                    # own-safe (their return is an outbound httpx response);
+                    # the stamp turned LangflowRunnerExperimental.run and
+                    # Component.run (own passthrough) plus three own-unknown
+                    # `run` defs into vetoes, and the analyzer's ANY-safe
+                    # pre-check then killed
+                    # ``python_repl.run(self.python_code)`` (langchain
+                    # PythonREPL.run -> exec, the 10561 GT) on every
+                    # full-tree scan while the mini (no same-name safe def)
+                    # still detected it.  A 'safe' stamp is a VETO and needs
+                    # identity proof (Fix 101/102a/158a doctrine): a python
+                    # real METHOD only receives 'safe' from a def of the
+                    # SAME class node (142h uses the same owner-class
+                    # identity).  Module-level functions (no owning class)
+                    # keep the calibrated propagation, like PHP globals;
+                    # source/passthrough keep propagating on name.
+                    if best == "safe" and not ext and _lang166b == "python":
+                        _tgt_cls199a = _py_owner_class_vid(graph, vid)
+                        if _tgt_cls199a is not None:
+                            if _safe_py_class_vids_199a is None:
+                                _safe_py_class_vids_199a = {
+                                    _cv199a
+                                    for _v2, _fst2, _, _ext2, _lang2 in entries
+                                    if _fst2 == "safe" and _lang2 == "python"
+                                    and not _ext2
+                                    for _cv199a in (_py_owner_class_vid(graph, _v2),)
+                                    if _cv199a is not None
+                                }
+                            if _tgt_cls199a not in _safe_py_class_vids_199a:
+                                continue
                     graph.vs[vid]["func_summary_type"] = best
+
+
+_py_cls_vid_cache: dict[int, tuple[int, dict[int, int]]] = {}  # id(graph) -> (vcount, {fvid: class vid})
+
+_UNSET_199A = -1
+
+
+def _py_owner_class_vid(graph: "ig.Graph", fvid: int) -> int | None:
+    """Fix 199a: vid of the class node owning python function *fvid* (a
+    method, or a function nested one level inside a method); ``None`` for a
+    module-level function.  Walks own (fallback ast) parents, memoized per
+    graph."""
+    from utils.igraph_compat import _vattr
+
+    key = id(graph)
+    entry = _py_cls_vid_cache.get(key)
+    if entry is None or entry[0] != graph.vcount():
+        if len(_py_cls_vid_cache) > 8:
+            for k in [k for k, v in _py_cls_vid_cache.items()
+                      if v[0] != graph.vcount()][:4]:
+                _py_cls_vid_cache.pop(k, None)
+        entry = _py_cls_vid_cache[key] = (graph.vcount(), {})
+    memo = entry[1]
+    if fvid in memo:
+        return None if memo[fvid] == _UNSET_199A else memo[fvid]
+    found: int | None = None
+    try:
+        for lbl in ("own", "ast"):
+            parents = [e.source for e in graph.es[graph.incident(fvid, mode="in")]
+                       if e["label"] == lbl]
+            for p in parents:
+                pl = _vattr(graph.vs[p], "label", "")
+                if pl == "class":
+                    found = p
+                    break
+                if pl == "function" and lbl == "own":
+                    for e2 in graph.es[graph.incident(p, mode="in")]:
+                        if (e2["label"] == "own"
+                                and _vattr(graph.vs[e2.source], "label", "")
+                                == "class"):
+                            found = e2.source
+                            break
+                if found is not None:
+                    break
+            if found is not None or parents:
+                break
+    except Exception:
+        found = None
+    memo[fvid] = _UNSET_199A if found is None else found
+    return found
 
 
 _PROP_INDEX_CACHE: list = [None, None]  # [weakref(graph), {name: [vid, ...]}]
