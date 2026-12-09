@@ -538,7 +538,7 @@ def scan_single(target_directory, single_rule, files=None, language=None, tamper
 
 
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
-         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False):
+         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None):
     """Graph-based scan — AST 图扫描引擎入口"""
     r = Rule(language)
     rules = r.rules(special_rules)
@@ -713,10 +713,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         except Exception as e:
             logger.warning('[SCAN] Failed to mark stale results: %s', e)
 
+    from core.graph.graph_pipeline import load_cached_graph, scan_input_digest, save_scan_graph
+    if input_digest is None and (a_sid or not no_cache):
+        input_digest = scan_input_digest(target_directory, files)
+
     if not no_cache:
         try:
-            from core.graph.graph_pipeline import load_cached_graph
-            cached_graph, cache_info = load_cached_graph(target_directory)
+            cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
             if cached_graph is not None and cache_info.get("reason") is None:
                 # 有有效缓存
                 if not auto_yes:
@@ -741,22 +744,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # 缓存命中且有 scan_id 时，确保图保存到当前 scan 的 workspace
             if graph is not None and a_sid:
                 try:
-                    from core.graph.workspace import ensure_scan_dir, get_workspace_db
-                    from core.graph.graph_io import AstGraphIO
-                    from core.graph.sqlite_index import ScanRecord
-                    scan_dir = ensure_scan_dir(a_sid)
-                    gio = AstGraphIO(scan_dir)
-                    meta = gio.save(graph)
-                    sr = ScanRecord(get_workspace_db())
-                    sr.upsert(
-                        scan_id=a_sid,
-                        language=language[0] if language else None,
-                        target=target_directory,
-                        graph_path=meta["file_path"],
-                        node_count=graph.vcount(),
-                        edge_count=graph.ecount(),
-                    )
-                    logger.info('[SCAN] [GRAPH] Cached graph saved to workspace/%s', a_sid)
+                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                    cache_info["file_count"])
                 except Exception as e:
                     logger.warning('[SCAN] [GRAPH] Failed to save cached graph to workspace/%s: %s', a_sid, e)
         except Exception as e:
@@ -770,7 +759,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # db_path 传 None，让 pipeline 根据 scan_id 自动使用 workspace DB
             # 仅在无 scan_id 时 fallback 到主库（保持 analyze 子命令可用）
             db_path = os.path.join(BASE_DIR, 'db', 'kunlun.db') if not a_sid else None
-            graph = build_ast_graph(files=files, language=language, target_directory=target_directory, db_path=db_path, scan_id=a_sid)
+            graph = build_ast_graph(files=files, language=language, target_directory=target_directory,
+                                    db_path=db_path, scan_id=a_sid, input_digest=input_digest)
             logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
         except Exception as e:
             logger.warning('[SCAN] [GRAPH] Build failed: %s', e)

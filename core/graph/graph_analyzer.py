@@ -10276,8 +10276,10 @@ class GraphAnalyzer:
             if vtype == "type_cast" and _vattr(v, "name", "") in (
                     "int", "integer", "float", "double", "real"):
                 return True
-            if _vattr(v, "label", "") == NodeLabel.OPERATOR.value and \
-                    vtype in ("unary_op", "binary_op"):
+            name = _vattr(v, "name", "")
+            # 空合并等运算仍可能返回数组，不能传递数值证明。
+            if ((vtype == "binary_op" and name in _PHP_ARITH_BINARY_OPS)
+                    or (vtype == "unary_op" and name in ("+", "-"))):
                 for e in self._edge_out(vid, "ast"):
                     if _vattr(e, "role", "") in ("left", "right", "operand", "expr"):
                         if _numeric(e.target, depth + 1):

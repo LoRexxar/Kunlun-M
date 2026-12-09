@@ -55,11 +55,11 @@ class GraphQueryBuilder:
         self.language = language
         self._analyzer = None  # 延迟构建，按需初始化
 
-    def _ensure_analyzer(self):
+    def _ensure_analyzer(self, language=None):
         """延迟构建 GraphAnalyzer 索引，只在需要 taint 分析时触发。"""
-        if self._analyzer is None:
-            from core.graph.graph_analyzer import GraphAnalyzer
-            self._analyzer = GraphAnalyzer(self.graph, self.language)
+        language = language or self.language
+        if self._analyzer is None or self._analyzer.language != language:
+            self._analyzer = GraphAnalyzer(self.graph, language)
         return self._analyzer
 
     def _quick_sink_count(self) -> int:
@@ -357,11 +357,11 @@ class GraphQueryBuilder:
             - arg_index: which argument was traced
             - result: AnalysisResult details (code, source, path, etc.)
         """
-        sinks = self._ensure_analyzer().find_sinks()
         results = []
-
-        # Find file node for scoping
         file_vid = self._find_file_vid(file_path)
+        language = _vattr(self.graph.vs[file_vid], "language") if file_vid is not None else None
+        analyzer = self._ensure_analyzer(language)
+        sinks = analyzer.find_sinks()
 
         for sink in sinks:
             if sink["lineno"] != line:
@@ -375,7 +375,7 @@ class GraphQueryBuilder:
                 continue
 
             for i, arg_vid in enumerate(sink.get("arg_vids", [])):
-                analysis = self._ensure_analyzer().parameters_back(arg_vid)
+                analysis = analyzer.parameters_back(arg_vid)
                 results.append({
                     "sink": {
                         "name": sink["name"],

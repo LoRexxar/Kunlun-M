@@ -5,8 +5,9 @@
     workspace/
         kunlun.db              # 共享 SQLite（ast_node_index + file_hash + scans）
         <scan_id>/             # 例: 42
-            graph.graphmlz     # 图持久化
-            meta.json          # 元数据
+            graphs.sqlite3     # 当前各语言图的索引
+            part-*/graph.pkz   # 独立构建的语言图
+            part-*/meta.json   # 图完整性信息
 """
 
 from __future__ import annotations

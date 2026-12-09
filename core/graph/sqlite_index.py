@@ -15,6 +15,7 @@ models 迁移的复杂性。所有写操作使用事务（``with conn:``）。
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime
 
@@ -455,6 +456,30 @@ class ScanRecord:
                 ),
             )
 
+    def publish_graph(self, scan_id, target, scope, digest, directory, meta, file_count):
+        """在同一事务中发布已写完的语言图并更新任务汇总。"""
+        from core.graph.graph_io import AstGraphIO
+
+        scan_dir = os.path.dirname(directory)
+        index_path = AstGraphIO(scan_dir).index_path
+        self.ensure_tables()
+        with self._get_conn() as conn:
+            conn.execute("ATTACH DATABASE ? AS task", (index_path,))
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""CREATE TABLE IF NOT EXISTS task.parts (
+                scope TEXT PRIMARY KEY, digest TEXT, directory TEXT NOT NULL,
+                file_count INTEGER, node_count INTEGER, edge_count INTEGER, file_size INTEGER
+            )""")
+            conn.execute("""INSERT OR REPLACE INTO task.parts
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (scope, digest, os.path.basename(directory), file_count,
+                 meta["node_count"], meta["edge_count"], meta["file_size"]))
+            conn.execute("""INSERT OR REPLACE INTO scans
+                (id, language, target, graph_path, file_count, node_count, edge_count, created_at)
+                SELECT ?, GROUP_CONCAT(scope), ?, ?, SUM(file_count),
+                       SUM(node_count), SUM(edge_count), ? FROM task.parts""",
+                (int(scan_id), target, index_path, _iso_now()))
+
     def get_latest(self) -> dict | None:
         """返回最近一次扫描记录。
 
@@ -483,7 +508,7 @@ class ScanRecord:
             row = cur.fetchone()
             return dict(row) if row else None
 
-    def get_by_target(self, target: str) -> dict | None:
+    def get_by_target(self, target: str, language: str | None = None) -> dict | None:
         """按 target 路径查询最近一次扫描记录。
 
         Args:
@@ -495,8 +520,10 @@ class ScanRecord:
         self.ensure_tables()
         with self._get_conn() as conn:
             cur = conn.execute(
-                "SELECT * FROM scans WHERE target = ? ORDER BY id DESC LIMIT 1",
-                (target,),
+                """SELECT * FROM scans WHERE target = ?
+                   AND (? IS NULL OR instr(',' || language || ',', ',' || ? || ',') > 0)
+                   ORDER BY id DESC LIMIT 1""",
+                (target, language, language),
             )
             row = cur.fetchone()
             return dict(row) if row else None

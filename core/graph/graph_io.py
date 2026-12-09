@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 from datetime import datetime
 
 __all__ = ["AstGraphIO"]
@@ -76,6 +77,7 @@ class AstGraphIO:
         # New format: gzip pickle (.pkz). Falls back to legacy .graphmlz on load.
         self.graph_path = os.path.join(graph_dir, "graph.pkz")
         self.legacy_path = os.path.join(graph_dir, "graph.graphmlz")
+        self.index_path = os.path.join(graph_dir, "graphs.sqlite3")
         self.meta_path = os.path.join(graph_dir, "meta.json")
 
     def save(self, graph: "igraph.Graph") -> dict:  # type: ignore[name-defined]
@@ -136,6 +138,20 @@ class AstGraphIO:
             igraph.Graph 对象；文件不存在、meta 缺失或哈希不匹配时
             返回 ``None``。
         """
+        if os.path.isfile(self.index_path):
+            import igraph as ig
+            with sqlite3.connect(self.index_path) as conn:
+                rows = conn.execute("SELECT directory FROM parts ORDER BY rowid").fetchall()
+            graphs = []
+            for (directory,) in rows:
+                graph = AstGraphIO(os.path.join(self.graph_dir, directory)).load()
+                if graph is None:
+                    return None
+                graphs.append(graph)
+            if not graphs:
+                return None
+            return graphs[0] if len(graphs) == 1 else ig.disjoint_union(graphs)
+
         if not self.exists():
             return None
 
@@ -193,7 +209,7 @@ class AstGraphIO:
 
     def exists(self) -> bool:
         """判断图文件是否存在（新格式或旧格式）。"""
-        return os.path.isfile(self.graph_path) or os.path.isfile(self.legacy_path)
+        return any(os.path.isfile(path) for path in (self.index_path, self.graph_path, self.legacy_path))
 
     def delete(self) -> bool:
         """删除图文件和 meta.json。
@@ -202,7 +218,7 @@ class AstGraphIO:
             是否成功删除（任一文件存在并被删除即返回 ``True``）。
         """
         ok = False
-        for path in (self.graph_path, self.legacy_path, self.meta_path):
+        for path in (self.index_path, self.graph_path, self.legacy_path, self.meta_path):
             if os.path.isfile(path):
                 try:
                     os.remove(path)
@@ -219,6 +235,9 @@ class AstGraphIO:
         Returns:
             文件大小；不存在时返回 0。
         """
+        if os.path.isfile(self.index_path):
+            with sqlite3.connect(self.index_path) as conn:
+                return conn.execute("SELECT COALESCE(SUM(file_size), 0) FROM parts").fetchone()[0]
         if not self.exists():
             return 0
         if os.path.isfile(self.graph_path):
@@ -254,6 +273,13 @@ class AstGraphIO:
         Returns:
             meta 字典；文件不存在或解析失败时返回 ``None``。
         """
+        if os.path.isfile(self.index_path):
+            with sqlite3.connect(self.index_path) as conn:
+                nodes, edges, size = conn.execute(
+                    "SELECT SUM(node_count), SUM(edge_count), SUM(file_size) FROM parts"
+                ).fetchone()
+            return {"file_path": self.index_path, "node_count": nodes, "edge_count": edges,
+                    "file_size": size, "content_hash": _md5_file(self.index_path)}
         if not os.path.isfile(self.meta_path):
             return None
         try:

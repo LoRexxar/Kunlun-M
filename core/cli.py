@@ -347,13 +347,16 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         # 拆开 6 个语言全流程合计 647s）。
         _scan_langs = main_language if isinstance(main_language, list) else [main_language]
         _scan_langs = [l for l in _scan_langs if l] or main_language
+        from core.graph.graph_pipeline import scan_input_digest
+        input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
         for _si, _sl in enumerate(_scan_langs, 1):
             if len(_scan_langs) > 1:
                 logger.info('[CLI] [ALL-MODE] %d/%d scanning language %s',
                             _si, len(_scan_langs), _sl)
             scan(target_directory=target_directory, a_sid=a_sid, s_sid=s_sid, special_rules=pa.special_rules,
                  language=[_sl], framework=main_framework, file_count=file_count, extension_count=len(files),
-                 files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache, auto_yes=auto_yes)
+                 files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
+                 auto_yes=auto_yes, input_digest=input_digest)
 
         # show result
         display_result(task_id)

@@ -19,6 +19,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import sqlite3
+import tempfile
 from typing import TYPE_CHECKING
 
 from utils.log import logger
@@ -100,6 +102,56 @@ _LANG_ALIASES = {
     "cs": "csharp",
     "kt": "kotlin",
 }
+
+_MAX_GRAPH_FILE_SIZE = 512 * 1024
+
+
+def _source_path(target, path):
+    if not target or os.path.isabs(path):
+        return path
+    for base in (target, os.path.dirname(target), ""):
+        candidate = os.path.join(base, path)
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(target, path)
+
+
+def scan_input_digest(target, files):
+    """将本次实际输入的文件名和内容一起纳入缓存校验。"""
+    digest = hashlib.sha256()
+    paths = {_source_path(target, path) for _, group in files or []
+             for path in group.get("list", [])}
+    for path in sorted(paths):
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        # 超出建图上限的文件只需标记，缩小到可解析范围时会使缓存失效。
+        checksum = _compute_file_hash(path) if size <= _MAX_GRAPH_FILE_SIZE else "oversize"
+        if not checksum:
+            return None
+        digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
+    return digest.hexdigest() if paths else None
+
+
+def _language_scope(languages):
+    if isinstance(languages, str):
+        languages = [languages]
+    return ",".join(sorted({_LANG_ALIASES.get(lang.lower(), lang.lower())
+                            for lang in languages or [] if lang}))
+
+
+def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
+    from core.graph.workspace import ensure_scan_dir, get_workspace_db
+    from core.graph.graph_io import AstGraphIO
+    from core.graph.sqlite_index import ScanRecord
+
+    # 写完独立图文件后再发布索引，并发读取者可继续读取上一版。
+    directory = tempfile.mkdtemp(prefix="part-", dir=ensure_scan_dir(scan_id))
+    meta = AstGraphIO(directory).save(graph)
+    ScanRecord(get_workspace_db()).publish_graph(
+        scan_id, target, _language_scope(languages), digest, directory, meta, file_count)
+
 
 # tree-sitter module name mapping
 _TS_MODULE_MAP = {
@@ -283,6 +335,7 @@ def build_ast_graph(
     graph_dir: str | None = None,
     db_path: str | None = None,
     scan_id: int | str | None = None,
+    input_digest: str | None = None,
 ):
     """从 Pretreatment 的 ``pre_result`` 构建 AST 图。
 
@@ -336,6 +389,7 @@ def build_ast_graph(
     file_only_count = 0
     errors = 0
 
+    scan_languages = language or (pretreatment.lan if pretreatment else [])
     if files and language:
         # ── New path: iterate files directly, bypass pretreatment ──
         logger.debug("[GraphPipeline] New path: files=%d entries, language=%s", len(files), language)
@@ -361,30 +415,7 @@ def build_ast_graph(
             if not isinstance(file_data, dict) or "list" not in file_data:
                 continue
             for filepath in file_data["list"]:
-                # files 列表中的路径可能是相对路径，需要拼接 target_directory。
-                # Fix 40: file 模式（-t 指向单个文件）下 target_directory 本身
-                # 就是那个文件的完整路径，Directory.collect_files 已把文件名
-                # 剥离为相对路径（'admin-panel.php'），再 join 会产生
-                # '/path/file.php/file.php' → Parse OSError → empty AST →
-                # 单文件扫描静默 0 结果（CVE-2026-111990 admin-panel.php 漏报
-                # 现场）。拼接前先验证产物存在，不存在则回退原路径。
-                if target_directory and not os.path.isabs(filepath):
-                    _joined = os.path.join(target_directory, filepath)
-                    if os.path.exists(_joined):
-                        abs_filepath = _joined
-                    else:
-                        # file 模式：target_directory 本身是文件，相对路径的
-                        # 真实容器是其父目录。
-                        _by_dirname = os.path.join(
-                            os.path.dirname(target_directory), filepath)
-                        if os.path.exists(_by_dirname):
-                            abs_filepath = _by_dirname
-                        elif os.path.exists(filepath):
-                            abs_filepath = filepath
-                        else:
-                            abs_filepath = _joined
-                else:
-                    abs_filepath = filepath
+                abs_filepath = _source_path(target_directory, filepath)
                 file_ext = os.path.splitext(abs_filepath)[1].lower()
 
                 # 跳过特殊文件（minified / vendor / bundled 等）
@@ -402,7 +433,7 @@ def build_ast_graph(
                 # (.min.js / node_modules / jquery); 512KB keeps a guard
                 # against generated garbage without dropping real code.
                 try:
-                    if os.path.getsize(abs_filepath) > 512 * 1024:
+                    if os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE:
                         skipped_large += 1
                         continue
                 except OSError:
@@ -649,31 +680,10 @@ def build_ast_graph(
     # 保存图到 workspace/<scan_id>/
     if graph.vcount() > 0 and scan_id:
         try:
-            from core.graph.workspace import ensure_scan_dir, get_workspace_db
-            from core.graph.graph_io import AstGraphIO
-            from core.graph.sqlite_index import ScanRecord
-            scan_dir = ensure_scan_dir(scan_id)
-            gio = AstGraphIO(scan_dir)
-            meta = gio.save(graph)
-            sr = ScanRecord(get_workspace_db())
-            # 优先使用 language/target_directory 参数，fallback 到 pretreatment
-            scan_language = (language[0] if language else None) or (
-                pretreatment.lan[0] if pretreatment and pretreatment.lan else None
-            )
-            scan_target = target_directory or (
-                pretreatment.target_directory if pretreatment else None
-            )
-            sr.upsert(
-                scan_id=scan_id,
-                language=scan_language,
-                target=scan_target,
-                graph_path=meta["file_path"],
-                file_count=processed_count,
-                node_count=graph.vcount(),
-                edge_count=graph.ecount(),
-            )
-            logger.info("[GraphPipeline] Graph saved to %s (%d nodes, %d edges)",
-                       scan_dir, graph.vcount(), graph.ecount())
+            scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
+            if input_digest is None and files:
+                input_digest = scan_input_digest(scan_target, files)
+            save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
 
             # Fix 58 (observability): parse-coverage report. Files the parser
             # could not handle used to disappear with only a warning log;
@@ -726,7 +736,7 @@ def get_source_registries() -> dict:
 # load_cached_graph
 # ---------------------------------------------------------------------------
 
-def load_cached_graph(target: str) -> tuple["igraph.Graph | None", dict]:
+def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["igraph.Graph | None", dict]:
     """尝试从 workspace 中加载同一 target 的缓存图。
 
     查找逻辑：
@@ -761,7 +771,8 @@ def load_cached_graph(target: str) -> tuple["igraph.Graph | None", dict]:
 
     # 1. 查 scans 表找同 target 的最新记录
     sr = ScanRecord(db_path)
-    record = sr.get_by_target(target)
+    scope = _language_scope(language)
+    record = sr.get_by_target(target, scope or None)
     if not record:
         logger.debug("[GraphPipeline] No cached scan for target: %s", target)
         return None, {"reason": "no_record"}
@@ -785,11 +796,26 @@ def load_cached_graph(target: str) -> tuple["igraph.Graph | None", dict]:
     # 2. 加载图（AstGraphIO.load 会验证 content_hash）
     graph_dir = os.path.dirname(graph_path)
     gio = AstGraphIO(graph_dir)
+    if scope:
+        # 老任务可能已经把其他语言图登记成当前语言，供查看但不复用。
+        if graph_path != gio.index_path or not input_digest:
+            return None, {"reason": "unverified_scope"}
+        with sqlite3.connect(gio.index_path) as conn:
+            part = conn.execute(
+                "SELECT directory, file_count, node_count, edge_count FROM parts WHERE scope = ? AND digest = ?",
+                (scope, input_digest)).fetchone()
+        if part is None:
+            return None, {"reason": "scope_or_inputs_changed"}
+        gio = AstGraphIO(os.path.join(graph_dir, part[0]))
+        info.update(language=scope, file_count=part[1], node_count=part[2], edge_count=part[3])
     graph = gio.load()
     if graph is None:
         logger.warning("[GraphPipeline] Cached graph failed hash validation: %s", graph_path)
         info["reason"] = "hash_mismatch"
         return None, info
+
+    if scope:
+        return graph, info
 
     # 3. 检查源文件是否有变动（仅检查该 scan 关联的文件）
     fh = FileHash(db_path)

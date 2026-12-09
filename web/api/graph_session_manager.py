@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 from typing import Any
 
@@ -44,16 +43,12 @@ def load_session(scan_id: int) -> tuple[Any | None, str | None]:
         return _sessions[scan_id], None
 
     # 检查 graph 文件是否存在
-    from core.graph.workspace import get_scan_dir
-    from core.graph.workspace import get_workspace_db
+    from core.graph.workspace import get_scan_dir, get_workspace_db
+    from core.graph.graph_io import AstGraphIO
     from core.graph.sqlite_index import ScanRecord
 
     graph_dir = get_scan_dir(scan_id)
-    graph_path = os.path.join(graph_dir, "graph.pkz")
-    if not os.path.exists(graph_path):
-        # 兼容旧格式（graphmlz）
-        graph_path = os.path.join(graph_dir, "graph.graphmlz")
-    if not os.path.exists(graph_path):
+    if not AstGraphIO(graph_dir).exists():
         return None, f"Graph not found for scan {scan_id}"
 
     workspace_db = get_workspace_db()
