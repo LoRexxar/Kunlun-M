@@ -13,7 +13,7 @@ TypeScript 内置函数/方法可控性知识库
 """
 from typing import Dict, List, Optional, Union
 
-KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
+KNOWLEDGE: Dict[str, Dict[str, Union[List[Union[int, str]], bool]]] = {
 
     # ================================================================
     #  SOURCES — 用户可控输入（返回值不安全，透传参数）
@@ -180,42 +180,65 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
 
     # ===== String 方法 =====
     "String":               {"passthrough": [0], "safe": False},
-    "String.trim":          {"passthrough": [0], "safe": False},
-    "String.toLowerCase":    {"passthrough": [0], "safe": False},
-    "String.toUpperCase":    {"passthrough": [0], "safe": False},
-    "String.replace":       {"passthrough": [0, 1], "safe": False},
-    "String.substring":      {"passthrough": [0], "safe": False},
-    "String.slice":          {"passthrough": [0], "safe": False},
-    "String.split":          {"passthrough": [0], "safe": False},
-    "String.charAt":         {"passthrough": [0], "safe": False},
-    "String.charCodeAt":     {"passthrough": [0], "safe": False},
-    "String.concat":         {"passthrough": [0], "safe": False},
-    "String.repeat":         {"passthrough": [0], "safe": False},
-    "String.padStart":       {"passthrough": [0], "safe": False},
-    "String.padEnd":         {"passthrough": [0], "safe": False},
-    "String.includes":       {"passthrough": [0], "safe": False},
-    "String.indexOf":        {"passthrough": [0], "safe": False},
-    "String.match":          {"passthrough": [0], "safe": False},
-    "String.search":         {"passthrough": [0], "safe": False},
-    "String.valueOf":        {"passthrough": [0], "safe": False},
-    "toString":              {"passthrough": [0], "safe": False},
-    "trim":                  {"passthrough": [0], "safe": False},
-    "trimStart":             {"passthrough": [0], "safe": False},
-    "trimEnd":               {"passthrough": [0], "safe": False},
-    "toLowerCase":           {"passthrough": [0], "safe": False},
-    "toUpperCase":           {"passthrough": [0], "safe": False},
-    "replace":               {"passthrough": [0, 1], "safe": False},
-    "replaceAll":            {"passthrough": [0, 1], "safe": False},
-    "substring":             {"passthrough": [0], "safe": False},
-    "slice":                 {"passthrough": [0], "safe": False},
-    "split":                 {"passthrough": [0], "safe": False},
-    "concat":                {"passthrough": [0], "safe": False},
-    "includes":              {"passthrough": [0], "safe": False},
-    "indexOf":               {"passthrough": [0], "safe": False},
-    "match":                 {"passthrough": [0], "safe": False},
-    "search":                {"passthrough": [0], "safe": False},
-    "padStart":              {"passthrough": [0], "safe": False},
-    "padEnd":                {"passthrough": [0], "safe": False},
+    # Fix 198c (CVE-2026-45744 Termix): String.prototype methods derive
+    # their result from the RECEIVER ("this"), never from a positional
+    # argument.  The old entries read `"replace": [0, 1]` as "the result
+    # flows from the regex and the replacement" (both constants) and
+    # `"substring": [0]` as "from the start index", so every
+    # `req.query.x.replace(...)` / `.substring(1)` / `.trim()` chain was
+    # judged clean and a whole Express app produced zero taint verdicts.
+    # Same model as the javascript table: knowledge_bridge turns "this"
+    # into taint_receiver_pt and the analyzer traces the receiver through
+    # the callee member chain (never manufactures a verdict — the receiver
+    # must itself resolve code=1).  Methods returning a boolean / number
+    # carry no request value.
+    "String.trim":          {"passthrough": ["this"], "safe": False},
+    "String.toLowerCase":    {"passthrough": ["this"], "safe": False},
+    "String.toUpperCase":    {"passthrough": ["this"], "safe": False},
+    "String.replace":       {"passthrough": ["this", 1], "safe": False},
+    "String.replaceAll":    {"passthrough": ["this", 1], "safe": False},
+    "String.substring":      {"passthrough": ["this"], "safe": False},
+    "String.slice":          {"passthrough": ["this"], "safe": False},
+    "String.split":          {"passthrough": ["this"], "safe": False},
+    "String.concat":         {"passthrough": ["this"], "safe": False},
+    "String.repeat":         {"passthrough": ["this"], "safe": False},
+    "String.padStart":       {"passthrough": ["this"], "safe": False},
+    "String.padEnd":         {"passthrough": ["this"], "safe": False},
+    "String.includes":       {"passthrough": [], "safe": True},
+    "String.indexOf":        {"passthrough": [], "safe": True},
+    "String.match":          {"passthrough": ["this"], "safe": False},
+    "String.search":         {"passthrough": [], "safe": True},
+    "String.valueOf":        {"passthrough": ["this"], "safe": False},
+    "toString":              {"passthrough": ["this"], "safe": False},
+    "trim":                  {"passthrough": ["this"], "safe": False},
+    "trimStart":             {"passthrough": ["this"], "safe": False},
+    "trimEnd":               {"passthrough": ["this"], "safe": False},
+    "toLowerCase":           {"passthrough": ["this"], "safe": False},
+    "toUpperCase":           {"passthrough": ["this"], "safe": False},
+    "replace":               {"passthrough": ["this", 1], "safe": False},
+    "replaceAll":            {"passthrough": ["this", 1], "safe": False},
+    "substring":             {"passthrough": ["this"], "safe": False},
+    "substr":                {"passthrough": ["this"], "safe": False},
+    "slice":                 {"passthrough": ["this"], "safe": False},
+    "split":                 {"passthrough": ["this"], "safe": False},
+    "concat":                {"passthrough": ["this"], "safe": False},
+    "repeat":                {"passthrough": ["this"], "safe": False},
+    "normalize":             {"passthrough": ["this"], "safe": False},
+    "padStart":              {"passthrough": ["this"], "safe": False},
+    "padEnd":                {"passthrough": ["this"], "safe": False},
+    "charAt":                {"passthrough": ["this"], "safe": False},
+    "at":                    {"passthrough": ["this"], "safe": False},
+    "match":                 {"passthrough": ["this"], "safe": False},
+    "matchAll":              {"passthrough": ["this"], "safe": False},
+    "includes":              {"passthrough": [], "safe": True},
+    "indexOf":               {"passthrough": [], "safe": True},
+    "lastIndexOf":           {"passthrough": [], "safe": True},
+    "search":                {"passthrough": [], "safe": True},
+    "startsWith":            {"passthrough": [], "safe": True},
+    "endsWith":              {"passthrough": [], "safe": True},
+    "charCodeAt":            {"passthrough": [], "safe": True},
+    "codePointAt":           {"passthrough": [], "safe": True},
+    "localeCompare":         {"passthrough": [], "safe": True},
 
     # ===== Array 方法 =====
     "Array.from":           {"passthrough": [0], "safe": False},
@@ -229,8 +252,11 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
     "find":                  {"passthrough": [0], "safe": False},
     "flat":                  {"passthrough": [0], "safe": False},
     "flatMap":               {"passthrough": [0], "safe": False},
-    "concat":                {"passthrough": [0], "safe": False},
-    "slice":                 {"passthrough": [0], "safe": False},
+    # "concat" / "slice" exist on String AND Array prototypes with the same
+    # receiver-derived semantics (Fix 198c) — one entry serves both; the
+    # positional [0] copy that used to shadow the String entry is gone.
+    "concat":                {"passthrough": ["this"], "safe": False},
+    "slice":                 {"passthrough": ["this"], "safe": False},
     "join":                  {"passthrough": [0], "safe": False},
     "push":                  {"passthrough": [0], "safe": False},
     "pop":                   {"passthrough": [], "safe": True},
@@ -283,7 +309,7 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
 }
 
 
-def lookup(func_name: str) -> Optional[Dict[str, Union[List[int], bool]]]:
+def lookup(func_name: str) -> Optional[Dict[str, Union[List[Union[int, str]], bool]]]:
     """查询函数可控性知识。
 
     尝试精确匹配，然后按简短名称匹配。
@@ -313,14 +339,14 @@ def is_safe(func_name: str) -> bool:
     """检查函数是否安全（返回值经过有效过滤）。"""
     knowledge = lookup(func_name)
     if knowledge:
-        return knowledge.get('safe', False)
+        return bool(knowledge.get('safe', False))
     return False
 
 
-def get_passthrough(func_name: str) -> List[int]:
-    """获取函数的 passthrough 参数位置列表。"""
+def get_passthrough(func_name: str) -> List[Union[int, str]]:
+    """获取函数的 passthrough 参数位置列表（"this" = 接收者透传）。"""
     knowledge = lookup(func_name)
     if knowledge:
         pts = knowledge.get('passthrough', [])
-        return pts if pts else []
+        return list(pts) if pts else []
     return []

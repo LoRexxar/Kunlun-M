@@ -8938,10 +8938,37 @@ class GraphAnalyzer:
                 break
         if callee_vid is not None:
             root_vid = self._trace_member_chain_root(callee_vid)
+            if (root_vid is None and self.language == "typescript"
+                    and _vattr(self.graph.vs[callee_vid], "label", "") == NodeLabel.IDENTIFIER.value
+                    and _vattr(self.graph.vs[callee_vid], "type", "") in ("field", "property")):
+                # Fix 198c (CVE-2026-45744 Termix): tree-sitter TypeScript
+                # renders `recv.m(args)` as call --ast(callee)--> field 'm'
+                # --ast(operand)--> recv — no `member` edge and no dfg edge
+                # from the receiver into the call, so the member-edge walk
+                # above never finds the receiver and every receiver-derived
+                # call (`path.replace(/"/g, x)`, `p.substring(1)`) parked
+                # unresolved.  The operand of the callee field IS the
+                # receiver expression.
+                for _oe198 in self._edge_out(callee_vid, "ast"):
+                    if _vattr(_oe198, "role", "") == "operand":
+                        root_vid = _oe198.target
+                        break
             if root_vid is not None:
                 root_name = _vattr(self.graph.vs[root_vid], "name", "")
                 if root_name:
-                    dep_vid = self._find_identifier_by_name(root_name, context_vid)
+                    # Fix 198c (typescript): a compound receiver
+                    # (`req.body.cmd.trim()` root = field 'cmd', `f(x).trim()`
+                    # root = call op) has no declaration to look up by short
+                    # name — a same-name variable in scope would be the wrong
+                    # receiver; trace the root node itself.
+                    _rl198 = _vattr(self.graph.vs[root_vid], "label", "")
+                    _compound198 = (self.language == "typescript" and (
+                        _rl198 == NodeLabel.OPERATOR.value
+                        or (_rl198 == NodeLabel.IDENTIFIER.value
+                            and _vattr(self.graph.vs[root_vid], "type", "")
+                            in ("field", "property"))))
+                    dep_vid = (None if _compound198
+                               else self._find_identifier_by_name(root_name, context_vid))
                     # Fix 80: same fallback as strategy 1 — trace the member
                     # chain root directly when the name index misses it.
                     if dep_vid is None:
