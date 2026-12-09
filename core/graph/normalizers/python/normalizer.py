@@ -245,6 +245,11 @@ class Normalizer:
             return self._walk_try(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
+        # Fix 192a (CVE-2026-40114): With / AsyncWith statement
+        if isinstance(ast_node, (ast.With, ast.AsyncWith)):
+            return self._walk_with(
+                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
+            )
         if isinstance(ast_node, ast.Match):
             return self._walk_match(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -369,6 +374,39 @@ class Normalizer:
         # ---- F-string (JoinedStr) with interpolation DFG ---------------
         if isinstance(ast_node, ast.JoinedStr):
             return self._walk_joinedstr(
+                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
+            )
+
+        # ---- Starred expression (Fix 194f, CVE-2026-5366 Prefect) ------
+        # ``f(*argv)`` / ``["git", "fetch", *self._paths]``: the unpacked
+        # operand carries the taint.  ast.Starred has no dedicated walker
+        # and used to hit the generic fallback, which creates the operand
+        # node but returns None — so the call never got an ast[arg] edge to
+        # it and the operand stayed an edge-less orphan (the terminal
+        # ``asyncio.create_subprocess_exec(*command, ...)`` sink of the
+        # Prefect chain could never see the tainted argv; neither could
+        # ``["git", "sparse-checkout", "set", *self._directories]``).
+        # Unwrap to the operand.
+        if isinstance(ast_node, ast.Starred):
+            return self._walk_node(
+                ast_node.value, add_node, add_edge, ctx_stack, file_path, depth,
+            )
+
+        # ---- Named expression / walrus (Fix 197a, CVE-2026-42858) -----
+        # ``if url := request.data.get('url'):`` assigns AND is the test
+        # expression.  ast.NamedExpr had no walker and hit the generic
+        # fallback, which creates the target identifier and the value
+        # call but returns None: the ``if`` got no ast[condition] edge
+        # (its name degraded to "NamedExpr"), the target stayed an
+        # edge-less orphan and every later use of the variable was
+        # unreachable (the Open edX ``get_metadata_xml_from_url(url)`` sink
+        # of enterprise_customer_sso_configuration.py parked at "unresolved
+        # entry parameter" while the same ``request_data.get(...)`` on a
+        # plain assignment resolved code=1 one line above).  Model it as an
+        # assign operator so DFG builder #1 (RHS -> LHS) carries the value
+        # into the target and the branch gets its condition edge.
+        if isinstance(ast_node, ast.NamedExpr):
+            return self._walk_namedexpr(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
 
@@ -1146,6 +1184,91 @@ class Normalizer:
         return pos
 
     # ===================================================================
+    # Branch: With / AsyncWith  (Fix 192a, CVE-2026-40114)
+    # ===================================================================
+
+    def _walk_with(self, node, add_node, add_edge,
+                   ctx_stack, file_path, depth) -> int:
+        """With / AsyncWith statement.
+
+        Before Fix 192a (CVE-2026-40114 PraisonAI jobs API SSRF) the
+        statement had no handler and fell through ``_walk_children``:
+        the context expression, the ``as`` target and the body were
+        emitted as orphans of the enclosing scope — no ``<with>``
+        node, no own edge, and above all NO definition edge from the
+        context expression to the bound name.  ``async with
+        httpx.AsyncClient(timeout=30.0) as client: await
+        client.post(job.webhook_url, ...)`` therefore left ``client``
+        with zero dfg in-edges, so the Fix 134 typed-receiver
+        resolution (constructor reaching def → use stub → qualified
+        alias) could never type it, the call stayed an unqualified
+        ``client.post`` and the SSRF sink family (CVI 7004) never saw
+        it (first scan task 9952: ``httpx.AsyncClient(...)`` itself
+        was the only sink candidate in the chain).
+
+        Shape mirrors ``<for>``: ast[RHS] → context expression,
+        ast[LHS] → every ``as`` target leaf, plus the BINDING dfg edge
+        (context expr → target) — the same definition edge the
+        assignment form ``client = httpx.AsyncClient()`` carries.
+        Multiple ``withitem``s (``with a() as x, b() as y:``) are
+        each bound; a context-only item (no ``as``) gets no target.
+        """
+        lineno = node.lineno if hasattr(node, "lineno") else 0
+        end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
+        is_async = isinstance(node, ast.AsyncWith)
+
+        pos = add_node({
+            "label": NodeLabel.BRANCH.value,
+            "name": "<async with>" if is_async else "<with>",
+            "lineno": lineno,
+            "end_lineno": end_lineno,
+            "language": self.language,
+            "attrs": {
+                "type": BranchType.WITH.value,
+                "condition": "",
+                "raw_type": "AsyncWith" if is_async else "With",
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        for item in node.items:
+            ctx_pos = self._walk_node(
+                item.context_expr, add_node, add_edge, ctx_stack,
+                file_path, 0,
+            )
+            if ctx_pos is not None:
+                self._ast_edge(add_edge, pos, ctx_pos, AstRole.RHS.value)
+            if item.optional_vars is None:
+                continue
+            # tuple targets (`with a() as (x, y):`) — walk each leaf like
+            # the Fix 94 for-target handling so every bound name gets the
+            # ast[LHS] edge and the binding dfg edge.
+            _targets = [item.optional_vars]
+            if isinstance(item.optional_vars, (ast.Tuple, ast.List)):
+                _targets = list(item.optional_vars.elts)
+            for _tgt in _targets:
+                target_pos = self._walk_node(
+                    _tgt, add_node, add_edge, ctx_stack, file_path, 0,
+                )
+                if target_pos is None:
+                    continue
+                self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
+                if ctx_pos is not None:
+                    add_edge({
+                        "label": EdgeLabel.DFG.value,
+                        "source": ctx_pos,
+                        "target": target_pos,
+                    })
+
+        # body
+        ctx_stack.append((pos, NodeLabel.BRANCH.value))
+        for idx, child in enumerate(node.body):
+            self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+        ctx_stack.pop()
+        return pos
+
+    # ===================================================================
     # Branch: Try
     # ===================================================================
 
@@ -1642,6 +1765,55 @@ class Normalizer:
         return pos
 
     # ===================================================================
+    # Operators: NamedExpr (walrus, Fix 197a, CVE-2026-42858)
+    # ===================================================================
+
+    def _walk_namedexpr(self, node: ast.NamedExpr, add_node, add_edge,
+                        ctx_stack, file_path, depth) -> int:
+        """``target := value`` — an assignment that is also an expression.
+
+        Same shape as Assign (operator type ``assign`` with ast[LHS] target
+        and ast[RHS] value, ``raw_type`` tells them apart) so the generic
+        DFG assign rule and every assign-aware analysis see the binding.
+        The returned position is the operator, which is what the enclosing
+        ``if``/``while``/comprehension receives as its condition/value.
+        """
+        lineno = node.lineno if hasattr(node, "lineno") else 0
+        end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
+
+        name = f"{self._expr_text(node.target)} := ..."
+
+        pos = add_node({
+            "label": NodeLabel.OPERATOR.value,
+            "name": name,
+            "lineno": lineno,
+            "end_lineno": end_lineno,
+            "language": self.language,
+            "attrs": {
+                "type": OperatorType.ASSIGN.value,
+                "raw_type": "NamedExpr",
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        # target → LHS
+        target_pos = self._walk_node(
+            node.target, add_node, add_edge, ctx_stack, file_path, 0,
+        )
+        if target_pos is not None:
+            self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
+
+        # value → RHS
+        val_pos = self._walk_node(
+            node.value, add_node, add_edge, ctx_stack, file_path, 0,
+        )
+        if val_pos is not None:
+            self._ast_edge(add_edge, pos, val_pos, AstRole.RHS.value)
+
+        return pos
+
+    # ===================================================================
     # Operators: Call
     # ===================================================================
 
@@ -1699,6 +1871,22 @@ class Normalizer:
                         "access_type": MemberAccessType.PROPERTY.value,
                     },
                 })
+                # Fix 165c (CVE-2026-44181): the receiver expression must
+                # also be an ast child of the call op (role RECEIVER) so
+                # parent climbs — the Fix 17a same-statement LHS skip in
+                # _analyze_same_variables, scope resolution — can traverse
+                # CHAINED calls: in ``pod_name = env.from_string(pod_name)
+                # .render(**keywords)`` the assign's ast[rhs] points at the
+                # OUTERMOST (render) call, and the inner from_string op had
+                # no ast parent at all, so the climb from the RHS use died
+                # at from_string and the use linked to the SAME statement's
+                # LHS (self-referential loop, backward trace never reached
+                # the real prior definition of pod_name).  A distinct role
+                # keeps every role-filtered ast consumer (arg/callee/lhs/…)
+                # untouched; the only behavioral change is that parent
+                # walks gain one hop call → receiver expression.
+                self._ast_edge(add_edge, pos, obj_pos,
+                               AstRole.RECEIVER.value)
             # ast edge from call to member identifier
             self._ast_edge(add_edge, pos, member_pos, AstRole.CALLEE.value)
 
@@ -2337,6 +2525,8 @@ class Normalizer:
             return f"{self._expr_text(node.body)} if {self._expr_text(node.test)} else {self._expr_text(node.orelse)}"
         if isinstance(node, ast.Starred):
             return f"*{self._expr_text(node.value)}"
+        if isinstance(node, ast.NamedExpr):
+            return f"{self._expr_text(node.target)} := {self._expr_text(node.value)}"
         if isinstance(node, ast.Lambda):
             args = self._build_param_strs(node.args)
             return f"lambda {', '.join(args)}: ..."

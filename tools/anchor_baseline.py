@@ -59,9 +59,15 @@ def run_anchor(name, cfg):
     # finish healthy still take ~21 min, the extra budget only absorbs the
     # paging tail.
     env = dict(os.environ, PYTHONHASHSEED='0')
+    # 2026-12-02 (CVE-2026-32871 gates round3): 5400s timed out mid-scan.
+    # Osticket on the merged tree measures ~2h (task 8620 round2: 07:49 ->
+    # ~10:00), and under paging pressure the tail is longer; a
+    # TimeoutExpired here is a harness limit, not a baseline diff.  10800s
+    # (3h) keeps the abort path for genuine hangs while covering the
+    # measured duration + paging headroom.
     with open(log, 'w') as fh:
         r = subprocess.run(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.STDOUT,
-                           timeout=5400, env=env)
+                           timeout=10800, env=env)
     if r.returncode != 0:
         print(f'  [{name}] scan FAILED exit={r.returncode} (see {log})')
         return None

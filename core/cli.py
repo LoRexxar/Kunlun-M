@@ -14,7 +14,9 @@
 
 import os
 import codecs
+import logging
 import pprint
+import sys
 import traceback
 from prettytable import PrettyTable
 
@@ -183,6 +185,16 @@ def display_result(scan_id, is_ask=False):
             table.add_row(row)
 
             # show Vuls Chain
+            # Fix 170 (perf): the per-step context printout reads the source
+            # file and writes to the console for EVERY taint-chain row
+            # (osticket anchor: 25.7k rows, single chains up to 510 steps ->
+            # 39 minutes in a batch run nobody reads).  An interactive TTY or
+            # KUNLUN_LOG_LEVEL=DEBUG keeps the full printout; batch runs keep
+            # the result table only.
+            _show_chain = (getattr(sys.stdout, "isatty", lambda: False)()
+                           or logger.isEnabledFor(logging.DEBUG))
+            if not _show_chain:
+                continue
             from web.index.models import TaintChain
             chains = TaintChain.objects.filter(vul_result=sr.id).order_by('chain_index', 'step_order')
 
@@ -325,9 +337,26 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
             logger.info("[SCAN] JAR 反编译产生 {} 个 .java 文件已加入扫描列表".format(decompiled_count))
 
         # scan
-        scan(target_directory=target_directory, a_sid=a_sid, s_sid=s_sid, special_rules=pa.special_rules,
-             language=main_language, framework=main_framework, file_count=file_count, extension_count=len(files),
-             files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache, auto_yes=auto_yes)
+        # Fix 185 (perf)：多语言 all 模式改为按语言分别扫描。
+        # 原实现把全部语言的文件建成一张合并图，然后每种语言都在整张图上跑
+        # 6 个边构建器 + GraphAnalyzer（graph_pipeline.py:550-560），代价是
+        # 语言数 × 全图；且 builder 的函数名索引跨语言命中，会造出跨语言伪边
+        # （php 的 dfg_phase1 在合并图里 215,922 条 vs 单独扫 135,926 条）。
+        # 逐语言调用让每种语言只建自己的图：代价回到 Σ 子图，结果等于各单语
+        # 言扫描的并集（实测 ci_cases：合并图 all 模式 >879s 仍未建完边，
+        # 拆开 6 个语言全流程合计 647s）。
+        _scan_langs = main_language if isinstance(main_language, list) else [main_language]
+        _scan_langs = [l for l in _scan_langs if l] or main_language
+        from core.graph.graph_pipeline import scan_input_digest
+        input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
+        for _si, _sl in enumerate(_scan_langs, 1):
+            if len(_scan_langs) > 1:
+                logger.info('[CLI] [ALL-MODE] %d/%d scanning language %s',
+                            _si, len(_scan_langs), _sl)
+            scan(target_directory=target_directory, a_sid=a_sid, s_sid=s_sid, special_rules=pa.special_rules,
+                 language=[_sl], framework=main_framework, file_count=file_count, extension_count=len(files),
+                 files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
+                 auto_yes=auto_yes, input_digest=input_digest)
 
         # show result
         display_result(task_id)

@@ -50,6 +50,19 @@ _BUILTIN_SOURCE_MEMBERS = frozenset({
     "getParameter", "getHeader", "getInputStream", "getReader",
     "getQueryString", "getCookies", "getParameterValues", "getParameterMap",
     "getPart", "getParts",
+    # Fix 178a (CVE-2026-133637, Apache Struts S2-081): the Bean Validation
+    # provider interpolates the SUBMITTED value into the constraint-violation
+    # message whenever the constraint's message template embeds it
+    # (Hibernate Validator's standard messages for @LuhnCheck / @Mod10Check /
+    # @EAN / @ISBN carry `${validatedValue}`), so
+    # `ConstraintViolation.getMessage()` returns attacker-derived text.
+    # Struts' BeanValidationInterceptor (<= 6.12.0 / 7.4.0) handed that text to
+    # `ValidatorContext.getText(key)`, which evaluates `${...}` as OGNL when
+    # the key misses the resource bundles.  TYPE-qualified only: hits go
+    # through the Fix 79 typed-receiver arm (receiver DECLARED as
+    # `ConstraintViolation`); the bare name `getMessage` never matches
+    # (Throwable/Exception messages are not user input).
+    "ConstraintViolation.getMessage",
     # 注意：以下方法已移除，它们不是用户可控输入：
     # getSession, getAttribute - 服务端 session/attribute，非用户直接输入
     # getContextPath, getPathInfo - 路径信息，服务端配置
@@ -57,7 +70,20 @@ _BUILTIN_SOURCE_MEMBERS = frozenset({
 })
 
 # 内置 source producer 函数（方法名匹配）
-_BUILTIN_SOURCE_PRODUCERS = {}
+_BUILTIN_SOURCE_PRODUCERS = {
+    # Fix 153 (CVE-2026-85627 Apache OFBiz 24.09): DataResource rows are
+    # attacker-writable second-order storage (updateLayoutImage stores the
+    # uploaded layout config as a *_OBJECT DataResource; renderDataResource
+    # AsText reads it back and evaluates the text as an FTL template via
+    # FreeMarkerWorker.renderTemplateFromString).  The DB read boundary is
+    # getDataResourceText — the dominant call sites are BARE static self-
+    # calls inside DataResourceWorker.java (call node name carries a leading
+    # dot, no class segment), which the qualified-only dict below cannot
+    # match, so this lives in the producer table (full-name + short-name
+    # match).  The method name is OFBiz-content-specific; collision risk
+    # outside OFBiz projects is negligible.
+    "DataResourceWorker.getDataResourceText": "OFBiz DataResource row text (second-order DB store, attacker-writable)",
+}
 
 # 仅限定名匹配的内置 source producer（不做短名回退）。
 # 语义：HTTP/RPC 客户端同步调用返回的响应体 = 外部输入（第二阶污点，

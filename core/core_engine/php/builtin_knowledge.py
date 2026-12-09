@@ -248,7 +248,15 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
         # rule falsely taints the return value with user-controlled array values.
 
         # ===== CodeIgniter =====
-        "xss_clean":            {"passthrough": [0], "safe": True},
+        # Fix 169b (CVE-2024-44065): CI's xss_clean strips script/event-handler
+        # payloads and entity-encodes <>; it does NOT touch quotes, spaces,
+        # dashes, parentheses or SQL keywords — ``xss_clean($_POST['limit'])``
+        # flows verbatim into ``LIMIT $limit``.  Svid-blind safe=True killed
+        # every SQLi family trace at the first xss_clean call (Cloudlog: 722
+        # call sites).  XSS-family sanitisation stays effective per-svid via
+        # the CodeIgniter tamper FILTER_FUNCTIONS binding (same shape as the
+        # Fix 69 sanitize_text_field correction).
+        "xss_clean":            {"passthrough": [0], "safe": False},
         "html_escape":          {"passthrough": [0], "safe": True},
         "ConvertToXmlAttribute": {"passthrough": [0], "safe": True},
         "escapeHtml":            {"passthrough": [0], "safe": True},

@@ -71,6 +71,24 @@ class SourceRegistry:
     # Populated from framework config (e.g. "request.input", "request.query").
     source_members: Set[str] = field(default_factory=set)
 
+    # Fix 168a (CVE-2025-63601): framework-independent, CLASS-qualified source
+    # members for PHP built-in attacker-data container classes.  ZipArchive
+    # entry reads (statIndex/getNameIndex name + getStream/getFromName/
+    # getFromIndex content) are attacker data whenever the archive itself is
+    # attacker-supplied (uploaded backup / imported zip) — the $_FILES-content
+    # trust boundary, in class form.  These only ever match a CLASS-qualified
+    # chain emitted by the new-expr receiver typing (knowledge_bridge Fix
+    # 168b: `$za->statIndex(...)` where $za traces to `new ZipArchive()`), so
+    # a same-named method on an unrelated receiver (`$mail->getFromName()`,
+    # SuiteCRM outbound-account case) can never hit.  Exact-match arm only —
+    # deliberately excluded from the suffix/prefix arms so no request-object
+    # cross-product ever widens them.
+    builtin_class_source_members: Set[str] = field(default_factory=lambda: {
+        'ZipArchive.statIndex', 'ZipArchive.getNameIndex',
+        'ZipArchive.getStream', 'ZipArchive.getFromName',
+        'ZipArchive.getFromIndex',
+    })
+
     # Fix 119d (CVE-2026-44381 perf): is_source_member is a pure function of
     # (chain, scope, source_members, framework_request_objects), all static
     # after add_framework — but enrich calls it per call-node (millions of
@@ -92,6 +110,32 @@ class SourceRegistry:
     # subsequent `$bean->prop` reads are second-order sources.  Consumed
     # by graph_analyzer's member-chain walk, NOT by is_source_member.
     orm_mutator_methods: Set[str] = field(default_factory=set)
+
+    # Fix 149b (CVE-2026-63214): RPC entry-method classes (lowercase,
+    # PREFIX-matched).  Legacy REST/SOAP stacks (SugarCRM lineage) build
+    # one service object and dispatch every call through
+    # `$this->implementation->{$method}(...array_values($json_payload))`
+    # (service/core/REST/SugarRestJSON.php @ SuiteCRM 7.15.1:100) — a
+    # tainted-method-name dynamic dispatch the CG can never resolve
+    # (receiver built via `new $implementationClass()` from a string).
+    # Semantics: every PUBLIC method of a registered class (and its
+    # subclasses, via prefix) is an RPC endpoint whose parameters carry
+    # network input — entry-param sources, mirroring Java Fix 135a
+    # callback-interface params.  Consumed by graph_analyzer's
+    # entry-parameter guard, NOT by is_source_member.
+    rpc_entry_classes: Set[str] = field(default_factory=set)
+
+    def is_rpc_entry_class(self, class_name: str) -> bool:
+        """Fix 149b: does this (bare) class name belong to a registered
+        RPC entry-method family?  Prefix match so versioned subclasses
+        (SugarWebServiceImplv4_1 under sugarwebserviceimpl) inherit the
+        endpoint semantics.  Defensive no-op for non-PHP registries
+        missing the field (cross-language interface rule)."""
+        pool = getattr(self, 'rpc_entry_classes', None)
+        if not pool or not class_name:
+            return False
+        cn = class_name.lstrip('\\').lower()
+        return any(cn == p or cn.startswith(p) for p in pool)
 
     def is_source_variable(self, name: str) -> bool:
         """Check if a variable name is a known source (superglobal)."""
@@ -202,6 +246,10 @@ class SourceRegistry:
 
         if chain in self.source_members:
             return _gate_ok(chain)
+        # Fix 168a (CVE-2025-63601): PHP built-in container class sources
+        # (ZipArchive.*) — exact-match only, never request-object widened.
+        if self.builtin_class_source_members and chain in self.builtin_class_source_members:
+            return True
         # Suffix match: chain="foo.request.input" should match
         # source_member "request.input" when "foo" is a request object name.
         for sm in self.source_members:
@@ -273,6 +321,11 @@ class SourceRegistry:
         # sources (graph_analyzer member-chain walk).
         self.orm_mutator_methods = set(config.get('orm_mutator_methods', set()))
 
+        # Fix 149b (CVE-2026-63214): RPC entry-method classes — public
+        # methods of these classes receive network input via the legacy
+        # REST/SOAP dispatch (graph_analyzer entry-param guard).
+        self.rpc_entry_classes = set(config.get('rpc_entry_classes', set()))
+
         # Fix 67: symfony 1.x form proxy — the form object is bound to
         # request params ($form->bind($request->getParameter(...))), so
         # field reads are user-input-backed: $form['field'] (base[] form)
@@ -340,9 +393,23 @@ FRAMEWORK_CONFIGS = {
         'global_source_functions': {'input', 'request', 'I'},
     },
     'codeigniter': {
-        'request_object_names': {'request', '$request'},
+        # Fix 169c (CVE-2024-44065): the CI3 Input class is the request
+        # object of every CodeIgniter 3 application (system/core/Input.php:
+        # $this->input->post()/get()/cookie()/... — controllers, models via
+        # CI_Model::__get and views all reach it).  The config only knew the
+        # CI4 IncomingRequest accessors, so Cloudlog's 722 xss_clean-wrapped
+        # $this->input->post() reads were "unresolved method 'input.post'"
+        # (code 3) and every controller→model request chain died at hop one.
+        # Only the raw-value accessors are listed; the optional $xss_clean
+        # flag they take is an XSS filter and is judged per-svid by the
+        # repair registry, not here.  Same shape as the Joomla Fix 164c
+        # 'input' object registration.
+        'request_object_names': {'request', '$request', 'input'},
         'request_methods': {
             'getGet', 'getPost', 'getVar', 'getPostGet',
+            # CI3 CI_Input (system/core/Input.php)
+            'get', 'post', 'post_get', 'get_post', 'cookie', 'server',
+            'input_stream', 'user_agent', 'request_header', 'get_request_header',
         },
         'global_source_functions': set(),
     },
@@ -363,6 +430,57 @@ FRAMEWORK_CONFIGS = {
             # return attacker-controlled data.
             'validate', 'all', 'get', 'input', 'json', 'only', 'except',
         },
+        'global_source_functions': set(),
+    },
+    'joomla': {
+        # Fix 164 (CVE-2026-48939): Joomla CMS / extension request sources.
+        # Joomla code reads user input through the Application's Input
+        # object (Joomla\CMS\Input\Input):
+        #   $app = Factory::getApplication();  $jinput = $app->input;
+        #   $files = $jinput->files->get('jform');
+        # The Input sub-bags (files/post/request/cookie) and the typed
+        # JInput getters are the web source vocabulary.  add_framework()
+        # cross-products request_object_names x request_methods into
+        # source_members, so 'jinput' x 'files' yields '$jinput.files' —
+        # exactly the member chain the graph analyzer rebuilds at the
+        # `$jinput->files` property node (exact-match arm of
+        # _is_source_member_uncached).
+        # $app is deliberately NOT a request object: Application::get()
+        # reads site CONFIG, not request data.  The ->input PROPERTY is
+        # handled through the intermediate receiver-chain prefixes
+        # ('input.get', 'input.files') rebuilt per call site by
+        # knowledge_bridge._php_call_site_member_chains (Fix 164b) —
+        # inline `$app->input->files->get(...)` chains and the MVC trait
+        # form $this->app->input both qualify through them.
+        # Fix 164c: the TYPED getters are NOT registered — the int family
+        # casts to a primitive and the cmd/word/base64 family filters to a
+        # quote-free charset; their return values are sanitized at the
+        # source and cannot carry XSS/SQLi payloads (task 8271: 7 echo rows
+        # on input.getInt members were all int-cast FPs).  See the
+        # request_methods note below for the full vocabulary rationale.
+        'request_object_names': {'$jinput', 'jinput', '$input', 'input'},
+        # Fix 164c: only the payload-grade accessors are registered.  Joomla
+        # Input::get defaults to $filter='cmd' (framework source verified,
+        # Joomla\Input\Input::get → FilterInput::clean cmd → [A-Za-z0-9_.-],
+        # quotes and brackets stripped) — plain get/getBase64/getCmd/getWord/
+        # getInt-family returns are charset-filtered at the source and cannot
+        # carry XSS/SQLi/upload payloads (task 8271: every echo row on
+        # plain-get members was a charset FP).  Registered: the typed RAW
+        # and string-grade getters, plus the BAG names — Files::get
+        # overrides the filter and returns the decoded raw file array
+        # (name/tmp_name), the actual CVE-2026-48939 source primitive.
+        'request_methods': {
+            'files', 'post', 'request', 'cookie',
+            'getString', 'getRaw', 'getArray',
+        },
+        # Fix 164c: no extra_source_members.  An '$app.input' prefix member
+        # would wildcard EVERY method under it (set, getInt, ...) back in
+        # as sources.  It is also unnecessary for the method-call form:
+        # _php_call_site_member_chains enumerates every intermediate
+        # prefix of the receiver chain, so $app->input->get('x') matches
+        # via 'input.get' and $this->app->input->files->get(...) via
+        # 'input.files' — without a receiver-blind wildcard.
+        'extra_source_members': set(),
         'global_source_functions': set(),
     },
     'slim': {
@@ -416,6 +534,22 @@ FRAMEWORK_CONFIGS = {
             'QueryUtils.fetchTableColumn', 'fetchTableColumn',
             'QueryUtils.fetchTableColumnAssoc', 'fetchTableColumnAssoc',
             'QueryUtils.fetchSingleValue', 'fetchSingleValue',
+            # Fix 161a (CVE-2026-124479): the REST document download chain
+            # (src/Services/DocumentService.php getFile @ v8_2_0) reads the
+            # stored document back via
+            # `$obj = new \C_Document(); $document = $obj->retrieve_action(
+            # $pid, $did, true, true, true);` (onReturnRetrieveKey grants
+            # the raw-bytes return).  Stored document bytes are user-
+            # uploadable content (DocumentService::insertAtPath ->
+            # file_get_contents(tmp_name) -> createDocument), so the return
+            # value is a second-order source.  Same dual-key pattern as
+            # QueryUtils/getPreference: qualified key for the graph enrich
+            # full_lookup (C_Document receiver type resolves from the new
+            # op), bare key for the AST parser path (get_simple_name).
+            # retrieve_action is defined only on C_Document in the OpenEMR
+            # corpus and always returns stored document content, so the
+            # bare key is framework-scoped-safe (cf. openemr sqlQuery).
+            'C_Document.retrieve_action', 'retrieve_action',
         },
         # Fix 114a (CVE-2026-126451): the patient-portal Phreezer ORM is the
         # other second-order channel.  Portal patients persist arbitrary
@@ -461,14 +595,54 @@ FRAMEWORK_CONFIGS = {
         # retrieve_by_string_fields (SugarBean.php:5817) is the same
         # populateFromRow mutator keyed on arbitrary column matches.
         #
-        # No request_object_names / global_source_functions: SuiteCRM
-        # reads user input through bare $_REQUEST/$_POST superglobals
-        # (already native sources); the only framework-specific source
-        # semantics here is the ORM mutator.
+        # SuiteCRM reads user input through bare $_REQUEST/$_POST
+        # superglobals (already native sources); framework-specific source
+        # semantics are the ORM mutator and the getPreference store read
+        # (Fix 155a global_source_functions below).
         'request_object_names': set(),
         'request_methods': set(),
-        'global_source_functions': set(),
+        # Fix 155a (CVE-2026-61649): the user-preference read accessor is a
+        # second-order source.  SuiteCRM persists dashlet options (incl.
+        # RSSDashlet's rss url, MySugar.php:152/168 @ 7.15.1) into the
+        # user_preferences table via $current_user->setPreference(...) →
+        # UserPreference::savePreferencesToDB (serialize+base64 →
+        # SugarBean->save).  Every read side —
+        # $current_user->getPreference('dashlets', 'Home') (MySugar.php:146,
+        # Dashlet.php:440/454) and UserPreference::getPreference (raw
+        # $db->query + fetchByAssoc + unserialize back into $_SESSION) —
+        # returns that stored, user-editable data.  $_SESSION reads are
+        # deliberately excluded from superglobal sources, and the read
+        # path never passes through a registered orm_mutator, so without
+        # this registration the whole dashlet-options store channel is
+        # invisible (RSSDashlet getRSSOutput → validate_external_host →
+        # file_get_contents SSRF, CVE-2026-61649 stripos-bypass guard).
+        # Corpus-wide (7.15.1, 4307 files) getPreference is defined exactly
+        # in User and UserPreference and always means this accessor, so the
+        # bare key is safe here (framework-scoped, cf. openemr sqlQuery).
+        'global_source_functions': {
+            'getPreference',
+            'User.getPreference', 'UserPreference.getPreference',
+        },
         'orm_mutator_methods': {'retrieve', 'retrieve_by_string_fields'},
+        # Fix 150 (CVE-2026-69134): graph-enrichment mirror of the tamper
+        # FILTER_FUNCTIONS quote/quoteIdentifier encoders (Fix 146a) —
+        # marks $x->db->quote(...) call nodes taint_type=safe so
+        # function_summary treats quote-wrapped return paths as sanitized
+        # (same two-line pattern as openemr's Fix 108 repair set; the
+        # analyzer-side qualified-name lookup is covered by the Fix 150
+        # registry short-tail fallback in _is_repair_function).
+        # Fix 150b: + quoted — DBManager::quoted() (value wrapped in
+        # quotes + escaped, used by retrieve() WHERE :4593) is a genuine
+        # SQL-string encoder; SugarBean.php:4599 limitQuery row was FP.
+        'repair_functions': {'quote', 'quoteIdentifier', 'quoted'},
+        # Fix 149b (CVE-2026-63214): legacy REST/SOAP RPC entry classes.
+        # service/core/webservice.php instantiates SugarWebServiceImplv4_1
+        # (via registerImplClass) and SugarRestJSON::serve dispatches
+        # `$this->implementation->{$_REQUEST['method']}(...$data)` with the
+        # JSON-decoded $_REQUEST['rest_data'] payload — every public method
+        # of the SugarWebServiceImpl family (core + v2..v4_1 subclasses,
+        # prefix-matched) is a network-facing endpoint.
+        'rpc_entry_classes': {'sugarwebserviceimpl'},
     },
     'cakephp': {
         # Fix 119a (CVE-2026-44381): CakePHP 2.x (MISP et al.) —
@@ -632,6 +806,34 @@ def detect_framework(project_dir: str) -> Optional[str]:
         return 'thinkphp'
     if os.path.isdir(os.path.join(project_dir, 'application', 'controllers')):
         return 'codeigniter'
+
+    # Fix 164 (CVE-2026-48939): Joomla CMS or extension tree.  Every Joomla
+    # PHP file opens with the _JEXEC execution guard
+    # (defined('_JEXEC') or die) — extension-only corpora (com_icagenda:
+    # site/ admin/ + <extension> manifest, no composer.json) carry none of
+    # the full-CMS markers, but the guard is universal to both.  Sampled
+    # (first ~40 php files' heads) — same walk shape as the WordPress
+    # fallback below, and mutually exclusive with it (WP plugins never
+    # gate on _JEXEC).
+    _joomla_checked = 0
+    for _root, _dirs, _fs in os.walk(project_dir):
+        if 'vendor' in _root:
+            continue
+        for _f in _fs:
+            if not _f.endswith('.php'):
+                continue
+            try:
+                with open(os.path.join(_root, _f), 'r', encoding='utf-8', errors='ignore') as _fh:
+                    _head = _fh.read(4096)
+                if '_JEXEC' in _head:
+                    return 'joomla'
+            except OSError:
+                continue
+            _joomla_checked += 1
+            if _joomla_checked >= 40:
+                break
+        if _joomla_checked >= 40:
+            break
 
     # Fix 52r: WordPress plugin detection — hooks entry files
     # (add_action / register_rest_route / register_activation_hook)

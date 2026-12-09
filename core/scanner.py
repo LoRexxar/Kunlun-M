@@ -43,6 +43,44 @@ from utils.log import logger
 _DEAD_CODE_SKIP_COUNTS = [0, 0]
 
 
+def _has_source_receiver(graph, call_vid, registries):
+    """按调用点的语言和文件作用域判断接收者是否为输入源。"""
+    from utils.igraph_compat import _vattr
+
+    call = graph.vs[call_vid]
+    language = str(_vattr(call, "language", "") or "").lower()
+    lookup = getattr(registries.get(language), "is_source_member", None)
+    if lookup is None:
+        return False
+    call_name = _vattr(call, "name", "") or ""
+    file_path = _vattr(call, "file_path", "") or _vattr(call, "path", "")
+
+    def is_source(name):
+        if language == "php" and file_path:
+            return lookup(name, file_path)
+        return lookup(name)
+
+    for edge in graph.es.select(_target=call_vid, label="dfg"):
+        receiver = graph.vs[edge.source]
+        name = _vattr(receiver, "name", "")
+        if not name or _vattr(receiver, "label", "") != "identifier":
+            continue
+        chain = name
+        current = receiver.index
+        for _ in range(10):
+            members = graph.es.select(_target=current, label="member")
+            if not members:
+                break
+            current = members[0].source
+            prefix = _vattr(graph.vs[current], "name", "")
+            if not prefix:
+                break
+            chain = f"{prefix}.{chain}"
+        if call_name.startswith(chain + ".") and (is_source(chain) or is_source(name)):
+            return True
+    return False
+
+
 def _report_dead_code_skips() -> None:
     taint_skips, presence_skips = _DEAD_CODE_SKIP_COUNTS
     if taint_skips or presence_skips:
@@ -215,6 +253,46 @@ _PATH_SINK_INDEX = {
     "files.copy": 1,
     # Java Files.move(source, target): target is arg1.
     "files.move": 1,
+    # Fix 191b (CVE-2025-67325): upload-destination wrappers — the DESTINATION
+    # path argument is the unrestricted-upload surface (CVI 1016); the source
+    # argument is the server-generated tmp path (or a GD resource) and must
+    # never fire the sink.  PrestaShop ImageManager (classes/ImageManager.php
+    # @ QloApps 1.7.0): resize($src_file, $dst_file, ...) :142, cut($src_file,
+    # $dst_file, ...) :436, thumbnail($image, $cache_image, ...) :49 (writes
+    # _PS_TMP_IMG_DIR_.$cache_image), write($type, $resource, $filename) :514.
+    "imagemanager.resize": 1,
+    "imagemanager.cut": 1,
+    "imagemanager.thumbnail": 1,
+    "imagemanager.write": 2,
+    # move_uploaded_file($from, $to): arg1 is the destination path — the
+    # canonical unrestricted-upload shape ``move_uploaded_file($tmp, $dir .
+    # $_FILES['f']['name'])`` was invisible before Fix 191c/191b (BOTH
+    # $_FILES members are non-sources; no path-only context ever activated
+    # the client-filename source).  arg0 is the server tmp path.
+    "move_uploaded_file": 1,
+}
+
+# Fix 167e (CVE-2026-32871 FastMCP): SSRF URL-position sinks.  The
+# httpx Request-family takes the raw URL plus STRUCTURED kwargs
+# (params/headers/json/content) that the client itself percent-encodes
+# into the query/body — only the URL argument is the SSRF/path-
+# traversal surface.  Without this, FastMCP's fixed 3.2.0 tree kept
+# reporting httpx.Request via the (legitimately tainted but encoded)
+# params/headers kwargs — the fix commit only encodes PATH params
+# because query/header params are httpx-encoded by construction.
+#   httpx.Request(method, url, ...) / httpx.request(method, url) → 1
+#   httpx.get(url, ...) → 0
+# (kw-form rescue: an arg explicitly bound to the ``url`` keyword is
+# always the URL surface regardless of enumeration position.)
+_URL_SINK_INDEX = {
+    "httpx.request": 1,
+    "httpx.get": 0,
+    "httpx.post": 0,
+    "httpx.put": 0,
+    "httpx.delete": 0,
+    "httpx.head": 0,
+    "httpx.patch": 0,
+    "httpx.options": 0,
 }
 
 # Fix 106 (CVE-2026-126482): OpenEMR SQL wrapper family (declared in
@@ -241,12 +319,28 @@ _SQL_QUERY_TEXT_SINK_INDEX = {
     # implode(',', $code_selected) . ")" from the form_icd_codes[] POST
     # array and executes via fetchRecords.
     "fetchrecords": 0,
-    # Fix 113b (CVE-2026-126480): CDR-engine delegation wrappers — arg0 is
-    # the query text passed through from callers; the body itself is judged
+    # Fix 113b (CVE-2026-126480): CDR-engine delegation wrappers — arg0 is the
+    # query text passed through from callers; the body itself is judged
     # at each caller (registered sinks).  Presence here also puts them in
     # _SQL_WRAPPER_FUNC_NAMES so their internal delegation calls demote.
     "sqlstatementcdrengine": 0,
     "sqlquerycdrengine": 0,
+    # Fix 151 (CVE-2026-69134): SuiteCRM/SugarCRM DBManager::limitQuery(
+    # $sql, $start, $count, ...) — arg0 is the query TEXT (the injection
+    # surface); $start/$count are LIMIT/OFFSET numerics that the callee
+    # int-casts before splicing (MysqlManager.php:268-269
+    # `$start = (int)$start; $count = (int)$count;` @ SuiteCRM 7.15.1).
+    # On unresolved callees (byte-faithful repro corpora without
+    # include/database/) the numeric args looked interpolable and RPC
+    # entry params reached them: SugarWebServiceImpl.php:1065
+    # limitQuery($main_query, $offset, ...) and the die-message variant
+    # SugarBean.php:4599 limitQuery($query, 0, 1, false, "... $id ...")
+    # both fired although no attacker text ever enters the SQL string.
+    # Declaring the query-text arg keeps every arg0-tainted row (the
+    # whole get_list $order_by family at :4533/:4544 et al. verified
+    # unchanged).  Only the suitecrm tamper EXTRA_SINK declares
+    # ->limitQuery(, so the scope is framework-gated by sink matching.
+    "limitquery": 0,
 }
 
 # Fix 113 (CVE-2026-126480): the SQL wrapper FUNCTION family.  A query-text
@@ -267,6 +361,115 @@ def _match_sink_arg_index(table, sink_name_lower):
         if sink_name_lower == _fn or sink_name_lower.endswith("." + _fn):
             return _idx
     return -1
+
+
+def _match_bind_arg_skip(table, sink_name_lower):
+    """Fix 169f (CVE-2024-44065): union of bound-parameter arg positions the
+    detected framework tamper declared for this sink (BIND_ARGS, keyed by
+    normalised sink name; exact or .-qualified tail like the table above)."""
+    _out: set = set()
+    if not table or not sink_name_lower:
+        return _out
+    for _fn, _idxs in table.items():
+        if sink_name_lower == _fn or sink_name_lower.endswith("." + _fn):
+            _out.update(_idxs)
+    return _out
+
+
+def _mybatis_dollar_arg_positions(graph, sink_vid, info, nargs, target_directory=None):
+    """Fix 172 (CVE-2024-57521 RuoYi): arg positions a MyBatis mapper call
+    interpolates through ``${}``.
+
+    ``info`` comes from ``mybatis_mapper.discover_mybatis_dollar_statements``
+    (tokens = the ``${...}`` roots of the statement).  The positions are
+    resolved against the mapper INTERFACE method the call site binds to
+    (use-edge function node): its ordered ``parameter`` children give the
+    actual Java parameter names, the declaration source line gives the
+    ``@Param("x")`` names.  Resolution order per token root:
+    ``@Param`` name → actual parameter name (MyBatis >=3.4.1
+    ``useActualParamName``) → ``param<N>`` (1-based legacy alias) → the
+    sole parameter when the method has exactly one (``${value}``,
+    ``${_parameter}``, or any property path of the single object param,
+    e.g. RuoYi ``${params.dataScope}`` on a ``SysRole`` argument).
+    Returns a sorted position list, or None when the mapping is unknown
+    (multi-param method with an unmapped root) — the caller then walks
+    every argument as before instead of guessing."""
+    from utils.igraph_compat import _vattr
+    if not info or nargs <= 0:
+        return None
+    fn_vid = None
+    try:
+        for _e in graph.es.select(_source=sink_vid, label="use"):
+            if _vattr(graph.vs[_e.target], "label", "") == "function":
+                fn_vid = _e.target
+                break
+    except Exception:
+        fn_vid = None
+    if fn_vid is None:
+        return None
+    params = []  # [(index, java_param_name)]
+    try:
+        for _e in graph.es.select(_source=fn_vid, label="own"):
+            if _vattr(graph.vs[_e.target], "label", "") == "parameter":
+                try:
+                    _pi = int(_vattr(_e, "index"))
+                except Exception:
+                    _pi = len(params)
+                params.append((_pi, str(_vattr(graph.vs[_e.target], "name", "") or "")))
+    except Exception:
+        params = []
+    params.sort()
+    if not params:
+        return None
+    # @Param("x") names in declaration order (interface source line).
+    at_param_names = []
+    try:
+        _fp = str(_vattr(graph.vs[fn_vid], "file_path", "") or "")
+        if _fp and not os.path.isabs(_fp) and target_directory:
+            _fp = os.path.join(target_directory, _fp)
+        _ln = int(_vattr(graph.vs[fn_vid], "lineno", 0) or 0)
+        if _fp and os.path.isfile(_fp) and _ln > 0:
+            with open(_fp, "r", encoding="utf-8", errors="ignore") as _sf:
+                _decl = "".join(
+                    _line for _i, _line in enumerate(_sf, 1)
+                    if _ln <= _i <= _ln + 4)
+            _decl = _decl.split("{", 1)[0]
+            at_param_names = re.findall(
+                r'@Param\(\s*(?:"([^"]+)"|value\s*=\s*"([^"]+)")\s*\)', _decl)
+            at_param_names = [(a or b) for a, b in at_param_names]
+    except Exception:
+        at_param_names = []
+    by_name = {}
+    for _pos, (_pi, _pn) in enumerate(params):
+        if _pn:
+            by_name.setdefault(_pn, _pi)
+        if _pos < len(at_param_names):
+            by_name.setdefault(at_param_names[_pos], _pi)
+    positions = set()
+    for _tok in info.get("tokens") or []:
+        _root = str(_tok).split(".", 1)[0].strip()
+        if not _root:
+            continue
+        if _root in by_name:
+            positions.add(by_name[_root])
+            continue
+        _pm = re.fullmatch(r"param(\d+)", _root)
+        if _pm:
+            _legacy = int(_pm.group(1)) - 1
+            if 0 <= _legacy < len(params):
+                positions.add(params[_legacy][0])
+                continue
+        if len(params) == 1:
+            # Sole parameter: ${value}/${_parameter}/actual name/property
+            # path of the object argument all denote it.
+            positions.add(params[0][0])
+            continue
+        # Multi-param method whose ${} root names neither a @Param nor an
+        # actual parameter (bean property of an object argument, or the
+        # ${value}/${_parameter} alias) — unmapped, do not guess.
+        return None
+    positions = sorted(p for p in positions if 0 <= p < nargs)
+    return positions or None
 
 
 def _match_rules_for_sink(sink_name, lang_rule_list, _get_rule_sink_names):
@@ -335,7 +538,7 @@ def scan_single(target_directory, single_rule, files=None, language=None, tamper
 
 
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
-         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False):
+         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None):
     """Graph-based scan — AST 图扫描引擎入口"""
     r = Rule(language)
     rules = r.rules(special_rules)
@@ -350,6 +553,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     # （从 oldscan 移植，适配 graph scan 的 rules dict 格式）
     _framework_method_sinks: set[str] = set()  # short method names for find_sinks Path C
     _framework_static_sinks: set[str] = set()  # Fix 112: Class::method tails for find_sinks Path B
+    # Fix 169f (CVE-2024-44065): bound-parameter arg positions declared by the
+    # detected framework's tamper (BIND_ARGS), keyed by normalised sink name.
+    _framework_bind_arg_skip: dict[str, set] = {}
+    # Fix 183 (CVE-2025-55343 Quipux): DB-probe method names declared by the
+    # detected framework/library tamper (DB_PROBE_METHODS), per language.
+    # These join the Fix 71 {'query','exec'} generic-DB probe set, so a
+    # library's SQL-executing API (ADODB ADOConnection::Execute/GetAll/...)
+    # gets the same 71e/84 in-function gate + 71c/149d origin gate + 71h
+    # exclusive SQLi binding instead of a receiver-agnostic EXTRA_SINK.
+    _framework_db_probe_methods: dict[str, set] = {}
     if language and target_directory:
         try:
             from rules.tamper._loader import detect_frameworks, merge_framework_config, load_base_config
@@ -363,6 +576,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     _repair_tmp, _controlled_tmp = load_base_config(_lang_lower)
                     for _fw_mod in _detected:
                         _extra = merge_framework_config(_repair_tmp, _controlled_tmp, _fw_mod)
+                        try:
+                            for _bk, _bidx in (getattr(_fw_mod, 'BIND_ARGS', None) or {}).items():
+                                _framework_bind_arg_skip.setdefault(
+                                    str(_bk).lower(), set()).update(
+                                        int(_x) for _x in (_bidx or ()))
+                        except Exception as _bke:
+                            logger.debug('[SCAN] tamper BIND_ARGS load failed: {e}'.format(e=_bke))
+                        try:
+                            for _pm in (getattr(_fw_mod, 'DB_PROBE_METHODS', None) or []):
+                                _pms = str(_pm).strip().lower()
+                                if _pms:
+                                    _framework_db_probe_methods.setdefault(_lang_lower, set()).add(_pms)
+                        except Exception as _pme:
+                            logger.debug('[SCAN] tamper DB_PROBE_METHODS load failed: {e}'.format(e=_pme))
+                        if _framework_db_probe_methods.get(_lang_lower):
+                            logger.info('[TAMPER] {} DB_PROBE_METHODS: {}'.format(
+                                getattr(_fw_mod, 'FRAMEWORK_NAME', '?'),
+                                sorted(_framework_db_probe_methods[_lang_lower])))
                         # Fix 108 (CVE-2026-126482): merge_framework_config
                         # also folds the framework's FILTER_FUNCTIONS into
                         # _repair_tmp, but the dict used to be discarded after
@@ -374,7 +605,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # analysis runs.
                         try:
                             from core.filter_functions import load_builtin as _load_repair_l1
-                            _load_repair_l1(_lang_lower, _repair_tmp)
+                            # Fix 183b (CVE-2025-55343 Quipux): this eager load
+                            # exists for the FRAMEWORK's FILTER_FUNCTIONS.  It
+                            # also puts the whole base table (trim/md5/intval/
+                            # get/where/...) into L1 ahead of
+                            # build_function_summaries, whose Fix 144c tracer
+                            # reads L1 svid-blind and stamps 'safe' every
+                            # function whose return calls ANY registered name
+                            # (quipux buscar_datos_usuario -> trim($tmp): the
+                            # SQLi AND XSS chains through it died the moment a
+                            # repair-less library tamper (ADODB, sink-only) was
+                            # detected: mini 36 rows -> 9, full tree -3 SQLi).
+                            # Non-framework scans never load the base table
+                            # eagerly (lazy _get_repair_registry bootstrap
+                            # after summaries), so a tamper contributing no
+                            # FILTER_FUNCTIONS must not advance that timing.
+                            if getattr(_fw_mod, 'FILTER_FUNCTIONS', None):
+                                _load_repair_l1(_lang_lower, _repair_tmp)
                         except Exception as _l1e:
                             logger.debug('[SCAN] framework repair L1 load failed: {e}'.format(e=_l1e))
                         if _extra:
@@ -466,10 +713,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         except Exception as e:
             logger.warning('[SCAN] Failed to mark stale results: %s', e)
 
+    from core.graph.graph_pipeline import load_cached_graph, scan_input_digest, save_scan_graph
+    if input_digest is None and (a_sid or not no_cache):
+        input_digest = scan_input_digest(target_directory, files)
+
     if not no_cache:
         try:
-            from core.graph.graph_pipeline import load_cached_graph
-            cached_graph, cache_info = load_cached_graph(target_directory)
+            cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
             if cached_graph is not None and cache_info.get("reason") is None:
                 # 有有效缓存
                 if not auto_yes:
@@ -494,22 +744,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # 缓存命中且有 scan_id 时，确保图保存到当前 scan 的 workspace
             if graph is not None and a_sid:
                 try:
-                    from core.graph.workspace import ensure_scan_dir, get_workspace_db
-                    from core.graph.graph_io import AstGraphIO
-                    from core.graph.sqlite_index import ScanRecord
-                    scan_dir = ensure_scan_dir(a_sid)
-                    gio = AstGraphIO(scan_dir)
-                    meta = gio.save(graph)
-                    sr = ScanRecord(get_workspace_db())
-                    sr.upsert(
-                        scan_id=a_sid,
-                        language=language[0] if language else None,
-                        target=target_directory,
-                        graph_path=meta["file_path"],
-                        node_count=graph.vcount(),
-                        edge_count=graph.ecount(),
-                    )
-                    logger.info('[SCAN] [GRAPH] Cached graph saved to workspace/%s', a_sid)
+                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                    cache_info["file_count"])
                 except Exception as e:
                     logger.warning('[SCAN] [GRAPH] Failed to save cached graph to workspace/%s: %s', a_sid, e)
         except Exception as e:
@@ -523,7 +759,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # db_path 传 None，让 pipeline 根据 scan_id 自动使用 workspace DB
             # 仅在无 scan_id 时 fallback 到主库（保持 analyze 子命令可用）
             db_path = os.path.join(BASE_DIR, 'db', 'kunlun.db') if not a_sid else None
-            graph = build_ast_graph(files=files, language=language, target_directory=target_directory, db_path=db_path, scan_id=a_sid)
+            graph = build_ast_graph(files=files, language=language, target_directory=target_directory,
+                                    db_path=db_path, scan_id=a_sid, input_digest=input_digest)
             logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
         except Exception as e:
             logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
@@ -695,9 +932,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     return None
 
             # 按语言分别创建 TraceCache 并 enrich
+            # Fix 166a (CVE-2026-44181 CI task193): keep each language's
+            # registry for the safe-cut gates below — they must consult the
+            # CALL's language registry, not the loop-leftover `sr` of
+            # whichever language enriched last (in the full-tree multi-lang
+            # CI scan that was the go/c registry, so the Fix 99b2/99b3
+            # source-receiver veto was blind for python and every
+            # request.*.get member-chain source chain died at hop one).
+            _lang_regs = {}
             for lang in lang_rules.keys():
                 trace_cache = TraceCache(lang)
                 sr = _make_source_registry(lang)
+                _lang_regs[lang] = sr
                 count = enrich_taint(
                     graph, language=lang,
                     trace_cache=trace_cache,
@@ -767,7 +1013,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # all-safe exploded osticket +260 XSS FPs (every
                         # sanitizer sharing a name with one unsafe def
                         # stopped cutting).
-                        _py97 = (language == "python")
+                        # Fix 166a (CVE-2026-44181 CI task193): scope BOTH
+                        # gates to the CALL node's own language.  The
+                        # function-level `language` is the scan's --language
+                        # argument — 'all' in every multi-language scan — so
+                        # `_py97` was False there and python calls were cut
+                        # under the aggressive ANY-safe rule (one safe
+                        # same-named use target suffices) even though the
+                        # Fix 97 calibration for python is ALL-safe.  With
+                        # the full ci_cases tree (19 java + php `get` defs
+                        # stamping the jupyter handlers' python `get` defs
+                        # safe via the shared summary walk), every python
+                        # request.*.get call lost its receiver DFG edge and
+                        # the 5 core python CI expectations went missing
+                        # (task192/193, deterministic under seed 0; python-
+                        # only / subset scans stayed green because their
+                        # summaries never stamped the `get` defs safe).
+                        _cl166a = str(_vattr(graph.vs[call_vid], "language", "") or "").lower()
+                        _py97 = (_cl166a == "python")
                         _all_safe = bool(tgts) and tgts.issubset(safe_func_vids)
                         _any_safe = any(t in safe_func_vids for t in tgts)
                         if not (_all_safe if _py97 else _any_safe):
@@ -802,54 +1065,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # of the call's qualified name (`request.args.get` ←
                         # receiver `request.args`); an argument chain
                         # (`$_POST.x` vs call `Format.display`) never matches.
-                        if sr is not None and hasattr(sr, "is_source_member"):
-                            try:
-                                _cut_veto_99 = False
-                                _cname99b = _vattr(graph.vs[call_vid], "name", "") or ""
-                                # Fix 119g: scoped consult — gated property
-                                # members ($this->params et al.) only match in
-                                # their class context (member read file).
-                                _fp99b = (_vattr(graph.vs[call_vid], "file_path", "")
-                                          or _vattr(graph.vs[call_vid], "path", ""))
-                                def _ism99b(_n):
-                                    if not _fp99b:
-                                        return sr.is_source_member(_n)
-                                    try:
-                                        return sr.is_source_member(_n, _fp99b)
-                                    except TypeError:
-                                        return sr.is_source_member(_n)
-                                for _e99b in graph.es.select(_target=call_vid, label="dfg"):
-                                    _sv99b = graph.vs[_e99b.source]
-                                    if _vattr(_sv99b, "label", "") != NodeLabel.IDENTIFIER.value:
-                                        continue
-                                    _nm99b = _vattr(_sv99b, "name", "")
-                                    if not _nm99b:
-                                        continue
-                                    _chain99b = _nm99b
-                                    _cur99b = _e99b.source
-                                    for _ in range(10):
-                                        _mi99b = list(graph.es.select(_target=_cur99b, label="member"))
-                                        if not _mi99b:
-                                            break
-                                        _pv99b = graph.vs[_mi99b[0].source]
-                                        _pn99b = _vattr(_pv99b, "name", "")
-                                        if not _pn99b:
-                                            break
-                                        _chain99b = _pn99b + "." + _chain99b
-                                        _cur99b = _mi99b[0].source
-                                    if not (_ism99b(_chain99b) or _ism99b(_nm99b)):
-                                        continue
-                                    # 99b3: source member reached — only a
-                                    # VETO when this chain is the receiver of
-                                    # the call, not a plain argument.
-                                    if (isinstance(_cname99b, str) and _cname99b
-                                            and _cname99b.startswith(_chain99b + ".")):
-                                        _cut_veto_99 = True
-                                        break
-                                if _cut_veto_99:
-                                    continue
-                            except Exception:
-                                pass
+                        # Fix 166a (CVE-2026-44181): consult the CALL's
+                        # language registry (`_lang_regs`), not the enrich
+                        # loop's leftover `sr` — in a multi-language scan the
+                        # leftover belongs to the last-enriched language
+                        # (go/c here) and `is_source_member('request.GET')`
+                        # was always False, so the veto never fired.
+                        if _has_source_receiver(graph, call_vid, _lang_regs):
+                            continue
                         safe_call_vids.add(call_vid)
                         # Delete DFG edges from call args to call_vid (passthrough)
                         for dfg_e in graph.es.select(_target=call_vid, label="dfg"):
@@ -1022,6 +1245,38 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     return True
             return False
 
+        def _sink_is_arg_only_taint(sink, rule_list):
+            """Fix 178b (CVE-2026-133637, Apache Struts S2-081): True when EVERY
+            rule whose qualified sink name ends in this call's bare method
+            name declares ``arg_only_taint = True`` — the RECEIVER of the call
+            is never the tainted party for that vulnerability, so the whole-node
+            receiver fallback must not run for this sink.
+
+            Live case: ``TextProvider.getText(key)`` (OGNL evaluation happens
+            on the key / default-message text; the TextProvider handle is
+            framework infrastructure).  On the FIXED tree the key is
+            ``violation.getMessageTemplate()`` (inconclusive), the arg walk
+            finds nothing, and the receiver fallback walks the fluent back-edge
+            (dfg call→receiver emitted for ``validatorContext.addActionError(
+            message)``) into an unresolved-call passthrough → "return of
+            source-summary function 'resolveMessage'" → the fixed tree reported
+            through a channel unrelated to the sink argument.  Opt-in per rule,
+            default off: sinks no rule opts in for keep the legacy behavior."""
+            _nm = (sink.get('name', '') or '').lower().replace("::", ".")
+            if not _nm or "." not in _nm:
+                return False
+            _bare = _nm.rsplit(".", 1)[-1]
+            _owners = []
+            for _r in rule_list:
+                for _vf in (getattr(_r, 'vul_function', None) or []):
+                    _vfs = str(_vf).lower()
+                    if "." in _vfs and _vfs.rsplit(".", 1)[-1] == _bare:
+                        _owners.append(_r)
+                        break
+            if not _owners:
+                return False
+            return all(getattr(_r, 'arg_only_taint', False) is True for _r in _owners)
+
         for lang, lang_rule_list in lang_rules.items():
             # Rule-declared method-call sinks: short names that must match
             # ANY receiver (Path C in find_sinks).  Must run BEFORE the
@@ -1049,11 +1304,57 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _sqli_rules_present = any(
                 str(getattr(rule, 'svid', '')) in ('1005', '1006')
                 for rule in lang_rule_list)
-            _db_probe_methods = {'query', 'exec'} if (lang == 'php' and _sqli_rules_present) else set()
+            # Fix 183 (CVE-2025-55343 Quipux): union in the detected
+            # library tamper's DB_PROBE_METHODS (ADODB ADOConnection
+            # Execute/GetAll/...), marker-gated so non-ADODB projects keep
+            # the exact Fix 71 set (PDOStatement::execute never probes).
+            _db_probe_methods = ({'query', 'exec'}
+                                 | set(_framework_db_probe_methods.get(lang, set()))
+                                 ) if (lang == 'php' and _sqli_rules_present) else set()
             analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
                                      framework_method_sinks=_framework_method_sinks,
                                      db_probe_methods=_db_probe_methods,
                                      framework_static_sinks=_framework_static_sinks)
+
+            # Fix 172 (CVE-2024-57521 RuoYi): MyBatis mapper ${} statements
+            # nominate the mapper INTERFACE method as a CVI 6071 sink.  The
+            # graph has the interface method node (GenTableMapper.createTable
+            # + ordered parameter children) but nothing about the XML, so
+            # `genTableMapper.createTable(sql)` -> <update>${sql}</update>
+            # was never a sink.  Discovery is structural (expat over the
+            # mapper XML); the names join the 6071 rule's vul_function so
+            # find_sinks Path B (use-edge fullname, case-insensitive) and
+            # the rule-attribution pass see them like any rule-declared
+            # sink.  No MyBatis XML in the target => empty => zero effect.
+            _mybatis_dollar = {}
+            if lang == 'java' and target_directory:
+                try:
+                    from core.core_engine.java.mybatis_mapper import (
+                        discover_mybatis_dollar_statements as _mb_discover,
+                    )
+                    _mybatis_dollar = _mb_discover(target_directory)
+                except Exception as _mbe:
+                    logger.debug('[SCAN] mybatis mapper discovery failed: {e}'.format(e=_mbe))
+                    _mybatis_dollar = {}
+                if _mybatis_dollar:
+                    # Sink names are receiver-qualified by the CALL SITE
+                    # (``genTableMapper.createTable`` — receiver variable,
+                    # lowercased by the scanner) while discovery keys the
+                    # FQ ``namespace.id``; index the simple
+                    # ``<SimpleClass>.<id>`` form too so the gate can fire.
+                    _mybatis_simple = {
+                        str(_i['simple']).lower(): _i for _i in _mybatis_dollar.values()}
+                    for rule in lang_rule_list:
+                        if str(getattr(rule, 'svid', '')) != '6071':
+                            continue
+                        _vf = [str(_x) for _x in (getattr(rule, 'vul_function', None) or [])]
+                        for _info in _mybatis_dollar.values():
+                            if _info['simple'] not in _vf:
+                                _vf.append(_info['simple'])
+                        rule.vul_function = _vf
+                    logger.info('[SCAN] [GRAPH] MyBatis ${} statements: %d mapper methods nominated (CVI 6071): %s',
+                                len(_mybatis_dollar),
+                                ', '.join(i['simple'] for i in _mybatis_dollar.values()))
 
             # 收集该语言所有规则的 sink 函数名
             all_sink_names = []
@@ -1318,6 +1619,79 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         except Exception:
                             pass
                         return True
+
+                    def _db_probe_request_origin(r_):
+                        """Fix 149d (CVE-2026-63214): Fix 71's generic-DB-probe
+                        origin gate keyed on the literal word "superglobal"
+                        appearing in the PB reason -- a reason-STRING test on
+                        an engine-authored origin claim.  Legitimate request
+                        origins phrased differently got demoted to
+                        unconfirmed and the row silently dropped: 149b's
+                        framework RPC entry parameters (legacy REST dispatch
+                        carries $_REQUEST['rest_data'] into every public
+                        service method) say "framework RPC entry parameter",
+                        and the demotion left result=None all the way into
+                        the chain-builder (scanner 'NoneType' has no
+                        attribute 'path' -- row lost, not just misreported).
+                        Semantic form: pass when the verdict's own
+                        chain/path carries request-origin EVIDENCE -- a
+                        superglobal-named node, an engine-native source
+                        variable, or an RPC entry-method parameter node --
+                        or the reason still says superglobal (legacy
+                        wording preserved)."""
+                        _rr = str(getattr(r_, "reason", "")).lower()
+                        if "superglobal" in _rr:
+                            return True
+                        # Fix 169e (CVE-2024-44065): a framework request-source
+                        # accessor verdict ($this->input->post() → 'input.post')
+                        # is engine-authored request-origin evidence, same as
+                        # the RPC/soap entry-parameter forms below.  Its chain
+                        # step says so; the path node itself is the CALL
+                        # operator, so the name tests below cannot see it.
+                        for _c in (getattr(r_, "chain", None) or []):
+                            try:
+                                if (isinstance(_c, dict)
+                                        and str(_c.get("step", "")).startswith(
+                                            "framework_source")):
+                                    return True
+                            except Exception:
+                                pass
+                        _cand = []
+                        _chn = getattr(r_, "chain", None) or []
+                        for _c in _chn:
+                            try:
+                                if isinstance(_c, dict) and _c.get("vid") is not None:
+                                    _cand.append(_c["vid"])
+                            except Exception:
+                                pass
+                        _cand.extend(list(getattr(r_, "path", None) or [])[-4:])
+                        for _pvid in _cand:
+                            try:
+                                _nv = graph.vs[_pvid]
+                            except Exception:
+                                continue
+                            _nm = str(_vattr(_nv, "name", "") or "").strip()
+                            if _nm.startswith("$_"):
+                                return True
+                            try:
+                                if _nm and analyzer._is_source_variable(_nm):
+                                    return True
+                            except Exception:
+                                pass
+                            try:
+                                if analyzer._is_rpc_entry_method_param(_pvid):
+                                    return True
+                            except Exception:
+                                pass
+                            try:
+                                # Fix 152 (CVE-2026-97377): nusoap-registered
+                                # function params are request origin too.
+                                if analyzer._soap_registered_function_param(_pvid):
+                                    return True
+                            except Exception:
+                                pass
+                        return False
+
                     arg_vids = list(dict.fromkeys(sink.get('arg_vids', [])))
                     any_arg_repaired = False
                     # call_user_func / call_user_func_array: RCE 风险仅存在于
@@ -1340,6 +1714,25 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 _hint_rule = _r
                                 break
                     callable_only = sink_name_lower in _CALLABLE_ONLY_SINK
+                    # Fix 172 (CVE-2024-57521 RuoYi): MyBatis ${} gate — only
+                    # the parameters the mapper statement interpolates are
+                    # the SQL surface; the other arguments are #{} binds.
+                    # The CVI 6071 main() veto (arg0 const) then sees the
+                    # ${} argument first, like every apply()/last() sink.
+                    # Sink names are receiver-qualified by the call site
+                    # (``genTableMapper.createTable`` → lowercased), which is
+                    # the ``<SimpleClass>.<id>`` index; the fully-qualified
+                    # ``namespace.id`` keys are kept as a fallback for
+                    # FQ-qualified call sites.
+                    _mb_info = (_mybatis_simple.get(sink_name_lower)
+                                or _mybatis_dollar.get(sink_name_lower)) if _mybatis_dollar else None
+                    if _mb_info is not None:
+                        _mb_pos = _mybatis_dollar_arg_positions(
+                            graph, sink.get('vid'), _mb_info,
+                            len(arg_vids), target_directory)
+                        if _mb_pos is not None:
+                            arg_vids = [_av for _i, _av in enumerate(arg_vids)
+                                        if _i in _mb_pos]
                     # Format-string functions: only the format string argument
                     # is dangerous if user-controlled (format string vulnerability).
                     # Value arguments (%s expansion) are NOT dangerous regardless
@@ -1368,6 +1761,36 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # not interpolable).
                     query_only_idx = _match_sink_arg_index(
                         _SQL_QUERY_TEXT_SINK_INDEX, sink_name_lower)
+                    # Fix 169f (CVE-2024-44065): framework-declared bound-
+                    # parameter args (CI db->query($sql, $binds) arg1).
+                    _bind_skip_idxs = _match_bind_arg_skip(
+                        _framework_bind_arg_skip, sink_name_lower)
+                    # Fix 167e (CVE-2026-32871 FastMCP): URL-position sinks —
+                    # only the URL argument is the SSRF/path-traversal
+                    # surface.  params/headers/json/content kwargs are
+                    # percent-encoded into the query/body by the client
+                    # itself (httpx by construction), so a tainted
+                    # non-URL arg must NOT fire the sink: FastMCP's fixed
+                    # 3.2.0 tree kept reporting httpx.Request through the
+                    # decode-hijacked ``content`` kwarg (graph forensics
+                    # task 8518: dfg edge decode@pagination.py:28 ->
+                    # content@director.py:95, bare-name method hijack) even
+                    # though quote() had neutralized the URL.  kw-form
+                    # rescue: an arg explicitly bound to the ``url``
+                    # keyword is always the URL surface regardless of
+                    # enumeration position.
+                    url_only_idx = _match_sink_arg_index(
+                        _URL_SINK_INDEX, sink_name_lower)
+                    _url_kw_vids = set()
+                    if url_only_idx >= 0:
+                        try:
+                            for _ue167e in graph.es.select(
+                                    _source=sink.get('vid'), label='ast'):
+                                if (_vattr(_ue167e, 'role', '') == 'arg'
+                                        and _vattr(_ue167e, 'keyword', '') == 'url'):
+                                    _url_kw_vids.add(_ue167e.target)
+                        except Exception:
+                            _url_kw_vids = set()
                     # Fix 113: is this sink call INSIDE a SQL wrapper function?
                     # (delegation bodies — safety is decided at each caller,
                     # which is itself a registered sink line)
@@ -1408,6 +1831,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     try:
                         _sn_bare_g = sink_name_lower.replace("::", ".").rsplit(".", 1)[-1]
                         for _gr in lang_rule_list:
+                            # Fix 187 (CVE-2026-111223): the config-injection
+                            # rule nominates the SAME sinks as CVI_1017
+                            # (file_put_contents/fwrite/fputs).  It must not
+                            # join the per-svid candidate set: a second
+                            # nominator flips _active_svid to None
+                            # (candidate mode = svid-blind taint walk with
+                            # ADDITIVE repairs), which silently downgraded
+                            # two baseline path-traversal chains
+                            # (pfSense certs.inc:2650, config.lib.inc:249 —
+                            # 1017 rows present in the baseline arm, absent
+                            # in the Fix-184 arm with no 6087 replacement).
+                            # The rule still wins at rule-match time.
+                            if getattr(_gr, 'config_injection', False) is True:
+                                continue
                             _gms = [str(_x).lower() for _x in (getattr(_gr, 'method_sinks', None) or [])]
                             if _gms and _sn_bare_g in _gms:
                                 _g_sink_svids.add(_gr.svid)
@@ -1422,7 +1859,42 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     except Exception:
                         pass
                     _active_svid = next(iter(_g_sink_svids)) if len(_g_sink_svids) == 1 else None
-                    analyzer._set_sink_svid(_active_svid)
+                    # Fix 169b2 (CVE-2024-44065): hand the whole candidate set
+                    # to the analyzer — PHP echo/print are claimed by CVI_1000
+                    # AND the legacy CVI_10002, so _active_svid was None for
+                    # every PHP echo sink and the per-svid registry (Fix 69
+                    # sanitize_text_field / Fix 169b xss_clean bindings) was
+                    # never consulted at the most common XSS sink.  The
+                    # registry only ADDS repairs in candidate mode (see
+                    # GraphAnalyzer._registry_safe_for_sink).
+                    analyzer._set_sink_svid(
+                        _active_svid,
+                        _g_sink_svids if len(_g_sink_svids) > 1 else None)
+                    # Fix 187 (CVE-2026-111223): PHP file-write sink whose
+                    # target is a daemon/system config file -> the CONTENT
+                    # arg (index 1) is the injection surface (CWE-74) and the
+                    # hit binds to the config-injection rule (attribute
+                    # ``config_injection``).  file_put_contents: predicate on
+                    # the path arg; fwrite/fputs: on the fopen() that defined
+                    # the handle (no path at the sink).
+                    _cfg_content_idx = -1
+                    _cfg_content_hit = False
+                    # Fix 187b (CVE-2026-111219): fwrite/fputs handle form —
+                    # arg0 is the file HANDLE, not a path; its PB passthrough
+                    # through the fopen() path is a heuristic that must not
+                    # pre-empt the content-arg check (see the deferral below).
+                    _cfg_handle_form = False
+                    if (lang == 'php' and len(arg_vids) >= 2
+                            and sink_name_lower == 'file_put_contents'
+                            and path_only_idx == 0
+                            and analyzer._php_daemon_config_target_in_subtree(arg_vids[0])):
+                        _cfg_content_idx = 1
+                    elif (lang == 'php' and len(arg_vids) >= 2
+                            and sink_name_lower in ('fwrite', 'fputs')
+                            and path_only_idx < 0
+                            and analyzer._php_write_handle_daemon_config(arg_vids[0])):
+                        _cfg_content_idx = 1
+                        _cfg_handle_form = True
                     for i, arg_vid in enumerate(arg_vids):
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
@@ -1468,8 +1940,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                          and sink_name_lower == 'file_put_contents'
                                          and i == 1
                                          and path_only_idx < len(arg_vids)
-                                         and analyzer._php_exec_target_in_subtree(
-                                             arg_vids[path_only_idx]))):
+                                         and (analyzer._php_exec_target_in_subtree(
+                                                  arg_vids[path_only_idx])
+                                              # Fix 187: daemon config target —
+                                              # content is the CWE-74 surface.
+                                              or _cfg_content_idx == 1))):
                             continue
                         # Fix 106 (CVE-2026-126482): OpenEMR SQL wrapper
                         # family — only the query-text arg can inject; the
@@ -1478,6 +1953,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if query_only_idx >= 0 and i != query_only_idx:
                             if os.environ.get("KM_DBG_QO"):
                                 print(f"[qo-skip] {sink_name_lower} i={i} qoi={query_only_idx} vid={sink.get('vid')}")
+                            continue
+                        # Fix 169f (CVE-2024-44065): a bound-parameter arg declared
+                        # by the sink's framework tamper is escaped by the driver
+                        # before the statement is assembled — not an injection
+                        # surface.  Unlike query_only (Fix 106, query-text-table
+                        # sinks) this does not touch receiver tracing or wrapper
+                        # demotion: only the declared positions are skipped.
+                        if i in _bind_skip_idxs:
+                            continue
+                        # Fix 167e (CVE-2026-32871 FastMCP): URL-position
+                        # gate — walk only the URL arg of httpx.* sinks
+                        # (params/headers/json/content are client-encoded,
+                        # not the SSRF surface).  The kw-form rescue set
+                        # keeps any arg explicitly bound to the ``url``
+                        # keyword walkable regardless of its enumeration
+                        # position.
+                        if (url_only_idx >= 0 and i != url_only_idx
+                                and arg_vid not in _url_kw_vids):
                             continue
                         if os.environ.get("KM_DBG_QO"):
                             print(f"[qo-run] {sink_name_lower} i={i} qoi={query_only_idx} vid={sink.get('vid')}")
@@ -1491,6 +1984,25 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # If arg is an operator (e.g. new InputSource(...)),
                         # recursively trace sub-args for controllable data
                         if arg_label == 'operator':
+                            # Fix 191c (CVE-2025-67325): the path argument of a
+                            # php path-only (upload-destination) sink may be an
+                            # operator (``$dir . $name`` with $name =
+                            # $_FILES['f']['name']) — every parameters_back on
+                            # its sub-args runs under the upload-dst context so
+                            # the client filename is a source there (and only
+                            # there).
+                            _up191_op = (path_only_idx >= 0 and i == path_only_idx
+                                         and lang == 'php')
+
+                            def _pb191(_v):
+                                if _up191_op:
+                                    analyzer._upload_dst_arg_depth += 1
+                                try:
+                                    return analyzer.parameters_back(_v)
+                                finally:
+                                    if _up191_op:
+                                        analyzer._upload_dst_arg_depth -= 1
+
                             def _deep_trace_args(op_vid, depth=0, max_depth=3):
                                 """Recursively trace operator sub-args for controllable data."""
                                 if depth >= max_depth:
@@ -1699,7 +2211,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     for _re80b in graph.es.select(_target=op_vid, label="dfg"):
                                         _rv80b = graph.vs[_re80b.source]
                                         if _vattr(_rv80b, "label", "") in ("identifier", "parameter"):
-                                            _sr80b = analyzer.parameters_back(_re80b.source)
+                                            _sr80b = _pb191(_re80b.source)
                                             if _sr80b is not None and _sr80b.is_controllable:
                                                 return _sr80b, None
                                 _tp80b = _vattr(graph.vs[op_vid], "taint_passthrough", []) or []
@@ -1730,7 +2242,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                             if _r80b is not None and _r80b.is_controllable:
                                                 return _r80b, None
                                         else:
-                                            _sr80b = analyzer.parameters_back(_ae80b.target)
+                                            _sr80b = _pb191(_ae80b.target)
                                             if _sr80b is not None and _sr80b.is_controllable:
                                                 return _sr80b, None
                                 _all_use_targets_empty = True
@@ -1870,7 +2382,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                                     chain=[{"step": "repair", "vid": _rhs_call,
                                                             "name": _rhs_callee, "code": 2}],
                                                     path=[_rhs_call]), None
-                                        sr = analyzer.parameters_back(sub_vid)
+                                        sr = _pb191(sub_vid)
                                         if sr is not None and sr.is_controllable:
                                             return sr, None
                                         if sr is not None and not sr.is_uncontrollable and u is None:
@@ -1900,6 +2412,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                         continue
                                     found_controllable = True
                                     result = r
+                                    if i == _cfg_content_idx:
+                                        _cfg_content_hit = True
+                                    elif _cfg_handle_form and i == 0:
+                                        # Fix 187b: found_controllable/result already
+                                        # hold the handle hit (the 1017 fallback);
+                                        # keep looping so the content arg (i == 1)
+                                        # is still evaluated for the CWE-74 binding.
+                                        continue
                                     break
                                 # Repair/safe result — sanitizer found, this arg is safe.
                                 # code=3 (inconclusive, e.g. `a ?? b` binary_op whose
@@ -1939,7 +2459,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # sentinel context — everywhere else it is None and PB
                         # collapsed to zero findings.  Reverted.)
                         _pb_an = _probe_an if (sink.get('rule_hint') and lang == 'php') else analyzer
-                        r = _pb_an.parameters_back(arg_vid)
+                        # Fix 191c (CVE-2025-67325): while walking the
+                        # DESTINATION-path argument of an upload sink
+                        # (path-only index), $_FILES[...]['name'] — the
+                        # client-supplied original filename — is the CWE-434
+                        # source (the extension the attacker picked is what
+                        # lands under the web root).  Everywhere else it
+                        # stays the server-non-source it always was
+                        # (graph_analyzer._FILES_NON_SOURCE_MEMBERS).
+                        _up191 = (path_only_idx >= 0 and i == path_only_idx
+                                  and lang == 'php')
+                        if _up191:
+                            _pb_an._upload_dst_arg_depth += 1
+                        try:
+                            r = _pb_an.parameters_back(arg_vid)
+                        finally:
+                            if _up191:
+                                _pb_an._upload_dst_arg_depth -= 1
                         if r is not None:
                             if r.is_controllable:
                                 # callable_only sink: 检查 callable 参数是否有 null/空
@@ -2008,13 +2544,19 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     lang == 'php'
                                     and not sink.get('rule_hint')
                                     and str(_sn).lower().rsplit('.', 1)[-1] in ('query', 'exec'))
-                                if _is_db_probe and 'superglobal' not in str(getattr(r, 'reason', '')).lower():
+                                if _is_db_probe and not _db_probe_request_origin(r):
                                     if not found_unconfirmed:
                                         found_unconfirmed = True
                                         unconfirmed_result = r
                                     continue
                                 found_controllable = True
                                 result = r
+                                if i == _cfg_content_idx:
+                                    _cfg_content_hit = True
+                                elif _cfg_handle_form and i == 0:
+                                    # Fix 187b: same deferral on the PB path —
+                                    # evaluate the content arg before binding.
+                                    continue
                                 break
                             elif r.is_inconclusive and not found_unconfirmed:
                                 # Only INCONCLUSIVE results (code 3) count as
@@ -2106,7 +2648,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # 对 callable_only sink 不追踪 receiver。
                             # Path-only sinks also skip: receiver tracing would
                             # find content data flow, not path flow.
-                            if callable_only or path_only_idx >= 0:
+                            # Fix 178b (CVE-2026-133637): rule-declared
+                            # arg-only taint — the receiver is never the
+                            # tainted party (see _sink_is_arg_only_taint).
+                            if (callable_only or path_only_idx >= 0
+                                    or _sink_is_arg_only_taint(sink, lang_rule_list)):
                                 continue
                             # Fix 106b (CVE-2026-126482): SQL wrapper family
                             # (sqlQuery/sqlStatement/...) — the bare function
@@ -2119,6 +2665,17 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # whole story for these sinks.
                             if query_only_idx >= 0:
                                 continue
+                            # Fix 169f (CVE-2024-44065): a sink with framework-
+                            # declared bind positions — the whole-node PB walk
+                            # below sees every incoming dfg edge of the call,
+                            # i.e. exactly the bind subtree the arg loop just
+                            # excluded by API contract (Cloudlog repro
+                            # `db->query("...?", array($this->input->post('e')))`
+                            # re-reported as SQLi via this fallback).  The
+                            # receiver of such a sink is the framework DB
+                            # handle ($this->db), never the tainted party.
+                            if _bind_skip_idxs:
+                                continue
                             # Fix 73d: import sinks (include/require family)
                             # are language constructs with NO receiver object
                             # — receiver tracing is pure waste here and the
@@ -2128,11 +2685,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             if _is_import_sink:
                                 continue
                             recv_result = analyzer.parameters_back(sink['vid'])
-                            if os.environ.get("KM_DBG_PB"):
-                                print(f"[PB] noarg sink={sink.get('name')!r} "
-                                      f"vid={sink['vid']} recv="
-                                      f"{getattr(recv_result, 'code', None)} "
-                                      f"reason={getattr(recv_result, 'reason', None)!r}")
                             if recv_result is not None and recv_result.is_controllable:
                                 # Fix 73c: receiver fallback respects the
                                 # import origin gate — arg-loop downgraded
@@ -2180,10 +2732,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # the content arg flow, which is NOT a path traversal.
                             if path_only_idx >= 0:
                                 continue
+                            # Fix 178b (CVE-2026-133637): same rule-declared
+                            # arg-only skip on the args-present fallback — this
+                            # is the branch the FIXED BeanValidationInterceptor
+                            # (6.13.0 :176, key = getMessageTemplate()) reaches.
+                            if _sink_is_arg_only_taint(sink, lang_rule_list):
+                                continue
                             # Fix 106b (CVE-2026-126482): same SQL-wrapper
                             # receiver-skip on the args-present fallback (see
                             # the no-args branch above for the rationale).
                             if query_only_idx >= 0:
+                                continue
+                            # Fix 169f (CVE-2024-44065): same bind-position
+                            # receiver-skip on the args-present fallback — this
+                            # is the branch a parameterised `db->query($sql,
+                            # $binds)` actually reaches (arg0 const, arg1
+                            # skipped above), and the whole-node PB walk would
+                            # re-raise the bind subtree.
+                            if _bind_skip_idxs:
                                 continue
                             # Sanitizer detected in args: skip receiver tracing.
                             # If any arg was sanitizer-wrapped (repair result),
@@ -2265,8 +2831,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # 'query' short name captured the drs probe sink as
                         # CVI 1004 before the 1005/1006 binding ran, flipping
                         # the CVE-gate expectation.
+                        # Fix 183: the bare-name test follows the LIVE probe
+                        # set (Fix 71 {'query','exec'} + tamper
+                        # DB_PROBE_METHODS), not a second hardcoded tuple —
+                        # a probe sink named 'execute' must bind the same way.
                         _probe_sink71h = (pass_name == "exact"
-                                          and _sn_bare in ("query", "exec")
+                                          and _sn_bare in _db_probe_methods
                                           and bool(sink.get('via_db_probe')))
                         for rule in lang_rule_list:
                             if _probe_sink71h:
@@ -2304,6 +2874,29 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
                     if not matched_rules:
                         continue
+                    # Fix 187 (CVE-2026-111223): a CONTENT-arg hit on a
+                    # daemon-config target is configuration injection
+                    # (CWE-74), not path traversal — bind to the rule that
+                    # declares ``config_injection`` (CVI 6087) instead of
+                    # the path-only family (CVI 1017) that also nominates
+                    # file_put_contents/fwrite/fputs.  Path-arg hits keep
+                    # the legacy binding.
+                    if _cfg_content_hit:
+                        # Fix 187: try the config-injection rule FIRST on a
+                        # content-arg hit, but KEEP the path-only family as a
+                        # fallback.  A hard filter silently dropped real
+                        # findings when the config rule's own gate (rule
+                        # acceptance / arg shape) declined the sink: the
+                        # baseline 1017 row disappeared with nothing in its
+                        # place (pfSense certs.inc:2650, config.lib.inc:249
+                        # in the Fix-184 A/B).  Ordering keeps the intended
+                        # CWE-74 binding for the strongswan.conf GT while
+                        # guaranteeing no path-traversal row is lost.
+                        matched_rules = (
+                            [_r for _r in matched_rules
+                             if getattr(_r, 'config_injection', False) is True]
+                            + [_r for _r in matched_rules
+                               if getattr(_r, 'config_injection', False) is not True])
 
                     # ════════ sink-loop segment 5/6: RULE EXECUTION ════════
                     # (try each matched rule's main() · structured arg
@@ -2321,6 +2914,61 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # For identifier args, trace one DFG hop upstream to find
                     # constant assignments (e.g. String h = "Content-Disposition").
                     sink_args = []  # list of {name, type, label, vid, resolved_value}
+
+                    def _const_only_expr(_op_vid: int, _depth: int = 0):
+                        """Fix 165d (CVE-2026-44181): True + concatenated text
+                        when the operator's expression is CONST-ONLY (every
+                        ast child is a const or a const-only nested operator,
+                        depth-capped).  A MIXED expression —
+                        ``get_username(**kwargs) + "-" + self.kernel_id`` —
+                        merely EMBEDS a const operand; the old ast-children
+                        scan pocketed that "-" as the identifier's
+                        ``resolved_value``, and every rule with a
+                        known-value veto (CVI_7005 open path, CVI_7006
+                        template check) silently dropped the sink: the
+                        Jupyter EG SSTI chain was killed exactly this way
+                        after the taint analysis itself had already proven
+                        code=1.  A value is "resolved" only when the whole
+                        expression is literal."""
+                        if _depth > 4:
+                            return None
+                        _parts: list[str] = []
+                        for _ae in graph.es.select(_source=_op_vid, label='ast'):
+                            _cv = graph.vs[_ae.target]
+                            _cl = _vattr(_cv, 'label', '')
+                            if _cl == 'const':
+                                _parts.append(str(_vattr(_cv, 'name', '') or ''))
+                                continue
+                            if _cl == 'operator':
+                                if _vattr(_cv, 'type', '') in (
+                                        'call', 'method_call', 'static_call', 'new'):
+                                    return None
+                                _sub = _const_only_expr(_ae.target, _depth + 1)
+                                if _sub is None:
+                                    return None
+                                _parts.append(_sub)
+                                continue
+                            # identifier / parameter / any non-literal leaf
+                            return None
+                        return ''.join(_parts) if _parts else None
+
+                    # Fix 194e (CVE-2026-5366 Prefect <=3.6.24): positional
+                    # index of each argument node.  The python normalizer
+                    # FLATTENS a list-literal argument — every element of
+                    # ``run_process(["git", "checkout", self._commit_sha],
+                    # cwd=...)`` is its own ast[role=arg] child carrying
+                    # the SAME arg_index — so a rule that vets "the first
+                    # argument" (CVI 7000 hardcoded-command veto) needs the
+                    # index to tell the first ELEMENT from the first
+                    # ARGUMENT; without it a tainted element behind a const
+                    # program name was vetoed as a hardcoded command (the
+                    # ``["git", "checkout", self._commit_sha]`` GT lines
+                    # never became rows although PB returned code=1).
+                    _arg_idx_194e = {}
+                    for _ae in graph.es.select(_source=sink.get('vid'), label='ast'):
+                        if _vattr(_ae, 'role', '') == 'arg':
+                            _arg_idx_194e[_ae.target] = str(_vattr(_ae, 'arg_index', ''))
+
                     for _av in arg_vids:
                         _avn = _vattr(graph.vs[_av], 'name', '')
                         _avt = _vattr(graph.vs[_av], 'type', '')
@@ -2379,13 +3027,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                             if _sot in ('call', 'method_call', 'static_call', 'new'):
                                                 _next_frontier.append(_svid)
                                                 continue
-                                            for _ae in graph.es.select(_source=_svid, label='ast'):
-                                                _cv = graph.vs[_ae.target]
-                                                if _vattr(_cv, 'label', '') == 'const':
-                                                    _resolved = _vattr(_cv, 'name', '')
-                                                    break
-                                            if _resolved:
+                                            # Fix 165d: only a CONST-ONLY
+                                            # expression resolves the
+                                            # identifier — a mixed concat
+                                            # (call + "-" + id) must NOT
+                                            # pocket its embedded literal
+                                            # as the arg's value.
+                                            _co165d = _const_only_expr(_svid)
+                                            if _co165d is not None:
+                                                _resolved = _co165d
                                                 break
+                                        if _resolved:
+                                            break
                                         _next_frontier.append(_svid)
                                     if _resolved:
                                         break
@@ -2433,6 +3086,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
+                            'arg_index': _arg_idx_194e.get(_av, ''),
                         })
 
                     main_input = sink_name  # default: sink function name
@@ -2494,6 +3148,50 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             pass
 
                     matched_rule = None
+
+                    # Fix 191e (CVE-2025-67325): CVI 1016 = unrestricted
+                    # UPLOAD.  On a path-only upload sink (ImageManager.*,
+                    # move_uploaded_file) the surface is the client-chosen
+                    # FILENAME/extension carried by $_FILES, so the verdict
+                    # must carry $_FILES-origin evidence.  A destination path
+                    # tainted only by unrelated request/property/DB data
+                    # (cross-file property store → $_POST, unresolved-call
+                    # passthrough, getAssoShop source-summary) is a write to
+                    # a tainted path (CVI 1017's surface), not an upload:
+                    # after Fix 191a/191b those chains would have produced 9
+                    # FPs on QloApps' own framework (ImageManager.php:83/261,
+                    # FileUploader.php:244/254, AdminTab.php:1734,
+                    # WebserviceSpecificManagementImages.php:1048/1230/1246/
+                    # 1251) while the GT chain's reason is "superglobal
+                    # '$_FILES'".  The 1017 candidate for the same sink (e.g.
+                    # move_uploaded_file with a $_POST path) is unaffected:
+                    # this veto only skips the 1016 nomination.
+                    _upload_sink_191 = (lang == 'php' and path_only_idx >= 0)
+                    _files_origin_191 = None
+                    if _upload_sink_191 and result is not None:
+                        _files_origin_191 = False
+                        _rr191 = str(getattr(result, 'reason', '') or '')
+                        if '$_FILES' in _rr191 or '$_files' in _rr191.lower():
+                            _files_origin_191 = True
+                        if not _files_origin_191:
+                            for _c191e in (getattr(result, 'chain', None) or []):
+                                try:
+                                    _c191s = str(_c191e)
+                                    if '$_FILES' in _c191s or '$_files' in _c191s.lower():
+                                        _files_origin_191 = True
+                                        break
+                                except Exception:
+                                    pass
+                        if not _files_origin_191:
+                            for _p191e in (getattr(result, 'path', None) or []):
+                                try:
+                                    _p191n = str(_vattr(graph.vs[_p191e], 'name', '') or '').strip()
+                                    if _p191n.startswith('$_FILES'):
+                                        _files_origin_191 = True
+                                        break
+                                except Exception:
+                                    pass
+
                     # ════════ sink-loop segment 6/6: PRESENCE RULES ════════
                     # (require_taint=False family · Fix 35d/60 gating)
 
@@ -2506,6 +3204,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     matched_rules.sort(
                         key=lambda _r: 0 if getattr(_r, 'require_taint', True) is False else 1)
                     for candidate_rule in matched_rules:
+                        # Fix 191e: CVI 1016 nomination requires $_FILES
+                        # origin evidence on a path-only upload sink (see
+                        # _files_origin_191 above); fall through to any
+                        # other matched rule (CVI 1017 for the same sink).
+                        if (str(getattr(candidate_rule, 'svid', '')) == '1016'
+                                and _upload_sink_191
+                                and getattr(candidate_rule, 'require_taint', True) is not False
+                                and _files_origin_191 is False):
+                            logger.debug(
+                                '[CVI-1016] upload sink %s vid=%s has no '
+                                '$_FILES origin evidence (%s) — not an '
+                                'unrestricted upload', sink_name,
+                                sink.get('vid'), getattr(result, 'reason', ''))
+                            continue
                         if hasattr(candidate_rule, 'main') and callable(candidate_rule.main):
                             try:
                                 # All rules use unified signature:
@@ -2547,6 +3259,22 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # confirmed taint we still report -- the rule author
                     # accepted the FP surface by opting in.
                     if not found_controllable and getattr(matched_rule, 'require_taint', True) is False:
+                        # Fix 167d (CVE-2026-32871 FastMCP): verified-clean
+                        # beats presence.  Presence reporting exists for
+                        # sinks whose taint is UNVERIFIABLE ("no framework
+                        # source exists inside the library for back-trace").
+                        # When the arg walk DID run and a registered
+                        # sanitizer killed the flow (any_arg_repaired —
+                        # e.g. urllib.parse.quote on a path param), the
+                        # taint question is settled clean, and reporting
+                        # presence would contradict the analyzer's verdict
+                        # (FastMCP 3.2.0 fixed tree kept firing presence
+                        # on httpx.Request after quote() neutralized the
+                        # URL).  Same philosophy as the 2281 gate: sanitizer
+                        # found in args ends the story.
+                        if any_arg_repaired:
+                            matched_rule = None
+                            continue
                         # Fix 53b: presence mode only for the sink names the
                         # rule explicitly nominated.  require_taint=False used
                         # to apply to EVERY sink of the rule — for CVI_1011
@@ -2671,6 +3399,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             vuln_fname.endswith('.test.js') or
                             vuln_fname.endswith('.test.ts')):
                             continue
+
+                    # Fix 149e (CVE-2026-63214): rule-matched sink with NO
+                    # taint verdict (result is None — e.g. every arg was
+                    # demoted to found_unconfirmed by the Fix 71/113 gates
+                    # and is_unconfirm mode is off).  The old code crashed
+                    # here ('NoneType' object has no attribute 'path'),
+                    # the per-sink except swallowed it, and the row was
+                    # silently LOST.  Skip with a debug breadcrumb instead.
+                    if result is None:
+                        logger.debug(
+                            '[SCAN] [GRAPH] sink %s vid=%s matched rule but no '
+                            'taint result (unconfirmed-only); skipping',
+                            sink.get('name', ''), sink.get('vid'))
+                        continue
 
                     # 构建污点传播链
                     chain = []
@@ -2805,6 +3547,88 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     continue
                 except Exception as e:
                     logger.debug('[SCAN] url-attr sentinel sub-pass error: %s', e)
+
+            # ══ Fix 159: quoted-attribute no-quotes-escaper sentinel ══
+            # CVE-2026-103935: text() (htmlspecialchars ENT_NOQUOTES) inside
+            # value="…" leaves `"` alive, so the stored value breaks out of
+            # the quoted attribute — the escape is not a repair there.  Fully
+            # isolated analyzer (Fix 70k doctrine); the attribute-context
+            # regex runs here because only the scanner can read the raw
+            # template line (the HTML around the PHP island is not in the
+            # graph).
+            if lang == 'php' and _url_attr_probe:
+                try:
+                    _nq_an = GraphAnalyzer(graph, language=lang,
+                                           source_registry=_make_source_registry(lang),
+                                           framework_method_sinks=set())
+                    _nq_extra = _nq_an.find_sinks(sink_names=['echo#attr-noquotes-sentinel'])
+                    if _nq_extra:
+                        _xss_rule2 = None
+                        for _pref in ('1000', '10002'):
+                            for rule in lang_rule_list:
+                                if str(getattr(rule, 'svid', '')) == _pref:
+                                    _xss_rule2 = rule
+                                    break
+                            if _xss_rule2 is not None:
+                                break
+                        if _xss_rule2 is not None:
+                            # attribute-open directly followed (inside the
+                            # quoted value) by the PHP echo island whose
+                            # echoed expression is THIS sink's escaper call
+                            # (name=…<?php echo text( — the [^"'] span cannot
+                            # cross a closing quote, and the callee anchor
+                            # prevents a different echo island on the same
+                            # line from supplying the context, so text-node
+                            # contexts like textarea bodies never match).
+                            for sink in _nq_extra:
+                                try:
+                                    _esc_name = str(sink.get('escaper') or 'text')
+                                    _attr_open = re.compile(
+                                        r'''[a-zA-Z_:][-\w:.]*\s*=\s*["'][^"']{0,120}<\?php\s+(?:echo|print)\s+''' + re.escape(_esc_name) + r'''\s*\(''')
+                                    sink_vid = sink['vid']
+                                    file_path = _vattr(graph.vs[sink_vid], 'file_path', '') or _vattr(graph.vs[sink_vid], 'path', '')
+                                    lineno = int(_vattr(graph.vs[sink_vid], 'lineno', 0) or 0)
+                                    # gate 3: raw template line must place the
+                                    # echo inside a quoted attribute value
+                                    raw_line = None
+                                    try:
+                                        _fp = file_path if os.path.isabs(file_path) else os.path.join(target_directory, file_path)
+                                        with open(_fp, 'r', encoding='utf-8', errors='replace') as fh:
+                                            for i, ln in enumerate(fh, 1):
+                                                if i == lineno:
+                                                    raw_line = ln
+                                                    break
+                                                if i > lineno:
+                                                    break
+                                    except Exception:
+                                        raw_line = None
+                                    if raw_line is None or not _attr_open.search(raw_line):
+                                        continue
+                                    _found = False
+                                    for arg_vid in sink.get('arg_vids', []):
+                                        r = _nq_an.parameters_back(arg_vid)
+                                        if r is not None and r.is_controllable:
+                                            _found = True
+                                            break
+                                    if not _found:
+                                        continue
+                                    vuln = VulnerabilityResult.from_match(
+                                        (file_path, lineno, 'echo'),
+                                        svid=_xss_rule2.svid,
+                                        language='php',
+                                        rule_name=_xss_rule2.vulnerability,
+                                        author=_xss_rule2.author,
+                                    )
+                                    vuln.analysis = ('ENT_NOQUOTES escape does not neutralize quote breakout in quoted-attribute context; '
+                                                     + (r.reason or ''))
+                                    vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    find_vulnerabilities.append(vuln)
+                                    logger.info('[CVI-%s] [GRAPH] attr-noquotes escape sentinel found: %s:%s', _xss_rule2.svid, file_path, lineno)
+                                except Exception as e:
+                                    logger.debug('[SCAN] attr-noquotes sentinel sink error: %s', e)
+                                    continue
+                except Exception as e:
+                    logger.debug('[SCAN] attr-noquotes sentinel sub-pass error: %s', e)
 
     # ── Framework-dependency rules (independent of graph) ──
     if _fw_dep_rules:

@@ -94,6 +94,26 @@ KNOWLEDGE: Dict[str, Dict[str, Union[List[int], bool]]] = {
         "contentEquals":    {"passthrough": [], "safe": True},
         "subSequence":      {"passthrough": [0], "safe": False},
 
+        # ===== Builder 终结器（Fix 180b, CVE-2026-65874 Apache Fineract）=====
+        # `Type.builder().setter(tainted).build()` — the GoF/Lombok builder
+        # convention: build() returns an object ASSEMBLED FROM THE RECEIVER'S
+        # (builder's) state, which the fluent setters populated with their
+        # args.  The fluent chain is modelled as stub-bound unresolved calls
+        # linked receiver→call by dfg edges; the analyzer's unresolved-call
+        # passthrough only consults positional ARGS, so a terminal link with
+        # no args (`.build()`) — or a trailing link whose own arg is clean
+        # (`.staffId(Long)`) — recorded "unresolved method — return
+        # inconclusive" and skipped the receiver chain, killing every
+        # builder-carried taint (Fineract CentersApiResource:213-216
+        # SearchParameters.builder()...orderBy(@QueryParam orderBy)...build()
+        # → CenterReadPlatformServiceImpl:356 `order by getOrderBy()` →
+        # :371 jdbcTemplate.query: 0 rows on the 1.15.0 tree).  Index [0] on
+        # a zero-arg java call means the RECEIVER (Fix 81 doctrine, same as
+        # toString/trim), so the existing Rule 4c receiver trace carries the
+        # builder state across the terminal; with an arg (`UriBuilder
+        # .build(Object... vars)`) the positional meaning is the right one.
+        "build":            {"passthrough": [0], "safe": False},
+
         # ===== JDK 接口访问器（receiver 声明类型限定，Fix 79 CVE-2026-32613）=====
         # Map.Entry.getValue/getKey 与 Map.entrySet 是容器元素透传：返回值
         # 派生自 receiver 持有的数据。仅当 receiver 声明类型可解析为

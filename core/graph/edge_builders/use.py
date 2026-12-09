@@ -19,6 +19,8 @@ enables:
 from __future__ import annotations
 
 import logging
+import os
+import re
 import sys
 from collections import defaultdict
 from typing import TYPE_CHECKING
@@ -30,6 +32,7 @@ from core.graph.edge_builders.base import BaseEdgeBuilder
 from core.graph.node_edge_schema import (
     EdgeLabel,
     FunctionType,
+    ImportType,
     NodeLabel,
     OperatorType,
     CgCallType,
@@ -61,6 +64,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
     def build(self, graph: "ig.Graph", language: str = "", **kwargs) -> int:
         if graph.vcount() == 0:
             return 0
+        # Fix 190e: language for the receiver-type helpers (java-gated
+        # factory-call receiver resolution in _resolve_chain_receiver_type).
+        self._lang = language or ""
 
         # ── 预构建边索引：O(E) 一次遍历，替代后续所有 es.select() ──
         self._ast_src_from: dict[int, list[tuple[int, str]]] = defaultdict(list)
@@ -73,6 +79,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._use_pairs: set[tuple[int, int]] = set()
         # Fix 97: python 同名有体函数索引（懒构建，duck-typing 虚分发）
         self._py_dispatch_idx: dict[str, list[int]] | None = None
+        # Fix 192d (CVE-2026-40114): python 每文件「外部 import 绑定名」索引（懒构建）
+        self._py_ext_import_names: dict[str, set[str]] | None = None
+        # Fix 155c (CVE-2026-61649): php 同名类方法索引（懒构建，
+        # dynamic-new 接收者虚拟分发 fan）
+        self._php_dynnew_idx: dict[str, list[int]] | None = None
+        # Fix 155c: 接收者回溯撞见 new op 的标记（每次 receiver 解析前重置）
+        self._recv_saw_new = False
         # Fix 137g: java 接口虚分发 — implements 关系（cr g 边 class→external class）
         # 与 接口方法判定缓存（target_vid → 接口名或 ''）
         self._iface_implementors: dict[str, set[str]] = defaultdict(set)
@@ -96,6 +109,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vfullname: list[str] = [""] * n
         self._vjava_type: list[str] = [""] * n
         self._vdtype: list[str] = [""] * n
+        self._vtype_hint: list[str] = [""] * n
         self._vreturn_type: list[str] = [""] * n
         self._vvalue: list[str] = [""] * n
         self._vraw_type: list[str] = [""] * n
@@ -111,6 +125,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._vfullname[i] = _vattr(v, "fullname", "") or ""
             self._vjava_type[i] = _vattr(v, "java_type", "") or ""
             self._vdtype[i] = _vattr(v, "dtype", "") or ""
+            self._vtype_hint[i] = _vattr(v, "type_hint", "") or ""
             self._vreturn_type[i] = _vattr(v, "return_type", "") or ""
             self._vvalue[i] = _vattr(v, "value", "") or ""
             self._vraw_type[i] = _vattr(v, "raw_type", "") or ""
@@ -177,6 +192,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if is_ext:
                 self._func_name_ext_idx[name].append(i)
         self._func_name_ext_idx = dict(self._func_name_ext_idx)
+        # Fix 169a (CVE-2024-44065): php corpus class-name index, lowercased
+        # (lazy, `$this->prop->method()` injected-model binding).
+        self._php_cls_lower_idx: dict[str, list[int]] | None = None
 
         # Fix 143c (CVE-2026-129448): corpus class-declaration names
         # (classes actually declared in the corpus — virtual-dispatch fan
@@ -256,6 +274,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             resolved_type = None
             if op_type in (OperatorType.METHOD_CALL.value,
                            OperatorType.STATIC_CALL.value):
+                # Fix 155c: reset the dynamic-new provenance flag before
+                # each receiver-type walk (single-threaded sequential use).
+                self._recv_saw_new = False
                 resolved_type = self._resolve_receiver_type(
                     graph, vid, callee_name, name_index)
 
@@ -299,6 +320,44 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # Decoder.write's writeBuffer hit Encoder.writeBuffer — a
             # sibling nested class — via the same-file name fallback).
             # Try the own-class + extends chain BEFORE generic resolution.
+            # ── Fix 154d (CVE-2026-120201 Jpom): explicit `this.X(...)`
+            # receivers join this path too.  The 143b gate excluded the
+            # "this." prefix, so explicit-this calls went to the generic
+            # path whose Fix 137f guard only tries the OWN class — an
+            # inherited method (Jpom: BaseDbService.queryByBean calls
+            # this.dataBeanToEntity, defined in parent
+            # BaseDbCommonService) bound to an external stub instead of
+            # the corpus definition, cutting the callgraph leg and the
+            # whole JPOM-USER-TOKEN auth-bypass chain at that call.  Both
+            # shapes dispatch to own-class + extends-chain methods
+            # identically in Java.  On lookup MISS the block falls
+            # through to the generic path, preserving the 137f
+            # same-file fallback for nested-class receivers.
+            # ── Fix 180a (CVE-2026-65874 Apache Fineract): only a DIRECT
+            # `this.method()` receiver takes this path.  The 154d gate was a
+            # bare `startswith("this.")`, so `this.<field>.<method>()` calls
+            # joined it too and the own-class lookup hijacked every call
+            # whose method name also exists on the ENCLOSING class:
+            # CentersApiResource.retrieveAll calls
+            # `this.centerReadPlatformService.retrieveAll(searchParameters,
+            # parameters)` (field declared `CenterReadPlatformService`, which
+            # is exactly what _resolve_receiver_type returns) — the lookup
+            # hit the enclosing method ITSELF, the tainted `searchParameters`
+            # arg bound positionally to that method's `uriInfo` parameter, and
+            # CenterReadPlatformServiceImpl.retrieveAll (order by
+            # getOrderBy() → jdbcTemplate.query, the CVE sink) was never
+            # reached.  A field/method-name collision is required, which is
+            # why the shape went unnoticed.  `this.<field>.<method>()` now
+            # goes to the generic path: the field's declared type drives the
+            # exact-fullname bind plus the 137g interface / 143c subtype
+            # fans.  Direct `this.method()` is unchanged (Jpom 154d case).
+            _explicit_this = (
+                language == "java"
+                and callee_name != "super"
+                and op_name
+                and op_type == OperatorType.METHOD_CALL.value
+                and op_name == f"this.{callee_name}"
+            )
             _implicit_this = (
                 language == "java"
                 and callee_name != "super"
@@ -306,7 +365,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 and not op_name.startswith("this.")
                 and ("." not in op_name or op_name.startswith("."))
             )
-            if _implicit_this:
+            if _implicit_this or _explicit_this:
                 _enc = self._enclosing_class_name_ast(graph, vid)
                 if _enc:
                     _iv = self._java_lookup_method(graph, _enc, callee_name)
@@ -363,6 +422,49 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # candidate is already found by the normal single-bind
             # path); <=8 candidates (utility-name storms like `get`/
             # `run` across a big corpus keep the old behavior).
+            #
+            # ── Fix 192d (CVE-2026-40114 PraisonAI): module-qualified
+            # receivers are library calls, never corpus duck-type targets.
+            # `subprocess.run(cmd)` / `os.environ.get(...)` have
+            # resolved_type None (the receiver is an imported stdlib
+            # module, not an instance), so the fan bound them to every
+            # corpus METHOD named `run`/`get` (PraisonAI: train.py /
+            # train_vision.py / setup.py `run`, InMemoryJobStore.get) —
+            # parameter-back then walked those bodies, their `job_id` /
+            # `key` params bound to the FastAPI route params, and a
+            # CONSTANT shell-argument list in deploy.py came out "tainted
+            # parameter 'idempotency_key'" (4 false CVI 7000 rows).  The
+            # receiver chain root (``subprocess``, ``os``) is a name this
+            # file binds from a module the corpus does not provide → the
+            # call can only be an external library call: bind the
+            # qualified external stub ('subprocess.run') and skip both the
+            # fan and the generic bare-name path (python method nodes are
+            # not class-qualified in the fullname index, so 'run' would
+            # still hit a corpus method there).
+            _ext192d_vid: int | None = None
+            if (language == "python"
+                    and op_type == OperatorType.METHOD_CALL.value
+                    and resolved_type is None):
+                _chain192d = self._py_receiver_chain(vid)
+                _root192d = _chain192d.split(".", 1)[0] if _chain192d else ""
+                _caller_fp192d = self._vfile_path[vid]
+                if (_root192d and _root192d in self._py_external_import_roots(
+                        graph).get(_caller_fp192d, ())):
+                    _ext_full192d = f"{_chain192d}.{callee_name}"
+                    _ext192d_vid = self._func_fullname_idx.get(_ext_full192d)
+                    if _ext192d_vid is None or not self._vis_external[_ext192d_vid]:
+                        _ext192d_vid = self._create_external_function(
+                            graph, callee_name, _ext_full192d)
+                    if (vid, _ext192d_vid) not in self._use_pairs:
+                        self._use_pairs.add((vid, _ext192d_vid))
+                        use_edges.append((vid, _ext192d_vid))
+                        use_attrs.append({
+                            "label": "use",
+                            "call_type": cg_call_type,
+                            "lineno": lineno,
+                        })
+                        count += 1
+                    continue
             if (language == "python"
                     and op_type == OperatorType.METHOD_CALL.value
                     and resolved_type is None):
@@ -380,11 +482,48 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             count += 1
                     continue
 
+            # Fix 155c (CVE-2026-61649): PHP dynamic-new receiver dispatch.
+            # `$dashlet = new $dashlets[$id]['className']($id, $opts);`
+            # followed by `$dashlet->display()` — the receiver traces back
+            # to a `new` op whose class EXPRESSION is data (starts with '$',
+            # never resolves a type), so resolved_type is None and the call
+            # used to bind a synthetic external stub, cutting the callgraph:
+            # the receiver's taint (ctor args: the stored dashlet options,
+            # a second-order getPreference source) never flowed into the
+            # class body ($this member reads) and every sink inside the
+            # dashlet class was invisible (RSSDashlet getRSSOutput →
+            # file_get_contents SSRF, CVE-2026-61649 stripos-bypass guard).
+            # _recv_saw_new is set by _resolve_receiver_type exactly when
+            # the backward receiver walk hit such a dynamic `new` op (a
+            # static `new ClassName` returns its name and never reaches
+            # here with resolved_type None).  Mirror the Fix 97 python
+            # duck-typing fan: bind the call to ALL corpus class METHODS
+            # with this exact name (virtual-dispatch over-approximation).
+            # Guards: php only; 2..8 candidates (single candidate already
+            # handled by the normal single-bind path; a name storm keeps
+            # the old behavior to bound edge growth).
+            if (language == "php"
+                    and op_type == OperatorType.METHOD_CALL.value
+                    and resolved_type is None
+                    and self._recv_saw_new):
+                _cands155 = self._php_dynnew_candidates(graph, callee_name)
+                if _cands155:
+                    for _tgt in _cands155:
+                        if (vid, _tgt) not in self._use_pairs:
+                            self._use_pairs.add((vid, _tgt))
+                            use_edges.append((vid, _tgt))
+                            use_attrs.append({
+                                "label": "use",
+                                "call_type": cg_call_type,
+                                "lineno": lineno,
+                            })
+                            count += 1
+                    continue
+
             # Build fullname
             if resolved_type:
                 fullname = f"{resolved_type}.{callee_name}"
                 # Fix 143i (CVE-2026-129448): java nested-class receivers
-                # resolve under the SIMPLE nested name — corpus methods of
                 # `Base64.Decoder` are indexed as `Decoder.write`, so the
                 # qualified form only ever matched (or created) an external
                 # stub and the call edge left the corpus.
@@ -422,6 +561,49 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             enc_cls = None
             if op_type == OperatorType.METHOD_CALL.value:
                 enc_cls = self._enclosing_class_name(graph, vid)
+
+            # ── Fix 169a/171 (CVE-2024-44065 Cloudlog): PHP explicit-this
+            # receiver chains bind BEFORE the generic name path ──
+            # (a) REMOVED by Fix 171 (see `_php_this_chain_target`): binding
+            #     `$this->method()` to the enclosing class's corpus method and
+            #     skipping the generic path also skipped the unresolved-call
+            #     passthrough that stood in for it, and let parameter-back
+            #     walk the real method body.  On the osticket anchor that is a
+            #     deterministic +8/-8 swap (3 osTicket/pear TPs lost: mimePart
+            #     fwrite 539/551/571/584, Imap fwrite 348/360, mime.php:503,
+            #     class.forms.php:4734; and 8 fabricated rows gained, four of
+            #     them the CVE-2024-44065 target FPs).  Cloudlog's LIMIT chain
+            #     does not need it — (b) alone carries the controller→model leg
+            #     (repro arm: Logbookadvanced_model.php:232 + :282).
+            # (b) `$this->prop->method()` — CodeIgniter / CakePHP injected-
+            #     model convention: `$this->load->model('logbookadvanced_model')`
+            #     exposes the instance as `$this->logbookadvanced_model`
+            #     (CakePHP `$this->Foo` from loadModel).  The property is never
+            #     assigned in the corpus, so no receiver type exists and the
+            #     call bound a stub — the controller→model callgraph leg was
+            #     invisible.  Bind to the unique corpus class whose name
+            #     matches the property case-insensitively, only when that
+            #     class declares the method.
+            # The remaining (b) path binds corpus (file-backed) definitions
+            # only and falls through to the generic path on a miss, so stub
+            # creation for truly external callees is unchanged.
+            if (language == "php"
+                    and op_type == OperatorType.METHOD_CALL.value
+                    and resolved_type is None):
+                _this_tgt = self._php_this_chain_target(
+                    graph, vid, callee_name, enc_cls or "")
+                if _this_tgt is not None:
+                    if (vid, _this_tgt) not in self._use_pairs:
+                        self._use_pairs.add((vid, _this_tgt))
+                        use_edges.append((vid, _this_tgt))
+                        use_attrs.append({
+                            "label": "use",
+                            "call_type": cg_call_type,
+                            "lineno": lineno,
+                        })
+                        count += 1
+                    continue
+
             target_vid = self._find_or_create_function(
                 graph, func_name, fullname, lineno,
                 caller_file=caller_file, enclosing_class=enc_cls or ""
@@ -583,7 +765,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             values = self._collect_const_values(
                 graph, enc, param_idx, callers_of)
             if not values:
-                import os
                 if os.environ.get("KM_DBG_CB"):
                     print(f"[cb-dbg] op {vid} enc={enc} pidx={param_idx}: "
                           f"no values (callers={callers_of.get(enc, [])})")
@@ -748,6 +929,24 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return parts[0]
         return ""
 
+    @staticmethod
+    def _cls_from_hint(hint: str) -> str | None:
+        """Fix 157b: sanitize a PHP type hint into a class candidate.
+
+        Mirrors Fix 115b's ``_cls_from_hint``: strip nullable ``?`` and FQCN
+        separators, accept only first-char-uppercase results — PHP primitive
+        hints (array/string/int/bool/float/callable/iterable/mixed/object)
+        are all lowercase and rejected here, so they can neither bind a
+        receiver nor shadow a later real-class candidate.
+        """
+        if not hint:
+            return None
+        h = hint.lstrip("?").strip()
+        base = h.replace("::", "\\").rsplit("\\", 1)[-1]
+        if base and base[0:1].isupper() and base.isidentifier():
+            return base
+        return None
+
     def _resolve_receiver_type(self, graph: "ig.Graph", op_vid: int,
                                callee_name: str,
                                name_index: dict[str, list[int]]) -> str | None:
@@ -789,6 +988,25 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if dtype and dtype != "var":
                     return dtype
 
+                # Fix 157b (CVE-2026-124444 OpenEMR/Phreeze corpus): PHP
+                # parameter type hints are recorded by the normalizer as the
+                # vertex attr ``type_hint`` (``Phreezer $phreezer`` in a ctor
+                # or DI setter), NOT ``dtype`` — the java normalizer writes
+                # ``java_type`` for the same role.  A receiver variable whose
+                # candidates include a typed parameter resolved to nothing
+                # before, so constructor-injected services
+                # (``$this->Phreezer->Query(...)`` where PortalController's
+                # ctor does ``Phreezer $phreezer`` +
+                # ``$this->Phreezer = & $phreezer``) bound to a bare-name
+                # external stub and the whole ORM callgraph leg was
+                # invisible.  Primitive hints are rejected by
+                # _cls_from_hint, so they cannot shadow a later real-class
+                # candidate.
+                if self._vlabel[vid] == NodeLabel.PARAMETER.value:
+                    hint_cls = self._cls_from_hint(self._vtype_hint[vid])
+                    if hint_cls:
+                        return hint_cls
+
                 # Trace DFG backward to find definition site
                 visited: set[int] = set()
                 current = vid
@@ -800,8 +1018,24 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         dtype = self._vjava_type[src_vid] or self._vdtype[src_vid]
                         if dtype:
                             return dtype
+                        # Fix 157b: typed parameter reached through the
+                        # backward walk (write-site property name node →
+                        # assigned variable → typed ctor/DI parameter).
+                        if self._vlabel[src_vid] == NodeLabel.PARAMETER.value:
+                            hint_cls = self._cls_from_hint(
+                                self._vtype_hint[src_vid])
+                            if hint_cls:
+                                return hint_cls
                         # PHP/JS "new ClassName" operator: name IS the type
                         if self._vtype[src_vid] == OperatorType.NEW.value:
+                            # Fix 155c (CVE-2026-61649): note that the
+                            # receiver traces back to a `new` op regardless
+                            # of whether its class expr resolves (a dynamic
+                            # `new $dashlets[$id]['className'](...)` starts
+                            # with '$' and never yields a type).  The flag
+                            # drives the PHP dynamic-new virtual-dispatch
+                            # fan below.
+                            self._recv_saw_new = True
                             new_name = self._vname[src_vid]
                             if new_name and new_name[0:1].isupper():
                                 return new_name
@@ -832,6 +1066,30 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             )
             if not inner_callee:
                 continue
+
+            # Fix 190e (CVE-2025-56316 MCMS): java implicit-this factory call
+            # as the receiver — ``getDao().excuteSql(sql)`` inside
+            # BaseBizImpl.  The inner op name is ``.getDao`` (no qualifier),
+            # so the generic fullname below was ``".getDao"`` and the lookup
+            # missed; the outer call then fell to the same-file name
+            # fallback and bound BaseBizImpl.excuteSql to ITSELF (a
+            # recursive mis-bind), so the mapper call site never carried the
+            # interface-qualified name the MyBatis ${} nomination (Fix 172a
+            # Path B) needs.  Resolve the factory through the enclosing
+            # class + extends chain (Fix 143b resolver) and use its declared
+            # return type (generic arguments stripped: ``IBaseDao<T>``).
+            if (getattr(self, "_lang", "") == "java"
+                    and inner_type != OperatorType.NEW.value):
+                _q190 = inner_op_name.split(".")[0] if "." in inner_op_name else ""
+                if not _q190 or _q190.lstrip("$") in ("this", "super"):
+                    _enc190 = self._enclosing_class_name_ast(graph, op_vid)
+                    if _enc190:
+                        _iv190 = self._java_lookup_method(
+                            graph, _enc190, inner_callee)
+                        if _iv190 is not None:
+                            _rt190 = (self._vreturn_type[_iv190] or "").split("<")[0].strip()
+                            if _rt190 and _rt190 != "void":
+                                return _rt190
 
             if inner_type == OperatorType.STATIC_CALL.value and \
                     "." in inner_op_name:
@@ -1041,6 +1299,44 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         """Get upstream DFG source vertex IDs."""
         return list(self._dfg_to.get(vid, []))
 
+    def _php_dynnew_candidates(self, graph: "ig.Graph", name: str) -> list[int]:
+        """Fix 155c (CVE-2026-61649): all PHP class METHODS with this exact
+        name — the virtual-dispatch target set for a method call whose
+        receiver traces back to a dynamic `new $expr(...)` (class name is
+        data, no static type).  Own-parent = class node keeps file-scoped
+        functions out (an `->` call can only land on class methods), which
+        also keeps the candidate set small when a name is shared by both
+        forms.  Returns [] unless there are 2..8 candidates: a single
+        candidate is left to the normal single-bind path, and a storm
+        (>8 same-named methods) keeps old behavior to bound edge growth.
+        """
+        if not name:
+            return []
+        if self._php_dynnew_idx is None:
+            idx: dict[str, list[int]] = {}
+            own_to: dict[int, list[int]] = defaultdict(list)
+            for e in graph.es:
+                if _vattr(e, "label", "") == "own":
+                    own_to[e.source].append(e.target)
+            for i in range(graph.vcount()):
+                if self._vlabel[i] != NodeLabel.CLASS.value:
+                    continue
+                for ch in own_to.get(i, ()):
+                    if self._vlabel[ch] != NodeLabel.FUNCTION.value:
+                        continue
+                    if self._vis_external[ch]:
+                        continue
+                    if not str(self._vfile_path[ch]).endswith(".php"):
+                        continue
+                    nm = self._vname[ch]
+                    if nm:
+                        idx.setdefault(nm, []).append(ch)
+            self._php_dynnew_idx = idx
+        cands = self._php_dynnew_idx.get(name, [])
+        if 1 < len(cands) <= 8:
+            return cands
+        return []
+
     def _py_dispatch_candidates(self, graph: "ig.Graph", name: str) -> list[int]:
         """Fix 97 (CVE-2026-29080): all python METHODS with this exact name
         — the virtual-dispatch target set for an opaque-RECEIVER method
@@ -1082,6 +1378,191 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return cands
         return []
 
+    def _py_external_import_roots(self, graph: "ig.Graph") -> dict[str, set[str]]:
+        """Fix 192d (CVE-2026-40114 PraisonAI): per python file, the names
+        bound by an ``import`` whose target module the corpus does NOT
+        provide (stdlib / site-packages: ``subprocess``, ``os``,
+        ``load_dotenv`` from ``dotenv``…).
+
+        Built from the normalizer's ``import`` nodes (``type`` =
+        import / from_import, ``module``, ``names``).  A module root
+        counts as corpus-provided when a scanned ``.py`` file or package
+        directory carries that name — so ``from .models import Job`` and
+        ``from praisonai.deploy import CloudDeployer`` stay internal, while
+        ``import subprocess`` / ``from dotenv import load_dotenv`` are
+        external.  ``import x.y`` binds the root ``x``; ``import x as y``
+        only records ``x`` (the alias is not on the node) and therefore
+        never vetoes — conservative by construction.
+        """
+        if self._py_ext_import_names is not None:
+            return self._py_ext_import_names
+        corpus_mods: set[str] = set()
+        for fp in self._vfile_path:
+            if not fp or not fp.endswith(".py"):
+                continue
+            corpus_mods.add(os.path.basename(fp)[:-3])
+            corpus_mods.add(os.path.basename(os.path.dirname(fp.rstrip("/"))))
+        result: dict[str, set[str]] = {}
+        for i in range(graph.vcount()):
+            if self._vlabel[i] != NodeLabel.IMPORT.value:
+                continue
+            fp = self._vfile_path[i]
+            if not fp.endswith(".py"):
+                continue
+            itype = self._vtype[i]
+            names = _vattr(graph.vs[i], "names", []) or []
+            if isinstance(names, str):
+                # igraph stringified the list attribute
+                names = re.findall(r"[A-Za-z_]\w*", names)
+            bound: set[str] = set()
+            if itype == ImportType.IMPORT.value:
+                for n in names:
+                    root = n.split(".", 1)[0]
+                    if root and root not in corpus_mods:
+                        bound.add(root)
+            elif itype == ImportType.FROM_IMPORT.value:
+                module = _vattr(graph.vs[i], "module", "") or ""
+                root = module.split(".", 1)[0] if module else ""
+                if root and root not in corpus_mods:
+                    bound.update(n for n in names if n and n != "*")
+            if bound:
+                result.setdefault(fp, set()).update(bound)
+        self._py_ext_import_names = result
+        return result
+
+    def _py_receiver_chain(self, vid: int) -> str:
+        """Fix 192d: the dotted receiver chain (root first, e.g.
+        'os.environ' / 'subprocess') of a python method call whose callee
+        identifier is reached through ``member`` edges; '' when the chain
+        roots at ``self``/``cls`` or has no identifier root."""
+        chain: list[str] = []
+        for cv, role in self._ast_src_from.get(vid, ()):
+            if role != "callee":
+                continue
+            cur = cv
+            seen: set[int] = set()
+            while cur not in seen:
+                seen.add(cur)
+                if self._vlabel[cur] != NodeLabel.IDENTIFIER.value:
+                    break
+                chain.append(self._vname[cur])
+                nxt = None
+                for src in self._member_to.get(cur, ()):
+                    if self._vlabel[src] == NodeLabel.IDENTIFIER.value:
+                        nxt = src
+                        break
+                if nxt is None:
+                    break
+                cur = nxt
+            break
+        if not chain:
+            return ""
+        if chain[-1] in ("self", "cls"):
+            return ""
+        return ".".join(reversed(chain))
+
+    def _php_member_chain(self, graph: "ig.Graph", op_vid: int) -> list[int] | None:
+        """PHP: callee node walked back through ``member`` edges to the chain
+        root.  Returns ``[callee, ..., root]`` (root last) or None when the
+        call has no ast[callee] target.
+
+        ``$this->m()``            -> [property(m), this]
+        ``$this->prop->m()``      -> [property(m), property(prop), this]
+        ``$obj->m()``             -> [property(m), variable($obj)]
+        """
+        cur = None
+        for tgt, role in self._ast_src_from.get(op_vid, []):
+            if role == "callee":
+                cur = tgt
+                break
+        if cur is None:
+            return None
+        chain = [cur]
+        for _ in range(8):
+            preds = self._member_to.get(cur)
+            if not preds:
+                break
+            cur = preds[0]
+            chain.append(cur)
+        return chain
+
+    def _php_this_chain_target(self, graph: "ig.Graph", op_vid: int,
+                               callee_name: str, enc_cls: str) -> int | None:
+        """Fix 169a (CVE-2024-44065): corpus method for a PHP explicit-this
+        receiver chain, or None (caller falls through to the generic path).
+
+        Fix 171 (CVE-2024-44065): case (a) — ``$this->method()`` bound to the
+        enclosing class's own/inherited corpus method — is REMOVED.  It was a
+        net loss for recall: skipping the generic path for those calls also
+        skipped the unresolved-call passthrough they used to ride, and let
+        parameter-back descend into the real method body (osticket anchor
+        anchor +8/-8: 8 baselined pear/laminas fwrite TPs lost, 8 fabricated
+        rows gained).  Both CVE-2024-44065 GT families stay green without it
+        (Cloudlog :232/:282 via (b); SugarRelationship 247/274/299/325 via the
+        passthrough).  Only case (b) remains:
+
+        (b) ``$this->prop->method()``: the unique corpus class whose name
+            equals *prop* case-insensitively (CI ``load->model('foo')`` →
+            ``$this->foo``; CakePHP ``$this->Foo``) — only if it declares
+            *method*.
+        """
+        chain = self._php_member_chain(graph, op_vid)
+        if not chain or len(chain) < 2:
+            return None
+        root = chain[-1]
+        if not (self._vtype[root] == "this" or self._vname[root] == "$this"):
+            return None
+        if len(chain) == 2:
+            # Fix 171: `$this->method()` stays on the generic path — see the
+            # docstring.  (enc_cls is still used by the (b) arm below.)
+            return None
+        if len(chain) == 3:
+            prop = self._vname[chain[1]]
+            if not prop:
+                return None
+            idx = self._php_cls_lower_idx
+            if idx is None:
+                idx = defaultdict(list)
+                for v in graph.vs:
+                    i = v.index
+                    if (self._vlabel[i] == "class" and not self._vis_external[i]
+                            and self._vfile_path[i] and self._vname[i]):
+                        idx[self._vname[i].lower()].append(i)
+                idx = dict(idx)
+                self._php_cls_lower_idx = idx
+            cands = idx.get(prop.lstrip("$").lower())
+            if not cands or len(cands) != 1:
+                return None
+            cls_name = self._vname[cands[0]]
+            return self._php_method_in_class_chain(cls_name, callee_name)
+        return None
+
+    def _php_method_in_class_chain(self, cls: str, name: str) -> int | None:
+        """Fix 169d (CVE-2024-44065): own class then corpus superclass chain.
+
+        A PHP subclass calls inherited methods with the same implicit-this
+        syntax (`M2MRelationship extends SugarRelationship` →
+        `$this->removeRow($dataToRemove)` executes the parent's protected
+        method).  Fix 169a bound only the enclosing class's OWN methods, so
+        every inherited-method call still minted a bare-name stub: the
+        parent definition kept no real caller, and once 169a stopped the
+        stub passthrough from polluting same-named corpus functions the
+        relationship-table UPDATE chain (SugarRelationship.php:299) vanished
+        from the CVE-2026-69134 repro arm.  Walk the crg extends map (bounded
+        8, file-backed targets only) so the callgraph leg is real.
+        """
+        cur = cls
+        seen: set[str] = set()
+        for _ in range(8):
+            if not cur or cur in seen:
+                return None
+            seen.add(cur)
+            t = self._func_fullname_idx.get(f"{cur}.{name}")
+            if t is not None and not self._vis_external[t]:
+                return t
+            cur = self._cls_extends.get(cur, "")
+        return None
+
     def _find_or_create_function(self, graph: "ig.Graph",
                                 func_name: str, fullname: str,
                                 lineno: int = 0,
@@ -1118,6 +1599,37 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     if _vid is not None:
                         return _vid
 
+        # Fix 156b (CVE-2026-133968): bare-name DIRECT calls bind same-file
+        # FIRST.  Python module-level functions and same-named methods of
+        # imported classes share the BARE fullname key ("add_image" — python
+        # method nodes are not class-qualified in the fullname index), so the
+        # exact-match step resolved the call to whichever same-named node the
+        # index kept — an arbitrary cross-file METHOD — while the module-level
+        # function defined in the CALLER's own file lost (MONAI Label
+        # endpoints/datastore.py: api_add_image's helper call ``add_image(...)``
+        # bound to the abstract Datastore.add_image in interfaces/datastore.py
+        # instead of the module-level add_image 155 lines up, cutting the
+        # endpoint -> datastore chain).  A dot-less fullname is exactly the
+        # ambiguous shape: prefer the same-file non-external declaration —
+        # the direct-call analog of the Fix 137f receiver-relative doctrine.
+        # A bare-name call site whose own module defines that name is
+        # module-local scoping in python semantics.  PHP-GATED (156b2,
+        # 2026-11-26 anchor task 7867 + repro gate): in PHP a class method
+        # NEVER shadows a global/builtin function, so same-file-first
+        # mis-bound bare builtins to same-class methods — osticket
+        # class.util.php:93 ``sort($this->storage)`` bound to BaseList::sort,
+        # the storage arg positionally mis-mapped into the $key callable
+        # param and fired a false CVI 1009 at array_map($key,...):81, while
+        # suitecrm69134 ``$this->removeRow(...)`` correctly bound to the
+        # real method but that killed the baselined passthrough-source
+        # verdict (SugarRelationship.php:300, -1 row) and 10 baselined
+        # osticket XSS passthrough rows.  Scope the doctrine to python
+        # caller files only.
+        if caller_file.endswith(".py") and "." not in fullname:
+            _sf = self._func_name_file_idx.get(func_name, {}).get(caller_file)
+            if _sf is not None and not self._vis_external[_sf]:
+                return _sf
+
         # 1. Exact fullname match
         vid = self._func_fullname_idx.get(fullname)
         if vid is not None:
@@ -1149,6 +1661,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return vid
 
         # 4. Create new external function node
+        return self._create_external_function(graph, func_name, fullname)
+
+    def _create_external_function(self, graph: "ig.Graph",
+                                  func_name: str, fullname: str) -> int:
+        """Step 4 of _find_or_create_function: add an external stub node
+        (no corpus definition) and register it in the indexes."""
         new_v = graph.add_vertex(
             label=NodeLabel.FUNCTION.value,
             name=func_name,
@@ -1171,6 +1689,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             ("_vfullname", fullname),
             ("_vjava_type", ""),
             ("_vdtype", ""),
+            ("_vtype_hint", ""),
             ("_vreturn_type", ""),
             ("_vvalue", ""),
         ]:

@@ -44,6 +44,33 @@ class SourceRegistry:
         # knowledge_bridge._enrich_fastapi_upload_params 以此为语义门：
         # 显式检测到其他框架时不再把 UploadFile 注解参数当 FastAPI 源。
         self.framework: "str | None" = None
+        # Fix 192c (CVE-2026-40114 PraisonAI): EVERY framework declared by the
+        # project's markers (requirements.txt / setup.py / pyproject.toml),
+        # in _FRAMEWORK_CONFIGS order; ``framework`` stays the primary (first)
+        # for legacy readers.  PraisonAI ships a Flask app (api.py) AND a
+        # FastAPI app (jobs/server.py) — requirements.txt lists flask,
+        # pyproject.toml lists fastapi; single-select detection stopped at
+        # 'flask' and every FastAPI enrichment (Fix 85/118/156a) was gated
+        # off for the FastAPI handlers.  knowledge_bridge gates consult this
+        # set via _py_framework_applies().
+        self.frameworks: list = []
+        # Fix 165a (CVE-2026-44181 Jupyter EG): marker 检测到
+        # enterprise_gateway/jupyter_server 时置 True — graph_analyzer 的
+        # entry-param 源检查（_is_jupyter_kernel_env_param）以此为门。
+        self.jupyter_kernel_env: bool = False
+        # Fix 167a (CVE-2026-32871 FastMCP): marker 检测到 fastmcp 时置
+        # True — graph_analyzer 的 MCP 工具入口源检查
+        # （_is_fastmcp_tool_run_param）以此为门。
+        self.fastmcp_openapi_tool: bool = False
+        # Fix 194c (CVE-2026-5366 Prefect): marker 检测到 prefect 时置 True —
+        # graph_analyzer 的部署 pull-step 入口参数源检查
+        # （_is_prefect_pull_step_param）以此为门。
+        self.prefect_pull_steps: bool = False
+        # Fix 196a (CVE-2026-39305 PraisonAI): marker 检测到 LLM agent 运行时
+        # （praisonaiagents / praisonai）时置 True — graph_analyzer 的
+        # 「tool 工厂返回的嵌套函数」入口形参源检查
+        # （_is_agent_tool_factory_param）以此为门。
+        self.agent_tool_factories: bool = False
 
     def add_source_member(self, name):
         """注册一个 source 变量/属性"""
@@ -297,6 +324,102 @@ def _config_files_contain(project_dir, detect_files, detect_packages):
     return False
 
 
+# ---------------------------------------------------------------------------
+# Fix 160a (CVE-2026-97677 Langflow <=1.12.2): component-input sources
+# ---------------------------------------------------------------------------
+
+def _langflow_component_base(class_node):
+    """True when any base class name ends with 'Component' — the langflow
+    /lfx component contract (Component, CustomComponent, ...).  Attribute
+    bases (a.b.Component) count by their last segment."""
+    for base in class_node.bases:
+        seg = None
+        if isinstance(base, ast.Name):
+            seg = base.id
+        elif isinstance(base, ast.Attribute):
+            seg = base.attr
+        if seg and seg.endswith('Component'):
+            return True
+    return False
+
+
+def _langflow_input_names(class_node):
+    """Extract ``self.<name>`` source members from a component class's
+    class-level ``inputs = [XInput(name="...", ...), ...]`` declaration.
+
+    The declaration may be a plain Assign or an AnnAssign; list elements
+    are Input-constructor calls whose ``name=`` keyword carries a string
+    literal.  Outputs are NOT collected — they bind component methods,
+    not flow-author data.
+    """
+    names = set()
+    for stmt in class_node.body:
+        value = None
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == 'inputs'):
+            value = stmt.value
+        elif (isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == 'inputs'):
+            value = stmt.value
+        if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+            for el in value.elts:
+                if not isinstance(el, ast.Call):
+                    continue
+                for kw in el.keywords:
+                    if kw.arg == 'name' and isinstance(kw.value, ast.Constant) \
+                            and isinstance(kw.value.value, str):
+                        _nm = kw.value.value.strip()
+                        if _nm and _nm.isidentifier():
+                            names.add('self.' + _nm)
+                        break
+    return names
+
+
+def _langflow_component_input_members(project_dir):
+    """Langflow component-input attribute sources (Fix 160a).
+
+    Langflow populates Component instance attributes from the flow JSON
+    authored by the authenticated flow author (CVE-2026-97677 threat
+    model, IBM bulletin 7290694): every ``inputs = [StrInput(name="x")]
+    `` declaration becomes ``self.x`` — flow-author-controlled data at
+    every read site.  FileContentRetrieverComponent's ``persistent_dir``
+    StrInput wrote attacker-chosen file content into any service-writable
+    directory and read arbitrary files through a crafted on-disk index
+    (fixed in 1.12.3 via lfx/utils/file_path_security.py
+    enforce_local_file_access + index-entry traversal rejection).
+
+    Marker-gated on the langflow package — a non-langflow scan never
+    collects these members.  Walks the project's .py files once, finds
+    classes whose bases end with 'Component' and unions their input
+    names.  Same shape as the Fix 142a jumpserver ORM overlay, but the
+    member names are mined from the corpus AST instead of hardcoded —
+    any component input is flow-author data by the framework contract.
+    """
+    members = set()
+    for root, _dirs, files in os.walk(project_dir):
+        if any(part in ('.git', 'node_modules', '.venv', 'venv')
+               for part in root.split(os.sep)):
+            continue
+        for fn in files:
+            if not fn.endswith('.py'):
+                continue
+            fpath = os.path.join(root, fn)
+            try:
+                with open(fpath, 'r', encoding='utf-8', errors='replace') as f:
+                    tree = ast.parse(f.read())
+            except Exception:
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                if not _langflow_component_base(node):
+                    continue
+                members.update(_langflow_input_names(node))
+    return members
+
+
 def detect_framework(project_dir):
     """从 requirements.txt / setup.py / pyproject.toml 检测 Web 框架
     
@@ -354,6 +477,56 @@ def detect_framework(project_dir):
         search_dir = parent
 
     return None
+
+
+def detect_frameworks(project_dir):
+    """Fix 192c (CVE-2026-40114 PraisonAI): EVERY web framework the project
+    declares, not just the first match.
+
+    ``detect_framework`` is single-select: it returns the first
+    ``_FRAMEWORK_CONFIGS`` entry found in requirements.txt and never looks
+    at pyproject.toml once requirements.txt matched anything.  A project
+    that ships two apps (PraisonAI: Flask ``api.py`` + FastAPI
+    ``jobs/server.py``; flask in requirements.txt, fastapi in pyproject.toml)
+    was therefore pinned to 'flask', and the FastAPI source enrichments
+    (Fix 85/118/156a) were gated off for its FastAPI handlers — the
+    ``body: JobSubmitRequest`` param of the jobs router was never a source.
+
+    Same markers and the same 5-level upward walk as ``detect_framework``;
+    the result is the ordered, de-duplicated union (``_FRAMEWORK_CONFIGS``
+    order first, so ``detect_frameworks(x)[0] == detect_framework(x)``).
+    Returns [] when nothing is declared.
+    """
+    found: list = []
+    search_dir = project_dir
+    for _ in range(5):
+        if not search_dir or search_dir == '/':
+            break
+
+        for marker in ('requirements.txt', 'setup.py', 'pyproject.toml'):
+            path = os.path.join(search_dir, marker)
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                    content = f.read().lower()
+            except Exception:
+                continue
+            for fw_name, fw_config in _FRAMEWORK_CONFIGS.items():
+                if fw_name in found:
+                    continue
+                for pkg in fw_config['detect_packages']:
+                    if pkg in content:
+                        found.append(fw_name)
+                        break
+
+        # 向上一级
+        parent = os.path.dirname(search_dir)
+        if parent == search_dir:
+            break
+        search_dir = parent
+
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -480,13 +653,20 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         registry.add_source_member(sm)
 
     # 2. 检测框架
-    framework = detect_framework(project_dir)
+    # Fix 192c (CVE-2026-40114 PraisonAI): collect EVERY declared framework
+    # (multi-app projects: Flask + FastAPI), register the source members of
+    # all of them, keep ``framework`` = primary (first) for legacy readers.
+    frameworks = detect_frameworks(project_dir)
+    framework = frameworks[0] if frameworks else None
     registry.framework = framework
-    if framework and framework in _FRAMEWORK_CONFIGS:
-        fw_config = _FRAMEWORK_CONFIGS[framework]
-        for sm in fw_config['source_members']:
-            registry.add_source_member(sm)
-        logger.debug('[SourceDiscovery] Detected framework: {}'.format(framework))
+    registry.frameworks = list(frameworks)
+    for _fw in frameworks:
+        if _fw in _FRAMEWORK_CONFIGS:
+            fw_config = _FRAMEWORK_CONFIGS[_fw]
+            for sm in fw_config['source_members']:
+                registry.add_source_member(sm)
+    if frameworks:
+        logger.debug('[SourceDiscovery] Detected framework(s): {}'.format(', '.join(frameworks)))
     else:
         logger.debug('[SourceDiscovery] No Python framework detected')
 
@@ -498,6 +678,94 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
             for sm in app_cfg['source_members']:
                 registry.add_source_member(sm)
             logger.debug('[SourceDiscovery] App source overlay: {}'.format(app_name))
+
+    # 2c. Fix 160a (CVE-2026-97677): langflow component-input sources.
+    #     Marker-gated AST walk — names are mined from the corpus (any
+    #     component input is flow-author data), so this cannot be a static
+    #     _APP_SOURCE_CONFIGS entry.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('langflow',)):
+        _lf_members = _langflow_component_input_members(project_dir)
+        for sm in sorted(_lf_members):
+            registry.add_source_member(sm)
+        if _lf_members:
+            logger.debug('[SourceDiscovery] Langflow component inputs ({}): {}'.format(
+                len(_lf_members), sorted(_lf_members)[:40]))
+
+    # 2d. Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway): kernel-launch
+    #     env passthrough marker.  EG merges the request body's ``env``
+    #     (all KERNEL_* keys, handlers.py MainKernelHandler.post) into
+    #     ``kernel_manager.start_kernel(env=env)``; jupyter_client forwards
+    #     it as ``kwargs['env']`` into RemoteKernelManager._launch_kernel
+    #     and the process proxies' launch_process(**kwargs).  The user env
+    #     is request data, but it enters the scanned code as a plain
+    #     ``**kwargs`` dict — no member-shaped source can ever fire.  The
+    #     registry flag arms graph_analyzer's entry-param source check
+    #     (_is_jupyter_kernel_env_param); a non-jupyter scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('enterprise_gateway', 'jupyter_server')):
+        registry.jupyter_kernel_env = True
+        logger.debug('[SourceDiscovery] Jupyter kernel-env entry params armed '
+                     '(enterprise_gateway/jupyter_server marker)')
+
+    # 2e. Fix 167a (CVE-2026-32871 FastMCP): OpenAPI-provider MCP tool-call
+    #     arguments are client-controlled request data.  OpenAPITool.run
+    #     (server/providers/openapi/components.py) receives ``arguments``
+    #     straight from the MCP tool dispatch — the framework boundary, not
+    #     a scanned-code call site — so no CG edge can ever bind it.  The
+    #     registry flag arms graph_analyzer's entry-param source check
+    #     (_is_fastmcp_tool_run_param); a non-fastmcp scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('fastmcp',)):
+        registry.fastmcp_openapi_tool = True
+        logger.debug('[SourceDiscovery] FastMCP OpenAPI tool-call entry params '
+                     'armed (fastmcp marker)')
+
+    # 2f. Fix 194c (CVE-2026-5366 Prefect 3.1.11-3.6.24): deployment
+    #     pull-step entry params.  A deployment's ``pull_steps`` is tenant
+    #     configuration (REST DeploymentCreate); the worker dispatches each
+    #     step by its dotted NAME (run_step: _get_function_for_step +
+    #     Call.new(step_func, **inputs)) — the name is data, so no CG edge
+    #     from scanned code can ever bind those kwargs.  The registry flag
+    #     arms graph_analyzer's entry-param source check
+    #     (_is_prefect_pull_step_param); a non-prefect scan never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('prefect',)):
+        registry.prefect_pull_steps = True
+        logger.debug('[SourceDiscovery] Prefect deployment pull-step entry '
+                     'params armed (prefect marker)')
+
+    # 2g. Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): LLM agent tool
+    #     factory entry params.  PraisonAI Interactive registers its
+    #     agent-centric tools by returning a list of nested closures from a
+    #     factory (cli/features/agent_tools.py create_agent_centric_tools
+    #     -> [acp_create_file, acp_edit_file, acp_delete_file, ...];
+    #     agents_generator.py:1092-1120 extends every agent's tools_list
+    #     with them under approval_mode="auto").  The agent runtime invokes
+    #     each tool with the MODEL-generated argument mapping (prompt /
+    #     end-user chat / prompt-injected tool output), so no CG edge from
+    #     scanned code can ever bind those parameters — the same
+    #     framework-dispatch boundary as 165a / 167a / 194c.
+    #     acp_create_file(filepath, content) -> "create file {filepath}"
+    #     -> ActionOrchestrator.create_plan -> _create_fallback_plan
+    #     re.search(...).group(1) -> ActionStep.target -> _apply_step
+    #     workspace / step.target -> write_text / unlink / rename
+    #     (GHSA-jfxc-v5g9-38xr, fixed in 4.5.113 by resolve()+startswith).
+    #     The registry flag arms graph_analyzer's entry-param source check
+    #     (_is_agent_tool_factory_param: the nested function must be
+    #     handed back in a registry — one return statement listing it with
+    #     sibling closures of its enclosing factory); a project without
+    #     the agent-runtime marker never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('praisonaiagents', 'praisonai')):
+        registry.agent_tool_factories = True
+        logger.debug('[SourceDiscovery] LLM agent tool-factory entry params '
+                     'armed (praisonaiagents marker)')
 
     # 3. 遍历 AST 发现用户自定义 source producer
     if tree and hasattr(tree, 'body'):

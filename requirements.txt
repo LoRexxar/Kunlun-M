@@ -12,7 +12,7 @@ Werkzeug>=3.0.6
 # >=2.2.3: Fix 53 grammar (CVE-2026-118755 PMS corpus): readonly ctor
 # promotion, soft-reserved namespace segments (Enum/Trait), reserved method
 # names (new/echo/print), multi-line PHP 8 attributes. PMS 365/365 parse.
-lphply>=2.2.10
+lphply>=2.2.16
 lesprima>=2.0.0
 pyjsparser>=2.7.1
 jsbeautifier>=1.15.1
@@ -30,7 +30,14 @@ rarfile>=4.2
 # >=2.1.1: contextual keywords 'to'/'with' no longer reserved — required for
 # Fix 53 (CVE-2026-15564): 'with' reservation broke whole-file parsing of
 # Elytron AuthenticationContext..with(..) call sites (EjbCorbaServant.java)
-ljavalang>=2.1.4,<3
+# >=2.1.5: `record` as a plain identifier inside method bodies (Fix 64) — required
+# for CVE-2025-58360 GeoServer 2.25.5: Log4JFormatter.java `record.getMessage()`
+# was routed to a record declaration -> whole-file JavaSyntaxError (1101/1102)
+# >=2.1.6: token positions after a Java 15+ text block (Fix 65) — required
+# for CVE-2026-64618 Apache Fineract 1.15.0: every declaration after a swagger
+# `"""` description was reported `inner newlines` lines too early
+# (advancedSearch 109->84, the JdbcTemplate sink 249->187)
+ljavalang>=2.1.6,<3
 
 # Graph engine
 python-igraph>=1.0,<2

@@ -1,9 +1,19 @@
 ## 更新日志
+
+### 3.2.0 · 2026-12-09
+
+- **多语言扫描与缓存**　`--language all` 按语言独立建图，避免不同语言的同名函数被错误关联。缓存命中同时校验目标、语言和输入文件；重建一种语言的图后，CLI 和 Web 仍可按同一任务编号查看其他语言。升级后可继续查看旧任务图，首次扫描会重建缺少语言校验信息的缓存。
+- **PHP**　修正数组合并与数值加法的数据流判断，保留空合并表达式可能返回的数组元素。扩展上传目标路径、数据库调用和 HTML 转 PDF 的规则覆盖，补充 CakePHP、Joomla、ADOdb 和 OpenEMR 的框架识别。
+- **Java**　支持从 MyBatis 映射 XML 识别动态 SQL 对应的参数，扩展 MyBatis-Plus 和 Fastjson 调用识别；改进工厂方法、链式访问和同名接收者的类型解析。
+- **Python**　支持赋值表达式（`:=`）、星号展开和 `with … as` 绑定的数据流；改进闭包入口、多框架项目、HTTPX 客户端及异步进程调用的分析。
+- **性能与验证**　对同名属性和容器写入使用索引，减少重复遍历；批处理输出保留结果表，调试模式可查看逐步调用链。推送检查使用固定扫描样本和 Python、JavaScript 解析语料；新增多语言缓存和 PHP 数值判断回归测试。
+- **解析依赖**　PHP 解析器 `lphply` 最低版本升至 2.2.16，Java 解析器 `ljavalang` 最低版本升至 2.1.6。
+
 - 2026-11-23
   - KunLun-M 3.1.0
   - **CVE 复现战役驱动的引擎加固（Fix 31 → 146，137 个 commit，2026-10-12 → 11-23）**
     - 全部修复由真实 CVE 复现驱动：情报 → 源码 → ground truth → 首扫 → 修引擎 → 回归 repro 冻结 → commit，覆盖 PHP / Java / JS·TS / Python 四大语言的真实项目（OpenEMR、pfSense、SuiteCRM、OpenAM、Apache OFBiz / Axis1 / Roller、JumpServer、Craft CMS、Symfony、Laravel、CakePHP、froxlor、Spinnaker、n8n、MLflow、langflow、rucio、MISP、Yeti、GeoTools、WildFly 等）
-    - 每场战役以 `ci_cases/cve_regressions/<lang>/CVE-*` 最小 repro 落盘，期望值冻结进 `run_cve_regressions.py`，成为后续每次推送的回归门禁
+    - 每场战役以最小 repro 落盘到战役工作区 `/tmp/cve-*`，期望值与取证记录随战役归档
 
   - **PHP**
     - Fix 34：callgraph 标签 + 嵌套调用边 + 污点路由（CVE-2026-108970 过程间 SQLi）

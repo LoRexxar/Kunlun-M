@@ -28,6 +28,8 @@ taint_passthrough 是 function 上的常驻属性，与 parameter 上的 passthr
 from __future__ import annotations
 
 import logging
+import re
+import weakref
 from typing import TYPE_CHECKING
 
 from core.graph.node_edge_schema import NodeLabel
@@ -67,7 +69,7 @@ def enrich_taint(
     _stub_hits = None
     if source_registry is not None and hasattr(source_registry, 'is_source_member'):
         try:
-            _ua, _aa, _ = _get_enrich_adjacency(graph)
+            _ua, _aa, _, _, _ = _get_enrich_adjacency(graph)
             _stub_hits = _build_stub_source_hits(graph, _ua, _aa, source_registry)
         except Exception:
             _stub_hits = None
@@ -215,6 +217,9 @@ def enrich_taint(
     # 4. 注解标注（Java @RequestParam/@PathVariable 等标记参数为 source）
     annotated_param_count = _enrich_annotated_params(graph)
     count += annotated_param_count
+    # 4b. Fix 179a (CVE-2026-64618 Apache Fineract): accessors of DTO types
+    #     that are bound from the HTTP request body somewhere in the graph.
+    count += _enrich_request_bound_dto_accessors(graph, language)
     mbean_param_count = _enrich_jmx_mbean_params(graph)
     count += mbean_param_count
 
@@ -243,6 +248,12 @@ def enrich_taint(
         #     source 成员，member-based source 永远打不中。以项目内
         #     BaseModel 子类闭包（CRG EXTENDS 边）为判据注源。
         count += _enrich_fastapi_body_params(graph, source_registry)
+        # 5e. Fix 156a (CVE-2026-133968): FastAPI 标量路由参数 —
+        #     ``image: Optional[str] = None`` query 参数（及 str/int/… 裸形参、
+        #     Form/Query 标注形参）是 HTTP 攻击者可控输入，全程不出现
+        #     request.* 成员。Fix 85/118 只覆盖 UploadFile/Pydantic body 两类，
+        #     标量形参永远种不上污点。以标量 type_hint + 路由作用域为判据。
+        count += _enrich_fastapi_query_params(graph, source_registry)
 
     # 6. 框架 safe 方法标注
     #    某些框架方法返回值经过安全转换（hash/枚举/常量），不应传播污点。
@@ -289,17 +300,58 @@ def enrich_taint(
 # receiver passthrough 的字符串标记 ("this"/"self")
 _RECEIVER_PT_NAMES: frozenset[str] = frozenset({"this", "self"})
 
-# Fix 133c (CVE-2026-123551): per-graph name→declared-type index for the
-# typed-receiver fallback — {name: [(vid, java_type, file_path, lineno)]}.
-# Built lazily once per enrichment pass (keyed like _ENRICH_EIDX_CACHE).
-_RECV_TYPE_IDX_CACHE: dict = {}
+
+def _py_framework_applies(source_registry, fw_name: str) -> bool:
+    """Fix 192c (CVE-2026-40114 PraisonAI): does the python framework
+    enrichment for ``fw_name`` (Fix 85/91/118/156a gates) apply to this
+    project?
+
+    Same truth table as the pre-192c single-select gate
+    (``fw is not None and fw != fw_name`` -> skip), evaluated over the
+    multi-framework registry filled by source_discovery.discover_sources:
+
+      * no registry / no framework attribute / None / ''  -> apply (unknown)
+      * ``frameworks`` list declared (non-empty)          -> apply iff
+        fw_name is one of them (PraisonAI declares flask AND fastapi:
+        the Flask gate and the FastAPI gate both apply, each to its own
+        handlers — the discriminators inside each enrichment keep them
+        apart)
+      * legacy single ``framework`` only                  -> apply iff equal
+    """
+    if source_registry is None:
+        return True
+    fw_list = getattr(source_registry, "frameworks", None)
+    if isinstance(fw_list, (list, tuple, set, frozenset)) and fw_list:
+        return fw_name in fw_list
+    fw = getattr(source_registry, "framework", None)
+    return (not fw) or fw == fw_name
+
+
+# igraph 的图对象不可哈希。用弱引用核对对象身份，并在图释放时回收索引。
+_GRAPH_INDEXES: dict = {}
+
+
+def _graph_indexes(graph: ig.Graph) -> dict:
+    key = id(graph)
+    size = (graph.vcount(), graph.ecount())
+    entry = _GRAPH_INDEXES.get(key)
+    if entry is not None and entry[0]() is graph and entry[1] == size:
+        return entry[2]
+
+    def discard(ref):
+        current = _GRAPH_INDEXES.get(key)
+        if current is not None and current[0] is ref:
+            _GRAPH_INDEXES.pop(key)
+
+    indexes = {}
+    _GRAPH_INDEXES[key] = (weakref.ref(graph, discard), size, indexes)
+    return indexes
 
 
 def _recv_declared_type_index(graph: ig.Graph) -> dict:
-    key = (id(graph), graph.vcount(), graph.ecount())
-    cached = _RECV_TYPE_IDX_CACHE.get(id(graph))
-    if cached is not None and cached[0] == key:
-        return cached[1]
+    indexes = _graph_indexes(graph)
+    if "declared_types" in indexes:
+        return indexes["declared_types"]
     idx: dict = {}
     for v in graph.vs:
         jt = str(_vattr(v, "java_type", "") or "").split("<")[0].strip()
@@ -313,8 +365,28 @@ def _recv_declared_type_index(graph: ig.Graph) -> dict:
         idx.setdefault(nm, []).append(
             (v.index, jt, str(_vattr(v, "file_path", "") or ""),
              _vattr(v, "lineno", 0) or 0))
-    _RECV_TYPE_IDX_CACHE[id(graph)] = (key, idx)
+    indexes["declared_types"] = idx
     return idx
+
+
+def _receiver_is_expression(graph: ig.Graph, call_vid: int) -> bool:
+    """Fix 177b (CVE-2025-30220): is the call's receiver segment an
+    EXPRESSION rather than a plain identifier?  ``attributes.getValue(
+    i).split(" +")`` carries the name ``attributes.getValue().split`` — the
+    receiver ``attributes.getValue()`` is a call, so no declared type can
+    ever be looked up for it (Fix 79/133 need a single-identifier
+    receiver).  True for any receiver segment that is not a bare java
+    identifier (``a.getValue()``, ``this.x``); a single-identifier
+    receiver (``x.split``) keeps the legacy path (typed lookup / 133c
+    declared-type index / bare entry)."""
+    try:
+        nm = str(_vattr(graph.vs[call_vid], "name", "") or "")
+        if "." not in nm:
+            return False
+        seg = nm.rsplit(".", 1)[0]
+        return re.fullmatch(r"[A-Za-z_$][\w$]*", seg) is None
+    except Exception:
+        return False
 
 
 def _receiver_typed_lookup_name(graph: ig.Graph, call_vid: int, short_name: str) -> str:
@@ -450,30 +522,56 @@ def _regex_has_dot_wildcard(regex: str) -> bool:
 
 
 def _is_regex_sanitize_safe(graph, func_vid: int) -> bool:
-    """检查正则替换函数的 arg[0]（pattern）是否为常量字符串且不含 dot wildcard。
+    """检查正则替换函数是否为白名单字符集剔除形态（Fix 162e，Fix 42v 判据对齐）。
 
-    遍历 func_vid 出发的 ast 边 + role=arg，按 arg_index 找到 arg[0]，
-    判断其 label 是否为 constant，并检查其正则内容是否含未转义的 `.`。
-    找不到 arg[0] 或不是常量时返回 False。
+    遍历 func_vid 出发的 ast 边 + role=arg，按 arg_index 找到 arg[0]（pattern）
+    与 arg[1]（replacement）。安全形态＝Fix 42v 分析器层已经承认的 whitelist
+    charset-strip：pattern 为**否定字符类** ``[^...]``（成员仅字面/转义字符，
+    不含 ``\\w`` 等宽类复入口），replacement 为常量——类外字符全部被删除，
+    输出被限定在白名单内，才是真正的消毒器。
+
+    旧判据"pattern 常量且无 dot wildcard"不健全：``/[\\x00-\\x1F]/``（正类，
+    只删控制字符）没有 dot，输出却仍是攻击者可控串——Roundcube
+    washtml_link_callback:1281 的 ``$attrib['href'] = preg_replace(
+    '/[\\x00-\\x1F]/', '', $attrib['href'])`` 正是被这条弱判据标 safe，
+    把 CVE-2026-62643 的 $_SESSION 桥→Guzzle SSRF 链整条杀死。正类剔除与
+    一切部分替换形态按 builtin_knowledge 的 passthrough[2] 语义透传污点。
     """
+    args: dict[int, int] = {}
     for e in graph.es.select(_source=func_vid, label="ast"):
         if _vattr(e, "role", "") != "arg":
             continue
-        arg_idx = _vattr(e, "arg_index", -1)
         try:
-            if int(arg_idx) != 0:
-                continue
+            args[int(_vattr(e, "arg_index", -1))] = e.target
         except (TypeError, ValueError):
             continue
-        target = graph.vs[e.target]
-        if _vattr(target, "label", "") != NodeLabel.CONST.value:
-            return False
-        name = _vattr(target, "name", "")
-        pattern = _extract_php_regex_pattern(name)
-        if not pattern:
-            return False
-        return not _regex_has_dot_wildcard(pattern)
-    return False
+    if 0 not in args:
+        return False
+    pat_v = graph.vs[args[0]]
+    if _vattr(pat_v, "label", "") != NodeLabel.CONST.value:
+        return False
+    name = _vattr(pat_v, "name", "")
+    pattern = _extract_php_regex_pattern(name)
+    if not pattern:
+        return False
+    # whitelist strip 形态：否定字符类，成员字面/转义-only（同 Fix 42v）
+    m = re.match(r"^\^?\[\^([^\]]*)\]$", pattern)
+    if not m:
+        return False
+    body = m.group(1)
+    if not re.fullmatch(
+            r"(?:[a-zA-Z0-9@ _\-#&=,;:!?/().\[\]{}~^$+*%|<>]"
+            r"|\\[-./\\]|[a-z]-[a-z]|[A-Z]-[A-Z]|[0-9]-[0-9])*",
+            body):
+        return False
+    # replacement（arg1）必须是常量（通常为空串）
+    if 1 not in args:
+        return False
+    rep_v = graph.vs[args[1]]
+    if _vattr(rep_v, "label", "") == NodeLabel.CONST.value:
+        return True
+    rep = str(_vattr(rep_v, "name", "") or _vattr(rep_v, "value", "") or "")
+    return rep.strip("'\"") == ""
 
 
 # Fix 52z-9: names whose KNOWLEDGE safe=True entry is an ORM query-chain
@@ -482,38 +580,28 @@ _ORM_TERMINATOR_NAMES = frozenset({
     "all", "get", "first", "firstOrFail", "find", "findMany",
     "findOrFail", "pluck", "whereKey", "value", "lists",
 })
-# per-graph edge-index cache for the ORM chain-shape check: id(graph) ->
-# (vcount_at_build, edge_index).  vcount guard cheaply invalidates when the
-# graph is rebuilt (same id reuse across loads is possible only after GC).
-_ORM_EIDX_CACHE: dict = {}
-
-
-# Fix 119e (CVE-2026-44381 perf): per-graph labeled-adjacency index for the
-# enrich hot path.  _enrich_from_source_registry's Fix 72b fallback and
-# _receiver_typed_lookup_name's Fix 79 lookup used to run
-# graph.es.select(_source=vid, label=...) PER CALL NODE — a full-edge
-# predicate scan per node, O(N*E) overall.  On the MISP corpus (964k nodes /
-# 2M edges) that alone burned >26 CPU-minutes (py-spy: 65% in the 72b loop).
-# Build the three buckets ONCE per graph (same id+vcount+ecount guard
-# discipline as _ORM_EIDX_CACHE); per-node lookups become O(degree).
-_ENRICH_EIDX_CACHE: dict = {}
-
-
 def _get_enrich_adjacency(graph: ig.Graph):
-    """Return (use_adj, alias_adj, dfg_member_in) for this graph.
+    """Return (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in).
 
     use_adj/alias_adj: source vid -> [target vid] for label 'use'/'alias'
     (iteration order = global edge order, same as EdgeSeq.select).
     dfg_member_in:    target vid -> [source vid] for labels 'dfg'/'member'.
+    member_in:        target vid -> [source vid] for label 'member' ONLY
+                     (Fix 164b: PHP call-site receiver chain reconstruction —
+                     dfg edges wander into value flows, only member edges are
+                     the structural receiver chain).
+    ast_callee_in:    operator vid -> callee vid for label 'ast' role
+                     'callee' (Fix 164b: locate the callee property node of a
+                     method/static call from the call operator).
     """
-    key = id(graph)
-    sig = (graph.vcount(), graph.ecount())
-    cached = _ENRICH_EIDX_CACHE.get(key)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
+    indexes = _graph_indexes(graph)
+    if "adjacency" in indexes:
+        return indexes["adjacency"]
     use_adj: dict = {}
     alias_adj: dict = {}
     dfg_member_in: dict = {}
+    member_in: dict = {}
+    ast_callee_in: dict = {}
     for e in graph.es:
         lbl = e["label"]
         if lbl == "use":
@@ -522,9 +610,120 @@ def _get_enrich_adjacency(graph: ig.Graph):
             alias_adj.setdefault(e.source, []).append(e.target)
         elif lbl == "dfg" or lbl == "member":
             dfg_member_in.setdefault(e.target, []).append(e.source)
-    idx = (use_adj, alias_adj, dfg_member_in)
-    _ENRICH_EIDX_CACHE[key] = (sig, idx)
+            if lbl == "member":
+                member_in.setdefault(e.target, []).append(e.source)
+        elif lbl == "ast" and e.attributes().get("role") == "callee":
+            ast_callee_in.setdefault(e.source, e.target)
+    idx = (use_adj, alias_adj, dfg_member_in, member_in, ast_callee_in)
+    indexes["adjacency"] = idx
     return idx
+
+
+def _new_expr_receiver_class(graph: ig.Graph, vid: int,
+                             dfg_member_in: dict) -> str:
+    """Fix 168b (CVE-2025-63601): the class name of a `new ClassName(...)`
+    expression that flows into `vid`, or ''.
+
+    Walks dfg/member in-edges from a receiver identifier through
+    reassignments (``$za@call ← $za@assign ← new ZipArchive`` op) — bounded
+    (≤6 levels, visited-set) and memoized per graph so the enrich loop stays
+    O(1) amortized per call site.  Only a DIRECT new-expression qualifies
+    (V1): a factory call result returns '' and the class-qualified source
+    consult simply misses — conservative.
+    """
+    cache = _graph_indexes(graph).setdefault("receiver_classes", {})
+    hit = cache.get(vid)
+    if hit is not None:
+        return hit
+    cache[vid] = ''  # cycle guard while walking
+    seen = {vid}
+    frontier = [vid]
+    for _ in range(6):
+        nxt = []
+        for v in frontier:
+            for p in dfg_member_in.get(v, ()):
+                if p in seen:
+                    continue
+                seen.add(p)
+                pv = graph.vs[p]
+                pl = _vattr(pv, "label", "")
+                pt = _vattr(pv, "type", "")
+                if pl == "operator" and pt == "new":
+                    n = str(_vattr(pv, "name", "") or "").lstrip('\\')
+                    if n:
+                        cache[vid] = n
+                        return n
+                    continue
+                if pl in ("identifier", "variable"):
+                    nxt.append(p)
+        if not nxt:
+            break
+        frontier = nxt
+    return cache[vid]
+
+
+def _php_call_site_member_chains(graph: ig.Graph, func_vid: int,
+                                  member_in: dict, ast_callee_in: dict,
+                                  dfg_member_in: dict = None) -> list[str]:
+    """Fix 164b (CVE-2026-48939): the receiver-qualified member chains of ONE
+    PHP method/static call site, rebuilt from its callee property node
+    upward along member edges (longest chain last):
+
+        $jinput->files->get('x')   -> ["files.get", "$jinput.files.get"]
+        $input->get('x')           -> ["$input.get"]
+        $this->app->input->get(x)  -> ["input.get", "app.input.get",
+                                       "$this.app.input.get"]
+
+    Consulted by _enrich_from_source_registry's 164b arm with is_source_member
+    (exact + suffix + prefix arms), so e.g. '$jinput.files.get' prefix-matches
+    the registered '$jinput.files'; also gates the receiver-blind Fix 72b
+    stub-hit marking for PHP method calls.
+
+    Fix 168b (CVE-2025-63601): when the root receiver traces (via dfg) to a
+    `new ClassName()` expression and dfg_member_in is supplied, a
+    CLASS-qualified chain is appended with the var segment replaced by the
+    class name:
+
+        $za->statIndex($i)   ($za = new ZipArchive())
+                              -> ["$za.statIndex", "ZipArchive.statIndex"]
+
+    That form is what the registry's builtin_class_source_members (Fix 168a)
+    exact-match — receiver-blind bare names never qualify.
+    """
+    callee_vid = ast_callee_in.get(func_vid)
+    if callee_vid is None:
+        return []
+    callee = graph.vs[callee_vid]
+    if _vattr(callee, "label", "") != "identifier":
+        return []
+    chain = _vattr(callee, "name", "") or ""
+    if not chain:
+        return []
+    out: list[str] = []
+    cur = callee_vid
+    for _ in range(10):
+        member_edges = member_in.get(cur)
+        if not member_edges:
+            break
+        parent = graph.vs[member_edges[0]]
+        pname = _vattr(parent, "name", "") or ""
+        if not pname:
+            break
+        if chain.startswith(pname + "."):
+            break  # cycle / already prefixed
+        chain = f"{pname}.{chain}"
+        out.append(chain)
+        cur = member_edges[0]
+    # Fix 168b: new-expr receiver typing — replace the root var segment with
+    # the constructed class name so builtin class sources match this call.
+    if dfg_member_in is not None and out and "." in chain:
+        cls = _new_expr_receiver_class(graph, cur, dfg_member_in)
+        if cls:
+            tail = chain.split(".", 1)[1]
+            qualified = f"{cls}.{tail}"
+            if qualified not in out:
+                out.append(qualified)
+    return out
 
 
 def _build_stub_source_hits(graph: ig.Graph, use_adj: dict, alias_adj: dict,
@@ -607,6 +806,31 @@ def _enrich_from_builtin(graph: ig.Graph, func_vid: int, short_name: str, full_n
         _typed = _receiver_typed_lookup_name(graph, func_vid, short_name)
         if _typed:
             knowledge = trace_cache.lookup_builtin(_typed)
+    # Fix 177b (CVE-2025-30220 GeoTools gt-xsd-core): java CHAINED-receiver
+    # String transforms.  ``attributes.getValue(i).split(" +")`` has no
+    # declared receiver type (the receiver is a call expression), so the
+    # Fix 79/133 typed lookup returns "" and the lookup below falls through
+    # to the BARE positional entry ("split" passthrough=[0]) — which for a
+    # java arg-bearing instance method points at the WRONG argument (arg0
+    # is the separator, the content flows from the receiver; the very
+    # mis-model Fix 133 corrected for typed receivers with the
+    # "String.<method>" entries).  The result was annotated as a positional
+    # passthrough of a const, every consumer saw no taint, and the schema
+    # location chain died as code=3 'unresolved method split' (mini
+    # replay: ParserHandler.java:724 → :529 → :543 → Schemas.parse :587).
+    # When the receiver segment is an EXPRESSION (not a single identifier)
+    # and the catalog carries a typed "String.<method>" receiver-flow
+    # entry for the name, that entry is the specific form and wins (Fix
+    # 78k qualified-wins discipline).  Exact-key check: lookup_builtin's
+    # dotted→short fallback must not hand back the bare entry here.
+    if (not knowledge and node_type == "method_call"
+            and _vattr(graph.vs[func_vid], "language", "") == "java"
+            and _receiver_is_expression(graph, func_vid)):
+        _typed177 = f"String.{short_name}"
+        _k177 = trace_cache.lookup_builtin(_typed177)
+        if _k177 and any(isinstance(x, str) and x in _RECEIVER_PT_NAMES
+                         for x in (_k177.get("passthrough") or [])):
+            knowledge = _k177
     if not knowledge and full_name and full_name != short_name:
         knowledge = trace_cache.lookup_builtin(full_name)
     if not knowledge:
@@ -650,15 +874,12 @@ def _enrich_from_builtin(graph: ig.Graph, func_vid: int, short_name: str, full_n
             _is_orm_query_chain_terminator as _fs_is_orm_term,
         )
         # per-graph edge-index cache (enrich_taint visits every safe call)
-        _gkey = id(graph)
-        _now = graph.vcount()
-        _c = _ORM_EIDX_CACHE.get(_gkey)
-        if _c is not None and _c[0] == _now:
-            _eidx = _c[1]
-        else:
+        indexes = _graph_indexes(graph)
+        _eidx = indexes.get("orm")
+        if _eidx is None:
             try:
                 _eidx = _fs_build_edge_index(graph)
-                _ORM_EIDX_CACHE[_gkey] = (_now, _eidx)
+                indexes["orm"] = _eidx
             except Exception:
                 _eidx = None
         if _eidx is not None and _fs_is_orm_term(graph, func_vid, _eidx):
@@ -733,6 +954,36 @@ def _enrich_from_source_registry(
         graph.vs[func_vid]["taint_type"] = "source"
         return True
 
+    # Fix 164b (CVE-2026-48939): receiver-qualified source arm for PHP method
+    # calls.  The call node's name is the BARE method name ('get'), and the
+    # Fix 72b stub fallback below marks it whenever ANY alias of the shared
+    # bare stub is a source member — receiver-blind.  On a Joomla corpus the
+    # bare 'get' stub is aliased to 'params.get', '$user.get', 'input.get',
+    # ... all at once, so ONE 'input.get' registration source-marked 1,105
+    # unrelated $params->get()/$user->get() call sites (task 8271: the
+    # "source function 'get'" FP family).  This arm rebuilds the receiver
+    # chain of THIS call site from its callee property node up along member
+    # edges ($jinput->files->get → ["files.get", "$jinput.files.get"]) and
+    # marks only on an is_source_member hit — exact, not union-approximate.
+    # _chains_hit is then reused as the 72b gate below: a bare-stub hit
+    # proves some OTHER call site's receiver qualified, never this one's.
+    _chains_hit = False
+    _php_mcall = False
+    if hasattr(source_registry, 'is_source_member'):
+        _v164 = graph.vs[func_vid]
+        _php_mcall = (_vattr(_v164, "type", "") == "method_call"
+                      and _vattr(_v164, "language", "") == "php")
+        if _php_mcall:
+            _ua164, _aa164, _dmi164, _member_in, _ast_callee_in = _get_enrich_adjacency(graph)
+            for _chain in _php_call_site_member_chains(graph, func_vid, _member_in,
+                                                       _ast_callee_in, _dmi164):
+                if source_registry.is_source_member(_chain):
+                    _chains_hit = True
+                    break
+            if _chains_hit:
+                graph.vs[func_vid]["taint_type"] = "source"
+                return True
+
     # Fix 72b: import-qualified fallback.  Module-attribute calls
     # (json.load, yaml.safe_load, os.system...) reach enrich_taint with
     # func_name='load' — the short attribute name — while the import
@@ -744,11 +995,20 @@ def _enrich_from_source_registry(
         # Fix 119e/119f: bucket-indexed adjacency + precomputed per-stub hit
         # verdicts instead of per-pair alias fan-out expansion (the MISP
         # corpus quadratic: 2.03e9 expansions → O(use_targets+alias_edges)).
-        _use_adj, _alias_adj, _ = _get_enrich_adjacency(graph)
+        _use_adj, _alias_adj, _dmi, _member_in, _ast_callee_in = _get_enrich_adjacency(graph)
         _stubs = _use_adj.get(func_vid, ())
         if _stub_hits is not None:
             for _sv in _stubs:
                 if _sv in _stub_hits:
+                    if _php_mcall and not _chains_hit:
+                        # Fix 164b: a bare-name stub hit proves SOME alias of
+                        # the shared stub is a source member — not that THIS
+                        # call site's receiver is one.  PHP method calls must
+                        # qualify through their own receiver chain (see the
+                        # 164b arm above); every other node shape (plain /
+                        # static calls, other languages) keeps the original
+                        # 72b semantics.
+                        continue
                     graph.vs[func_vid]["taint_type"] = "source"
                     return True
         else:
@@ -759,6 +1019,8 @@ def _enrich_from_source_registry(
                     candidates.append(_vattr(graph.vs[alias_vid], "name", ""))
                 for cand in candidates:
                     if "." in cand and source_registry.is_source_member(cand):
+                        if _php_mcall and not _chains_hit:
+                            continue
                         graph.vs[func_vid]["taint_type"] = "source"
                         return True
 
@@ -1360,6 +1622,195 @@ def _enrich_annotated_params(graph: ig.Graph) -> int:
     return count
 
 
+# ---------------------------------------------------------------------------
+# Fix 179a (CVE-2026-64618 Apache Fineract): request-body-bound DTO types
+# ---------------------------------------------------------------------------
+# Parameter annotations that bind a whole DTO from the request body/form.
+_REQUEST_BOUND_PARAM_ANNOS: frozenset[str] = frozenset({
+    "RequestBody", "ModelAttribute", "BeanParam",
+})
+# JAX-RS resource methods whose un-annotated parameter IS the message body
+# (a GET has no entity parameter).
+_JAXRS_BODY_METHOD_ANNOS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
+_JAXRS_IMPORT_PREFIXES: tuple[str, ...] = ("jakarta.ws.rs.", "javax.ws.rs.")
+# Spring handler mapping annotations: an un-annotated POJO parameter of a
+# handler method is an implicit @ModelAttribute (Fix 172d doctrine).
+_SPRING_HANDLER_MAPPING_ANNOS: frozenset[str] = frozenset({
+    "GetMapping", "PostMapping", "PutMapping", "DeleteMapping",
+    "PatchMapping", "RequestMapping",
+})
+# Parameter annotations that do not change where a parameter's value comes
+# from: bean-validation hints on an implicit request param, and Swagger /
+# OpenAPI documentation annotations (Fineract: `@Parameter(description = ...)
+# RetrieveLoansPointInTimeRequest request` on a JAX-RS @POST entity parameter —
+# 17 such parameters in the 1.15.0 portfolio subtree; the annotation only
+# documents the body, it never rebinds the parameter).
+_REQUEST_BOUND_NEUTRAL_PARAM_ANNOS: frozenset[str] = frozenset({
+    "Valid", "Validated", "Size", "NotNull", "NotEmpty", "NotBlank",
+    "Pattern", "Min", "Max", "Length", "Email", "Positive",
+    "PositiveOrZero", "Negative", "Digits", "Range", "DateTimeFormat",
+    "NumberFormat", "SuppressWarnings", "Nullable", "NonNull",
+    "Parameter", "Schema", "Example", "Examples", "Hidden",
+    "ApiParam", "ApiModel", "ApiModelProperty", "ApiImplicitParam",
+})
+# Object-identity methods never return request data.
+_DTO_NON_ACCESSOR_NAMES: frozenset[str] = frozenset({
+    "toString", "hashCode", "getClass", "equals", "wait", "notify",
+    "notifyAll",
+})
+
+
+def _request_bound_dto_types(graph: ig.Graph) -> set[str]:
+    """Fix 179a: simple names of DTO classes that some parameter in the
+    graph binds from the HTTP request body.
+
+    Evidence is graph-local (own edges only, Fix 172d doctrine):
+      * the parameter carries @RequestBody / @ModelAttribute / @BeanParam; or
+      * the parameter is un-annotated (or only validation-annotated) and its
+        owner method is a JAX-RS @POST/@PUT/@PATCH resource method (the file
+        imports jakarta.ws.rs./javax.ws.rs.) — the un-annotated parameter of
+        such a method IS the message-body entity; or
+      * the parameter is un-annotated and its owner method is a Spring
+        handler mapping method (implicit @ModelAttribute POJO binding).
+
+    The type must be a class declared in the corpus (label 'class'), which
+    excludes every JDK/servlet/framework-injected type (String, Map,
+    HttpServletRequest, UriInfo, BindingResult, ...) without listing them.
+    """
+    corpus_classes: set[str] = set()
+    file_imports: dict[str, list[str]] = {}
+    for v in graph.vs:
+        lbl = _vattr(v, "label", "")
+        if lbl == "import":
+            fp = str(_vattr(v, "file_path", "") or "")
+            if fp:
+                file_imports.setdefault(fp, []).append(str(_vattr(v, "name", "") or ""))
+        elif (lbl == "class" and _vattr(v, "type", "") == "class"
+              and _vattr(v, "language", "") == "java"):
+            nm = str(_vattr(v, "name", "") or "")
+            if nm:
+                corpus_classes.add(nm.rsplit(".", 1)[-1].split("<", 1)[0].strip())
+    if not corpus_classes:
+        return set()
+
+    def _own_children(vid: int, label: str):
+        for e in graph.es.select(_source=vid, label="own"):
+            tgt = graph.vs[e.target]
+            if _vattr(tgt, "label", "") == label:
+                yield tgt
+
+    types: set[str] = set()
+    for v in graph.vs:
+        if _vattr(v, "label", "") != NodeLabel.PARAMETER.value:
+            continue
+        if _vattr(v, "language", "") != "java":
+            continue
+        jt = str(_vattr(v, "java_type", "") or "")
+        jt = jt.rsplit(".", 1)[-1].split("<", 1)[0].strip()
+        if not jt or jt not in corpus_classes:
+            continue
+        param_annos = {
+            str(_vattr(a, "name", "") or "").lstrip("@")
+            for a in _own_children(v.index, NodeLabel.ANNOTATION.value)
+            if _vattr(a, "scope", "") in ("", "param-annotation")
+        }
+        if param_annos & _REQUEST_BOUND_PARAM_ANNOS:
+            types.add(jt)
+            continue
+        if any(a not in _REQUEST_BOUND_NEUTRAL_PARAM_ANNOS for a in param_annos):
+            # Bound by some other annotation (@QueryParam/@PathParam/
+            # @AuthenticationPrincipal/...) — not the body.
+            continue
+        method_vid = None
+        for e in graph.es.select(_target=v.index, label="own"):
+            if _vattr(graph.vs[e.source], "label", "") == NodeLabel.FUNCTION.value:
+                method_vid = e.source
+                break
+        if method_vid is None:
+            continue
+        method_annos = {
+            str(_vattr(a, "name", "") or "").lstrip("@")
+            for a in _own_children(method_vid, NodeLabel.ANNOTATION.value)
+        }
+        if not method_annos:
+            continue
+        bound = False
+        if method_annos & _JAXRS_BODY_METHOD_ANNOS:
+            imports = file_imports.get(str(_vattr(v, "file_path", "") or ""), ())
+            if any(imp.startswith(p) for imp in imports for p in _JAXRS_IMPORT_PREFIXES):
+                bound = True
+        if not bound and method_annos & _SPRING_HANDLER_MAPPING_ANNOS:
+            bound = True
+        if bound:
+            types.add(jt)
+    return types
+
+
+def _enrich_request_bound_dto_accessors(graph: ig.Graph, language: str) -> int:
+    """Fix 179a: zero-arg accessor calls on a receiver DECLARED as a
+    request-body-bound DTO type are sources.
+
+    ``advancedSearch(final AdHocQuerySearchRequest request)`` (JAX-RS
+    @POST entity parameter) → ``searchReadService.retrieveAdHocQueryMatchingData(
+    request)`` → ``request.getOutStandingAmountPercentageCondition()``.  The
+    framework deserialises the body into the DTO's fields and the accessors
+    are usually Lombok-generated (absent from the source), so no summary or
+    receiver trace can ever prove the getter's return derives from the
+    request; the request binding itself is the proof.  Receiver type is
+    resolved with the Fix 79/133c typed-receiver lookup (declared java_type
+    of the receiver identifier/parameter), so only receivers DECLARED as the
+    DTO qualify — bare same-name getters on other types never match.
+    Setters and Object identity methods are excluded; positional-argument
+    calls are not accessors.
+    """
+    if language != "java":
+        return 0
+    try:
+        types = _request_bound_dto_types(graph)
+    except Exception as e:
+        logger.debug("[KnowledgeBridge] Fix 179a: request-bound type scan failed: %s", e)
+        return 0
+    if not types:
+        return 0
+    # operator vids owning at least one positional ast arg (one linear pass;
+    # EdgeSeq.select per node is O(E) on the big Java corpora).
+    has_positional_arg: set[int] = set()
+    for e in graph.es:
+        if e["label"] == "ast" and e.attributes().get("role") == "arg":
+            has_positional_arg.add(e.source)
+    count = 0
+    for v in graph.vs:
+        if _vattr(v, "label", "") != NodeLabel.OPERATOR.value:
+            continue
+        if _vattr(v, "type", "") not in ("call", "method_call", "static_call"):
+            continue
+        if _vattr(v, "language", "") != "java":
+            continue
+        if _vattr(v, "taint_type", ""):
+            continue
+        name = str(_vattr(v, "name", "") or "")
+        if "." not in name:
+            continue
+        short = name.rsplit(".", 1)[-1]
+        if short.startswith("set") or short in _DTO_NON_ACCESSOR_NAMES:
+            continue
+        if v.index in has_positional_arg:
+            continue
+        typed = _receiver_typed_lookup_name(graph, v.index, short)
+        if not typed:
+            continue
+        recv_type = typed.rsplit(".", 1)[0]
+        if recv_type not in types:
+            continue
+        graph.vs[v.index]["taint_type"] = "source"
+        graph.vs[v.index]["taint_origin"] = f"request_body_bound_dto:{recv_type}"
+        count += 1
+    if count:
+        logger.info("[KnowledgeBridge] Fix 179a: marked %d accessor calls as source "
+                    "(request-body-bound DTO types: %s)", count, sorted(types))
+    return count
+
+
 def _enrich_framework_safe_methods(graph: ig.Graph, safe_methods: set[str]) -> int:
     """标注框架 safe 方法的 call 节点为 taint_type=safe。
 
@@ -1388,7 +1839,7 @@ def _enrich_repair_calls(graph: ig.Graph, repair_funcs: frozenset[str]) -> int:
     能正确识别包含 sanitizer 的 return path 为 safe。
     """
     from core.graph.node_edge_schema import NodeLabel as _NL
-    from core.graph.graph_analyzer import _CALL_TYPES
+    from core.graph.graph_analyzer import _CALL_TYPES, _REPAIR_BARE_BY_LANG
     count = 0
     for v in graph.vs:
         vlabel = _vattr(v, "label", "")
@@ -1404,7 +1855,15 @@ def _enrich_repair_calls(graph: ig.Graph, repair_funcs: frozenset[str]) -> int:
         # Match by callee name (short name like "htmlspecialchars")
         # or full name (like "html.escape", "shlex.quote")
         short = callee or (name.split(".")[-1] if "." in name else name)
-        if short in repair_funcs or name in repair_funcs:
+        # Fix 162f (CVE-2026-62643): language-scoped bare repair names.
+        # The flat set is language-blind — bare 'tag' (Rails helper)
+        # stamped taint_type=safe on PHP html::tag() call nodes
+        # (raw HTML builder), which function_summary 3a then read as
+        # a sanitizer return.  Union the NODE's language entry instead.
+        _lang162f = (_vattr(v, "language", "") or "").lower()
+        _extra162f = _REPAIR_BARE_BY_LANG.get(_lang162f, frozenset())
+        if (short in repair_funcs or name in repair_funcs
+                or short in _extra162f or name in _extra162f):
             graph.vs[v.index]["taint_type"] = "safe"
             count += 1
     return count
@@ -1474,8 +1933,9 @@ def _enrich_fastapi_upload_params(graph: ig.Graph, source_registry) -> int:
     parameter is more likely an unrelated user class — skip.  Unknown /
     fastapi / no marker → apply (the annotation is strong evidence).
     """
-    fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "fastapi":
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
         return 0
 
     import re as _re
@@ -1539,8 +1999,9 @@ def _enrich_fastapi_body_params(graph: ig.Graph, source_registry) -> int:
     Semantic gate mirrors Fix 85: skip when requirements declare a
     DIFFERENT framework.  Unknown / fastapi → apply.
     """
-    fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "fastapi":
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
         return 0
 
     import re as _re
@@ -1631,6 +2092,115 @@ def _enrich_fastapi_body_params(graph: ig.Graph, source_registry) -> int:
     return count
 
 
+def _enrich_fastapi_query_params(graph: ig.Graph, source_registry) -> int:
+    """Fix 156a (CVE-2026-133968): FastAPI scalar route parameters are HTTP
+    sources.
+
+    FastAPI binds each simple-typed route-handler parameter to a request
+    slot — query string, path segment, form field or header — so values
+    like ``image: Optional[str] = None`` (PUT /datastore/image) are
+    attacker-controlled strings that flow into application code without
+    any ``request.*`` member read ever appearing.  Fix 85 covers the
+    ``UploadFile`` object and Fix 118 the Pydantic body model; the scalar
+    param family stayed invisible, so path-traversal chains seeded by a
+    query-param ``image`` (image_id -> _filename -> os.path.join ->
+    shutil.copy dest, MONAI Label 0.8.5 CVE-2026-133968) were unreachable.
+
+    Discriminators (all graph-native, mirroring Fix 118):
+    1. *Route scope*: only parameters of functions carrying a router
+       decorator whose last segment is an HTTP verb (``router.put``,
+       ``app.get``, ``api_router.api_route``...).
+    2. *Scalar shape*: the type_hint's identifier tokens, after removing
+       wrapper/annotation keywords (Optional/Annotated/List/Union/Query/
+       Path/Form/Header/Cookie/Body/Depends/None), must ALL be scalar
+       names (str/bytes/int/float/bool).  Project classes (User,
+       BulkDeleteRequest), framework injection objects (BackgroundTasks,
+       Request, UploadFile) and Depends hints fail this test and stay
+       untainted — those flows are Fix 85/118 or dependency-injection
+       objects, not raw request slots.
+    3. *Depends exclusion*: any hint or default containing ``Depends(``
+       is dependency injection, not a request binding — skipped.
+
+    Semantic gate mirrors Fix 85/118: skip when the project declares a
+    DIFFERENT framework.  Unknown / fastapi → apply.
+    """
+    # Fix 192c: multi-framework registry — 'fastapi' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "fastapi"):
+        return 0
+
+    import re as _re
+
+    # --- 1. functions owning a route decorator -----------------------------
+    _route_dec = _re.compile(
+        r"(?:^|\.)(?:get|post|put|delete|patch|head|options|api_route|route)$")
+    route_funcs: set[int] = set()
+    for v in graph.vs:
+        if _vattr(v, "label") != "annotation":
+            continue
+        if _vattr(v, "raw_type") != "Decorator":
+            continue
+        if not _route_dec.search(_vattr(v, "name", "") or ""):
+            continue
+        for e in graph.incident(v.index, mode="in"):
+            edge = graph.es[e]
+            if edge["label"] == "own":
+                route_funcs.add(edge.source)
+    if not route_funcs:
+        return 0
+
+    # params of route functions (own edges from function nodes)
+    route_params: set[int] = set()
+    for fidx in route_funcs:
+        for e in graph.incident(fidx, mode="out"):
+            edge = graph.es[e]
+            if edge["label"] != "own":
+                continue
+            tgt = graph.vs[edge.target]
+            if _vattr(tgt, "label") == "parameter":
+                route_params.add(edge.target)
+
+    # --- 2. scalar-shape test ----------------------------------------------
+    _WRAPPERS = {
+        "Optional", "Annotated", "List", "list", "Sequence", "Union",
+        "Literal", "Query", "Path", "Form", "File", "Header", "Cookie",
+        "Body", "Depends", "None", "NoneType", "Ellipsis",
+    }
+    _SCALARS = {"str", "bytes", "int", "float", "bool"}
+
+    def _is_scalar_hint(th: str) -> bool:
+        tokens = _re.findall(r"[A-Za-z_][A-Za-z0-9_]*", th or "")
+        if not tokens:
+            return True  # untyped route param == query param (FastAPI semantics)
+        core = [t for t in tokens if t not in _WRAPPERS]
+        if not core:
+            # Optional[None]/Query(None)-style degenerate hint — nothing
+            # application-typed left; keep FastAPI semantics (query slot).
+            return True
+        return all(t in _SCALARS for t in core)
+
+    count = 0
+    for pidx in route_params:
+        v = graph.vs[pidx]
+        if _vattr(v, "taint_type"):
+            continue
+        th = _vattr(v, "type_hint", "") or ""
+        dv = _vattr(v, "default_value", "") or ""
+        if "Depends" in th or "Depends(" in dv:
+            continue
+        if not _is_scalar_hint(th):
+            continue
+        graph.vs[pidx]["taint_type"] = "source"
+        graph.vs[pidx]["taint_origin"] = "fastapi_query_param"
+        count += 1
+    if count:
+        logger.info(
+            "[KnowledgeBridge] Fix 156a: marked %d FastAPI scalar route param(s) as sources",
+            count,
+        )
+    return count
+
+
 def _enrich_flask_route_params(graph: ig.Graph, source_registry) -> int:
     """Fix 91 (CVE-2026-33078 roxy-wi): Flask route path parameters are HTTP sources.
 
@@ -1655,8 +2225,16 @@ def _enrich_flask_route_params(graph: ig.Graph, source_registry) -> int:
     view parameter is URL-bound.
     """
     fw = getattr(source_registry, "framework", None) if source_registry is not None else None
-    if fw is not None and fw != "flask":
+    # Fix 192c: multi-framework registry — 'flask' declared alongside
+    # another framework (PraisonAI flask+fastapi) must still apply.
+    if not _py_framework_applies(source_registry, "flask"):
         return 0
+    # "explicit Flask detection" for the mark-all-params fallback below:
+    # the pre-192c single ``framework == 'flask'`` or, with the multi
+    # registry, flask being one of the declared frameworks (unknown /
+    # no marker still refuses the fallback).
+    _fw_list = getattr(source_registry, "frameworks", None) or []
+    flask_declared = ("flask" in _fw_list) if _fw_list else (fw == "flask")
 
     import re as _re
     _route_name = _re.compile(r"(?:^|\.)route$")
@@ -1690,7 +2268,7 @@ def _enrich_flask_route_params(graph: ig.Graph, source_registry) -> int:
         rule = _vattr(v, "signature", "") or ""
         if rule:
             varnames = set(_url_var.findall(rule))
-        elif fw == "flask":
+        elif flask_declared:
             varnames = None  # explicit Flask: every view param is URL-bound
         else:
             continue

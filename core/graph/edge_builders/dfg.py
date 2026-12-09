@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Optional
@@ -73,6 +74,12 @@ _JAVA_MAP_RECEIVER_TYPES: frozenset[str] = frozenset({
     "Map", "HashMap", "LinkedHashMap", "TreeMap", "Hashtable",
     "ConcurrentMap", "ConcurrentHashMap", "NavigableMap", "SortedMap",
     "AbstractMap", "MapStack", "Properties", "WeakHashMap", "EnumMap",
+    # Fix 154b (CVE-2026-120201 Jpom hutool): cn.hutool.db.Entity /
+    # cn.hutool.core.lang.Dict both extend LinkedHashMap — they ARE maps
+    # (``Entity entity = new Entity(tableName); entity.putAll(beanToMap)``).
+    # Without them the Jpom checkUser→dataBeanToEntity→queryList→db.find
+    # chain dies at the putAll container write-back.
+    "Entity", "Dict",
 })
 _JAVA_MAP_WRITE_METHODS: frozenset[str] = frozenset({"put", "putAll"})
 
@@ -272,6 +279,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if path:
                 self._path_to_file_vid[path] = vid
 
+        # Fix 157k (perf, CVE-2026-124444): alias-out index — one O(E)
+        # pass replaces the per-call-op incident() fanout scan.  On hub
+        # stubs the incident scan is quadratic: sparse-tree oe-sparse has
+        # the 'array' builtin stub with 4913 out-edges called from 4913
+        # ops (24M edge visits, 9min stall vs 41s baseline).  Empty in
+        # phases 1/2 (alias edges don't exist yet — alias builder runs
+        # after dfg_phase2/cg); populated for phase 3.
+        self._alias_out_idx: dict[int, list[int]] = {}
+        for e in self.graph.es:
+            if self._elabel[e.index] == EdgeLabel.ALIAS.value:
+                self._alias_out_idx.setdefault(e.source, []).append(e.target)
+
         # 预构建函数名索引：name → [vid1, vid2, ...]
         # 避免在 _resolve_function 中对每个函数调用做 O(V) 全图遍历
         self._func_name_index = {}
@@ -298,6 +317,16 @@ class DataFlowBuilder(BaseEdgeBuilder):
             fname = self._vname[v.index]
             if fname and not fullname:
                 self._func_name_index.setdefault(fname, []).append(v.index)
+
+        # Fix 154e (CVE-2026-120201 Jpom): java overload-resolution
+        # caches — bare-name index over ALL file-backed functions
+        # (java class methods carry fullname 'Class.method' and are
+        # invisible to _func_name_index), crg extends map, method→class
+        # memo.  All lazy: php corpora never trigger them (language gate
+        # in _resolve_overload).
+        self._func_bare_idx: dict[str, list[int]] | None = None
+        self._java_extends_cache: dict[str, str] | None = None
+        self._fn_class_memo: dict[int, str] = {}
 
         # 依次执行各分析步骤（分两阶段）
         # Phase 1: 不依赖 use 边的分析步骤
@@ -336,6 +365,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # argument → container write-back
             if language == "java":
                 self._analyze_java_map_writeback()
+                # Fix 154a (CVE-2026-120201): Lombok/@Data bodyless bean
+                # setter argument → receiver write-back
+                self._analyze_java_bean_setter_writeback()
                 # Fix 143g (CVE-2026-129448): implicit-this field
                 # write→read flow within a class family; runs BEFORE
                 # stream writeback — field flows also link field uses
@@ -371,11 +403,55 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # unification (runs after config bridge + return DFG so def
             # sites already carry their incoming dfg edges)
             self._analyze_php_globals_array()
+            # Fix 162a (CVE-2026-62643): $_SESSION['K'][...] container
+            # store→load bridge (same phase discipline as Fix 141a)
+            self._analyze_php_superglobal_session()
+            # Fix 162c (CVE-2026-62643): DOM loader receiver-mutator
+            # (loadHTML arg → receiver object) so DOM parse roundtrips
+            # keep arg taint (runs before summaries are built)
+            self._analyze_php_dom_loader_mutators()
             # Fix 137d (CVE-2026-83542): java reference-semantics argument
             # write-back (callee mutation of a reference param is visible
             # on the caller's variable)
             if language == "java":
                 self._analyze_java_reference_writeback()
+            # Fix 157e (CVE-2026-124444): PHP 8 promoted ctor param
+            # implicit property write (param → same-name never-written
+            # property reads, class-scoped)
+            self._analyze_php_promoted_param_writes()
+            # Fix 157g (CVE-2026-124444): PHP dynamic-name property write
+            # → base-object weak taint (mass-assignment source leg)
+            self._analyze_php_dynamic_prop_writeback()
+            # Fix 157h (CVE-2026-124444): PHP method-call receiver →
+            # callee $this binding (object-state taint crosses the
+            # method boundary)
+            self._analyze_php_receiver_this_binding()
+        elif phase == 3:
+            # Fix 157k (CVE-2026-124444): post-alias arg binding.  The
+            # alias builder (runs after dfg_phase2/cg) resolves bodyless
+            # use targets to real functions; only now can indirect calls
+            # bind their arguments to the real callee's params
+            # (DataSet:133 ``->DataAdapter->Select($this->_sql)`` →
+            # DataAdapter::Select $sql param).  _get_cg_targets performs
+            # the alias fanout; already-bound phase-2 calls are no-ops
+            # (edge-set dedup).
+            # Restricted pass: ONLY call ops whose use target is a
+            # bodyless stub carrying alias edges — the exact ops phase 2
+            # could not bind.  Re-running the full 45k-op pass would
+            # double parameter-passing cost on 300k-node graphs (sparse
+            # tree: phase-2 binding ≈ minutes); builtin hub stubs
+            # without alias resolution ('array' × 4913 callers) are
+            # skipped entirely.
+            if self._alias_out_idx:
+                ops: set[int] = set()
+                for stub in self._alias_out_idx:
+                    for eid in self.graph.incident(stub, mode="in"):
+                        if self._elabel[eid] == EdgeLabel.USE.value:
+                            ops.add(self.graph.es[eid].source)
+                for vid in sorted(ops):
+                    if self._vlabel[vid] == NodeLabel.OPERATOR.value:
+                        for func_vid in self._get_cg_targets(vid):
+                            self._bind_call_args_to(vid, func_vid)
 
         # 批量写入
         self._apply_dfg_edges()
@@ -443,6 +519,48 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     NodeLabel.OPERATOR.value,
                 ):
                     self._add_dfg_edge(child_vid, vid, DfgType.FORWARD_SLICE.value)
+                elif child_label == NodeLabel.BRANCH.value:
+                    # Fix 155b (CVE-2026-61649): a ternary/conditional ARG.
+                    # Assign-RHS ternaries already connect their value arms
+                    # straight to the LHS, but call args only linked
+                    # identifier/const/operator children — a branch-typed
+                    # argument (MySugar.php:168 @ 7.15.1:
+                    # `new $dashlets[$id]['className']($id,
+                    # isset($dashlets[$id]['options']) ?
+                    # $dashlets[$id]['options'] : array())`) dropped its
+                    # value taint on the floor, so the dynamic-new op node
+                    # and the object it produces never carried the
+                    # constructor argument's taint.  Connect the branch's
+                    # VALUE arms (iftrue/iffalse; condition excluded — the
+                    # guard expression does not flow into the result) to
+                    # the call op, mirroring the assign-RHS semantics.
+                    for value_vid in self._branch_value_arms(child_vid, depth=0):
+                        self._add_dfg_edge(
+                            value_vid, vid, DfgType.FORWARD_SLICE.value)
+
+    def _branch_value_arms(self, branch_vid: int, depth: int) -> list[int]:
+        """Fix 155b: value-arm (iftrue/iffalse) children of a branch node.
+
+        Returns identifier/const/operator children reachable through
+        iftrue/iffalse/value roles (nested branches recursed, depth-capped)
+        — the data that a ternary's evaluation actually yields.
+        """
+        if depth > 3:
+            return []
+        out: list[int] = []
+        for role in (AstRole.IFTRUE.value, AstRole.IFFALSE.value,
+                     AstRole.VALUE.value):
+            for tgt in self._ast_role_from.get((branch_vid, role), []):
+                tgt_label = self._vlabel[tgt]
+                if tgt_label == NodeLabel.BRANCH.value:
+                    out.extend(self._branch_value_arms(tgt, depth + 1))
+                elif tgt_label in (
+                        NodeLabel.IDENTIFIER.value,
+                        NodeLabel.CONST.value,
+                        NodeLabel.OPERATOR.value,
+                ):
+                    out.append(tgt)
+        return out
 
     # -- 分析步骤 0b：method_call receiver 数据流 ------------------------------
 
@@ -494,9 +612,43 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 if src_label == NodeLabel.IDENTIFIER.value:
                                     receiver_vid = member_source
                                 elif src_label == NodeLabel.OPERATOR.value:
-                                    current = member_source
-                                    member_found = True
+                                    # Fix 162g (CVE-2026-62643): nested method
+                                    # chain ``$a->foo()->bar()`` — the member edge
+                                    # points at the INNER CALL OP
+                                    # (``foo``'s call, whose return is ``bar``'s
+                                    # receiver).  The op itself carries NO member
+                                    # in-edge: the chain continues at the op's
+                                    # CALLEE identifier (which holds the op's own
+                                    # member chain down to the base receiver).
+                                    # Descend there and keep walking; without
+                                    # this the outer call got no receiver edge at
+                                    # all (Roundcube html::parse_attrib_string
+                                    # ``$document->getElementsByTagName('div')
+                                    # ->item(0)`` — the DOM roundtrip chain).
+                                    _descend = None
+                                    for _eid3 in self.graph.incident(
+                                            member_source, mode="out"):
+                                        _e3 = self.graph.es[_eid3]
+                                        if (self._elabel[_e3.index]
+                                                == EdgeLabel.AST.value
+                                                and self._erole[_e3.index]
+                                                == "callee"):
+                                            _t3 = _e3.target
+                                            if self._vlabel[_t3] == \
+                                                    NodeLabel.IDENTIFIER.value:
+                                                _descend = _t3
+                                                break
+                                    if _descend is not None and \
+                                            _descend not in visited_chain:
+                                        visited_chain.add(_descend)
+                                        current = _descend
+                                        member_found = True
+                                    else:
+                                        current = member_source
+                                        member_found = True
                                 break
+                        if receiver_vid is not None:
+                            break
                     if receiver_vid is not None or not member_found:
                         break
                 if receiver_vid is not None:
@@ -933,6 +1085,16 @@ class DataFlowBuilder(BaseEdgeBuilder):
             OperatorType.STATIC_CALL.value,
             OperatorType.METHOD_CALL.value,
         }
+        # Fix 157j (CVE-2026-124444): PHP ``new CtorClass($a, $b)`` — the
+        # NEW op's use edge points at a body-less placeholder named like
+        # the class, so its args were never bound to __construct params
+        # and ctor-arg taint died at the instantiation site (Phreeze
+        # ``new DataSet($this, $objectclass, $sql, ...)``: the SQL string
+        # never reached the ctor param).  Python reaches the same fix via
+        # CALL (Fix 96d); Java has its own ctor enrich (Fix 143r).  PHP
+        # only — keeps other languages' NEW handling untouched.
+        if self._language == "php":
+            call_types.add(OperatorType.NEW.value)
 
         for v in self.graph.vs:
             if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
@@ -973,7 +1135,12 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # class's __init__ so the generic arg→param binding below
         # applies; the self-offset treats it like a method call.
         is_ctor_call = False
-        if (self._language == "python"
+        # Fix 157j (CVE-2026-124444): php joins python — a body-less use
+        # target named like a class redirects to the class ctor
+        # (__construct) so the generic arg→param binding applies.  PHP
+        # __construct does NOT declare a $this param, so the self-offset
+        # below is a no-op for php (first-param name never matches).
+        if (self._language in ("python", "php")
                 and resolved_vid is not None
                 and not self._has_function_body(resolved_vid)):
             ctor_vid = self._find_class_ctor(resolved_vid)
@@ -1077,6 +1244,34 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
         # Search for other overloads with the same name
         candidates = self._func_name_index.get(resolved_name, [])
+        # Fix 154e (CVE-2026-120201 Jpom): _func_name_index only holds
+        # fullname-LESS functions — every java class method carries
+        # fullname 'Class.method', so for java calls the candidate list
+        # was empty and overload resolution never redirected anything:
+        # this.queryList(where) stayed bound to the last-registered
+        # overload queryList(String, Object...) whose params swallowed
+        # the arg binding, while the real target — the inherited
+        # queryList(Entity) in BaseDbCommonService — never received the
+        # taint and its db.find sink stayed dark.  Add the java
+        # class-method candidates via a bare-name index over ALL
+        # file-backed functions, scoped to the resolved function's own
+        # class + extends chain (plus same-file, the original intent).
+        if self._func_bare_idx is None:
+            self._func_bare_idx = {}
+            for v in self.graph.vs:
+                i = v.index
+                if (self._vlabel[i] == NodeLabel.FUNCTION.value
+                        and self._vfile_path[i]):
+                    _nm = self._vname[i]
+                    if _nm:
+                        self._func_bare_idx.setdefault(_nm, []).append(i)
+        _extra = self._java_overload_candidates(resolved_vid, resolved_name)
+        if _extra:
+            _known = set(candidates)
+            for _c in _extra:
+                if _c not in _known:
+                    _known.add(_c)
+                    candidates = candidates + [_c]
         best_match = resolved_vid
         best_score = 0
         for cand_vid in candidates:
@@ -1104,6 +1299,84 @@ class DataFlowBuilder(BaseEdgeBuilder):
             logger.debug("[DFG] overload resolved: %s → %s (score=%d)",
                         resolved_name, _vattr(self.graph.vs[best_match], "signature", ""), best_score)
         return best_match
+
+    def _java_overload_candidates(self, resolved_vid: int,
+                                   name: str) -> list[int]:
+        """Fix 154e (CVE-2026-120201): java class-method overload
+        candidates for *name*, scoped to the resolved function's own
+        class + extends chain (crg extends edges, name-keyed) and its
+        file — the legal Java overload space for an instance call on
+        that receiver.  External stubs are excluded (no file_path).
+        """
+        base = self._func_bare_idx.get(name, [])
+        if not base:
+            return []
+        cls = self._java_fn_own_class(resolved_vid)
+        chain: set[str] = set()
+        if cls:
+            chain.add(cls)
+            emap = self._java_extends_map()
+            cur = cls
+            for _ in range(6):
+                parent = emap.get(cur)
+                if not parent or parent in chain:
+                    break
+                chain.add(parent)
+                cur = parent
+        rfile = self._vfile_path[resolved_vid]
+        if not chain and not rfile:
+            return []
+        out: list[int] = []
+        for c in base:
+            if c == resolved_vid:
+                continue
+            if rfile and self._vfile_path[c] == rfile:
+                out.append(c)
+                continue
+            if chain and self._java_fn_own_class(c) in chain:
+                out.append(c)
+        return out
+
+    def _java_fn_own_class(self, fn_vid: int) -> str:
+        """Owning class name of a corpus method (own-parent walk, memo)."""
+        if fn_vid in self._fn_class_memo:
+            return self._fn_class_memo[fn_vid]
+        cur, result, seen = fn_vid, "", set()
+        for _ in range(6):
+            if cur in seen:
+                break
+            seen.add(cur)
+            nxt = None
+            for eid in self.graph.incident(cur, mode="in"):
+                if self._elabel[eid] != EdgeLabel.OWN.value:
+                    continue
+                nxt = self.graph.es[eid].source
+                break
+            if nxt is None:
+                break
+            if self._vlabel[nxt] == NodeLabel.CLASS.value:
+                result = self._vname[nxt] or ""
+                break
+            cur = nxt
+        self._fn_class_memo[fn_vid] = result
+        return result
+
+    def _java_extends_map(self) -> dict[str, str]:
+        """Child-class → parent-class names from crg extends edges."""
+        if self._java_extends_cache is None:
+            m: dict[str, str] = {}
+            for e in self.graph.es:
+                if self._elabel[e.index] != EdgeLabel.CRG.value:
+                    continue
+                if _vattr(e, "type", "") != "extends":
+                    continue
+                s, t = e.source, e.target
+                if (self._vlabel[s] == NodeLabel.CLASS.value
+                        and self._vlabel[t] == NodeLabel.CLASS.value
+                        and self._vname[s]):
+                    m[self._vname[s]] = self._vname[t]
+            self._java_extends_cache = m
+        return self._java_extends_cache
 
     @staticmethod
     def _types_match(call_types: list[str], param_types: list[str]) -> bool:
@@ -1224,6 +1497,37 @@ class DataFlowBuilder(BaseEdgeBuilder):
             seen.add(x)
             if x != resolved_vid and self._vlabel[x] == NodeLabel.RETURN.value:
                 result.append(x)
+            # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its own
+            # returns — do not descend into it.  Without this gate the route
+            # handler's `return Response(...)` was bound as a return value of
+            # the app-factory `_create_app` (dfg Response@174 → `self._app`),
+            # and every consumer of the returned Flask app inherited the
+            # handler's request.* taint.  Mirrors the gates in
+            # function_summary.py and graph_analyzer.analyze_function_return.
+            if (x != resolved_vid
+                    and self._vlabel[x] == NodeLabel.FUNCTION.value
+                    and self._vraw_type[x] in ("FunctionDef", "AsyncFunctionDef")
+                    and _vattr(self.graph.vs[x], "language", "") == "python"):
+                continue
+            # Fix 177c (CVE-2025-30220 GeoTools): a java nested method (an
+            # anonymous / local class body, `new SchemaLocationResolver(this)
+            # { resolveSchemaLocation(...) { ... return locationUri; } }`) and
+            # a lambda own their returns exactly like a python nested def.
+            # The deep walk above descended into the anonymous class method
+            # and bound ITS `return locationUri` as a return value of the
+            # factory `createSchemaLocationResolver()`, so every LHS of that
+            # factory call (`resolver` in XSD.buildSchema, feeding the
+            # `resolvers` list argument of Schemas.parse :238) inherited the
+            # anonymous method's parameter taint -> a 6085 row on a schema
+            # location nobody controls.  Java census on the GeoTools graph:
+            # nested FUNCTION nodes are only MethodDeclaration (anonymous /
+            # local class methods) and LambdaExpression — both own their
+            # returns.  Java only: the PHP closure expansion is a 98a-gate
+            # precedent left to its own campaign.
+            if (x != resolved_vid
+                    and self._vlabel[x] == NodeLabel.FUNCTION.value
+                    and _vattr(self.graph.vs[x], "language", "") == "java"):
+                continue
             stack.extend(self._edges_from(x, EdgeLabel.OWN.value))
             stack.extend(self._edges_from(x, EdgeLabel.AST.value))
         result = list(dict.fromkeys(result))
@@ -1668,6 +1972,242 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 added,
             )
 
+    def _analyze_php_superglobal_session(self) -> None:
+        """Fix 162a (CVE-2026-62643): PHP ``$_SESSION['K']`` store→load bridge.
+
+        ``$_SESSION`` is the process-global session store: a value stored
+        by one handler (Roundcube washtml_link_callback:
+        ``$_SESSION['modcssurls'][$tempurl] = $attrib['href']``) is read
+        back by another handler (modcss.php:
+        ``$realurl = $_SESSION['modcssurls'][$url]``).  The graph keeps
+        per-site ``$_SESSION`` identifier nodes with a ``member`` chain
+        (container → literal outer key K → dynamic inner key); the
+        array-write machinery flows the stored value INTO the K node at
+        the write site (value dfg → ``modcssurls`` member node), and the
+        reader's K node flows OUT into the consuming assignment.  Missing
+        is the cross-scope link between the two K nodes.
+
+        This pass links, per literal outer key K, write sites (bucket node
+        with an incoming dfg edge) to read sites (bucket node with an
+        outgoing dfg edge) in a DIFFERENT enclosing scope, with
+        dfg(superglobal) edges — the Fix 141a ``$GLOBALS['k']`` doctrine.
+        Buckets hold BOTH attachment points so single- and double-subscript
+        writes both bridge:
+        - the K member-identifier node (double-subscript writes: the value
+          dfg lands on the outer key node);
+        - the ``$_SESSION`` container identifier node itself, when it has a
+          member child K (single-subscript writes: the value dfg may land
+          on the container node).
+
+        Scope discipline (FP containment): cross-scope pairs only
+        (same-scope accesses belong to the same-name machinery); def
+        requires a concrete incoming dfg edge (a stored value), use
+        requires an outgoing dfg edge (a consumed value) — no speculative
+        fan-out; buckets are keyed by LITERAL outer member name so
+        unrelated ``$_SESSION`` keys and fully dynamic ``$_SESSION[$k]``
+        accesses never connect.
+        """
+        if (self._language or "").lower() != "php":
+            return
+
+        def _scope_of(vid: int):
+            """Nearest function/file ancestor along own/ast edges."""
+            cur, seen = vid, {vid}
+            for _ in range(32):
+                nxt = None
+                for lbl in ("own", "ast"):
+                    parents = self._edges_to(cur, lbl)
+                    if parents:
+                        nxt = parents[0]
+                        break
+                if nxt is None or nxt in seen:
+                    return None
+                seen.add(nxt)
+                cur = nxt
+                if self._vlabel[cur] in (NodeLabel.FUNCTION.value,
+                                         NodeLabel.FILE.value):
+                    return cur
+            return None
+
+        def _literal_key(name: str) -> str:
+            """'modcssurls' / \"'modcssurls'\" → modcssurls; else ''."""
+            if not name:
+                return ""
+            k = name.strip("'\"")
+            if not k or k.startswith("$"):
+                return ""
+            return k
+
+        ident_label = NodeLabel.IDENTIFIER.value
+        buckets: dict[str, list[int]] = {}
+        for v in self.graph.vs:
+            if self._vlabel[v.index] == ident_label and v["name"] == "$_SESSION":
+                member_keys = [
+                    _literal_key(self._vname[child])
+                    for child in self._edges_from(v.index, "member")
+                ]
+                for k in member_keys:
+                    if k:
+                        # the K member node …
+                        for child in self._edges_from(v.index, "member"):
+                            if _literal_key(self._vname[child]) == k:
+                                buckets.setdefault(k, []).append(child)
+                        # … and the container node itself (single-subscript
+                        # writes may attach the value dfg here)
+                        buckets.setdefault(k, []).append(v.index)
+        # dedupe bucket lists (a container with two same-K member children)
+        for k in list(buckets):
+            buckets[k] = list(dict.fromkeys(buckets[k]))
+
+        added = 0
+        for key, vids in buckets.items():
+            if len(vids) < 2:
+                continue
+            scope_of = {vid: _scope_of(vid) for vid in vids}
+            has_dfg_in = {
+                vid: self._has_edge_to(vid, "dfg") for vid in vids
+            }
+            has_dfg_out = {
+                vid: self._has_edge_from(vid, "dfg") for vid in vids
+            }
+            # Snapshot defs BEFORE adding edges so this pass's own edges
+            # cannot manufacture new defs.
+            defs = [vid for vid in vids if has_dfg_in[vid]]
+            uses = [vid for vid in vids if has_dfg_out[vid]]
+            for d in defs:
+                for u in uses:
+                    if d == u or scope_of[d] is None or scope_of[u] is None:
+                        continue
+                    if scope_of[d] == scope_of[u]:
+                        continue  # same scope — same-name machinery owns it
+                    self._add_dfg_edge(d, u, DfgType.SUPERGLOBAL.value)
+                    added += 1
+        if added:
+            logger.debug(
+                "[DFG] Fix162a $_SESSION[K] cross-scope links: %d edges",
+                added,
+            )
+
+    def _analyze_php_dom_loader_mutators(self) -> None:
+        """Fix 162c (CVE-2026-62643): PHP DOM loader receiver-mutator edge.
+
+        ``$doc = new \\DOMDocument(); $doc->loadHTML($html)`` — the loader
+        parses its argument INTO the receiver object; every later read
+        from the document (getElementsByTagName → attributes → nodeValue)
+        yields content derived from that argument.  DFG had no
+        arg→receiver edge, so a DOM-parse helper whose only input flows
+        through the loader (roundcube html::parse_attrib_string) traced
+        its return back to the ``new \\DOMDocument`` ctor alone —
+        function_summary classified it ``safe``, the scanner's safe-cut
+        deleted its arg edges, and every taint chain crossing a DOM
+        parse died at the call site (GT: washtml mail attributes →
+        $_SESSION['modcssurls'] → modcss.php Guzzle fetch, CVE-2026-62643).
+
+        Mutator set is tight and DOM-loader-specific: loadHTML / loadXML /
+        loadHTMLFile / loadXMLFile.  Edge: arg0 → the receiver identifier
+        node (the member-edge parent of the callee identifier child), so
+        the object's subsequent same-variable reads carry the arg's
+        taint.  No return edges are invented and no callees are resolved —
+        the arg→object mutation semantics hold for any loader-shaped
+        method call; a bare global ``loadHTML(...)`` (no receiver) is
+        skipped.
+        """
+        if (self._language or "").lower() != "php":
+            return
+        op_label = NodeLabel.OPERATOR.value
+        ident_label = NodeLabel.IDENTIFIER.value
+        mutators = {"loadHTML", "loadXML", "loadHTMLFile", "loadXMLFile"}
+        added = 0
+        for v in self.graph.vs:
+            if self._vlabel[v.index] != op_label:
+                continue
+            if self._vtype[v.index] not in _CALL_TYPES_DFG:
+                continue
+            if (self._vname[v.index] or "") not in mutators:
+                continue
+            # receiver identifier = member-edge parent of the callee
+            # identifier child
+            recv_vid = None
+            callee_children = [
+                t for t in self._edges_from(v.index, "ast")
+                if self._vlabel[t] == ident_label
+                and (self._vname[t] or "") in mutators
+            ]
+            for cvid in callee_children:
+                for parent in self._edges_to(cvid, "member"):
+                    if self._vlabel[parent] == ident_label:
+                        recv_vid = parent
+                        break
+                if recv_vid is not None:
+                    break
+            if recv_vid is None:
+                continue
+            args = self._get_ast_children_by_arg_index(v.index)
+            arg0 = args.get(0)
+            if arg0 is None or arg0 == recv_vid:
+                continue
+            self._add_dfg_edge(arg0, recv_vid, DfgType.FORWARD_SLICE.value)
+            added += 1
+            # Fix 162c2: the mutation is state on the OBJECT, visible on
+            # every LATER read of the same variable — the use-site
+            # receiver node itself has no forward fan-out (def-use only
+            # links DEF→USES), so tainting just the load-site receiver
+            # left the next read (``$document->getElementsByTagName``)
+            # tied to the bare ``new \DOMDocument`` ctor.  Connect arg0
+            # to every same-name identifier in the same enclosing scope
+            # at a later line: tight gate (literal loader name + scope +
+            # forward line order), and the def-use edge from the ctor
+            # still provides the pre-mutation provenance for reads.
+            recv_name = self._vname[recv_vid]
+            if not recv_name:
+                continue
+
+            def _scope_of(start_vid: int):
+                cur, seen = start_vid, {start_vid}
+                for _ in range(32):
+                    nxt = None
+                    for lbl in ("own", "ast"):
+                        parents = self._edges_to(cur, lbl)
+                        if parents:
+                            nxt = parents[0]
+                            break
+                    if nxt is None:
+                        # a RECEIVER identifier (``$doc->loadHTML``) has no
+                        # ast/own parent of its own: its structural parent
+                        # is implicit through the member chain
+                        # (identifier -> callee-name -> op).
+                        outs = self._edges_from(cur, "member")
+                        if outs:
+                            nxt = outs[0]
+                    if nxt is None or nxt in seen:
+                        return None
+                    seen.add(nxt)
+                    cur = nxt
+                    if self._vlabel[cur] in (NodeLabel.FUNCTION.value,
+                                             NodeLabel.FILE.value):
+                        return cur
+                return None
+
+            call_scope = _scope_of(v.index)
+            if call_scope is None:
+                continue
+            mut_line = self._vlineno[v.index] or self._vlineno[recv_vid] or 0
+            for cand_vid in self._name_label_idx.get(
+                    (recv_name, ident_label), []):
+                if cand_vid == recv_vid or cand_vid == arg0:
+                    continue
+                if self._vlineno[cand_vid] <= mut_line:
+                    continue
+                if _scope_of(cand_vid) != call_scope:
+                    continue
+                self._add_dfg_edge(arg0, cand_vid, DfgType.FORWARD_SLICE.value)
+                added += 1
+        if added:
+            logger.debug(
+                "[DFG] Fix162c DOM loader arg→receiver edges: %d",
+                added,
+            )
+
     def _analyze_config_path_bridge(self) -> None:
         """Fix 123 (CVE-2026-111217): pfSense config path store→load 桥。
 
@@ -1813,10 +2353,19 @@ class DataFlowBuilder(BaseEdgeBuilder):
         never connect — the aiohttp FP shape (two fields of one object)
         is unreachable by construction.
 
-        Scoped to python (this campaign's corpus); extending to PHP
-        needs the $this receiver forms re-verified against anchors.
+        php is explicitly included for CVE-2026-124444 (OpenEMR/Phreeze):
+        the ORM writes a container property in one method
+        (``$this->DataAdapters[$key] = new DataAdapter(...)`` in the
+        ctor) and reads it in another (``$this->DataAdapters[$key]`` in
+        SelectAdapter) — the receiver-type walk and the taint BFS both
+        dead-ended at the read.  PHP member reads hang off their base via
+        ``member`` edges exactly like python's, so the same write→read
+        rule applies; $this is the only self form.
         """
-        if self._language != "python":
+        if self._language not in ("python", "php"):
+            return
+        graph = self.graph
+        if graph is None:
             return
         self_names = {"self", "this", "$this"}
 
@@ -1854,10 +2403,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 fname = self._vname[tgt_vid]
                 if not fname:
                     continue
-                is_write = any(
-                    e.attributes().get("role") == AstRole.LHS.value
-                    for e in self.graph.es.select(_target=tgt_vid, label="ast")
-                )
+                # Fix 157f (perf): the original es.select(_target=tgt_vid,
+                # label="ast") is O(E) per property node — fine for the
+                # python corpora this pass was built on, a bomb on
+                # osticket-scale PHP graphs (60k+ property nodes).  Use
+                # incident() (O(degree)) and filter label/role inline.
+                is_write = False
+                for eid in graph.incident(tgt_vid, mode="in"):
+                    _e = graph.es[eid]
+                    if _e["label"] == "ast" and \
+                            _e.attributes().get("role") == AstRole.LHS.value:
+                        is_write = True
+                        break
                 bucket = writes if is_write else reads
                 bucket.setdefault(fname, []).append(
                     (_class_scope(tgt_vid), tgt_vid))
@@ -1874,6 +2431,274 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         continue
                     self._add_dfg_edge(
                         w_vid, r_vid, DfgType.FORWARD_SLICE.value)
+
+    def _analyze_php_promoted_param_writes(self) -> None:
+        """Fix 157e (CVE-2026-124444): PHP 8 promoted ctor param implicit
+        property write.
+
+        ``function __construct(&$preezer, protected $_objectclass,
+        private $_sql, ...)`` implicitly does ``$this->_sql = $_sql``.
+        lphply records the promotion modifier (Fix 157c) on the
+        FormalParameter, the normalizer stores it as the vertex attr
+        ``promoted`` (Fix 157d) — but the body has no explicit assignment,
+        so the parameter never connected to the property READ sites and
+        the constructor-argument taint died before every ``$this->_sql``
+        use (Phreeze DataSet: the SQL string handed to ``new DataSet()``
+        never reached ``$this->_phreezer->DataAdapter->Select($this->_sql)``).
+
+        Rule (guarded against plain same-name ctor params): a promoted
+        parameter P of class C's ``__construct`` connects to every
+        same-name property READ node of C ONLY when no explicit
+        ``$this-><name> = ...`` write exists anywhere in C — the
+        never-written property's only possible producer is the implicit
+        promotion write.  Classes that do assign the property keep their
+        normal write→read semantics untouched.
+        """
+        if self._language != "php":
+            return
+        graph = self.graph
+        if graph is None:
+            return
+
+        def _class_scope(vid: int):
+            cur = vid
+            seen = {vid}
+            while cur is not None:
+                if self._vlabel[cur] == NodeLabel.CLASS.value:
+                    return cur
+                nxt = None
+                for lbl in (EdgeLabel.OWN.value, EdgeLabel.AST.value):
+                    parents = self._edges_to(cur, lbl)
+                    if parents:
+                        nxt = parents[0]
+                        break
+                if nxt is None or nxt in seen:
+                    return None
+                seen.add(nxt)
+                cur = nxt
+            return None
+
+        # bucket every $this-membered property node by (class, name)
+        writes: dict[tuple[int, str], int] = {}
+        reads: dict[tuple[int, str], list[int]] = {}
+        for v in graph.vs:
+            if self._vlabel[v.index] != NodeLabel.IDENTIFIER.value:
+                continue
+            if self._vtype[v.index] != "property":
+                continue
+            fname = self._vname[v.index]
+            if not fname:
+                continue
+            bases = self._edges_to(v.index, EdgeLabel.MEMBER.value)
+            if not bases or self._vname[bases[0]] != "$this":
+                continue
+            cls = _class_scope(v.index)
+            if cls is None:
+                continue
+            key = (cls, fname)
+            is_write = False
+            for eid in graph.incident(v.index, mode="in"):
+                _e = graph.es[eid]
+                if _e["label"] == "ast" and \
+                        _e.attributes().get("role") == AstRole.LHS.value:
+                    is_write = True
+                    break
+            if is_write:
+                writes[key] = v.index
+            else:
+                reads.setdefault(key, []).append(v.index)
+
+        # ctor params carrying a promotion modifier
+        for v in graph.vs:
+            if self._vlabel[v.index] != NodeLabel.FUNCTION.value:
+                continue
+            if self._vname[v.index] != "__construct":
+                continue
+            cls = None
+            for pid in self._edges_to(v.index, EdgeLabel.OWN.value):
+                if self._vlabel[pid] == NodeLabel.CLASS.value:
+                    cls = pid
+                    break
+            if cls is None:
+                continue
+            for ch in self._edges_from(v.index, EdgeLabel.OWN.value):
+                if self._vlabel[ch] != NodeLabel.PARAMETER.value:
+                    continue
+                if not _vattr(graph.vs[ch], "promoted", ""):
+                    continue
+                prop = (self._vname[ch] or "").lstrip("$")
+                if not prop:
+                    continue
+                key = (cls, prop)
+                if key in writes:
+                    # explicit assignment wins — promotion is not the
+                    # producer, do not manufacture a second source
+                    continue
+                for r_vid in reads.get(key, ()):
+                    self._add_dfg_edge(
+                        ch, r_vid, DfgType.FORWARD_SLICE.value)
+
+    def _analyze_php_dynamic_prop_writeback(self) -> None:
+        """Fix 157g (CVE-2026-124444): PHP dynamic-name property write
+        → base-object weak taint.
+
+        ``$criteria->$prop_normal = RequestUtil::Get($prop)`` (OpenEMR
+        OnsiteDocumentController mass-assignment, the CVE-2026-124444
+        source) writes a request-controlled value into an UNKNOWN
+        property: the write node carries the pseudo-name
+        ``Variable('$prop_normal')`` and its dfg in-edges carry the
+        tainted value, but nothing leaves it — the whole-object state
+        change was invisible to both analysis directions and the taint
+        died at the write.
+
+        Doctrine: same container weak-taint as java Map.put (Fix 137b)
+        and python append/extend (Fix 96c) — the stored value flows back
+        onto the BASE object so any later read of the object (property
+        reads, get_object_vars, receiver bindings) can recover it.  Edge
+        target = the base variable's reaching definitions (the def hub
+        every later use reads from); when the base has no dfg in-edges
+        (a parameter or $this) the base node itself is the hub.
+        Strictly gated to the dynamic pseudo-name write shape —
+        statically-named property writes keep field-sensitive semantics.
+        """
+        if self._language != "php":
+            return
+        graph = self.graph
+        if graph is None:
+            return
+        for v in graph.vs:
+            if self._vlabel[v.index] != NodeLabel.IDENTIFIER.value:
+                continue
+            if self._vtype[v.index] != "property":
+                continue
+            wname = self._vname[v.index] or ""
+            if "Variable($" not in wname:
+                continue
+            w_vid = v.index
+            # must be a genuine WRITE (assign lhs), not a dynamic read
+            is_write = False
+            for eid in graph.incident(w_vid, mode="in"):
+                _e = graph.es[eid]
+                if _e["label"] == "ast" and \
+                        _e.attributes().get("role") == AstRole.LHS.value:
+                    is_write = True
+                    break
+            if not is_write:
+                continue
+            for base_vid in self._edges_to(w_vid, EdgeLabel.MEMBER.value):
+                if self._vlabel[base_vid] != NodeLabel.IDENTIFIER.value:
+                    continue
+                if self._vtype[base_vid] not in ("variable", "this", "property"):
+                    continue
+                # $this bases: per-site nodes with no def chain — the
+                # callee's $this binding (Fix 157h) is the recovery path,
+                # so taint the $this node itself
+                defs = [
+                    s for s in self._edges_to(base_vid, EdgeLabel.DFG.value)
+                    if s != w_vid
+                    and self._vlabel[s] in (
+                        NodeLabel.IDENTIFIER.value, NodeLabel.PARAMETER.value)
+                ]
+                for d_vid in (defs or [base_vid]):
+                    self._add_dfg_edge(
+                        w_vid, d_vid, DfgType.FORWARD_SLICE.value)
+
+    def _analyze_php_receiver_this_binding(self) -> None:
+        """Fix 157h (CVE-2026-124444): PHP method-call receiver → callee
+        ``$this`` binding.
+
+        PHP methods declare no ``$this`` parameter, so unlike java/python
+        there is no param node the receiver can bind to: every
+        ``identifier/this`` node in a method body has zero dfg in-edges
+        and the backward BFS from anything inside the callee that reads
+        object state (``get_object_vars($this)``, Criteria::Prepare's
+        WHERE builder) dead-ended at $this — the criteria object's taint
+        could never cross the method boundary (CVE-2026-124444:
+        ``$criteria->GetWhere()`` receiver taint → ``$this`` →
+        get_object_vars → foreach ``$val`` → ``_where`` → SQL sink).
+
+        Edge: for every resolved method call, each dfg receiver node of
+        the call op connects to EVERY ``$this`` node inside the callee's
+        own subtree.  Backward analysis walks it as "$this state came
+        from the receiver object"; forward analysis as "the receiver's
+        taint is visible on the callee's $this".  Receiver identification
+        = dfg in-edges of the call op that are not ast[arg] children
+        (args bind to formal params by _analyze_parameter_passing).
+        Bound: only callees with a real body; receiver fan capped at 4
+        nodes per call (multi-segment chains only need the last).
+        """
+        if self._language != "php":
+            return
+        graph = self.graph
+        if graph is None:
+            return
+
+        # per-function $this node lists (own subtree, prebuilt)
+        func_this: dict[int, list[int]] = {}
+        for v in graph.vs:
+            if self._vlabel[v.index] != NodeLabel.IDENTIFIER.value:
+                continue
+            if self._vtype[v.index] != "this":
+                continue
+            cur = v.index
+            seen = {cur}
+            fn = None
+            while cur is not None:
+                if self._vlabel[cur] == NodeLabel.FUNCTION.value:
+                    fn = cur
+                    break
+                nxt = None
+                for lbl in (EdgeLabel.OWN.value, EdgeLabel.AST.value):
+                    parents = self._edges_to(cur, lbl)
+                    if parents:
+                        nxt = parents[0]
+                        break
+                if nxt is None or nxt in seen:
+                    break
+                seen.add(nxt)
+                cur = nxt
+            if fn is not None:
+                func_this.setdefault(fn, []).append(v.index)
+
+        if not func_this:
+            return
+
+        call_types = {
+            OperatorType.METHOD_CALL.value,
+        }
+        for v in graph.vs:
+            if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
+                continue
+            if self._vtype[v.index] not in call_types:
+                continue
+            vid = v.index
+            callees = [
+                f for f in self._get_cg_targets(vid)
+                if self._vlabel[f] == NodeLabel.FUNCTION.value
+                and self._has_function_body(f)
+            ]
+            if not callees:
+                continue
+            arg_set = set()
+            for eid in graph.incident(vid, mode="in"):
+                _e = graph.es[eid]
+                if _e["label"] == "ast" and \
+                        _e.attributes().get("role") == "arg":
+                    arg_set.add(_e.source)
+            receivers = [
+                s for s in self._edges_to(vid, EdgeLabel.DFG.value)
+                if s not in arg_set
+                and self._vlabel[s] == NodeLabel.IDENTIFIER.value
+            ][:4]
+            if not receivers:
+                continue
+            for f in callees:
+                for t_vid in func_this.get(f, ()):
+                    for r_vid in receivers:
+                        if t_vid == r_vid:
+                            continue
+                        self._add_dfg_edge(
+                            r_vid, t_vid, DfgType.FORWARD_SLICE.value)
 
     _APPEND_METHODS = frozenset({"append", "extend", "insert"})
 
@@ -1964,6 +2789,106 @@ class DataFlowBuilder(BaseEdgeBuilder):
             for a in arg_vids:
                 if a != receiver_vid:
                     self._add_dfg_edge(a, receiver_vid, DfgType.FORWARD_SLICE.value)
+
+    # Fix 154a (CVE-2026-120201 Jpom): JavaBean/Lombok setter write-back.
+    # ``userModel.setPassword(userMd5)`` — the receiver's class is a corpus
+    # class whose setter has NO source body (Lombok @Data generates setters
+    # at compile time), so the argument's taint died at the call node and
+    # the object stayed clean forever (Jpom auth-bypass chain died exactly
+    # here).  Storage semantics identical to Map.put (Fix 137b): a setter
+    # stores its argument INTO the receiver object — container-level weak
+    # update, arg → receiver identifier.
+    # Gates:
+    # - callee short name matches the JavaBean setter shape ^set[A-Z]\w*$
+    # - exactly ONE argument
+    # - receiver resolves to a same-name identifier/parameter via the
+    #   call's dfg in-edge (same technique as _analyze_java_map_writeback)
+    # - receiver's DECLARED java type resolves AND names a corpus class
+    #   node (``_nname`` class bucket) — external/library receivers are
+    #   excluded (their setters are opaque calls, not bean fields)
+    # - that class does NOT define the setter itself: a corpus-defined
+    #   setter body owns the field flow natively (param → this.x); the
+    #   Lombok-generated setter is exactly the one with no node here.
+    _JAVA_BEAN_SETTER_RE = re.compile(r"^set[A-Z]\w*$")
+
+    def _analyze_java_bean_setter_writeback(self) -> None:
+        """Fix 154a: bodyless JavaBean setter arg → receiver write-back."""
+        for v in self.graph.vs:
+            if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
+                continue
+            if self._vtype[v.index] not in ("static_call", "method_call", "call"):
+                continue
+            vid = v.index
+            name = self._vname[vid] or ""
+            dot = name.rfind(".")
+            if dot <= 0:
+                continue
+            method = name[dot + 1:]
+            if not self._JAVA_BEAN_SETTER_RE.match(method):
+                continue
+            arg_vids = self._get_ast_children(vid, role=AstRole.ARG.value)
+            if len(arg_vids) != 1:
+                continue
+            receiver_name = name[:name.find(".")]
+            if not receiver_name:
+                continue
+            # receiver identifier: dfg in-edge from a same-name
+            # identifier/parameter (pending edges included, same technique
+            # as _analyze_java_map_writeback).
+            receiver_vid = None
+            for eid in self.graph.incident(vid, mode="in"):
+                e = self.graph.es[eid]
+                if self._elabel[e.index] != EdgeLabel.DFG.value:
+                    continue
+                src = self.graph.vs[e.source]
+                if (self._vlabel[src.index] in (NodeLabel.IDENTIFIER.value,
+                                                NodeLabel.PARAMETER.value)
+                        and (self._vname[src.index] or "") == receiver_name):
+                    receiver_vid = src.index
+                    break
+            if receiver_vid is None:
+                for src, tgt, _t in self._dfg_edges:
+                    if (tgt == vid and self._vlabel[src] in (NodeLabel.IDENTIFIER.value,
+                                                             NodeLabel.PARAMETER.value)
+                            and (self._vname[src] or "") == receiver_name):
+                        receiver_vid = src
+                        break
+            if receiver_vid is None or receiver_vid == arg_vids[0]:
+                continue
+            # declared-type gate + corpus class node (lazy class-name index —
+            # the _nname bucket lives on GraphAnalyzer, not on this builder)
+            jt = self._receiver_declared_java_type(vid, receiver_name)
+            if not jt:
+                continue
+            cls_idx = getattr(self, "_java_cls_idx", None)
+            if cls_idx is None:
+                cls_idx = self._java_cls_idx = {}
+                for cv in self.graph.vs:
+                    if self._vlabel[cv.index] == NodeLabel.CLASS.value:
+                        _cn = self._vname[cv.index] or ""
+                        if _cn:
+                            cls_idx.setdefault(_cn, []).append(cv.index)
+            cls_vids = cls_idx.get(jt, [])
+            if not cls_vids:
+                continue  # not a corpus-defined class — external receiver
+            # the corpus class must NOT define this setter itself
+            setter_defined = False
+            for cv in cls_vids:
+                for eid in self.graph.incident(cv, mode="out"):
+                    e = self.graph.es[eid]
+                    if self._elabel[e.index] != EdgeLabel.OWN.value:
+                        continue
+                    child = e.target
+                    if (self._vlabel[child] == NodeLabel.FUNCTION.value
+                            and (self._vname[child] or "") == method):
+                        setter_defined = True
+                        break
+                if setter_defined:
+                    break
+            if setter_defined:
+                continue
+            self._add_dfg_edge(arg_vids[0], receiver_vid,
+                               DfgType.FORWARD_SLICE.value)
 
     # Fix 143e (CVE-2026-129448): JDK in-memory output-stream mutators.
     # ByteArrayOutputStream.write(byte[]) stores its argument into the
@@ -2059,17 +2984,33 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 continue
             file_fields.setdefault(fp, {})[self._vname[v.index]] = v.index
 
+        # Fix 179b (perf, CVE-2026-64618 Fineract 1.15.0: 2454 java / 1.4G RSS spent
+        # 27+ min in this function — py-spy leaf frame constant at the per-field
+        # scan): the two walks below used to rescan the WHOLE vertex sequence
+        # once per file (uses/defs) and once per FIELD (143g-b operators), i.e.
+        # O(sum(fields) x N).  One pass buckets the identifier / operator vids
+        # per file (vertex order preserved), so each walk only touches its own
+        # file's candidates.  Same vertices in the same order -> same edges in
+        # the same order (result-neutral; verified on the Fineract portfolio
+        # subtree by full graph.pkz edge-multiset comparison).
+        file_identifiers: dict[str, list[int]] = {}
+        file_operators: dict[str, list[int]] = {}
+        _ident_lbl = NodeLabel.IDENTIFIER.value
+        _oper_lbl = NodeLabel.OPERATOR.value
+        for v in self.graph.vs:
+            lbl = self._vlabel[v.index]
+            if lbl == _ident_lbl:
+                file_identifiers.setdefault(self._vfile_path[v.index], []).append(v.index)
+            elif lbl == _oper_lbl:
+                file_operators.setdefault(self._vfile_path[v.index], []).append(v.index)
+
         for fp, fields in file_fields.items():
             uses: dict[str, list[int]] = {f: [] for f in fields}
             defs: dict[str, list[int]] = {f: [] for f in fields}
-            for v in self.graph.vs:
-                if self._vfile_path[v.index] != fp:
-                    continue
+            for vid in file_identifiers.get(fp, ()):
+                v = self.graph.vs[vid]
                 nm = self._vname[v.index]
                 if nm not in fields:
-                    continue
-                lbl = self._vlabel[v.index]
-                if lbl not in (NodeLabel.IDENTIFIER.value,):
                     continue
                 # skip the declaration node itself
                 if v.index == fields[nm]:
@@ -2102,11 +3043,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 # flows (consumed by the stream writeback / passthrough
                 # receiver semantics downstream).
                 prefix = f"{fname}."
-                for v2 in self.graph.vs:
-                    if self._vfile_path[v2.index] != fp:
-                        continue
-                    if self._vlabel[v2.index] != NodeLabel.OPERATOR.value:
-                        continue
+                for vid2 in file_operators.get(fp, ()):
+                    v2 = self.graph.vs[vid2]
                     nm2 = self._vname[v2.index] or ""
                     if not nm2.startswith(prefix) or len(nm2) <= len(prefix):
                         continue
@@ -2360,6 +3298,73 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """
         if self._language != "python":
             return
+
+        # Fix 194a (CVE-2026-5366 Prefect 3.6.23): per-target buckets for
+        # the two write-back sweeps below (this mutator sweep + the Fix 117a
+        # subscript sweep).  Every mutator call / subscript store used to
+        # re-scan the WHOLE edge list (``graph.es.select``) and the WHOLE
+        # pending dfg set — O(E) per write-back, i.e. quadratic in the
+        # corpus: Prefect (788 py files, thousands of ``x.append(...)`` and
+        # ``d["k"] = v``) sat 7+ minutes pinned on the two genexprs with
+        # zero output (py-spy: dfg.py:3332 / :3425, 100% CPU).  Same result:
+        #   * the graph's edges are not modified during this pass (dfg edges
+        #     are pending and only applied by _apply_dfg_edges at the end),
+        #     so ONE sweep in edge-id order — the order ``es.select``
+        #     returned — reproduces both graph lookups exactly;
+        #   * the pending set is snapshotted once in its own iteration order;
+        #     edges first added DURING this pass are recorded per target in
+        #     insertion order (the old live re-scan saw them too);
+        #   * so the sequence of _add_dfg_edge calls is unchanged (graph
+        #     hits, then pending hits, then this pass's hits) and the dedupe
+        #     set fills in the same order as before.
+        _IDENT = NodeLabel.IDENTIFIER.value
+        _PARAM = NodeLabel.PARAMETER.value
+        _MEMBER_LBL = EdgeLabel.MEMBER.value
+        _DFG_LBL = EdgeLabel.DFG.value
+        _vl = self._vlabel
+        _member_first: dict[int, int] = {}
+        _g_ids: dict[int, list[int]] = {}   # graph dfg in-edges: identifier sources
+        _g_defs: dict[int, list[int]] = {}  # graph dfg in-edges: identifier|parameter sources
+        _glabels = (self.graph.es["label"]
+                    if (self.graph.ecount() and "label" in self.graph.es.attributes()) else [])
+        if _glabels:
+            for _i, (_s, _t) in enumerate(self.graph.get_edgelist()):
+                _l = _glabels[_i]
+                if _l == _MEMBER_LBL:
+                    _member_first.setdefault(_t, _s)
+                elif _l == _DFG_LBL:
+                    _sl = _vl[_s]
+                    if _sl == _IDENT:
+                        _g_ids.setdefault(_t, []).append(_s)
+                    if _sl == _IDENT or _sl == _PARAM:
+                        _g_defs.setdefault(_t, []).append(_s)
+        _p_ids: dict[int, list[int]] = {}
+        _p_defs: dict[int, list[int]] = {}
+        for _s, _t, _ty in self._dfg_edges:
+            _sl = _vl[_s]
+            if _sl == _IDENT:
+                _p_ids.setdefault(_t, []).append(_s)
+            if _sl == _IDENT or _sl == _PARAM:
+                _p_defs.setdefault(_t, []).append(_s)
+        _FS = DfgType.FORWARD_SLICE.value
+        _added_defs: dict[int, list[int]] = {}  # target -> [src] added during this pass
+
+        def _add_fs(_a: int, _d: int) -> None:
+            if (_a, _d, _FS) not in self._dfg_edges:
+                self._add_dfg_edge(_a, _d, _FS)
+                _added_defs.setdefault(_d, []).append(_a)
+
+        def _defs_of(use_vid: int, want_param: bool) -> list[int]:
+            """Reaching definitions of a use: graph hits, pending hits, then
+            the ones this pass added (identifier sources; + parameter sources
+            when *want_param*)."""
+            _srcs = _vl
+            out = list((_g_defs if want_param else _g_ids).get(use_vid, ()))
+            out.extend((_p_defs if want_param else _p_ids).get(use_vid, ()))
+            out.extend(_s for _s in _added_defs.get(use_vid, ())
+                       if _srcs[_s] == _IDENT or (want_param and _srcs[_s] == _PARAM))
+            return out
+
         for v in self.graph.vs:
             if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
                 continue
@@ -2373,11 +3378,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             callee_vids = self._get_ast_children(vid, role=AstRole.CALLEE.value)
             recv_use = None
             for cv in callee_vids:
-                for e in self.graph.es.select(_target=cv,
-                                              label=EdgeLabel.MEMBER.value):
-                    recv_use = e.tuple[0]
-                    break
-                if recv_use is not None:
+                if cv in _member_first:
+                    recv_use = _member_first[cv]
                     break
             if recv_use is None:
                 continue
@@ -2385,23 +3387,14 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # passes' dfg edges are still PENDING in self._dfg_edges (they
             # are only written into the graph by _apply_dfg_edges at the
             # end), so consult both the graph and the pending set.
-            def_vids = [
-                e.tuple[0] for e in self.graph.es.select(
-                    _target=recv_use, label=EdgeLabel.DFG.value)
-                if self._vlabel[e.tuple[0]] == NodeLabel.IDENTIFIER.value
-            ]
-            def_vids.extend(
-                src for src, tgt, _t in self._dfg_edges
-                if tgt == recv_use and self._vlabel[src] == NodeLabel.IDENTIFIER.value
-            )
+            def_vids = _defs_of(recv_use, False)
             if not def_vids:
                 continue
             arg_vids = self._get_ast_children(vid, role=AstRole.ARG.value)
             for a in arg_vids:
                 for d in def_vids:
                     if a != d:
-                        self._add_dfg_edge(
-                            a, d, DfgType.FORWARD_SLICE.value)
+                        _add_fs(a, d)
             # Fix 142f: for dict-literal arguments the member reads inside
             # the literal (asset.address etc.) aggregate onto the CALL
             # operator node, not onto the collapsed const argument node —
@@ -2409,8 +3402,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # the container (no-op for the plain-identifier append form).
             for d in def_vids:
                 if vid != d:
-                    self._add_dfg_edge(
-                        vid, d, DfgType.FORWARD_SLICE.value)
+                    _add_fs(vid, d)
 
         # Fix 117a (CVE-2026-110279): subscript write-back.
         # ``d[key] = tainted`` — the python normalizer emits the write as
@@ -2476,21 +3468,12 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                                NodeLabel.CONST.value,
                                                NodeLabel.OPERATOR.value):
                 continue
-            def_vids = [
-                e.tuple[0] for e in self.graph.es.select(
-                    _target=cont_use, label=EdgeLabel.DFG.value)
-                if self._vlabel[e.tuple[0]] in (
-                    NodeLabel.IDENTIFIER.value, NodeLabel.PARAMETER.value)
-            ]
-            def_vids.extend(
-                src for src, tgt, _t in self._dfg_edges
-                if tgt == cont_use and self._vlabel[src] in (
-                    NodeLabel.IDENTIFIER.value, NodeLabel.PARAMETER.value)
-            )
+            # Fix 194a: bucketed lookup (graph hits, pending hits, then the
+            # ones this pass added) instead of two full scans per store.
+            def_vids = _defs_of(cont_use, True)
             for d in def_vids:
                 if value_vid != d:
-                    self._add_dfg_edge(
-                        value_vid, d, DfgType.FORWARD_SLICE.value)
+                    _add_fs(value_vid, d)
 
     def _analyze_lambda_dispatch_flows(self) -> None:
         """Fix 79d (CVE-2026-32613): collection/stream higher-order dispatch.
@@ -3882,7 +4865,35 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if self._elabel[e.index] == EdgeLabel.USE.value:
                 targets.append(e.target)
         if targets:
-            return targets
+            # Fix 157k (CVE-2026-124444): indirect-call placeholder →
+            # alias fanout.  AliasBuilder resolves bodyless use targets
+            # to real functions via alias edges, and the analyzer side
+            # already follows those edges for CG traversal (graph_analyzer
+            # _edge_out(*,"alias") sites) — the builder-side arg binding
+            # and return propagation must too, or taint dies at every
+            # indirect call: DataSet:133
+            # ``$this->_phreezer->DataAdapter->Select($this->_sql)`` —
+            # the use stub 'Select' aliases DataAdapter::Select but the
+            # $this->_sql arg was never bound to its $sql param.
+            expanded: list[int] = []
+            seen: set[int] = set()
+            for t in targets:
+                if t not in seen:
+                    seen.add(t)
+                    expanded.append(t)
+                if self._vlabel[t] != NodeLabel.FUNCTION.value:
+                    continue
+                if self._has_function_body(t):
+                    continue
+                # Fix 157k (perf): dict-lookup fanout (alias-out index
+                # built once per phase) — the incident() scan was
+                # quadratic on hub stubs ('array' 4913 out-edges × 4913
+                # callers on the sparse tree).
+                for tgt2 in self._alias_out_idx.get(t, ()):
+                    if tgt2 not in seen:
+                        seen.add(tgt2)
+                        expanded.append(tgt2)
+            return expanded
         # JS 等语言用 ast[role=callee] 而非 use 边
         return list(self._ast_role_from.get((vid, "callee"), []))
 
@@ -4181,6 +5192,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """
         if self._class_ctor_index is None:
             idx: dict[str, int] = {}
+            # Fix 157j (CVE-2026-124444): php new-op redirect needs
+            # __construct (python keeps __init__).  Java never reaches
+            # this helper (143r owns java ctor enrich).
+            ctor_name = "__init__" if self._language == "python" else "__construct"
             for v in self.graph.vs:
                 if self._vlabel[v.index] != NodeLabel.CLASS.value:
                     continue
@@ -4189,11 +5204,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     continue
                 for ch in self._edges_from(v.index, EdgeLabel.OWN.value):
                     if (self._vlabel[ch] == NodeLabel.FUNCTION.value
-                            and self._vname[ch] == "__init__"):
+                            and self._vname[ch] == ctor_name):
                         idx[cname] = ch
                         break
             self._class_ctor_index = idx
-        return self._class_ctor_index.get(self._vname[stub_vid] or "")
+        # Fix 157j: the php NEW op's use target is a placeholder whose
+        # name is the quoted literal ("'DataSet'" with embedded quotes);
+        # class nodes carry the bare name — strip quotes to match.
+        stub_name = (self._vname[stub_vid] or "").strip("'\"")
+        return self._class_ctor_index.get(stub_name)
 
     def _find_assign_lhs_for_callee(self, caller_vid: int) -> Optional[int]:
         """找到调用 operator 作为某个赋值语句 RHS 时的 LHS 顶点。
@@ -4303,6 +5322,52 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
         # safe 函数：返回值是安全的，不应有 DFG passthrough 边
         safe = entry.get("safe", False)
+
+        # Fix 189a (CVE-2026-126429): param_flow (by-reference OUTPUT argument
+        # written from an input argument) is independent of the return value.
+        # ``preg_match`` is ``safe`` (int return) with ``param_flow {2: 1}``
+        # — the ``$matches`` array holds substrings of ``$subject`` — and the
+        # old early ``return`` on ``safe`` never applied it, so every
+        # ``preg_match(..., $m)`` → ``$m[1]`` extraction chain was dead at the
+        # matches use (OpenEMR PatientPortalPDFDocumentCreator: the raw
+        # ``<style>`` block snatched via preg_match before HTMLPurifier and
+        # re-attached after it never carried the request taint).  Only the
+        # return-value passthrough is suppressed for safe functions.
+        #
+        # Scoped to php: in the php KNOWLEDGE table ``preg_match`` is the ONE
+        # safe+param_flow entry.  The other languages' safe+param_flow entries
+        # (java PreparedStatement.setString / HttpServletRequest.setAttribute /
+        # ArrayList.add, python setattr, c mysql_real_escape_string &
+        # PQescapeString conn) stay dormant on purpose — for the C escape
+        # family the "output" arg holds the ENCODED string (applying the flow
+        # would re-taint sanitized output), and the java bound-parameter
+        # setters would taint the whole statement object from a safely bound
+        # value.  Those need per-entry semantics, not this gate.
+        if safe and self._language == "php":
+            # param_flow: 参数间数据流映射 {输出参数索引: 输入参数索引或列表}
+            # (safe entries only — non-safe entries go through the original
+            # block below after the ``safe`` return)
+            param_flow = entry.get("param_flow", {})
+            if isinstance(param_flow, dict):
+                for output_idx_str, input_idx in param_flow.items():
+                    try:
+                        output_idx = int(output_idx_str)
+                        # input_idx 可以是 int（单参数）或 list/tuple（多参数合并）
+                        if isinstance(input_idx, (list, tuple)):
+                            input_vids = [arg_children.get(int(i)) for i in input_idx]
+                        else:
+                            input_vids = [arg_children.get(int(input_idx))]
+                        output_vid = arg_children.get(output_idx)
+                        if output_vid is None:
+                            continue
+                        for input_vid in input_vids:
+                            if input_vid is not None and input_vid != output_vid:
+                                self._add_dfg_edge(
+                                    input_vid, output_vid, DfgType.FORWARD_SLICE.value
+                                )
+                    except (ValueError, TypeError):
+                        continue
+
         if safe:
             return
 

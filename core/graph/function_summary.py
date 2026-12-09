@@ -39,6 +39,36 @@ logger = logging.getLogger("KunlunLog")
 # BFS 递归深度上限
 _MAX_TRACE_DEPTH = 15
 
+# ── Fix 163a (CVE-2026-48939): path-enumeration budget for the return DFS ──
+# _trace_return_value explores DFG paths with a PER-PATH visited set (copied
+# at every level) and a depth cap, but NO bound on TOTAL work.  On functions
+# whose DFG is a high-branching DAG — e.g. a 30-statement `$this->content .=`
+# concat chain where every operand hangs off every spine node (icagenda
+# RegistrationsModel::getContent, 197-file corpus) — the DFS enumerates the
+# full exponential path space (py-spy: 2M calls in 57s for ONE function,
+# maxdepth pinned at the cap; the scan never reaches the rule phase).  The
+# budget bounds the enumeration per function: on exhaustion the trace is
+# incomplete, so the function gets NO summary (unknown) and is marked
+# processed instead of deferred (re-tracing would burn the same budget with
+# no new information).  Soundness: a bound cut is the same contract as the
+# depth cap (Fix 17b — neither sets has_unresolved_call), and functions
+# without a summary keep the analyzer's own scan-time trace as their
+# channel — the summary is an optimization, not the only verdict path.
+_TRACE_CALL_BUDGET = 500_000  # _trace_return_value invocations per function
+_trace_budget_state = {"n": 0, "cut": False, "active": False}
+
+
+def _budget_exceeded() -> bool:
+    _st = _trace_budget_state
+    if not _st["active"]:
+        return False
+    _st["n"] += 1
+    if _st["n"] > _TRACE_CALL_BUDGET:
+        _st["cut"] = True
+        return True
+    return False
+
+
 # Fix 53-perf: per-graph __construct node index (52z-3 scan cache)
 _CTOR_NODES_CACHE: dict[int, list[int]] = {}
 # Fix 63b (perf): memoize the per-(ctor, property) assign lookup. The 53-perf
@@ -275,6 +305,22 @@ def _collect_ast_descendants(graph: ig.Graph, start_vid: int, result: set[int],
     while queue:
         vid = queue.popleft()
         src_label = _vattr(graph.vs[vid], "label", "")
+        # Fix 173 (CVE-2026-45568 zrok): a nested python def is its own
+        # function with its own summary — its parameters and returns are
+        # NOT return flows of the enclosing function.  Expanding the nested
+        # FUNCTION node pulled the route handler's `return Response(...)`
+        # (← requests.request(url=urljoin(self.target, path)) ← Fix 91
+        # source param `path`) into the app-factory's return flows, so
+        # `_create_app` was summarised 'source' and every consumer of the
+        # returned Flask app (`serve(self._app)`) inherited a taint verdict.
+        # The nested def node itself stays in the enclosing function's own
+        # set; only its subtree is left to its own summary pass.  Python
+        # only: PHP closures / Java anonymous bodies rely on the expansion
+        # (98a-gate precedent), and lambdas are not FUNCTION nodes.
+        if (src_label == NodeLabel.FUNCTION.value
+                and _vattr(graph.vs[vid], "language", "") == "python"
+                and _vattr(graph.vs[vid], "raw_type", "") in ("FunctionDef", "AsyncFunctionDef")):
+            continue
         for tgt_vid in eidx["out"].get("ast", {}).get(vid, []):
             if tgt_vid not in result:
                 result.add(tgt_vid)
@@ -338,26 +384,86 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
     from core.graph.node_edge_schema import NodeLabel
     from utils.igraph_compat import _vattr
 
-    func_by_name: dict[str, list[tuple[int, str]]] = {}
+    func_by_name: dict[str, list[tuple[int, str, str, bool, str]]] = {}
     for v in graph.vs:
         if _vattr(v, "label") != NodeLabel.FUNCTION.value:
             continue
         fname = _vattr(v, "name", "")
         if fname:
             fst = _vattr(v, "func_summary_type", "")
-            func_by_name.setdefault(fname, []).append((v.index, fst))
+            func_by_name.setdefault(fname, []).append(
+                (v.index, fst, str(_vattr(v, "fullname", "") or ""),
+                 bool(_vattr(v, "is_external", False)),
+                 str(_vattr(v, "language", "") or "")))
+
+    def _cls158a(fn_full: str) -> str:
+        # Fix 158a: class part of a qualified fullname ('Criteria.GetOrder'
+        # -> 'Criteria', 'NS\\Cls::run' -> 'NS\\Cls').  '' = global fn.
+        for _sep in ("::", "."):
+            if _sep in fn_full:
+                return fn_full.rsplit(_sep, 1)[0]
+        return ""
 
     for fname, entries in func_by_name.items():
         best = ""
-        for _, fst in entries:
+        for _, fst, _, _, _ in entries:
             if fst in ("safe", "source", "source:user"):
                 best = fst
                 break
             if fst == "passthrough" and not best:
                 best = fst
         if best:
-            for vid, fst in entries:
+            # Fix 158a (CVE-2026-124444): 'safe' needs class identity for
+            # REAL method/ctor defs.  PHP kept 102b's calibrated external-
+            # hub semantics, but real-def fanout is pure bare-name
+            # coincidence: ONE natively-safe __construct (a ctor with an
+            # explicit return) stamped all 284 ctors in the OpenEMR sparse
+            # tree, DataSet.__construct included, and the scanner's
+            # safe-cut then deleted the arg DFG edges of
+            # ``new DataSet($sql, ...)`` (Phreezer:470) — the Phreeze
+            # ORDER BY GT chain was severed in every full-tree scan while
+            # a 14-file mini (no same-name safe def -> no stamping)
+            # detected it natively.  Same disease as Fix 102a (python) /
+            # Fix 136 (java), closed on the PHP real-def side: a real def
+            # whose fullname carries a class part only receives 'safe'
+            # from a same-class def.  Globals (no class part) and external
+            # placeholder hubs keep the calibrated 102b propagation
+            # semantics; source/passthrough keep propagating on name (they
+            # favour detection).
+            _safe_classes158a = None
+            _safe_src_langs_166b: set[str] = set()
+            if best == "safe":
+                _safe_classes158a = {
+                    _cls158a(fn_full)
+                    for _, fst, fn_full, _, _ in entries
+                    if fst == "safe"
+                }
+                # Fix 166b (CVE-2026-44181 CI red): language identity for
+                # REAL defs.  A 'safe' stamp is a VETO consumed by the
+                # analyzer's Rule-3a2/Fix-131 defer and by the scanner's
+                # safe-cut; a cross-LANGUAGE same-name def can never be the
+                # same function (separate runtimes, no shared call edge), so
+                # a java/php `get` with an own literal-only summary must not
+                # stamp a python `get` def safe.  Full-tree CI shape: 19
+                # java FlexibleStringExpander.get-family defs + Link2.get
+                # own-safe entries fanned the bare name 'get' onto the
+                # jupyter handlers' python `get` defs (fullname has no class
+                # part, so the 158a gate was blind), every python
+                # request.*.get call then met a safe use-target — ALL-safe
+                # python cut + analyzer veto — and the 5 core python CI
+                # expectations went missing in every multi-language scan
+                # while python-only subsets stayed green (their summary walk
+                # never stamped the defs).  Hub placeholders keep the
+                # calibrated 102a/102b/136 semantics; within-language
+                # fanout is unchanged (a same-language safe def still
+                # seeds its own language).
+                _safe_src_langs_166b = {
+                    _lang for _, fst, _, _, _lang in entries
+                    if fst == "safe" and _lang
+                }
+            for vid, fst, fn_full, ext, _lang166b in entries:
                 if fst != best:
+                    # (Fix 102a/102b/136 guards follow — unchanged.)
                     # Fix 102a (CVE-2026-29080 gates): never propagate 'safe'
                     # onto EXTERNAL placeholder nodes.  Same-name propagation
                     # is a name coincidence, and a placeholder is a bare-name
@@ -406,6 +512,25 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
                                 or (not _lang102
                                     and _hub_serves_java(graph, vid))):
                             continue
+                    # Fix 158a stamp gate: real def with a class part gets
+                    # 'safe' only from same-class defs (see block comment
+                    # above).  External hubs (ext) and globals (empty class
+                    # part) keep the calibrated propagation.
+                    if (best == "safe" and not ext
+                            and _safe_classes158a is not None):
+                        _tgt_cls158a = _cls158a(fn_full)
+                        if (_tgt_cls158a
+                                and _tgt_cls158a not in _safe_classes158a):
+                            continue
+                    # Fix 166b stamp gate: a REAL def (not external, has a
+                    # language) only receives 'safe' from same-language
+                    # same-name defs.  Language-less entries (hub
+                    # placeholders, synthesized stubs) keep the calibrated
+                    # propagation semantics above.
+                    if (best == "safe" and not ext
+                            and _lang166b
+                            and _lang166b not in _safe_src_langs_166b):
+                        continue
                     graph.vs[vid]["func_summary_type"] = best
 
 
@@ -516,33 +641,21 @@ def build_function_summaries(
             return_flows = _collect_return_flows(
                 graph, fd["return_vids"], fd["own_vids"], fd["param_idx"], eidx
             )
+            if _trace_budget_state["cut"]:
+                # Fix 163a: the path enumeration hit the budget — the trace
+                # is incomplete, so partial flows must NOT be aggregated into
+                # a definitive verdict.  No summary, mark processed (defer
+                # would re-burn the same budget), keep the analyzer's
+                # scan-time trace as this function's channel.
+                processed.add(vid)
+                stats["budget_cut"] = stats.get("budget_cut", 0) + 1
+                continue
             if not return_flows:
                 processed.add(vid)
                 continue
 
             # 汇总
             summary_type, dep_params = _aggregate_flows(return_flows)
-
-            if os.environ.get("KM_DBG_FS"):
-                _fs_nm = _vattr(graph.vs[vid], "name", "")
-                _fs_fp_full = _vattr(graph.vs[vid], "file_path", "") or ""
-                _fs_spec = os.environ["KM_DBG_FS"]
-                _fs_hit = False
-                for _tok in _fs_spec.split(","):
-                    if ":" in _tok:
-                        if _tok.rstrip(":") in _fs_fp_full:
-                            _fs_hit = True
-                    elif _fs_nm == _tok:
-                        _fs_hit = True
-                if _fs_hit:
-                    _fs_fp = _fs_fp_full.split("/")[-1]
-                    print(f"[FS] {_fs_fp}:{_vattr(graph.vs[vid], 'lineno', '')} "
-                          f"{_fs_nm!r} -> {summary_type} dep={sorted(dep_params)}")
-                    for _fl in return_flows:
-                        print(f"    flow origin={_fl.get('origin')!r} "
-                              f"type={_fl.get('origin_type')!r} "
-                              f"dep={_fl.get('dep_params')} "
-                              f"unres={_fl.get('has_unresolved_call')}")
 
             # 如果有未解析的 call（目标函数尚未有摘要），且不是最后一轮，延迟处理
             has_unresolved = any(
@@ -615,12 +728,16 @@ def _collect_return_flows(
     from utils.igraph_compat import _vattr
 
     flows = []
-    for ret_vid in return_vids:
-        for tgt, role, _ in eidx["ast_ch"].get(ret_vid, []):
-            if role == "value":
-                flow = _trace_return_value(graph, tgt, own_vids, param_idx, set(), eidx)
-                if flow:
-                    flows.append(flow)
+    _trace_budget_state.update({"n": 0, "cut": False, "active": True})
+    try:
+        for ret_vid in return_vids:
+            for tgt, role, _ in eidx["ast_ch"].get(ret_vid, []):
+                if role == "value":
+                    flow = _trace_return_value(graph, tgt, own_vids, param_idx, set(), eidx)
+                    if flow:
+                        flows.append(flow)
+    finally:
+        _trace_budget_state["active"] = False
     return flows
 
 
@@ -691,6 +808,12 @@ def _trace_return_value(
     from core.graph.node_edge_schema import NodeLabel, AstRole
     from utils.igraph_compat import _vattr
 
+    if _budget_exceeded():
+        # Fix 163a: enumeration budget for this function is exhausted —
+        # the trace is incomplete.  Same contract as the depth cap below
+        # (Fix 17b): a bound cut is not an unresolved call, so
+        # has_unresolved_call stays False (no defer-loop starvation).
+        return {"origin": "", "origin_type": "unknown", "dep_params": [], "has_unresolved_call": False}
     if start_vid in visited or depth > _MAX_TRACE_DEPTH:
         # Fix 17b: a visited-set hit is a CYCLE (we are already tracing this
         # node higher in the stack), and a depth overflow is a trace bound —
@@ -960,9 +1083,17 @@ def _trace_return_value(
                         _cname = _vattr(_cnode, "name", "")
                         if not _cname:
                             continue
-                        _seeds = {v3.index for v3 in graph.vs
-                                  if _vattr(v3, "type", "") == "property"
-                                  and _vattr(v3, "name", "") == _cname}
+                        # Fix 194g (CVE-2026-5366 Prefect 3.6.23 scan): the
+                        # same-name property seed set through the Fix 87
+                        # name→vids index.  This set comprehension re-scanned
+                        # ALL graph vertices on every call (Fix 72c-2's union
+                        # had the same bug and was fixed the same way; this
+                        # 72d-2 site was missed): 73% of every py-spy sample
+                        # of the Prefect scan (371k nodes) sat on this line,
+                        # 12+ minutes in build_function_summaries with no
+                        # end in sight.  Same predicate (type == "property"
+                        # and name == _cname), same graph insertion order.
+                        _seeds = set(_property_name_index(graph).get(_cname, ()))
                         _stack, _seen = list(_seeds), set()
                         _hop = 0
                         while _stack and _hop < 12:
@@ -1311,8 +1442,16 @@ def _trace_return_value(
             _pidx = _property_name_index(graph)
             for _pn in _seed_names:
                 _prop_seed.update(_pidx.get(_pn, ()))
+            # Fix 194d (CVE-2026-5366 Prefect 3.6.23 scan): the bounded BFS
+            # below seeds from ONE node — the last element of the set's
+            # iteration order (pre-existing semantics, kept exactly).  The
+            # loop that establishes it used to re-fetch ``graph.vs[fv]`` for
+            # EVERY seed AFTER the same-name union (common property names
+            # have thousands of occurrence nodes) into an ``fnode`` that was
+            # never read — 35% of the whole scan (py-spy: this line +
+            # igraph Graph.vs).  Iterating the ints keeps ``fv`` identical.
             for fv in _prop_seed:
-                fnode = graph.vs[fv]
+                pass
             # BFS the foreign node's dfg ancestry (bounded) for a source
             # annotation — the __init__ chain: prop ← config ← json.load.
             _stack, _seen = [fv], set()
@@ -1685,6 +1824,46 @@ def _trace_return_value(
             if _unknown_origin is not None:
                 return {"origin": vname, "origin_type": "unknown",
                         "dep_params": [], "has_unresolved_call": True}
+            # Fix 158b (CVE-2026-124444): the read property IS a PHP 8
+            # promoted ctor param (``$this->_constructor_order`` — the
+            # promotion IS the assignment, so no ctor assign will ever be
+            # found and the historic fallback below certified it 'safe').
+            # That collapsed every getter returning such a member
+            # (Criteria::GetOrder/GetWhere/GetJoin returning $this->_order,
+            # assigned from the promoted $_constructor_order) into a safe
+            # summary; the scanner's safe-cut then deleted the getter
+            # calls' arg DFG edges and the Phreeze ORDER BY chain died in
+            # every full-tree scan (mini detected natively — no stamp).
+            # A promoted param is CALLER-FED (new Criteria($where, $order))
+            # — its literal default only applies when the caller omits the
+            # argument, which is not a safety proof.  Scope to the reader's
+            # own class (145f doctrine), match by stripped param name.
+            # 158b binding: _pn is pre-initialized to None at the identifier
+            # branch top (145f init) and only set inside the $this/self
+            # branch — _prop_name is NOT pre-initialized (145e precedent:
+            # referencing it at for-body level raises UnboundLocalError on
+            # non-$this containers).  Use _pn only.
+            if (isinstance(container_name, str)
+                    and container_name in ("$this", "self")
+                    and isinstance(_pn, str) and _pn):
+                _reader158b = eidx.get("__reader_fvid145f__")
+                _rcls158b = (_php_fn_class_map(graph, eidx).get(_reader158b, "")
+                             if _reader158b is not None else "")
+                if _rcls158b:
+                    _ctor_cache158b = _CTOR_NODES_CACHE.get(id(graph)) or []
+                    for _fv158b in _ctor_cache158b:
+                        if _vattr(graph.vs[_fv158b], "language", "") != "php":
+                            continue
+                        if _php_fn_class_map(graph, eidx).get(_fv158b, "") != _rcls158b:
+                            continue
+                        for _cp158b, _ci158b in eidx["own_ch"].get(_fv158b, []):
+                            if (_vattr(graph.vs[_cp158b], "label", "") != NodeLabel.PARAMETER.value
+                                    or not _vattr(graph.vs[_cp158b], "promoted", "")):
+                                continue
+                            _ppn158b = str(_vattr(graph.vs[_cp158b], "name", "")).lstrip("$").strip("'\"")
+                            if _ppn158b == _pn:
+                                return {"origin": vname, "origin_type": "unknown",
+                                        "dep_params": [], "has_unresolved_call": False}
             return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
             if container_taint == "source":
                 return {"origin": vname, "origin_type": "source", "dep_params": [], "has_unresolved_call": False}
@@ -2355,8 +2534,19 @@ def _trace_call_to_function(
             # fallback: GraphAnalyzer._REPAIR_FUNCTIONS whitelist (pre-existing
             # behaviour — repair functions not in builtin_knowledge still count
             # as safe origins, not unresolved).
-            from core.graph.graph_analyzer import _REPAIR_FUNCTIONS
-            if stub_names & _REPAIR_FUNCTIONS:
+            # Fix 162f (CVE-2026-62643): union the CALL NODE's language-scoped
+            # bare names — the flat set is language-blind and bare 'tag'
+            # (Rails ActionView) certified PHP html::div() (which delegates to
+            # the RAW html::tag() builder) as a sanitizer, killing the
+            # Roundcube stored-XSS source read for the whole campaign.
+            from core.graph.graph_analyzer import (
+                _REPAIR_FUNCTIONS,
+                _REPAIR_BARE_BY_LANG,
+            )
+            _lang162f = (_vattr(graph.vs[call_vid], "language", "") or "").lower()
+            _repair_all162f = _REPAIR_FUNCTIONS | _REPAIR_BARE_BY_LANG.get(
+                _lang162f, frozenset())
+            if stub_names & _repair_all162f:
                 return {"origin": call_vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
 
     # ── Pass 3: builtin_knowledge fallback ──
@@ -2459,7 +2649,19 @@ def _trace_method_receivers(
     from core.graph.node_edge_schema import NodeLabel
     from utils.igraph_compat import _vattr
 
-    _ast_child_vids = {t for t, _role, _ in eidx["ast_ch"].get(call_vid, [])}
+    # Fix 165f (CVE-2026-44181 gates v4 REPRO red): Fix 165c added an
+    # ast[role=receiver] edge from the call op to its receiver
+    # expression, so the receiver IS now an ast child too.  The
+    # exclusion set below separates "explicit args / callee identifier"
+    # from the receiver — a role-blind set would swallow the receiver
+    # and this tracer (both call sites: the 117m enrich flag path and
+    # the 117h-2 CG-callee path) went blind for every python method
+    # call, which is how the MCP passthrough-headers chain lost its
+    # ``sanitize_header_value`` leg.  Only genuine arg/callee children
+    # are excluded; role=receiver children stay traceable (they still
+    # have to arrive via a dfg in-edge to be considered).
+    _ast_child_vids = {t for t, _role, _ in eidx["ast_ch"].get(call_vid, [])
+                       if _role != "receiver"}
     dep_params: list[int] = []
     any_unresolved = False
     best_param: dict | None = None

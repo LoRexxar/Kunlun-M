@@ -102,6 +102,20 @@ _JS_SOURCE_ROOTS: frozenset[str] = frozenset()
 _PY_CONTAINER_MUTATORS_142J: frozenset[str] = frozenset({
     "append", "extend", "insert", "update", "add", "setdefault"})
 
+# Fix 193a (CVE-2026-57308 Apache Syncope): java unresolved-call RECEIVER
+# passthrough (the Fix 145c php doctrine).  JDK instance accessors whose
+# return is a boolean / int / Class — never request VALUE — are excluded so a
+# proven-tainted receiver cannot leak through `tainted.length()` into a
+# string sink.  Everything else (`getSort`, `stream`, `map`, `collect`,
+# `trim`, `toString`...) carries the receiver's verdict across the hop.
+_JAVA_RECEIVER_PT_NON_VALUE_TAILS: frozenset[str] = frozenset({
+    "length", "size", "isEmpty", "isBlank", "isPresent", "hashCode",
+    "indexOf", "lastIndexOf", "compareTo", "compareToIgnoreCase",
+    "equals", "equalsIgnoreCase", "contentEquals", "contains",
+    "startsWith", "endsWith", "matches", "getClass", "getClassLoader",
+    "canEqual",
+})
+
 _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # PHP — well-known sanitizer/encoding functions
     "htmlspecialchars", "htmlentities", "strip_tags", "urlencode",
@@ -117,7 +131,19 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # Utility::getFilePath(trim($filePath)) chain → WP_Filesystem
     # get_contents pre-auth LFI (bit-pi ImageHelperTool:492).
     "stripslashes", "filter_var", "filter_input",
-    "htmlspecialchars_decode", "basename", "realpath",
+    "htmlspecialchars_decode", "basename",
+    # NOTE: "realpath" and "os.path.realpath" removed (Fix 156d,
+    # CVE-2026-133968) — canonicalization is NOT sanitization.
+    # os.path.realpath('../../etc/x') resolves to /etc/x: the traversal
+    # survives (the MONAI fix added a commonpath containment CHECK on top
+    # of realpath — the check is the guard, realpath itself only
+    # normalizes).  As global repairs they silently killed every
+    # dest=realpath(join(base, tainted)) write chain (shutil.copy arg1
+    # judged code=2 "repair 'path.realpath'" before the source was ever
+    # reached).  PHP keeps its svid-scoped LFI repair via the registry
+    # (rules/tamper/php/_base.py "realpath": [1007]); python
+    # builtin_knowledge already holds the authoritative verdict
+    # ({"passthrough": [0], "safe": False}).
     "ctype_alnum", "ctype_digit", "ctype_alpha",
     "is_numeric", "json_encode", "serialize",
     # CMS Made Simple — framework sanitizer (full HTML entity encode)
@@ -127,8 +153,15 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     "html.escape", "html.unescape",
     "re.escape", "urllib.parse.quote", "urllib.parse.quote_plus",
     "cgi.escape", "markupsafe.escape",
-    "os.path.basename", "os.path.realpath",
-    "int", "float", "str",
+    "os.path.basename",
+    # Fix 167k (CVE-2026-32871 FastMCP): "str" removed — a pure cast
+    # neutralizes NO injection class (str(tainted) is still tainted);
+    # builtin_knowledge already holds the authoritative verdict
+    # ({"passthrough": [0], "safe": False}) and the two tables disagreed,
+    # silently killing every sound chain routed through a str() cast
+    # (FastMCP _build_url's str(param_value) — 142c json.dumps precedent).
+    # int/float stay: they parse to numeric literals, a real constraint.
+    "int", "float",
     # Fix 142c (CVE-2026-104126): json/pickle serialization removed from the
     # repair table. A serializer neutralizes NO injection class: json.dumps
     # escapes neither shell metacharacters ('" breakouts in sshpass
@@ -179,19 +212,33 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     "html.EscapeString", "url.QueryEscape",
     "shellescape.Quote",
     # JavaScript/TypeScript
+    # Fix 162f (CVE-2026-62643): the bare JS-only names (escape,
+    # unescape, sanitizeHtml) moved to _REPAIR_BARE_BY_LANG — same
+    # cross-language poisoning class as the Rails 'tag' entry: a PHP
+    # project defining its own escape()/sanitizeHtml() helper would be
+    # silently certified as a sanitizer.  encodeURIComponent/encodeURI
+    # stay flat (no realistic PHP collision).
     "encodeURIComponent", "encodeURI",
-    "DOMPurify.sanitize", "sanitizeHtml",
-    "escape", "unescape",
+    "DOMPurify.sanitize",
     # Ruby
     "ERB::Util.html_escape", "ERB::Util.url_encode",
     "CGI.escapeHTML", "CGI.escape",
     "Shellwords.escape", "Shellwords.shellescape",
     "ActiveRecord::SanitizationHelper.sanitize_sql",
     "params.to_unsafe_h",
-    # Rails ActionView helpers — auto HTML-escape content
-    "content_tag", "tag", "safe_join", "safe_concat",
-    "sanitize", "strip_links", "strip_tags",
-    "truncate", "excerpt", "word_wrap", "simple_format",
+    # Rails ActionView helpers — auto HTML-escape content.
+    # Fix 162f (CVE-2026-62643): the bare Rails helper names moved to
+    # _REPAIR_BARE_BY_LANG['ruby'].  A flat-set bare name is
+    # language-blind: PHP's Roundcube html::tag()/html::div()
+    # (program/lib/Roundcube/html.php @ 1.7.1) are RAW HTML builders —
+    # tag() concatenates '<'.$tagname.attrib_string().'>'.$content
+    # with NO escaping — yet the bare 'tag' entry certified
+    # html::div as a sanitizer in function_summary Pass 2, and the
+    # "member access inside safe function call" rule then killed the
+    # stored-XSS source read (show.php:709 self::$MESSAGE->body) for
+    # the whole CVE-2026-54433 campaign.  strip_tags stays in the
+    # flat set (it is also a real PHP built-in sanitizer).
+    "strip_tags",
     # Django open-redirect guard
     "url_has_allowed_host_and_scheme", "is_safe_url",
     # NOTE: expandString, getProperty, getPropertyValue, getSignature,
@@ -206,6 +253,12 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     "Format.htmlchars",  # qualified static call (dotted fullname on the wire)
     "Format.input",  # osTicket Format::input — alias of Format::htmlchars
     #    (NEVER add bare "input": it would match Laravel $request->input etc.)
+    "Format.sanitize",  # osTicket Format::sanitize — safe_html() HTMLPurifier
+    #    wrapper (source comment: "Avoid XSS injection"). Fix 148 (CVE-2026-71548
+    #    anchor fallout): cross-file property-store channel surfaced 10 XSS rows
+    #    all originating at ajax.i18n.php:77 $p->text = trim(Format::sanitize(..)).
+    #    Qualified only — bare "sanitize" stays Rails-scoped; no other corpus
+    #    defines Format::sanitize (checked realworld pool + SuiteCRM 7.15.1).
     "esc_html", "esc_attr", "esc_js", "esc_url", "esc_textarea",  # WordPress
     "sanitize_file_name", "sanitize_title",  # WordPress (sanitize_text_field: Fix 69 — tags only, quotes survive; XSS verdict via tamper registry per-svid)
     "sanitize_url",  # WordPress (alias of esc_url since WP 5.3)
@@ -218,6 +271,33 @@ _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # Python URL/path safety validators
     "get_next_path", "is_safe_url", "is_safe_redirect",
 })
+
+# Fix 162f (CVE-2026-62643): language-scoped bare repair names.  These are
+# sanitizer names whose semantics belong to ONE language's framework stack;
+# in the flat set they are language-blind and poison every other language
+# (Roundcube html::tag is a raw HTML builder, Rails tag auto-escapes).
+# Consumers must union the language entry with _REPAIR_FUNCTIONS themselves
+# (graph_analyzer._is_repair_function via self.language; knowledge_bridge
+# and function_summary via the node's 'language' attribute).
+_REPAIR_BARE_BY_LANG: dict[str, frozenset[str]] = {
+    # Rails ActionView helpers — auto HTML-escape content
+    "ruby": frozenset({
+        "content_tag", "tag", "safe_join", "safe_concat",
+        "sanitize", "strip_links", "truncate", "excerpt",
+        "word_wrap", "simple_format",
+    }),
+    # JS global escape family (deprecated JS escape()/unescape())
+    "javascript": frozenset({"escape", "unescape", "sanitizeHtml"}),
+    "typescript": frozenset({"escape", "unescape", "sanitizeHtml"}),
+}
+
+
+def _repair_set_for_lang(lang: str) -> frozenset[str]:
+    """Fix 162f: _REPAIR_FUNCTIONS plus this language's scoped bare names."""
+    extra = _REPAIR_BARE_BY_LANG.get((lang or "").lower(), frozenset())
+    if not extra:
+        return _REPAIR_FUNCTIONS
+    return _REPAIR_FUNCTIONS | extra
 
 # Format-string sanitizers: sanitized ONLY when the format constant (arg0)
 # contains no string-passthrough conversion (%s/%f/%e/%g/%u).  Checked
@@ -247,12 +327,60 @@ _HTML_ENTITY_ESCAPERS: frozenset[str] = frozenset({
     "hsc", "htmlchars", "Format.htmlchars", "Format.input",  # DokuWiki / osTicket aliases
 })
 
+# Fix 159 (CVE-2026-103935): escapers that encode HTML-special chars but
+# leave BOTH quote characters intact (htmlspecialchars with ENT_NOQUOTES).
+# Safe in an HTML text-node context, UNSAFE inside any quoted attribute
+# value — a bare `"` breaks out of value="…".  Used ONLY by the
+# echo#attr-noquotes-sentinel pass, always paired with the enrich-time
+# taint_type=='safe' gate, so a bare name never fires alone.
+_NO_QUOTES_ESCAPERS: frozenset[str] = frozenset({
+    # OpenEMR library/htmlspecialchars.inc.php @ v8_2_0:
+    # function text($text) { return htmlspecialchars(($text ?? ''), ENT_NOQUOTES); }
+    # (attr() is the ENT_QUOTES counterpart and stays a full repair.)
+    "text",
+})
+
 # Fix 14: PHP type cast operators that sanitize taint.
 # (int), (float), (bool), (array) casts destroy string content,
 # making XSS/SQLi/injection impossible through the cast result.
 _TYPE_CAST_SAFE: frozenset[str] = frozenset({
     "int", "integer", "float", "double", "real",
     "bool", "boolean", "array", "object",
+})
+
+# Fix 191d (CVE-2025-67325): PHP arithmetic binary operators.  ``+ - * / %
+# **`` on NUMERIC operands always produce an int/float, so no path / query /
+# markup content survives through the operator.  QloApps 1.8.0
+# qlohotelreview saveReviewImages:
+#   foreach ($files as $key => $file) {
+#       $ext = pathinfo($file['rename'], PATHINFO_EXTENSION);
+#       if (!in_array($ext, $allowedExtensions, true)) { continue; }
+#       $imgPath = $dir.($key + 1).'.'.$ext;
+#       ImageManager::resize($file['tmp_name'], $imgPath);
+#   }
+# The foreach key (tainted as a member of the $_FILES-derived array)
+# reached the upload sink through ``$key + 1`` and kept the Fix 141c
+# re-trace alive, so the whitelist guard on the real payload leg ($ext)
+# could not veto — the PATCHED tree was reported at the resize call.
+# PHP only: Java/Python ``+`` concatenates strings and must keep flowing.
+#
+# Fix 191d2 (osticket anchor regression): ``+`` is ALSO array union in PHP
+# (``$fields = array(...) + $cdata``, ``$queues = array(0=>..) + $queues``)
+# and a union keeps every element of BOTH operands — the element taint
+# survives and the template echoes it.  Pruning ``+`` unconditionally
+# silently dropped six CVI 1000 rows on the osticket anchor
+# (advanced-search.tmpl.php:56/58, queue-fields.tmpl.php:71/73,
+# ticket-print.tmpl.php:204/267).  Every site therefore prunes only when
+# the result is PROVABLY a number — an operand is a numeric literal (see
+# ``GraphAnalyzer._php_arith_yields_number``).  Anything else stays
+# conservative and keeps flowing.
+_PHP_ARITH_BINARY_OPS: frozenset[str] = frozenset({
+    "+", "-", "*", "/", "%", "**",
+})
+
+# Node ``type`` values the PHP front end uses for a numeric literal.
+_PHP_NUMERIC_LITERAL_TYPES: frozenset[str] = frozenset({
+    "number", "int", "float", "double", "integer",
 })
 
 # Fix 21b-2: PHP functions whose result elements pass through a caller-
@@ -375,12 +503,53 @@ _JAVA_CALLBACK_SOURCE_INTERFACES: dict[str, dict[str, tuple[tuple[int, ...], int
     "Callback": {"setValue": ((0,), 2)},
 }
 
+# Fix 177a (CVE-2025-30220 GeoTools gt-xsd-core): SAX ContentHandler
+# callbacks.  A server that feeds request XML to a SAX parser hands the
+# parsed document to the handler's callback methods: ``startElement(uri,
+# localName, qName, atts)`` receives the element's attributes (an
+# ``xsi:schemaLocation`` pair in the root element is exactly what
+# ParserHandler.loadSchemas turns into a schema URL), ``characters(ch,
+# start, length)`` the element text, ``processingInstruction(target,
+# data)`` the PI payload.  Those params are remote-content sources for
+# every handler class, exactly like the Axis Callback contract above.
+# Handler classes implement org.xml.sax.ContentHandler directly or — the
+# overwhelmingly common form — extend one of the SAX adapter base classes
+# (DefaultHandler / DefaultHandler2 / HandlerBase), which the graph
+# records as a crg "extends" edge to a class node named after the base.
+# Keyed by callback method -> (source positions, min param count); the
+# min param count pins the SAX shapes (an unrelated ``startElement(
+# String)`` can never satisfy them).
+_JAVA_SAX_CALLBACK_METHODS: dict[str, tuple[tuple[int, ...], int]] = {
+    "startElement": ((3,), 4),
+    "endElement": ((3,), 4),
+    "characters": ((0,), 3),
+    "processingInstruction": ((0, 1), 2),
+}
+_JAVA_SAX_HANDLER_BASES: frozenset[str] = frozenset({
+    "ContentHandler", "DefaultHandler", "DefaultHandler2", "HandlerBase",
+})
+
 # Go types that carry user-controlled HTTP request data.
 # Parameters with these types in Go handler functions are SOURCES (controllable),
 # unlike Java where HttpServletRequest is framework-injected (uncontrollable).
 _GO_SOURCE_TYPES: frozenset[str] = frozenset({
     # *http.Request removed: only specific methods (r.URL.Query.Get, r.FormValue, etc.) are sources
     # The type itself is not a source - framework internal handling
+})
+
+# Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway): kernel-launch
+# entry methods whose ``**kwargs`` carries the user-supplied kernel env
+# (every KERNEL_* key of the POST /api/kernels body, merged by EG's
+# MainKernelHandler.post into kernel_manager.start_kernel(env=env) and
+# forwarded by the external jupyter_client into these entry methods —
+# no CG edge from scanned code can ever bind them).  Restricted to
+# classes whose extends closure reaches RemoteKernelManager /
+# RemoteProcessProxy, and armed only when the source registry detected
+# an enterprise_gateway/jupyter_server project marker.
+_JUPYTER_KERNEL_ENV_METHODS: frozenset[str] = frozenset({
+    "launch_process",              # *ProcessProxy.launch_process(**kwargs)
+    "_determine_kernel_pod_name",  # k8s pod-name jinja render input
+    "_launch_kernel",              # RemoteKernelManager._launch_kernel(**kwargs)
 })
 
 # Spring/JAX-RS annotations that mark a parameter as user-controlled input
@@ -470,6 +639,24 @@ _CALL_TYPES = {
     OperatorType.NEW.value,
 }
 
+# Fix 182a (CVE-2025-63689): known return types of java FLUENT-CHAIN FACTORY
+# calls, keyed by the factory method name.  Only consulted by
+# GraphAnalyzer._java_fluent_chain_typed_candidates for the LAST call of a
+# pure fluent chain rooted at a factory call (``this.lambdaQuery()`` /
+# ``Wrappers.lambdaQuery()``), and only ever binds when a rule names the
+# resulting ``<Type>.<method>`` — the table itself nominates nothing.
+# MyBatis-Plus (com.baomidou.mybatisplus): ServiceImpl.query()/lambdaQuery()/
+# update()/lambdaUpdate() return the *ChainWrapper* variants, the static
+# Wrappers.* factories return the plain wrappers; both families inherit the
+# raw-SQL-fragment methods (last/apply/having/inSql/setSql) from
+# AbstractWrapper, so one candidate set covers both shapes.
+_JAVA_FLUENT_CHAIN_FACTORY_TYPES: dict[str, tuple[str, ...]] = {
+    "lambdaQuery": ("LambdaQueryChainWrapper", "LambdaQueryWrapper"),
+    "lambdaUpdate": ("LambdaUpdateChainWrapper", "LambdaUpdateWrapper"),
+    "query": ("QueryChainWrapper", "QueryWrapper"),
+    "update": ("UpdateChainWrapper", "UpdateWrapper"),
+}
+
 # ---------------------------------------------------------------------------
 # AnalysisResult
 # ---------------------------------------------------------------------------
@@ -530,12 +717,25 @@ class GraphAnalyzer:
         self.language = language
         # Fix 48a: per-svid repair context (None = svid-blind legacy mode)
         self._sink_svid = None
+        # Fix 169b2 (CVE-2024-44065): candidate svid set of the current sink
+        # when more than one rule claims it (PHP echo/print are claimed by
+        # both CVI_1000 and the legacy CVI_10002 — every PHP echo sink had
+        # _sink_svid None, so the per-svid registry was never consulted at
+        # the most common XSS sink; see _registry_safe_for_sink).
+        self._sink_svid_candidates: frozenset = frozenset()
         self._repair_registry = None
         self._decision_cache: dict[int, AnalysisResult] = {}
         self._builtin_knowledge_cache: dict | None = None
         # Fix 106: depth of nested parameters_back calls that walk the PATH
         # argument of a _FILE_CONTENT_READERS builtin (fopen etc.).
         self._file_read_arg_depth = 0
+        # Fix 191c (CVE-2025-67325): >0 while parameters_back walks the
+        # DESTINATION-path argument of an upload sink (scanner sets it around
+        # the per-arg PB call for a path-only sink, php only).  In that
+        # context $_FILES[...]['name'] — the client-supplied original
+        # filename — IS a source (the extension the attacker picked is the
+        # CWE-434 payload); outside it 'name' stays a server non-source.
+        self._upload_dst_arg_depth = 0
         self._call_stack: list[str] = []
         # Fix 83 (CVE-2026-32613 anchor FP root-cause): call-site bindings
         # for inline return traces.  While analyze_function_return recurses
@@ -573,6 +773,12 @@ class GraphAnalyzer:
         # bare calls like `text(...)` (from sqlalchemy import text) to their
         # library-qualified sink name.
         self._py_import_aliases: dict[str, dict[str, str]] | None = None
+        # Fix 174 (CVE-2026-45568 zrok): {file_path: {module-level def/class
+        # name}} for python corpus definitions — a bare call bound to one of
+        # these is the corpus symbol, never the library sink of the same
+        # short name (see _python_bare_name_corpus_bound).
+        self._py_corpus_defs: dict[str, set[str]] | None = None
+        self._py_corpus_bound_memo: dict[tuple[str, str], bool] = {}
 
         # --- 预构建 O(1) 索引 ---
         # 边索引: label → {src_vid: [tgt_vid, ...]}
@@ -614,6 +820,9 @@ class GraphAnalyzer:
         # 文件级索引：(label, file) → [(lineno, vid), ...] sorted by lineno
         # 用于 _has_function_level_guard 等函数的快速局部查找
         self._nfile_lineno: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        # Fix 184 (perf)：file → [(lineno, vid, name)]，只含 type-validation 调用节点，
+        # 延迟按文件构建（_has_function_level_guard step 4 原来每次扫全文件 operator）
+        self._val_call_ops_by_file: dict[str, list[tuple[int, int, str]]] = {}
         for v in graph.vs:
             _via_db_probe = False
             vl = _vattr(v, 'label', '') or ''
@@ -701,6 +910,78 @@ class GraphAnalyzer:
         except Exception:
             return False
 
+    def _db_probe_receiver_is_statement(self, call_vid: int) -> bool:
+        """Fix 183 (CVE-2025-55343 Quipux): veto the generic-DB probe on
+        statement objects.
+
+        The ADODB tamper adds ADOConnection::Execute($sql) to the db-probe
+        set under the case-insensitive short-name match, which also captures
+        PDOStatement::execute($params) / mysqli_stmt::execute() — the
+        bound-parameter EXECUTOR whose argument is the params array, never
+        raw SQL ($stmt = $pdo->prepare($sql); $stmt->execute([$_GET['id']])
+        lit up as CVI 1005 the moment an ADODB marker was present).  A
+        statement object is obtained ONLY from a ->prepare() call, so the
+        receiver identifier's reaching definition (assign RHS) names its
+        class: when that RHS is a prepare() call, this is the executor, not
+        the connection.  Receiver resolution follows the member chain from
+        the callee property identifier ($db->conn->Execute: Execute <-member-
+        conn <-member- $db) to the nearest VARIABLE identifier — that is the
+        USE-SITE node, which carries no assign edge of its own — then a
+        bounded backward dfg walk over variable identifiers reaches the
+        assignment LHS whose ast edge names the RHS call op.
+        """
+        try:
+            callee_props = [e.target for e in self._edge_out(call_vid, "ast")
+                            if _vattr(e, "role", "") == "callee"]
+            frontier = list(callee_props)
+            seen: set[int] = set(callee_props)
+            receivers: list[int] = []
+            for _ in range(4):
+                if not frontier:
+                    break
+                nxt: list[int] = []
+                for p in frontier:
+                    for me in self._edge_in(p, "member"):
+                        r = me.source
+                        if r in seen:
+                            continue
+                        seen.add(r)
+                        if _vattr(self.graph.vs[r], "type", "") == "variable":
+                            receivers.append(r)
+                        else:
+                            nxt.append(r)
+                frontier = nxt
+            frontier = list(receivers)
+            for _ in range(3):
+                if not frontier:
+                    return False
+                nxt = []
+                for vid in frontier:
+                    rhs = self._find_assign_rhs_call(vid)
+                    if rhs is not None:
+                        rn = (_vattr(self.graph.vs[rhs], "name", "") or "")
+                        if rn.lower().rsplit(".", 1)[-1] == "prepare":
+                            return True
+                    for de in self._edge_in(vid, "dfg"):
+                        s = de.source
+                        if s in seen:
+                            continue
+                        seen.add(s)
+                        sv = self.graph.vs[s]
+                        if (_vattr(sv, "label", "") == NodeLabel.OPERATOR.value
+                                and _vattr(sv, "type", "") in _CALL_TYPES):
+                            cn = (_vattr(sv, "name", "") or "")
+                            if cn.lower().rsplit(".", 1)[-1] == "prepare":
+                                return True
+                            continue
+                        if (_vattr(sv, "label", "") == NodeLabel.IDENTIFIER.value
+                                and _vattr(sv, "type", "") == "variable"):
+                            nxt.append(s)
+                frontier = nxt
+            return False
+        except Exception:
+            return False
+
     def _sprintf_sql_template_guard(self, vid: int) -> bool:
         try:
             args = [e.target for e in self._edge_out(vid, "ast")
@@ -763,10 +1044,131 @@ class GraphAnalyzer:
         self._py_import_aliases = amap
         return amap
 
+    def _python_corpus_defs(self) -> dict[str, set[str]]:
+        """Fix 174: {file_path: {MODULE-LEVEL def/class name}} over python
+        corpus definition nodes (once per graph).
+
+        Only module-level definitions count: a def nested in a function or
+        a method inside a class shadows nothing at module scope, so it must
+        not veto a same-file bare call elsewhere (the same-file-first call
+        binding of Fix 156b applies to calls, this index is about names a
+        bare call can actually resolve to).
+        """
+        if self._py_corpus_defs is not None:
+            return self._py_corpus_defs
+        idx: dict[str, set[str]] = {}
+        try:
+            for lbl in (NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                for dv in self._nlbl.get(lbl, []):
+                    vtx = self.graph.vs[dv]
+                    if _vattr(vtx, "language", "") != "python":
+                        continue
+                    fp = _vattr(vtx, "file_path", "") or ""
+                    nm = _vattr(vtx, "name", "") or ""
+                    if not fp or not nm:
+                        continue
+                    nested = False
+                    for e in self._edge_in(dv, "own"):
+                        if _vattr(self.graph.vs[e.source], "label", "") in (
+                                NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                            nested = True
+                            break
+                    if not nested:
+                        for e in self._edge_in(dv, "ast"):
+                            if _vattr(self.graph.vs[e.source], "label", "") in (
+                                    NodeLabel.FUNCTION.value, NodeLabel.CLASS.value):
+                                nested = True
+                                break
+                    if not nested:
+                        idx.setdefault(fp, set()).add(nm)
+        except Exception:
+            pass
+        self._py_corpus_defs = idx
+        return idx
+
+    def _python_module_is_corpus(self, mod: str, defs: dict[str, set[str]]) -> bool:
+        sfx = mod.replace(".", "/")
+        return any(cf.endswith(sfx + ".py") or cf.endswith(sfx + "/__init__.py")
+                   for cf in defs)
+
+    def _python_bare_name_corpus_bound(self, vid: int, name: str) -> bool:
+        """Fix 174 (CVE-2026-45568 zrok): does a python BARE call ``name(...)``
+        resolve to a corpus definition instead of the library sink that
+        shares the short name?
+
+        The 7006 SSTI rule lists bare ``Environment`` (jinja2).  zrok's
+        ``@dataclass class Environment`` (zrok2/environment/root.py:27) was
+        constructed bare at enable.py:81 / root.py:214 and nominated as an
+        SSTI sink on the strength of the short name alone — a config/API
+        response flowing into a dataclass.  Resolution:
+
+        1. same-file module-level ``def/class name`` — the corpus symbol
+           shadows the library name for the whole module (156b precedent).
+        2. the file's ``from <module> import name`` map (Fix 93 index): when
+           <module> is a corpus module (``zrok2.environment.root`` → a file
+           in the graph) that defines ``name`` at module level, the bare call
+           is that corpus symbol.  A corpus module that merely RE-EXPORTS the
+           library symbol (``from jinja2 import Environment`` in a corpus
+           ``__init__.py``) does not veto.
+
+        Anything unresolved (external module, alias chains, relative imports
+        the index does not normalise) returns False — the library sink stays
+        nominated, preserving every existing TP.  The jupyter GT
+        (``env.from_string(pod_name)``, k8s.py:236) is a qualified
+        ``.from_string`` sink and is untouched.
+        """
+        key = (_vattr(self.graph.vs[vid], "file_path", "") or "", name)
+        if key in self._py_corpus_bound_memo:
+            return self._py_corpus_bound_memo[key]
+        res = False
+        try:
+            defs = self._python_corpus_defs()
+            fp, nm = key
+            if nm in defs.get(fp, ()):
+                res = True
+            else:
+                mod = self._import_alias_map().get(fp, {}).get(nm)
+                if mod:
+                    sfx = mod.replace(".", "/")
+                    for cf, names in defs.items():
+                        if not (cf.endswith(sfx + ".py") or cf.endswith(sfx + "/__init__.py")):
+                            continue
+                        rexp = self._import_alias_map().get(cf, {}).get(nm)
+                        if rexp and rexp != mod and not self._python_module_is_corpus(rexp, defs):
+                            continue  # corpus re-export of an external symbol
+                        if nm in names:
+                            res = True
+                            break
+        except Exception:
+            res = False
+        self._py_corpus_bound_memo[key] = res
+        return res
+
     def _python_receiver_typed_candidate(self, vid: int, short_name: str) -> str:
+        cands = self._python_receiver_typed_candidates(vid, short_name)
+        return cands[0] if cands else ""
+
+    def _python_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
         """Fix 134 (CVE-2026-64849): receiver-typed qualified name for a
         python method call — ``requests.Session.post`` for
         ``session.post(...)``.
+
+        Fix 195a (CVE-2026-10561 Langflow): returns EVERY candidate, and a
+        CONSTRUCTOR stub imported through ``from <module> import <Class>``
+        is qualified through the call file's from-import map.  The use-edge
+        stub of ``python_repl = PythonREPL(_globals=globals_)`` carries only
+        the bare class name (stub ``PythonREPL``, alias resolved_name
+        ``PythonREPL`` — the Fix 72b two-hop chain qualifies attribute-chain
+        callees like ``requests.Session``, not from-imported names), so the
+        qualified-only test rejected it and ``python_repl.run(self.python_code)``
+        (langchain_experimental PythonREPL, the Python Interpreter component's
+        exec sink) never produced a candidate.  Fix 93's map gives
+        ``PythonREPL -> langchain_experimental.utilities``; the same
+        module-prefix-boundary candidates are tried (full path first,
+        shortest last): ``<module...>.<Class>.<method>``.  The candidate is
+        still QUALIFIED and only binds when a rule names it (CVI 7001 names
+        ``langchain_experimental.utilities.PythonREPL.run``); a name the
+        file does not import (locally defined class) yields no candidate.
 
         The receiver identifier is the member-edge source of the callee
         identifier (``session`` --member--> ``post``).  Its type comes from
@@ -793,6 +1195,12 @@ class GraphAnalyzer:
             g = self.graph
             op = g.vs[vid]
             op_fp = str(_vattr(op, "file_path", "") or "")
+            out: list[str] = []
+            _amap195: dict[str, str] | None = None
+
+            def _add195(c: str) -> None:
+                if c and c not in out:
+                    out.append(c)
             # callee identifier (ast role=callee)
             callee_vid = None
             for e in self._edge_out(vid, "ast"):
@@ -828,7 +1236,7 @@ class GraphAnalyzer:
                         if ("." in th
                                 and str(_vattr(rnode, "file_path", "") or "")
                                 == op_fp):
-                            return f"{th}.{short_name}"
+                            return [f"{th}.{short_name}"]
                         continue
                     if rlbl == "operator":
                         # constructor reaching def: qualified callee via the
@@ -845,8 +1253,22 @@ class GraphAnalyzer:
                                 stub_names.append(
                                     str(_vattr(g.vs[ae.target], "name", "") or ""))
                             for nm in stub_names:
+                                nm = str(nm or "")
+                                if not nm:
+                                    continue
                                 if "." in nm:
-                                    return f"{nm}.{short_name}"
+                                    _add195(f"{nm}.{short_name}")
+                                    continue
+                                # Fix 195a: bare from-imported class name —
+                                # qualify through the file's import map.
+                                if _amap195 is None:
+                                    _amap195 = self._import_alias_map().get(op_fp) or {}
+                                _mod195 = _amap195.get(nm)
+                                if _mod195:
+                                    _parts195 = _mod195.split(".")
+                                    for _i195 in range(len(_parts195), 0, -1):
+                                        _add195(".".join(_parts195[:_i195] + [nm])
+                                                + f".{short_name}")
                         continue
                     # identifier: keep walking its own reaching defs
                     for e in self._edge_in(rvid, "dfg"):
@@ -855,9 +1277,66 @@ class GraphAnalyzer:
                 frontier = nxt
                 if not frontier:
                     break
-            return ""
+            return out
         except Exception:
-            return ""
+            return out
+
+    def _java_fluent_chain_typed_candidates(self, vid: int, callee: str) -> list[str]:
+        """Fix 182a (CVE-2025-63689): qualified ``<Type>.<method>`` candidates
+        for the LAST call of a java fluent chain.
+
+        ``callee`` is the operator name ``root.m1()...mk()`` (every middle
+        segment is a call).  Two sources for the chain head's type:
+
+        * ``root`` is a bare identifier (local/parameter) — its declared
+          java_type through the Fix 133c file-scoped declared-type index
+          (nearest declaration line in the same file).  Builders/chain
+          wrappers return their own type, so the head type is the type of
+          every later link.
+        * the chain is rooted at a FACTORY call — ``this.lambdaQuery()`` or
+          ``Wrappers.lambdaQuery()`` — the factory name's known return types
+          (``_JAVA_FLUENT_CHAIN_FACTORY_TYPES``, MyBatis-Plus chain/wrapper
+          factories).  ``query``/``update`` are generic names, so this only
+          ever matters when a rule names the wrapper type (CVI 6071).
+
+        Returns ``[]`` for anything that is not a pure fluent chain.
+        """
+        try:
+            segs = callee.split(".")
+            if len(segs) < 3:
+                return []
+            root, method = segs[0], segs[-1]
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", root or ""):
+                return []
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", method or ""):
+                return []
+            if not all(re.fullmatch(r"[A-Za-z_$][\w$]*\(\)", s) for s in segs[1:-1]):
+                return []
+            out: list[str] = []
+            if root != "this":
+                from core.graph.knowledge_bridge import (
+                    _recv_declared_type_index as _rdti182,
+                )
+                _call_fp = str(_vattr(self.graph.vs[vid], "file_path", "") or "")
+                _call_ln = _vattr(self.graph.vs[vid], "lineno", 0) or 0
+                _best_t = None
+                for (_dvid, _djt, _dfp, _dln) in _rdti182(self.graph).get(root, ()):
+                    if _dfp != _call_fp:
+                        continue
+                    _dist = abs((_dln or 0) - _call_ln)
+                    if (_best_t is None or _dist < _best_t[0]
+                            or (_dist == _best_t[0] and _dvid < _best_t[1])):
+                        _best_t = (_dist, _dvid, _djt)
+                if _best_t is not None and _best_t[2]:
+                    out.append(f"{_best_t[2]}.{method}")
+            factory = segs[1][:-2]
+            for _t182 in _JAVA_FLUENT_CHAIN_FACTORY_TYPES.get(factory, ()):
+                _cand182 = f"{_t182}.{method}"
+                if _cand182 not in out:
+                    out.append(_cand182)
+            return out
+        except Exception:
+            return []
 
     def _js_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
         """Fix 139 (CVE-2026-128347): receiver-typed qualified candidates for
@@ -921,6 +1400,231 @@ class GraphAnalyzer:
         except Exception:
             return []
 
+    def _php_import_alias_map(self) -> dict:
+        """Fix 162 (CVE-2026-62643): per-file PHP ``use`` alias map.
+
+        Import nodes carry the FQN in ``name`` (e.g. ``GuzzleHttp\\Client``)
+        and the local alias in ``alias`` (``HttpClient`` for
+        ``use GuzzleHttp\\Client as HttpClient``).  Returns
+        ``{file_path: {alias_or_tail_segment: fqn}}``, built once.
+        """
+        cached = getattr(self, "_php_import_aliases", None)
+        if cached is not None:
+            return cached
+        amap: dict[str, dict[str, str]] = {}
+        try:
+            for v in self.graph.vs:
+                if _vattr(v, "label") != "import":
+                    continue
+                fqn = str(_vattr(v, "name", "") or "")
+                fp = str(_vattr(v, "file_path", "") or "")
+                if not fqn or not fp or "\\" not in fqn:
+                    continue
+                entries = amap.setdefault(fp, {})
+                alias = str(_vattr(v, "alias", "") or "")
+                if alias:
+                    entries[alias] = fqn
+                tail = fqn.rsplit("\\", 1)[-1]
+                entries[tail] = fqn
+        except Exception:
+            pass
+        self._php_import_aliases = amap
+        return amap
+
+    def _php_function_defs_by_name(self) -> dict:
+        """Fix 162: name -> [non-external definition vids] for php
+        function/method nodes with a real file.  Uniqueness is decided by
+        the CALLER (a name with several definitions stays unresolvable —
+        cross-file bare-name hijack discipline)."""
+        cached = getattr(self, "_php_func_def_idx", None)
+        if cached is not None:
+            return cached
+        idx: dict[str, list[int]] = {}
+        try:
+            for v in self.graph.vs:
+                if _vattr(v, "label") not in ("function", "method"):
+                    continue
+                if _vattr(v, "is_external", False):
+                    continue
+                fp = str(_vattr(v, "file_path", "") or "")
+                nm = str(_vattr(v, "name", "") or "")
+                if not fp or not nm:
+                    continue
+                idx.setdefault(nm, []).append(v.index)
+        except Exception:
+            pass
+        self._php_func_def_idx = idx
+        return idx
+
+    def _php_resolve_class_fqn(self, cls_name: str, file_path: str) -> str:
+        """Fix 162: resolve a NEW-expression class name to its FQN via the
+        file's ``use`` aliases (``new HttpClient`` -> ``GuzzleHttp\\Client``).
+        A name that is already namespace-qualified (contains ``\\``) returns
+        itself stripped; a bare local class with no matching import returns
+        "" (local classes resolve through use-edges, not this channel)."""
+        if not cls_name:
+            return ""
+        if "\\" in cls_name:
+            return cls_name.lstrip("\\")
+        amap = self._php_import_alias_map()
+        entries = amap.get(file_path) or {}
+        fqn = entries.get(cls_name)
+        return fqn or ""
+
+    def _php_own_new_fqns(self, fdef_vid: int, limit: int = 400) -> list[str]:
+        """Fix 162: FQNs of every ``new X(...)`` inside the function/method
+        owned by ``fdef_vid`` (bounded own-edge walk)."""
+        fqns: list[str] = []
+        try:
+            g = self.graph
+            fp = str(_vattr(g.vs[fdef_vid], "file_path", "") or "")
+            seen = {fdef_vid}
+            frontier = [fdef_vid]
+            for _ in range(limit):
+                nxt: list[int] = []
+                for cur in frontier:
+                    for e in self._edge_out(cur, "own"):
+                        t = e.target
+                        if t in seen:
+                            continue
+                        seen.add(t)
+                        tv = g.vs[t]
+                        if _vattr(tv, "label") == "operator" and \
+                                str(_vattr(tv, "raw_type", "") or "") == "New":
+                            cls = str(_vattr(tv, "name", "") or "")
+                            fqn = self._php_resolve_class_fqn(cls, fp)
+                            if fqn:
+                                fqns.append(fqn)
+                        nxt.append(t)
+                frontier = nxt
+                if not frontier:
+                    break
+        except Exception:
+            return []
+        return fqns
+
+    def _php_receiver_typed_candidates(self, vid: int, short_name: str) -> list[str]:
+        """Fix 162 (CVE-2026-62643 Roundcube): receiver-typed qualified
+        candidates for a php method call — ``GuzzleHttp\\Client.get`` for
+        ``$client->get($url)`` where the receiver's reaching def is a
+        factory call whose definition returns ``new HttpClient(...)``
+        (``use GuzzleHttp\\Client as HttpClient``).
+
+        PHP graph shape: the call op carries only the BARE method name;
+        the receiver identifier flows into the call op over a **dfg**
+        in-edge and is NOT among the call's ast children (ast children are
+        the args).  Type evidence, walked over reaching defs (bounded):
+
+        1. CONSTRUCTOR — ``$client = new HttpClient(...)``: the New op's
+           class name resolved through the file's use-aliases.
+        2. FACTORY — ``$client = rcube::get_http_client()``: the call's
+           callee (use-edge) is looked up among function/method
+           definitions BY NAME with a UNIQUENESS constraint (several
+           same-name definitions leave it unresolved — cross-file
+           bare-name hijack discipline), and the definition's own-subtree
+           New ops supply the class names.
+
+        QUALIFIED-only discipline: candidates are always
+        ``<FQN>.<method>`` (>= 2 segments, namespace-qualified FQN); bare
+        local class names yield nothing — those already resolve through
+        use-edges (Path B).  Returns [] when nothing resolvable.
+        """
+        try:
+            g = self.graph
+            # 1. receiver identifier: dfg in-edge from a $variable that is
+            #    not an ast child of the call (ast children are the args).
+            ast_children = {e.target for e in self._edge_out(vid, "ast")}
+            recv_vid = None
+            for e in self._edge_in(vid, "dfg"):
+                s = g.vs[e.source]
+                if (_vattr(s, "label") == "identifier"
+                        and str(_vattr(s, "name", "") or "").startswith("$")
+                        and e.source not in ast_children):
+                    recv_vid = e.source
+                    break
+            if recv_vid is None:
+                # Fix 162h (CVE-2026-62643 corpus miss): structural
+                # fallback — the callee identifier's member-edge parent IS
+                # the receiver.  The dfg receiver edge into the call op is
+                # deleted by the scanner's safe-call DFG cleanup when the
+                # call's external bare-name hub carries a propagated
+                # 'safe' stamp (PHP keeps the calibrated 102b hub
+                # semantics: the rc-171 corpus had 4 natively-safe
+                # Roundcube get() defs, so the 'get' hub was stamped safe
+                # and the any-safe cut removed the $client/$realurl dfg
+                # edges into the Guzzle call — a same-file mini with no
+                # same-name safe def detected it natively).  The member
+                # edge is AST structure: it survives every cut and names
+                # the SAME receiver node the dfg edge named.  Same
+                # $-identifier gate and not-an-ast-arg gate as the dfg
+                # path, so the binding population is unchanged.
+                for ce in self._edge_out(vid, "ast"):
+                    callee_t = g.vs[ce.target]
+                    if _vattr(callee_t, "label") != "identifier":
+                        continue
+                    for me in self._edge_in(ce.target, "member"):
+                        mr = g.vs[me.source]
+                        if (_vattr(mr, "label") == "identifier"
+                                and str(_vattr(mr, "name", "") or "").startswith("$")
+                                and me.source not in ast_children):
+                            recv_vid = me.source
+                            break
+                    if recv_vid is not None:
+                        break
+            if recv_vid is None:
+                return []
+            # 2. bounded reaching-def walk; call ops / New ops are type
+            #    producers, identifiers keep walking.
+            fqns: list[str] = []
+            seen: set[int] = set()
+            frontier = [recv_vid]
+            for _ in range(4):
+                nxt: list[int] = []
+                for rvid in frontier:
+                    if rvid in seen:
+                        continue
+                    seen.add(rvid)
+                    rn = g.vs[rvid]
+                    rlbl = _vattr(rn, "label")
+                    if rlbl == "identifier":
+                        for e in self._edge_in(rvid, "dfg"):
+                            if e.source not in seen:
+                                nxt.append(e.source)
+                        continue
+                    if rlbl == "operator":
+                        raw_t = str(_vattr(rn, "raw_type", "") or "")
+                        if raw_t == "New":
+                            fp = str(_vattr(rn, "file_path", "") or "")
+                            fqn = self._php_resolve_class_fqn(
+                                str(_vattr(rn, "name", "") or ""), fp)
+                            if fqn:
+                                fqns.append(fqn)
+                            continue
+                        if raw_t in ("MethodCall", "StaticCall",
+                                     "FunctionCall"):
+                            # factory call: callee name -> unique definition
+                            callee_nm = str(_vattr(rn, "callee", "") or "") \
+                                or str(_vattr(rn, "name", "") or "")
+                            if not callee_nm:
+                                continue
+                            defs = self._php_function_defs_by_name().get(
+                                callee_nm) or []
+                            if len(defs) != 1:
+                                continue  # unresolved or ambiguous
+                            fqns.extend(self._php_own_new_fqns(defs[0]))
+                            continue
+                frontier = [x for x in nxt if x not in seen]
+                if not frontier:
+                    break
+            fqns_clean = [fqn.replace("\\", "") for fqn in fqns]
+            # sink-name cleaning convention: the rule loader strips PHP
+            # namespace separators from qualified sink names
+            # (GuzzleHttp\Client::get -> GuzzleHttpClient.get), so the
+            # candidates align by dropping backslashes too.
+            return [f"{fqn}.{short_name}" for fqn in fqns_clean]
+        except Exception:
+            return []
+
     def _is_framework_callback_param(self, param_vid: int) -> tuple[str, str] | None:
         """Fix 135a (CVE-2026-90436): is this entry param a source because
         its enclosing method implements a known framework callback interface
@@ -934,6 +1638,13 @@ class GraphAnalyzer:
         parameter children is a configured source position, and the
         method's parameter count meets the configured minimum (pins the
         (value, hint) shape).  Returns (interface, method) or None.
+
+        Fix 177a (CVE-2025-30220): the same chain admits the SAX
+        ContentHandler contract (_JAVA_SAX_CALLBACK_METHODS): handler
+        classes ``extends DefaultHandler2`` (GeoTools ParserHandler) —
+        the crg edge is an *extends* to a configured SAX base class node
+        (_JAVA_SAX_HANDLER_BASES) instead of an implements to an
+        interface; ``implements ContentHandler`` is accepted too.
         """
         try:
             g = self.graph
@@ -954,9 +1665,10 @@ class GraphAnalyzer:
                 if mname in _methods:
                     _cfg_hit = (_iface, _methods[mname])
                     break
-            if _cfg_hit is None:
+            _sax_hit = _JAVA_SAX_CALLBACK_METHODS.get(mname) if _cfg_hit is None else None
+            if _cfg_hit is None and _sax_hit is None:
                 return None
-            iface_name, (positions, min_params) = _cfg_hit
+            iface_name, (positions, min_params) = _cfg_hit if _cfg_hit is not None else ("", _sax_hit)
             # param position among the method's parameter children
             param_order: list[int] = []
             for e in self._edge_out(method_vid, "own"):
@@ -978,12 +1690,711 @@ class GraphAnalyzer:
             if class_vid is None:
                 return None
             for e in self._edge_out(class_vid, "crg"):
-                if (_vattr(e, "type", "") == "implements"
-                        and _vattr(g.vs[e.target], "name", "") == iface_name):
+                _et = _vattr(e, "type", "")
+                _tn = _vattr(g.vs[e.target], "name", "")
+                if (_cfg_hit is not None and _et == "implements"
+                        and _tn == iface_name):
                     return (iface_name, mname)
+                if (_sax_hit is not None and _et in ("implements", "extends")
+                        and _tn in _JAVA_SAX_HANDLER_BASES):
+                    return (_tn, mname)
             return None
         except Exception:
             return None
+
+    def _is_jupyter_kernel_env_param(self, param_vid: int) -> str | None:
+        """Fix 165a (CVE-2026-44181): is this entry param the Jupyter
+        kernel-launch env (user request data)?
+
+        Jupyter Enterprise Gateway merges the POST /api/kernels body's
+        ``env`` (every KERNEL_* key — docs/source/users/kernel-envs.md,
+        handlers.py MainKernelHandler.post) into
+        ``kernel_manager.start_kernel(env=env, ...)``.  jupyter_client
+        (external) forwards it as ``kwargs['env']`` into
+        ``RemoteKernelManager._launch_kernel`` / the process proxies'
+        ``launch_process(**kwargs)`` — a KERNEL_POD_NAME value carrying a
+        ``{{ ... }}`` expression reaches ``Environment.from_string`` and
+        executes server-side (SSTI → RCE, GHSA-f49j-v924-fx9w).
+
+        Graph-local proof chain (own + crg edges only):
+        param --own--> method named in _JUPYTER_KERNEL_ENV_METHODS
+        --own--> class whose crg EXTENDS closure reaches
+        RemoteKernelManager / RemoteProcessProxy, and the param name is
+        the env-carrying ``kwargs``/``env``.  Armed by the
+        ``jupyter_kernel_env`` registry flag (marker:
+        enterprise_gateway / jupyter_server in the project config) — a
+        non-jupyter scan never enters.  Returns 'Class.method' or None.
+        """
+        try:
+            g = self.graph
+            # param --own--> enclosing method (function node)
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            mname = _vattr(g.vs[method_vid], "name", "")
+            if mname not in _JUPYTER_KERNEL_ENV_METHODS:
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "")
+            if pname not in ("kwargs", "env"):
+                return None
+            # method --own--> enclosing class
+            class_vid = None
+            for e in self._edge_in(method_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "class":
+                    class_vid = e.source
+                    break
+            if class_vid is None:
+                return None
+            cls_name = _vattr(g.vs[class_vid], "name", "")
+            # crg extends closure (name-keyed, cached)
+            if not self._extends_closure_reaches(cls_name,
+                                                 ("RemoteKernelManager",
+                                                  "RemoteProcessProxy")):
+                return None
+            return f"{cls_name}.{mname}"
+        except Exception:
+            return None
+
+    def _is_fastmcp_tool_run_param(self, param_vid: int) -> str | None:
+        """Fix 167a (CVE-2026-32871): is this entry param the FastMCP
+        OpenAPI-provider tool-call ``arguments`` (client request data)?
+
+        FastMCP turns every OpenAPI operation into an MCP tool whose
+        ``run(arguments)`` is invoked by the MCP tool dispatch with the
+        CLIENT-supplied argument mapping (server/providers/openapi/
+        components.py OpenAPITool.run).  RequestDirector.build routes
+        ``flat_args`` into ``path_params``; ``_build_url`` substitutes
+        them into the URL template unencoded (GHSA-vv7q-7jx5-f767) and
+        the result goes straight into ``httpx.Request(url=...)`` —
+        SSRF/path traversal.
+
+        Graph-local proof (own + crg edges only): param ``arguments``
+        --own--> method ``run`` --own--> class whose crg EXTENDS closure
+        reaches ``OpenAPITool`` (or IS OpenAPITool — its base Tool is
+        external, so the closure from the class itself dead-ends).
+        Armed by the ``fastmcp_openapi_tool`` registry flag (marker:
+        fastmcp in the project config) — a non-fastmcp scan never
+        enters.  Returns 'Class.method' or None.
+        """
+        try:
+            g = self.graph
+            # param --own--> enclosing method (function node)
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            mname = _vattr(g.vs[method_vid], "name", "")
+            if mname != "run":
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "")
+            if pname != "arguments":
+                return None
+            # method --own--> enclosing class
+            class_vid = None
+            for e in self._edge_in(method_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "class":
+                    class_vid = e.source
+                    break
+            if class_vid is None:
+                return None
+            cls_name = _vattr(g.vs[class_vid], "name", "")
+            if not cls_name:
+                return None
+            if (cls_name != "OpenAPITool"
+                    and not self._extends_closure_reaches(cls_name,
+                                                          ("OpenAPITool",))):
+                return None
+            return f"{cls_name}.{mname}"
+        except Exception:
+            return None
+
+    def _is_prefect_pull_step_param(self, param_vid: int) -> str | None:
+        """Fix 194c (CVE-2026-5366 Prefect 3.1.11-3.6.24): is this entry
+        parameter an argument of a Prefect deployment pull-step function?
+
+        A deployment's ``pull_steps`` (REST DeploymentCreate, stored on the
+        deployment record) is a list of ``{"module.func": {kwargs}}``
+        entries.  The worker runs them through ``run_step``
+        (deployments/steps/core.py): ``step_func = _get_function_for_step(
+        fqn, ...)`` — an import by the dotted NAME taken from the
+        deployment data — then ``Call.new(step_func, **inputs)``.  The
+        name is data, so no CG edge from scanned code can ever bind those
+        kwargs; they are the tenant's deployment configuration (any user
+        with deployment-create permission).  ``git_clone(commit_sha=
+        "--upload-pack=<program>")`` lands in ``GitRepository._commit_sha``
+        -> ``git fetch/checkout`` argv -> worker RCE
+        (GHSA-7pm4-56h2-5rxr).
+
+        Graph-local proof (own edges + module path): param --own--> a
+        module-level function with a public name, defined in a
+        ``deployments/steps/`` module — the pull-step plugin contract
+        (prefect's own ``prefect.deployments.steps`` and every provider
+        package's ``deployments/steps``).  Armed by the
+        ``prefect_pull_steps`` registry flag (marker: prefect in the
+        project config) — a non-prefect scan never enters.
+        Returns '<func>@<basename>' or None.
+        """
+        try:
+            g = self.graph
+            func_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    func_vid = e.source
+                    break
+            if func_vid is None:
+                return None
+            fname = _vattr(g.vs[func_vid], "name", "") or ""
+            if not fname or fname.startswith("_"):
+                return None
+            fpath = str(_vattr(g.vs[func_vid], "file_path", "") or "")
+            parts = [p for p in re.split(r"[\\/]+", fpath) if p]
+            if not any(parts[i] == "deployments" and parts[i + 1] == "steps"
+                       for i in range(len(parts) - 1)):
+                return None
+            if (_vattr(g.vs[param_vid], "name", "") or "") in ("self", "cls"):
+                return None
+            return f"{fname}@{parts[-1]}"
+        except Exception:
+            return None
+
+    def _is_agent_tool_factory_param(self, param_vid: int) -> str | None:
+        """Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): is this entry
+        parameter an argument of an LLM agent tool function that its
+        enclosing factory hands back to the agent runtime by name?
+
+        PraisonAI Interactive registers its agent-centric tools by
+        returning a list of nested closures from a factory
+        (cli/features/agent_tools.py create_agent_centric_tools ->
+        ``return [acp_create_file, acp_edit_file, acp_delete_file, ...]``;
+        agents_generator.py:1092-1120 extends every agent's tools_list
+        with them under approval_mode="auto").  The agent runtime invokes
+        each tool with the MODEL-generated argument mapping, so no CG
+        edge from scanned code ever binds those parameters.
+        acp_create_file(filepath, content) -> "create file {filepath}" ->
+        ActionOrchestrator.create_plan -> _create_fallback_plan
+        ``re.search(..., prompt_lower).group(1)`` -> ActionStep.target ->
+        _apply_step ``workspace / step.target`` -> write_text / unlink /
+        rename: arbitrary file write/delete outside the workspace
+        (GHSA-jfxc-v5g9-38xr; 4.5.113 adds resolve()+startswith).
+
+        Graph-local proof (own + ast edges only; the only name match is
+        inside the factory's own scope, where the bare name IS the nested
+        def): param --own--> function F --own--> enclosing function G
+        (a nested def, not a class/file member) and one of G's own
+        ``return`` statements hands back a REGISTRY: F together with at
+        least one sibling closure of G, each as a direct ast value child
+        — the ``return [tool_a, tool_b, ...]`` registration list.
+        The registry shape is what separates an agent tool factory from
+        the other closure factories of the same runtime, which return a
+        single closure: typer command factories (``create_run_command``
+        -> ``return run_command``, registered via ``app.command()``),
+        decorators / hooks / relays / middleware wrappers.  Those carry
+        CLI arguments or the wrapped call's own arguments, not
+        model-generated tool calls — accepting the single-return form
+        armed all 65 closure factories of praisonai 4.5.112 and let the
+        typer ``--priority`` option of ``run_command`` surface as the
+        "source" of ~110 unrelated sinks.
+        Armed by the ``agent_tool_factories`` registry flag (marker:
+        praisonaiagents / praisonai in the project config) — a project
+        without the agent runtime never enters.  Returns
+        '<factory>.<tool>' or None.
+        """
+        try:
+            g = self.graph
+            func_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    func_vid = e.source
+                    break
+            if func_vid is None:
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "") or ""
+            if pname in ("self", "cls"):
+                return None
+            memo = getattr(self, "_atf196_memo", None)
+            if memo is None:
+                memo = {}
+                self._atf196_memo = memo
+            if func_vid not in memo:
+                memo[func_vid] = self._agent_tool_factory_returns(func_vid)
+            tag = memo[func_vid]
+            if tag is None:
+                return None
+            return tag
+        except Exception:
+            return None
+
+    def _agent_tool_factory_returns(self, func_vid: int) -> str | None:
+        """Fix 196a helper (memoised per nested function): '<factory>.<fn>'
+        when func_vid is a nested def that its enclosing function returns
+        in a registry (``return [tool_a, tool_b, ...]``: the same return
+        statement hands back func_vid and at least one sibling closure of
+        the factory by bare name), else None."""
+        g = self.graph
+        fname = _vattr(g.vs[func_vid], "name", "") or ""
+        if not fname or fname.startswith("_"):
+            return None
+        # F --own--> enclosing factory G (a nested def inside a function)
+        factory_vid = None
+        for e in self._edge_in(func_vid, "own"):
+            if _vattr(g.vs[e.source], "label", "") == "function":
+                factory_vid = e.source
+                break
+        if factory_vid is None:
+            return None
+        # G's nested closures, by name (the only name match: inside G's
+        # own scope, where a bare name IS that nested def)
+        nested = set()
+        for e in self._edge_out(factory_vid, "own"):
+            if _vattr(g.vs[e.target], "label", "") == "function":
+                nested.add(_vattr(g.vs[e.target], "name", "") or "")
+        # G's own return statements: one of them hands back a registry of
+        # >= 2 of G's closures (F among them) as direct ast value children
+        for e in self._edge_out(factory_vid, "own"):
+            if _vattr(g.vs[e.target], "label", "") != "return":
+                continue
+            returned = set()
+            for e2 in self._edge_out(e.target, "ast"):
+                t = g.vs[e2.target]
+                if (_vattr(t, "label", "") == "identifier"
+                        and _vattr(t, "type", "") == "variable"
+                        and _vattr(e2, "role", "") == "value"
+                        and (_vattr(t, "name", "") or "") in nested):
+                    returned.add(_vattr(t, "name", "") or "")
+            if fname in returned and len(returned) >= 2:
+                gname = _vattr(g.vs[factory_vid], "name", "") or ""
+                return f"{gname}.{fname}"
+        return None
+
+    def _extends_closure_reaches(self, class_name: str, roots: tuple) -> bool:
+        """Bounded BFS over the NAME-keyed extends map: does the class's
+        extends closure reach any of ``roots`` (bare names)?
+
+        Base references are per-file external stub CLASS nodes
+        (is_external=True, never merged with the real class node), so a
+        vid-based walk dead-ends at the first cross-file stub — the
+        name-keyed map (child-name → [base-names], built once from all
+        crg 'extends' edges) crosses files by construction.  Mirrors the
+        analyzer-side semantics of dfg.py's _java_extends_map."""
+        g = self.graph
+        if not class_name:
+            return False
+        if class_name in roots:
+            return True
+        m = getattr(self, "_jeg_extends_map", None)
+        if m is None:
+            m = {}
+            for e in g.es:
+                if e["label"] != "crg" or _vattr(e, "type", "") != "extends":
+                    continue
+                s, t = e.source, e.target
+                s_name = _vattr(g.vs[s], "name", "")
+                if (s_name
+                        and _vattr(g.vs[s], "label", "") == "class"
+                        and _vattr(g.vs[t], "label", "") == "class"):
+                    m.setdefault(s_name, []).append(
+                        _vattr(g.vs[t], "name", ""))
+            self._jeg_extends_map = m
+        seen = {class_name}
+        stack = [class_name]
+        while stack:
+            cur = stack.pop()
+            for parent in m.get(cur, ()):
+                if parent in roots:
+                    return True
+                if parent not in seen:
+                    seen.add(parent)
+                    stack.append(parent)
+        return False
+
+    def _is_rpc_entry_method_param(self, param_vid: int) -> str | None:
+        """Fix 149b (CVE-2026-63214): is this entry param a network source
+        because its enclosing method belongs to a registered RPC
+        entry-method class (SugarCRM legacy REST/SOAP service family)?
+
+        Graph-local proof chain (own edges only):
+        param --own--> method(function) --own--> class whose bare name
+        prefix-matches a registered rpc_entry_class.  PRIVATE/PROTECTED
+        methods are never RPC endpoints (the JSON/SOAP dispatch only
+        reaches public methods — method_exists + callable protocol), so
+        they are rejected.  Returns 'Class.method' or None.
+        """
+        try:
+            reg = self._source_registry
+            is_rpc = getattr(reg, "is_rpc_entry_class", None)
+            if is_rpc is None:
+                return None
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == "function":
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            mods = str(_vattr(self.graph.vs[method_vid], "modifiers", "") or "").lower()
+            if "private" in mods or "protected" in mods:
+                return None
+            for e in self._edge_in(method_vid, "own"):
+                src = self.graph.vs[e.source]
+                if _vattr(src, "label", "") == "class":
+                    cn = str(_vattr(src, "name", "")
+                             or _vattr(src, "fullname", "") or "").strip("'\"")
+                    if cn and is_rpc(cn):
+                        mname = _vattr(self.graph.vs[method_vid], "name", "") or ""
+                        return f"{cn}.{mname}"
+                    return None
+            return None
+        except Exception:
+            return None
+
+    # Fix 172d (CVE-2024-57521 RuoYi): Spring handler method parameters.
+    # Spring MVC binds an UN-ANNOTATED simple-type parameter of a
+    # @RequestMapping-family method straight from the HTTP request
+    # (implicit @RequestParam; POJO params are implicit @ModelAttribute,
+    # bound field by field).  RuoYi ``@PostMapping("/createTable")
+    # public AjaxResult create(String sql)`` takes the raw request
+    # parameter ``sql`` with no annotation anywhere, so the
+    # annotation-only source rule (``_has_user_controlled_annotation``)
+    # left the whole chain dead as "unresolved entry parameter 'sql'".
+    # Method-level mapping annotations only — a class-level
+    # @RequestMapping alone makes no handler.
+    _SPRING_HANDLER_MAPPING_ANNOS: frozenset[str] = frozenset({
+        "GetMapping", "PostMapping", "PutMapping", "DeleteMapping",
+        "PatchMapping", "RequestMapping",
+    })
+    # Parameters the framework injects (not request data) — never sources.
+    _SPRING_INJECTED_PARAM_TYPES: frozenset[str] = frozenset({
+        "HttpServletRequest", "ServletResponse", "HttpServletResponse",
+        "HttpSession", "Model", "ModelMap", "ModelAndView", "Map",
+        "RedirectAttributes", "Locale", "java.util.Locale", "Principal",
+        "Authentication", "UriComponentsBuilder", "WebRequest",
+        "NativeWebRequest", "BindingResult", "Errors", "SessionStatus",
+        "OutputStream", "Writer", "Reader", "HttpMethod", "TimeZone",
+        "ZoneId", "RequestScope", "ResponseEntity", "ServerHttpRequest",
+        "ServerHttpResponse", "ServerWebExchange", "MultipartRequest",
+    })
+    # Annotations that do not change where a parameter's value comes from
+    # (bean-validation hints on an implicit request param).
+    _SPRING_NEUTRAL_PARAM_ANNOS: frozenset[str] = frozenset({
+        "Valid", "Validated", "Size", "NotNull", "NotEmpty", "NotBlank",
+        "Pattern", "Min", "Max", "Length", "Email", "Positive",
+        "PositiveOrZero", "Negative", "Digits", "Range", "DateTimeFormat",
+        "NumberFormat", "SuppressWarnings", "Nullable", "NonNull",
+    })
+
+    def _spring_handler_param_source(self, param_vid: int) -> str | None:
+        """Fix 172d: name of the Spring mapping annotation that makes this
+        un-annotated (or validation-annotated) method parameter an HTTP
+        request source, or None.  Graph-local proof (own edges only):
+        param --own--> method(function) --own--> annotation in
+        _SPRING_HANDLER_MAPPING_ANNOS.  Framework-injected parameter types
+        (request/response/session/model/binding-result) are rejected, as are
+        parameters carrying an annotation that is neither a user-controlled
+        annotation nor a neutral validation hint (unknown semantics are
+        never claimed)."""
+        try:
+            pv = self.graph.vs[param_vid]
+            jt = str(_vattr(pv, "java_type", "") or "")
+            _short_t = jt.rsplit(".", 1)[-1].split("<", 1)[0].strip()
+            if _short_t in self._SPRING_INJECTED_PARAM_TYPES:
+                return None
+            for e in self._edge_out(param_vid, "own"):
+                tgt = self.graph.vs[e.target]
+                if _vattr(tgt, "label", "") != NodeLabel.ANNOTATION.value:
+                    continue
+                an = str(_vattr(tgt, "name", "") or "").lstrip("@")
+                if (an not in _USER_CONTROLLED_ANNOTATIONS
+                        and an not in self._SPRING_NEUTRAL_PARAM_ANNOS):
+                    return None
+            method_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == NodeLabel.FUNCTION.value:
+                    method_vid = e.source
+                    break
+            if method_vid is None:
+                return None
+            for e in self._edge_out(method_vid, "own"):
+                tgt = self.graph.vs[e.target]
+                if _vattr(tgt, "label", "") != NodeLabel.ANNOTATION.value:
+                    continue
+                an = str(_vattr(tgt, "name", "") or "").lstrip("@")
+                if an in self._SPRING_HANDLER_MAPPING_ANNOS:
+                    return an
+            return None
+        except Exception:
+            return None
+
+    def _soap_registered_names(self):
+        """Fix 152 (CVE-2026-97377): handler names registered on a nusoap
+        SOAP server in this scan.  Project-scoped pairing: the scan
+        instantiates soap_server/nusoap_server somewhere, and a method
+        call ``->register('<literal>', ...)`` names a handler function.
+        arg0 must be a string literal — bare ``->register()`` (DI
+        container / whoops family) never matches; SuiteCRM 7.15.1 full
+        tree audit: the only string-literal ``->register(`` call sites
+        are the nusoap handler registrations themselves."""
+        cache = getattr(self, "_soap_reg_names", None)
+        if cache is not None:
+            return cache
+        names = set()
+        try:
+            has_server = False
+            for v in self.graph.vs:
+                if _vattr(v, "label", "") != "operator":
+                    continue
+                cn = str(_vattr(v, "name", "") or "").lstrip("\\").lower()
+                if cn in ("soap_server", "nusoap_server"):
+                    has_server = True
+                    break
+            if has_server:
+                for v in self.graph.vs:
+                    if _vattr(v, "label", "") != "operator":
+                        continue
+                    if str(_vattr(v, "name", "") or "") != "register":
+                        continue
+                    # must be a method call: the callee identifier child
+                    # named 'register' carrying a receiver via member edge
+                    is_method = False
+                    for e in self._edge_out(v.index, "ast"):
+                        tv = self.graph.vs[e.target]
+                        if (_vattr(tv, "label", "") == "identifier"
+                                and str(_vattr(tv, "name", "") or "") == "register"):
+                            for _me in self._edge_in(e.target, "member"):
+                                is_method = True
+                                break
+                            break
+                    if not is_method:
+                        continue
+                    for e in self._edge_out(v.index, "ast"):
+                        tv = self.graph.vs[e.target]
+                        if _vattr(tv, "label", "") == "const":
+                            lit = str(_vattr(tv, "name", "") or "")
+                            if len(lit) >= 2 and lit[0] in "'\"" and lit[-1] == lit[0]:
+                                names.add(lit[1:-1])
+        except Exception:
+            names = set()
+        self._soap_reg_names = names
+        return names
+
+    def _soap_registered_function_param(self, param_vid: int) -> str | None:
+        """Fix 152 (CVE-2026-97377): is this the parameter of a top-level
+        function registered on a nusoap SOAP server (``$server->register(
+        '<name>', ...)`` + a ``new soap_server`` in the scan)?  nusoap
+        dispatches POST bodies to the named plain function with
+        client-supplied arguments, so its parameters are network input.
+        Own-edge proof: param -> function (label 'function') whose own
+        parent is NOT a class (top-level function — class methods are
+        149b territory) and whose bare name is registered.  Returns
+        "function 'name'" or None."""
+        try:
+            names = self._soap_registered_names()
+            if not names:
+                return None
+            fn_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == "function":
+                    fn_vid = e.source
+                    break
+            if fn_vid is None:
+                return None
+            for e in self._edge_in(fn_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == "class":
+                    return None
+            fname = str(_vattr(self.graph.vs[fn_vid], "name", "") or "").strip("$'")
+            if fname and fname in names:
+                return f"function '{fname}'"
+            return None
+        except Exception:
+            return None
+
+    def _washtml_callback_names(self) -> set[str]:
+        """Fix 162b (CVE-2026-62643): handler names registered on a
+        rcube_washtml washer in this scan: ``$washer->add_callback('link',
+        'rcmail_action_mail_index::washtml_link_callback')`` — arg0 is the
+        tag, arg1 the handler ('Class::method' or bare function name).
+        Project-scoped pairing (Fix 152 doctrine): requires an
+        rcube_washtml CLASS in the scan — roundcube and roundcube-derived
+        code only; arg1 must be a string literal."""
+        cache = getattr(self, "_wash_cb_names", None)
+        if cache is not None:
+            return cache
+        names = set()
+        try:
+            has_washtml = False
+            for v in self.graph.vs:
+                if (_vattr(v, "label", "") == "class"
+                        and str(_vattr(v, "name", "") or "") == "rcube_washtml"):
+                    has_washtml = True
+                    break
+            if has_washtml:
+                for v in self.graph.vs:
+                    if _vattr(v, "label", "") != "operator":
+                        continue
+                    if str(_vattr(v, "name", "") or "") != "add_callback":
+                        continue
+                    # must be a method call: callee identifier child
+                    # 'add_callback' carrying a receiver via member edge
+                    is_method = False
+                    for e in self._edge_out(v.index, "ast"):
+                        tv = self.graph.vs[e.target]
+                        if (_vattr(tv, "label", "") == "identifier"
+                                and str(_vattr(tv, "name", "") or "") == "add_callback"):
+                            for _me in self._edge_in(e.target, "member"):
+                                is_method = True
+                                break
+                            break
+                    if not is_method:
+                        continue
+                    # arg1 (the handler name), NOT arg0 (the tag literal)
+                    for e in self._edge_out(v.index, "ast"):
+                        if str(_vattr(e, "arg_index", "") or "") != "1":
+                            continue
+                        tv = self.graph.vs[e.target]
+                        if _vattr(tv, "label", "") == "const":
+                            lit = str(_vattr(tv, "name", "") or "")
+                            if len(lit) >= 2 and lit[0] in "'\"" and lit[-1] == lit[0]:
+                                names.add(lit[1:-1])
+        except Exception:
+            names = set()
+        self._wash_cb_names = names
+        return names
+
+    def _washtml_callback_param(self, param_vid: int) -> str | None:
+        """Fix 162b (CVE-2026-62643): is this one of the first three
+        parameters of a callback registered on a rcube_washtml washer?
+        rcube_washtml washes attacker-supplied e-mail HTML and dispatches
+        ``call_user_func($callback, $tagName, $this->wash_attribs($node),
+        $this->dumpHtml($node), $this)`` (rcube_washtml.php:617) — so a
+        registered callback's parameters 0/1/2 (tag, attribute string,
+        inner content) carry attacker mail data.  Position 3 is the washer
+        object itself and is NEVER tainted.  The registration is
+        ``->add_callback('link', 'Class::method')`` with an arg1 string
+        literal (see _washtml_callback_names).
+        Returns 'Class::method' description or None."""
+        try:
+            names = self._washtml_callback_names()
+            if not names:
+                return None
+            fn_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(self.graph.vs[e.source], "label", "") == "function":
+                    fn_vid = e.source
+                    break
+            if fn_vid is None:
+                return None
+            cls_name = ""
+            for e in self._edge_in(fn_vid, "own"):
+                pv = self.graph.vs[e.source]
+                if _vattr(pv, "label", "") == "class":
+                    cls_name = str(_vattr(pv, "name", "") or "")
+                    break
+            fname = str(_vattr(self.graph.vs[fn_vid], "name", "") or "").strip("$'")
+            if not fname:
+                return None
+            if cls_name:
+                registered = f"{cls_name}::{fname}" in names \
+                    or f"{cls_name}.{fname}" in names.replace("::", ".")
+            else:
+                registered = fname in names
+            if not registered:
+                return None
+            # parameter position: the function's parameter children
+            # ordered by lineno
+            params = [
+                e.target for e in self._edge_out(fn_vid, "own")
+                if _vattr(self.graph.vs[e.target], "label", "") == "parameter"
+            ]
+            params.sort(
+                key=lambda p: (_vattr(self.graph.vs[p], "lineno", 0) or 0, p))
+            if param_vid not in params or params.index(param_vid) > 2:
+                return None
+            return f"{cls_name}::{fname}" if cls_name else fname
+        except Exception:
+            return None
+
+    def _global_snapshot_store_source(self, gvar_bare: str) -> str | None:
+        """Fix 149a (CVE-2026-63214): PHP global-snapshot store.
+
+        ``global $X; $X = $_REQUEST;`` inside a function binds $X by
+        REFERENCE to ``$GLOBALS['X']`` (include/utils.php @ SuiteCRM
+        7.15.1:2503-2506, clean_incoming_data), so any later read
+        ``$GLOBALS['X']['key']`` yields snapshotted user input — the
+        pre-sanitization raw payload.  Language-level semantics, not a
+        framework patch: any global var that stores a superglobal
+        snapshot propagates container taint to $GLOBALS reads.
+
+        Proof chain (all edges walked): an identifier node of type
+        'global' named ``$X`` (the ``global $X;`` declaration) exists,
+        AND an assign operator with LHS name ``$X`` whose RHS subtree
+        reads a known superglobal (``_store_value_hits_superglobal``).
+        Returns the snapshotted superglobal name, or None.
+        """
+        cache = getattr(self, "_gsnap_cache", None)
+        if cache is None:
+            cache = self._gsnap_cache = {}
+        if gvar_bare in cache:
+            return cache[gvar_bare]
+        result = None
+        dollar = "$" + gvar_bare.lstrip("$")
+        has_global_decl = False
+        for gv in self._nname.get((NodeLabel.IDENTIFIER.value, dollar), []):
+            if _vattr(self.graph.vs[gv], "type", "") == "global":
+                has_global_decl = True
+                break
+        if has_global_decl:
+            for av in self._nname.get((NodeLabel.OPERATOR.value, dollar), []):
+                if _vattr(self.graph.vs[av], "type", "") != "assign":
+                    continue
+                for ae in self._edge_out(av, "ast"):
+                    if _vattr(ae, "role", "") == "rhs":
+                        hit = self._store_value_hits_superglobal(ae.target)
+                        if hit:
+                            result = hit
+                        break
+                if result:
+                    break
+        cache[gvar_bare] = result
+        return result
+
+    def _java_fuzzy_receiver_type_conflicts(self, call_vid: int, cand: str) -> bool:
+        """Fix 176 (CVE-2026-120705): does the receiver's DECLARED java type
+        contradict the receiver-VARIABLE segment of a fuzzy (case-insensitive)
+        qualified sink candidate?
+
+        ``cand`` is ``<variable>.<method>`` (``parser.parse``) that only
+        matched a class-qualified rule name (``Parser.parse``) through the
+        case-insensitive fallback.  The nomination is legitimate when the
+        variable is named after its class (``DocumentBuilder documentBuilder``)
+        or when the declared type is unknown; it is false when the declared
+        type is known and its simple name differs (``SAXParser parser`` /
+        ``ElevationParser parser``), so the exact typed candidate
+        (``SAXParser.parse``) must be tried instead of being pre-empted.
+        Receiver segments that are not a single identifier (``this.parser``,
+        chains) carry no declared-type lookup and never conflict.
+        """
+        recv_seg, _sep, short = cand.rpartition(".")
+        if not recv_seg or not short or "." in recv_seg or "::" in recv_seg:
+            return False
+        try:
+            from core.graph.knowledge_bridge import (
+                _receiver_typed_lookup_name as _rtln176,
+            )
+            typed = _rtln176(self.graph, call_vid, short)
+        except Exception:
+            return False
+        if not typed or "." not in typed:
+            return False
+        _type_simple = typed.rsplit(".", 1)[0].rsplit(".", 1)[-1].split("[")[0].strip()
+        if not _type_simple:
+            return False
+        return _type_simple.lower() != recv_seg.lower()
 
     def find_sinks(self, sink_names: list[str] | None = None) -> list[dict]:
         """Locate sink operator nodes (call/static_call/method_call matching
@@ -1152,10 +2563,29 @@ class GraphAnalyzer:
                         _is_qualified_match = True
                         break
                     if _cand.lower() in normalized_lower:
-                        matched_name = _cand
-                        callee_name = _cand
-                        _is_qualified_match = True
-                        break
+                        # Fix 176 (CVE-2026-120705): a receiver-VARIABLE-
+                        # qualified candidate (``parser.parse``) is only a
+                        # fuzzy stand-in for a class-qualified rule name
+                        # (``Parser.parse``).  When the receiver's declared
+                        # java type is known and differs from the receiver
+                        # segment (``SAXParser parser`` / ``ElevationParser
+                        # parser``), the nomination is false — accept it only
+                        # when the type is unknown or agrees (``DocumentBuilder
+                        # documentBuilder``).  The declared type then gets its
+                        # own exact try in the Fix 135c block below
+                        # (``SAXParser.parse`` → CVI 6007), which the fuzzy
+                        # match used to pre-empt: adding rule CVI 6084 made
+                        # ``parser.parse`` on a javax SAXParser bind to 6084,
+                        # the rule declined it in main() and the line lost its
+                        # 6007 row (GeoServer ReaderUtils.java:600).
+                        if not (self.language == "java"
+                                and call_type in (OperatorType.METHOD_CALL.value,
+                                                  OperatorType.STATIC_CALL.value)
+                                and self._java_fuzzy_receiver_type_conflicts(v.index, _cand)):
+                            matched_name = _cand
+                            callee_name = _cand
+                            _is_qualified_match = True
+                            break
 
             # Fix 93 (CVE-2026-29080): python `from sqlalchemy import text`
             # makes the sink a BARE call `text(...)` — the callee at the call
@@ -1214,13 +2644,16 @@ class GraphAnalyzer:
                         and call_type == OperatorType.METHOD_CALL.value
                         and "." in normalized_callee
                         and "." not in normalized_callee.rsplit(".", 1)[0]):
-                    _typed = self._python_receiver_typed_candidate(
-                        vid, normalized_callee.rsplit(".", 1)[-1])
-                    if _typed and (_typed in normalized_set
-                                   or _typed.lower() in normalized_lower):
-                        matched_name = _typed
-                        callee_name = _typed
-                        _is_qualified_match = True
+                    for _typed in self._python_receiver_typed_candidates(
+                            vid, normalized_callee.rsplit(".", 1)[-1]):
+                        # Fix 195a: several candidates (alias-qualified stub
+                        # names, Fix 93 import-map module prefixes) — bind
+                        # the first one a rule names.
+                        if _typed in normalized_set or _typed.lower() in normalized_lower:
+                            matched_name = _typed
+                            callee_name = _typed
+                            _is_qualified_match = True
+                            break
 
             if not matched_name:
                 # Fix 135c (CVE-2026-90436, Apache Axis1): java
@@ -1261,6 +2694,51 @@ class GraphAnalyzer:
                             _is_qualified_match = True
 
             if not matched_name:
+                # Fix 182a (CVE-2025-63689, money-pos / MyBatis-Plus): java
+                # FLUENT-CHAIN typed-receiver sink candidate.  A builder-style
+                # chain ``queryChainWrapper.eq().like().last(sql)`` or
+                # ``this.lambdaQuery().eq().last(sql)`` carries the op name
+                # ``root.m1().m2().last`` — the receiver segment is a call
+                # expression, so Fix 79/133c/135c (single-identifier receiver
+                # with a declared java_type) never fire and the chain's raw
+                # SQL append (MyBatis-Plus Wrapper.last / apply) was never
+                # nominated: CVI 6071's bare ``last``/``apply`` entries are
+                # inert under the no-bare-name discipline, and the rule had
+                # no qualified wrapper names.  Derive the chain HEAD's type
+                # — the declared type of the root variable/parameter (Fix
+                # 133c index), and for a chain rooted at a factory call
+                # (``this.lambdaQuery()`` / ``Wrappers.lambdaQuery()``) the
+                # factory's known return types — and try ``<Type>.<method>``
+                # for THIS call.  The candidate stays QUALIFIED and only
+                # binds when a rule names it, so unrelated chains
+                # (``daysOfMonth.last()``, ``sb.append(x).toString()``) are
+                # untouched.  Only pure fluent chains are considered: every
+                # middle segment must be a call.
+                if (self.language == "java"
+                        and call_type in (OperatorType.METHOD_CALL.value,
+                                          OperatorType.STATIC_CALL.value)):
+                    # The chain text lives in op_name (the resolved callee is
+                    # the bare ``last``); try both spellings.
+                    _chains182 = []
+                    for _nm182 in (op_name.replace("::", ".") if op_name else "",
+                                   normalized_callee):
+                        if "." in _nm182 and _nm182 not in _chains182:
+                            _chains182.append(_nm182)
+                    _hit182 = False
+                    for _ch182 in _chains182:
+                        for _typed182 in self._java_fluent_chain_typed_candidates(
+                                v.index, _ch182):
+                            if (_typed182 in normalized_set
+                                    or _typed182.lower() in normalized_lower):
+                                matched_name = _typed182
+                                callee_name = _typed182
+                                _is_qualified_match = True
+                                _hit182 = True
+                                break
+                        if _hit182:
+                            break
+
+            if not matched_name:
                 # Fix 139 (CVE-2026-128347, ExcelJS): javascript
                 # typed-receiver sink candidate.  A JS method call carries
                 # only the receiver-qualified op name ("wb.addImage" — the
@@ -1283,6 +2761,45 @@ class GraphAnalyzer:
                                 or _q139.lower() in normalized_lower):
                             matched_name = _q139
                             callee_name = _q139
+                            _is_qualified_match = True
+                            break
+
+            if not matched_name:
+                # Fix 162 (CVE-2026-62643 Roundcube): php typed-receiver
+                # sink candidate.  A php method call ``$client->get($url)``
+                # resolves to the VARIABLE-qualified op name
+                # (``$client.get`` — receiver is a local $variable), which
+                # can never equal a qualified sink name
+                # (``GuzzleHttp\Client.get``) textually.  Resolve the
+                # receiver's type over dfg reaching defs — direct
+                # ``new HttpClient(...)`` or a UNIQUE factory definition
+                # (``rcube::get_http_client()`` returning new, with
+                # ``use GuzzleHttp\Client as HttpClient`` alias resolution)
+                # — and try ``<FQN>.<method>``.  The candidate stays
+                # QUALIFIED (namespace-qualified FQN), preserving the
+                # no-bare-name sink discipline; bare local classes never
+                # bind here (local class names are not in use-alias maps).
+                # Gate mirrors Fix 134/139: receiver segment must be a
+                # single unqualified ``$``-variable (``$client.get``) or a
+                # bare callee (no receiver info in the name at all) —
+                # multi-segment receivers (``$a.b.get`` chains) are left
+                # to Path B, and non-$ receivers are class literals.
+                _recv162 = normalized_callee.rsplit(".", 1)
+                if (self.language == "php"
+                        and call_type == OperatorType.METHOD_CALL.value
+                        and ("." not in normalized_callee
+                             or ("." not in _recv162[0]
+                                 and _recv162[0].startswith("$")))):
+                    _short162 = (_recv162[-1]
+                                 if "." in normalized_callee
+                                 else normalized_callee)
+                    _cands162 = self._php_receiver_typed_candidates(
+                        v.index, _short162)
+                    for _q162 in _cands162:
+                        if (_q162 in normalized_set
+                                or _q162.lower() in normalized_lower):
+                            matched_name = _q162
+                            callee_name = _q162
                             _is_qualified_match = True
                             break
 
@@ -1385,7 +2902,8 @@ class GraphAnalyzer:
                 _via_db_probe = (_short_lower in self._db_probe_methods
                                  and _short_lower not in self._framework_method_sinks
                                  and (not _in_function
-                                      or self._db_probe_arg_has_internal_source(v.index)))
+                                      or self._db_probe_arg_has_internal_source(v.index))
+                                 and not self._db_probe_receiver_is_statement(v.index))
                 if (_short_lower in self._framework_method_sinks or _via_db_probe):
                     matched_name = normalized_callee
                     _is_qualified_match = False
@@ -1419,6 +2937,28 @@ class GraphAnalyzer:
             # quote, so the dispatch detector loses no real target.
             if callee_name[:1] in ("'", '"'):
                 _is_dyn_expr_name = False
+            # Fix 149c (CVE-2026-63214): receiver-expression formatting is
+            # NOT dynamic dispatch — only a computed METHOD-NAME segment is.
+            # A static-property receiver renders as
+            # "Variable('$helperObject').checkQuery" (the '(' and spaces live
+            # in the receiver expression), which tripped the whole-string
+            # expression test and expanded EVERY such call into all
+            # framework sink names present in the graph — on the SuiteCRM
+            # service layer that meant ~150 phantom 'query/limitQuery/
+            # getOne' sink rows parked on check*/get_list call lines whose
+            # only "sinkness" was Path D's whitelist expansion (task7377:
+            # 203 rows, two thirds of them this artifact).  The dispatch
+            # target is decided by the LAST dotted segment: a plain
+            # identifier names a fixed method whatever the receiver looks
+            # like.  Real computed dispatches keep their expression in the
+            # final segment ("implementation.Variable('$method')" —
+            # SugarRestJSON.php:100, "$mainobj->{$src_item['prop']}" —
+            # CVE-2026-110895) and still expand.
+            if _is_dyn_expr_name:
+                _last_seg = callee_name.rsplit(".", 1)[-1].strip()
+                if _last_seg and not any(
+                        ch in _last_seg for ch in "()[]{}'\" "):
+                    _is_dyn_expr_name = False
             if (not matched_name and _is_dyn_expr_name
                     and self._framework_method_sinks
                     and _vattr(v, "type", "") == OperatorType.METHOD_CALL.value):
@@ -1512,6 +3052,20 @@ class GraphAnalyzer:
                     continue
 
             if not matched_name:
+                continue
+            # Fix 174 (CVE-2026-45568 zrok): a python BARE call whose name
+            # matched a bare sink entry is NOT that library sink when the
+            # name resolves to a corpus definition (same-file module-level
+            # def/class, or `from <corpus module> import name`).  zrok's
+            # `@dataclass class Environment` built at enable.py:81 /
+            # root.py:214 was nominated as the jinja2 SSTI sink `Environment`
+            # on the strength of the short name alone (rows 24082/24083,
+            # task 9055).  Qualified matches (sqlalchemy.text via Fix 93,
+            # `.from_string`, typed receivers) never reach this gate.
+            if (self.language == "python"
+                    and _is_bare_call
+                    and "." not in matched_name and "::" not in matched_name
+                    and self._python_bare_name_corpus_bound(v.index, matched_name)):
                 continue
             # Fix 71f: db-probe provenance rides on the sink dict so the
             # scanner-side matcher (71b) binds ONLY probe-originated sinks
@@ -1710,6 +3264,68 @@ class GraphAnalyzer:
                     "type": _vattr(v, "type", ""),
                     "arg_vids": esc_args,
                     "rule_hint": "1000",
+                })
+
+        # Fix 159 (Path G): quoted-attribute no-quotes-escaper sentinel (PHP).
+        # CVE-2026-103935 (OpenEMR transfer_summary/functional_cognitive_status
+        # new.php): `value="<?php echo text($obj['code']) ?>"` — text() =
+        # htmlspecialchars(ENT_NOQUOTES) kills < > & but leaves `"` intact, so
+        # the stored value breaks out of the double-quoted attribute (upstream
+        # fix d301444f switched these sites to attr() = ENT_QUOTES).  The
+        # escape is NOT a repair in ANY quoted-attribute context.  Shape: an
+        # echo/print op whose sole ast arg is a call the engine already
+        # believes is a sanitizer from the no-quotes escaper family; the
+        # sink's taint args are the escaper call's own args (the PRE-escape
+        # value).  The raw-template attribute-context regex lives in the
+        # scanner sub-pass (graph layer has no file-content access).
+        # Fires ONLY on the sentinel pseudo-name request (never joined to the
+        # shared sink loop — Fix 70k doctrine).
+        if (self.language == "php"
+                and "echo#attr-noquotes-sentinel" in (sink_names or [])):
+            for vid in self._nlbl.get(NodeLabel.OPERATOR.value, []):
+                v = self.graph.vs[vid]
+                if _vattr(v, "name", "") not in ("echo", "print"):
+                    continue
+                node_lang = _vattr(v, 'language', '')
+                if node_lang and self.language and node_lang != self.language:
+                    continue
+                echo_args = [
+                    e.target for e in self._edge_out(v.index, "ast")
+                    if _vattr(e, "role") == "arg"
+                ]
+                if len(echo_args) != 1:
+                    continue
+                rv = self.graph.vs[echo_args[0]]
+                if _vattr(rv, "type", "") not in _CALL_TYPES:
+                    continue
+                # gate 1: the engine must already consider this call a
+                # sanitizer (enrich marked it safe via a repair set)
+                if _vattr(rv, "taint_type", "") != "safe":
+                    continue
+                # gate 2: no-quotes escaper family only — these leave both
+                # quote characters literal (ENT_NOQUOTES family).
+                _short = _vattr(rv, "callee", "") or str(_vattr(rv, "name", "") or "")
+                _short = _short.replace("::", ".").rsplit(".", 1)[-1]
+                if _short not in _NO_QUOTES_ESCAPERS:
+                    continue
+                esc_args = [
+                    e.target for e in self._edge_out(echo_args[0], "ast")
+                    if _vattr(e, "role") == "arg"
+                ]
+                if not esc_args:
+                    continue
+                results.append({
+                    "vid": v.index, "name": "echo",
+                    "lineno": _vattr(v, "lineno", 0),
+                    "file_path": _vattr(v, "file_path", "") or _vattr(v, "path", ""),
+                    "type": _vattr(v, "type", ""),
+                    "arg_vids": esc_args,
+                    "rule_hint": "1000",
+                    # the escaper callee short name — the scanner's raw-line
+                    # attribute-context regex anchors on it so a different
+                    # echo island on the same line can never supply the
+                    # context (textarea-body FPs, Fix 159b)
+                    "escaper": _short,
                 })
 
         # 第三轮：查找 import 类型节点（PHP include/require）
@@ -2123,6 +3739,32 @@ class GraphAnalyzer:
         finally:
             self._pb_frame_depth = _pd
 
+    def _155_branch_arg_arms(self, vid: int, depth: int = 0) -> list[int]:
+        """Fix 155f (CVE-2026-61649): value arms of a ternary/conditional node.
+
+        Returns the iftrue/iffalse/value ast children (nested branches
+        recursed, depth-capped 3) — the data the conditional's evaluation
+        actually yields.  A non-branch vid returns [vid] unchanged, so
+        call-site bridges can pass any actual through this expander.
+        """
+        if _vattr(self.graph.vs[vid], "label", "") != NodeLabel.BRANCH.value:
+            return [vid]
+        if depth > 3:
+            return []
+        out: list[int] = []
+        for role in (AstRole.IFTRUE.value, AstRole.IFFALSE.value,
+                     AstRole.VALUE.value):
+            for e in self._edge_out(vid, "ast"):
+                if _vattr(e, "role", "") != role:
+                    continue
+                tgt = e.target
+                if _vattr(self.graph.vs[tgt], "label", "") \
+                        == NodeLabel.BRANCH.value:
+                    out.extend(self._155_branch_arg_arms(tgt, depth + 1))
+                else:
+                    out.append(tgt)
+        return out
+
     def _parameters_back_entry(self, start_vid: int, context_vid: int | None,
                                max_depth: int) -> AnalysisResult:
         # Fix 109 (CVE-2026-126482): call-site bridges (Fix 83/52t) bind a
@@ -2144,6 +3786,27 @@ class GraphAnalyzer:
                     reason=("start node is a sanitizing type cast "
                             "(%s)" % _vattr(_sv109, "name", "")),
                     chain=[{"step": "cast_start", "vid": start_vid,
+                            "name": _vattr(_sv109, "name", ""), "code": 2}],
+                    path=[start_vid],
+                    expr_lineno=_vattr(_sv109, "lineno", 0)))
+        # Fix 191d (CVE-2025-67325): same for the START node being a PHP
+        # arithmetic binary operator — the mid-walk check below never sees
+        # the start node, and the walk would pierce ``$a + 1`` to $a.
+        # Fix 191d2: only when the result is provably numeric (array union
+        # keeps its element taint).
+        if (self.language == "php"
+                and _vattr(_sv109, "label", "") == NodeLabel.OPERATOR.value
+                and _vattr(_sv109, "type", "") == "binary_op"
+                and _vattr(_sv109, "name", "") in _PHP_ARITH_BINARY_OPS
+                and self._php_arith_yields_number(start_vid)):
+            return self._cached(
+                "pb_arith_start:%s" % start_vid,
+                AnalysisResult(
+                    code=2,
+                    reason=("start node is an arithmetic operator "
+                            "(%s) — the result is a number"
+                            % _vattr(_sv109, "name", "")),
+                    chain=[{"step": "arith_start", "vid": start_vid,
                             "name": _vattr(_sv109, "name", ""), "code": 2}],
                     path=[start_vid],
                     expr_lineno=_vattr(_sv109, "lineno", 0)))
@@ -2730,6 +4393,13 @@ class GraphAnalyzer:
             # re-traces exclude one variable name; their verdicts must
             # never collide with normal-trace cache entries.
             cache_key = cache_key + (tuple(sorted(_pb_excl)),)
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            # Fix 191c (CVE-2025-67325): a verdict computed inside an upload
+            # DESTINATION-path walk can rest on $_FILES[...]['name'] being a
+            # source; it must neither leak into normal-context traces (where
+            # 'name' is a non-source) nor be pre-empted by a normal-context
+            # entry cached earlier for the same (vid, ctx).
+            cache_key = cache_key + ("__upload_dst__",)
         if cache_key in self._decision_cache:
             return self._decision_cache[cache_key]
 
@@ -2983,7 +4653,7 @@ class GraphAnalyzer:
             # this specific member access returns a server-generated value.
             # Fix 106: tmp_name inside a file-content reader's path arg is an
             # uploaded-file source — fall through instead of rejecting.
-            if sname in _FILES_NON_SOURCE_MEMBERS and not (
+            if sname in self._files_non_source_members() and not (
                     sname == "tmp_name" and self._file_read_arg_depth > 0):
                 return self._cached(cache_key, AnalysisResult(
                     code=-1,
@@ -3132,6 +4802,15 @@ class GraphAnalyzer:
         if _vattr(sv, "label") == NodeLabel.OPERATOR.value \
                 and _vattr(sv, "type") in _CALL_TYPES:
             callee = self._qualify_callee(start_vid, self._resolve_callee_name(start_vid))
+            # Fix 169e (CVE-2024-44065): framework request-source accessor
+            # call.  See _framework_source_callee for why the registry hit
+            # is invisible to the member-chain lookup at a call operator.
+            if callee and self._framework_source_callee(callee):
+                return self._cached(cache_key, AnalysisResult(
+                    code=1, reason=f"framework source member '{callee}' (Fix 169e)",
+                    chain=[{"step": "framework_source_member", "vid": start_vid,
+                            "name": callee, "code": 1}],
+                    path=[start_vid], expr_lineno=_vattr(sv, "lineno", 0)))
             if callee and self._is_repair_function(callee):
                 return self._cached(cache_key, AnalysisResult(
                     code=2, reason=f"calls repair '{callee}'",
@@ -3235,7 +4914,7 @@ class GraphAnalyzer:
             # this specific member access returns a server-generated value.
             # Fix 106: tmp_name inside a file-content reader's path arg is an
             # uploaded-file source — fall through instead of rejecting.
-            if sname in _FILES_NON_SOURCE_MEMBERS and not (
+            if sname in self._files_non_source_members() and not (
                     sname == "tmp_name" and self._file_read_arg_depth > 0):
                 return self._cached(cache_key, AnalysisResult(
                     code=-1,
@@ -3276,7 +4955,7 @@ class GraphAnalyzer:
                     # Fix 106: but inside a file-content reader's path arg the
                     # tmp_name chain IS an uploaded-file content source.
                     _files_ns = [n for n in chain_names_pre
-                                 if n in _FILES_NON_SOURCE_MEMBERS]
+                                 if n in self._files_non_source_members()]
                     _files_blocked = (obj_name == "$_FILES" and _files_ns)
                     if (_files_blocked and obj_name == "$_FILES"
                             and self._file_read_arg_depth > 0
@@ -3473,6 +5152,30 @@ class GraphAnalyzer:
                                     "name": _rhs_callee or "", "code": -1}],
                             path=path + [_rhs],
                             expr_lineno=_vattr(self.graph.vs[cur_vid], "lineno", 0)))
+                    # Fix 191i (CVE-2025-67325): context-neutralised extractor.
+                    # ``enrich_taint`` is svid-blind, so the pathinfo call is
+                    # marked taint=safe at graph-enrich time and the DFG
+                    # builder drops the call→LHS edge; the LHS identifier
+                    # (``$ext``) is left with no upstream at all, which is why
+                    # the destination path of the upload sink fell back to the
+                    # sibling arithmetic leg.  Inside an upload DESTINATION
+                    # walk the extractor is a passthrough of its arg0 (Fix
+                    # 191f), so bridge the missing edge explicitly: seed arg0
+                    # and let the ordinary walk decide its verdict.
+                    if self._is_upload_dst_filename_extractor(_rhs_callee):
+                        for _ae191i in self._edge_out(_rhs, "ast"):
+                            if _vattr(_ae191i, "role", "") != "arg":
+                                continue
+                            _ai191i = _vattr(_ae191i, "arg_index", 0)
+                            try:
+                                _ai191i = int(_ai191i)
+                            except (TypeError, ValueError):
+                                _ai191i = 0
+                            if _ai191i != 0:
+                                continue
+                            queue.append((_ae191i.target, depth + 1,
+                                          path + [_rhs, _ae191i.target]))
+                        continue
             # Fix 49d-v3: JS/TS member-chain operator (e.g. operator
             # 'settings.dataset.name') typically has NO dfg in-edges — its
             # value flows from the chain's base identifier.  When the BFS
@@ -3724,6 +5427,25 @@ class GraphAnalyzer:
                 # (int), (float), (bool) etc. destroy string content.
                 if _vattr(uv, "type", "") == "type_cast" and _vattr(uv, "name", "") in _TYPE_CAST_SAFE:
                     continue
+                # Fix 191d (CVE-2025-67325): PHP arithmetic operators yield a
+                # number — prune like a sanitizer.  ``$key + 1`` must not
+                # carry the foreach key's taint into a path / query.
+                # Fix 191d2: only with numeric-literal evidence; array
+                # union (``array(...) + $cdata``) keeps its element taint.
+                if (self.language == "php"
+                        and _vattr(uv, "type", "") == "binary_op"
+                        and _vattr(uv, "name", "") in _PHP_ARITH_BINARY_OPS
+                        and self._php_arith_yields_number(up_vid)):
+                    if repaired_result is None:
+                        repaired_result = AnalysisResult(
+                            code=2,
+                            reason=(f"arithmetic operator "
+                                    f"'{_vattr(uv, 'name', '')}' — the result is a number"),
+                            chain=[{"step": "arith_op", "vid": up_vid,
+                                    "name": _vattr(uv, "name", ""), "code": 2}],
+                            path=path + [up_vid],
+                            expr_lineno=_vattr(uv, "lineno", 0))
+                    continue
                 # Format-string sanitizer call node on the BFS path
                 # (e.g. echo sprintf('%d', $x)): prune like a sanitizer when
                 # the constant format is numeric-only.
@@ -3846,6 +5568,201 @@ class GraphAnalyzer:
                                         "name": uname, "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 149b (CVE-2026-63214): PHP legacy REST/SOAP RPC
+                    # entry methods.  SugarRestJSON::serve dispatches
+                    # `$this->implementation->{$_REQUEST['method']}(
+                    # ...array_values($json->decode($_REQUEST['rest_data'])))`
+                    # — a tainted-method-name dynamic dispatch whose receiver
+                    # is built via `new $implementationClass()` (string class
+                    # name), so no CG edge can ever bind args to params.
+                    # Framework-level semantics: every PUBLIC method of a
+                    # registered rpc_entry_class receives network input in
+                    # its parameters (mirrors Java Fix 135a callback params).
+                    if self.language == "php" and self._source_registry is not None:
+                        _rpc149 = self._is_rpc_entry_method_param(up_vid)
+                        if _rpc149 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (framework RPC endpoint %s, controllable)",
+                                uname, up_vid, _rpc149,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"framework RPC entry parameter '{uname}' "
+                                        f"({_rpc149}, legacy REST dispatch)"),
+                                chain=[{"step": "rpc_entry_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 165a (CVE-2026-44181 Jupyter Enterprise Gateway):
+                    # kernel-launch env passthrough.  Params named kwargs/env
+                    # of the kernel-launch entry methods in classes whose
+                    # extends closure reaches RemoteKernelManager /
+                    # RemoteProcessProxy carry the request body's KERNEL_*
+                    # env (forwarded by the EXTERNAL jupyter_client, so no
+                    # CG edge from scanned code can ever bind them — mirrors
+                    # Java Fix 135a callback-interface params).  Armed only
+                    # by the jupyter_kernel_env registry flag (project
+                    # marker), so non-jupyter scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "jupyter_kernel_env", False)):
+                        _jeg165 = self._is_jupyter_kernel_env_param(up_vid)
+                        if _jeg165 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (jupyter kernel-launch entry %s, controllable)",
+                                uname, up_vid, _jeg165,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"kernel-launch env parameter '{uname}' "
+                                        f"({_jeg165}, jupyter gateway entry)"),
+                                chain=[{"step": "jupyter_kernel_env_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 167a (CVE-2026-32871 FastMCP): OpenAPI-provider
+                    # MCP tool-call arguments.  The ``arguments`` param of
+                    # OpenAPITool.run (and subclasses) carries the MCP
+                    # client's tool-call payload — request data entering at
+                    # the framework dispatch boundary, where no CG edge from
+                    # scanned code can ever bind it (mirrors 165a / Java
+                    # Fix 135a callback params).  Armed only by the
+                    # fastmcp_openapi_tool registry flag (project marker),
+                    # so non-fastmcp scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "fastmcp_openapi_tool", False)):
+                        _fm167 = self._is_fastmcp_tool_run_param(up_vid)
+                        if _fm167 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (fastmcp OpenAPI tool-call entry %s, controllable)",
+                                uname, up_vid, _fm167,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"MCP tool-call arguments parameter "
+                                        f"'{uname}' ({_fm167}, OpenAPI "
+                                        f"provider entry)"),
+                                chain=[{"step": "fastmcp_tool_arg_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 194c (CVE-2026-5366 Prefect): deployment pull-step
+                    # arguments.  The parameters of the pull-step functions
+                    # (``deployments/steps/*.py``: git_clone,
+                    # set_working_directory, ...) carry the tenant's
+                    # deployment configuration — ``run_step`` imports the
+                    # function by its dotted name from the stored
+                    # ``pull_steps`` and calls it with ``**inputs``, a
+                    # data-driven dispatch where no CG edge from scanned
+                    # code can ever bind them (mirrors 165a / 167a).
+                    # Armed only by the prefect_pull_steps registry flag
+                    # (project marker), so non-prefect scans never see it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "prefect_pull_steps", False)):
+                        _pf194 = self._is_prefect_pull_step_param(up_vid)
+                        if _pf194 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (Prefect deployment pull-step entry %s, controllable)",
+                                uname, up_vid, _pf194,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"deployment pull-step parameter "
+                                        f"'{uname}' ({_pf194}, Prefect "
+                                        f"step entry)"),
+                                chain=[{"step": "prefect_pull_step_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): LLM
+                    # agent tool-factory entry params.  The parameters of
+                    # the nested tool closures a factory returns by name
+                    # (``return [acp_create_file, ...]``) carry the
+                    # MODEL-generated tool-call arguments — a data-driven
+                    # dispatch where no CG edge from scanned code can ever
+                    # bind them (mirrors 165a / 167a / 194c).  Armed only
+                    # by the agent_tool_factories registry flag (project
+                    # marker), so a non-agent project never sees it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "agent_tool_factories", False)):
+                        _atf196 = self._is_agent_tool_factory_param(up_vid)
+                        if _atf196 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (agent tool-factory entry %s, controllable)",
+                                uname, up_vid, _atf196,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"agent tool-call parameter "
+                                        f"'{uname}' ({_atf196}, LLM tool "
+                                        f"factory entry)"),
+                                chain=[{"step": "agent_tool_factory_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 152 (CVE-2026-97377): PHP nusoap SOAP-registered
+                    # entry functions.  soap.php builds `$server = new
+                    # soap_server;` and every included file registers
+                    # handlers via `$server->register('portal_get_entry_
+                    # list', ...)`; at request time nusoap parses the POST
+                    # body and invokes the named plain function with
+                    # client-supplied args, so those parameters are network
+                    # input.  The receiver is a cross-file global with no
+                    # dfg link to the constructor site, so pairing is
+                    # project-scoped: a soap_server/nusoap_server
+                    # instantiation anywhere in the scan + a method call
+                    # `->register('<literal>', ...)` marks that named
+                    # top-level function as an endpoint.
+                    if self.language == "php":
+                        _soap152 = self._soap_registered_function_param(up_vid)
+                        if _soap152 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (SOAP endpoint %s, controllable)",
+                                uname, up_vid, _soap152,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"SOAP entry parameter '{uname}' "
+                                        f"({_soap152}, nusoap dispatch)"),
+                                chain=[{"step": "soap_entry_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 162b (CVE-2026-62643): Roundcube washtml
+                    # sanitization callbacks.  rcube_washtml washes attacker
+                    # e-mail HTML and dispatches registered handlers via
+                    # call_user_func($callback, $tagName, wash_attribs($node),
+                    # dumpHtml($node), $this) — the first three parameters
+                    # carry attacker mail content (tag, attribute string,
+                    # inner HTML).  Pairing: ->add_callback('link',
+                    # 'Class::method') arg1 string literal + an rcube_washtml
+                    # class in the scan (roundcube only).
+                    if self.language == "php":
+                        _wash162b = self._washtml_callback_param(up_vid)
+                        if _wash162b is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (washtml callback %s, controllable)",
+                                uname, up_vid, _wash162b,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"washtml callback parameter '{uname}' "
+                                        f"({_wash162b}, attacker mail content)"),
+                                chain=[{"step": "washtml_callback_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
                     # Check for user-controlled annotations (Spring/JAX-RS) first,
                     # regardless of DFG upstream.  Parameters annotated with
                     # @RequestParam, @PathVariable, @RequestBody etc. are
@@ -3889,6 +5806,13 @@ class GraphAnalyzer:
                         # _JAVA_CALLBACK_SOURCE_INTERFACES).
                         _cb135 = self._is_framework_callback_param(up_vid)
                         if _cb135 is not None:
+                            # Fix 177a: SAX adapter bases report themselves as
+                            # the contract holder (DefaultHandler2.startElement);
+                            # the content there is the parsed XML document,
+                            # not an Axis deserialized value.
+                            _cb_kind135 = ("SAX-parsed document content"
+                                           if _cb135[0] in _JAVA_SAX_HANDLER_BASES
+                                           else "deserialized XML content")
                             logger.debug(
                                 "entry parameter '%s' vid=%d (framework callback %s.%s, controllable)",
                                 uname, up_vid, _cb135[0], _cb135[1],
@@ -3896,8 +5820,26 @@ class GraphAnalyzer:
                             return self._cached(cache_key, AnalysisResult(
                                 code=1,
                                 reason=(f"framework callback parameter '{uname}' "
-                                        f"({_cb135[0]}.{_cb135[1]}, deserialized XML content)"),
+                                        f"({_cb135[0]}.{_cb135[1]}, {_cb_kind135})"),
                                 chain=[{"step": "callback_source", "vid": up_vid,
+                                        "name": uname, "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                        # Fix 172d (CVE-2024-57521 RuoYi): un-annotated
+                        # parameter of a Spring handler method (@PostMapping/
+                        # @GetMapping/... on the method) is an implicit
+                        # @RequestParam / @ModelAttribute — HTTP input.
+                        _sp172d = (self._spring_handler_param_source(up_vid)
+                                   if self.language == "java" else None)
+                        if _sp172d is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (Spring handler %s param, controllable)",
+                                uname, up_vid, _sp172d,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=f"Spring handler parameter '{uname}' (@{_sp172d} request binding)",
+                                chain=[{"step": "spring_handler_source", "vid": up_vid,
                                         "name": uname, "code": 1}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0)))
@@ -3987,6 +5929,29 @@ class GraphAnalyzer:
                                 sorted(self._edge_out(_bridge_fn, "own"), key=lambda e: e.target)
                                 if _vattr(self.graph.vs[pe.target], "label", "")
                                 == NodeLabel.PARAMETER.value]
+                            # Fix 167f (CVE-2026-32871 FastMCP): python
+                            # method formals include the receiver `self` as
+                            # param[0], but the call-site ast children with
+                            # role=arg EXCLUDE it (the receiver rides its own
+                            # role=receiver edge).  Binding by raw position
+                            # was off-by-one: RequestDirector.build(route,
+                            # flat_args, base_url) called as
+                            # self._director.build(self._route, arguments,
+                            # base_url) bound route↔arguments and
+                            # flat_args↔base_url — every python method param
+                            # trace could inherit the WRONG caller arg's
+                            # taint (FastMCP fixed tree: route (clean spec
+                            # object) inherited the tainted `arguments`,
+                            # defeating the urllib.parse.quote sanitizer).
+                            # Python-only: PHP/JS/Java/Ruby never declare the
+                            # receiver as a formal param, so their binding
+                            # stays positional as before.
+                            _lead_recv_167f = False
+                            if (_fparams and self.language == "python"):
+                                _p0_nm = str(_vattr(self.graph.vs[_fparams[0]],
+                                                    "name", "") or "")
+                                if _p0_nm in ("self", "this", "cls"):
+                                    _lead_recv_167f = True
                             try:
                                 _fpos = _fparams.index(up_vid)
                             except ValueError:
@@ -4011,13 +5976,77 @@ class GraphAnalyzer:
                                             and str(_vattr(v2, "name", "")).rsplit(".", 1)[-1]
                                                 .strip(chr(39) + chr(34)) == _short
                                             and _vattr(v2, "type", "") in _CALL_TYPES]
+                                        # Memo keeps the UNFILTERED same-name
+                                        # site list: the Fix 172c owner filter
+                                        # below is per bridge function, and two
+                                        # functions sharing a short name
+                                        # (A.create / B.create) must each see
+                                        # the full list — a filtered list in
+                                        # the memo would hide B's real call
+                                        # sites whenever A was traced first.
                                         _memo2[_short] = list(_sites)
+                                    # Fix 172c (CVE-2024-57521 RuoYi): java
+                                    # class-qualified call sites must name
+                                    # the OWNER class.  ``GenController.create
+                                    # (String sql)`` has no use-edge call
+                                    # sites (Spring dispatches it), and the
+                                    # bare-name scan bound
+                                    # ``WorkbookFactory.create(is)`` (ExcelUtil
+                                    # :334) onto it — the ExcelUtil InputStream
+                                    # parameter then "proved" the controller's
+                                    # ``sql`` controllable (a fabricated source;
+                                    # the direct PB returned code=1 "network
+                                    # stream parameter 'is'").  A Capitalized
+                                    # receiver segment is a class/static
+                                    # qualifier by Java convention, and a
+                                    # static-qualified call can only target a
+                                    # method of THAT class — a different
+                                    # class name is a structural mismatch, never
+                                    # a call site of this function.  ``this.``/
+                                    # ``super.`` qualifiers and lowercase
+                                    # variable receivers keep the legacy
+                                    # name-only binding.
+                                    if self.language == "java" and _sites:
+                                        _owner172 = ""
+                                        for _oe in self._edge_in(_bridge_fn, "own"):
+                                            if _vattr(self.graph.vs[_oe.source], "label", "") == "class":
+                                                _owner172 = str(_vattr(self.graph.vs[_oe.source], "name", "") or "").strip("'\"")
+                                                break
+                                        if not _owner172:
+                                            _fn172 = str(_vattr(self.graph.vs[_bridge_fn], "fullname", "") or "")
+                                            if "." in _fn172:
+                                                _owner172 = _fn172.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+                                        if _owner172:
+                                            _keep172 = []
+                                            for _sv in _sites:
+                                                _onm = str(_vattr(self.graph.vs[_sv], "name", "") or "")
+                                                if "." in _onm:
+                                                    _pre = _onm.rsplit(".", 1)[0].rsplit(".", 1)[-1].strip("'\"()")
+                                                    if (_pre and _pre[0].isupper()
+                                                            and _pre != _owner172):
+                                                        continue
+                                                _keep172.append(_sv)
+                                            _sites = _keep172
+                                    # (memo already holds the unfiltered list)
                                 for _csite in _sites:
                                     _cargs = [
                                         ae.target for ae in
                                         sorted(self._edge_out(_csite, "ast"), key=lambda e: e.target)
                                         if _vattr(ae, "role", "") == "arg"]
-                                    if len(_cargs) <= _fpos:
+                                    # Fix 167f: offset the formal position by
+                                    # the receiver slot when THIS call site is
+                                    # a receiver-style method call and the
+                                    # formals declare the receiver.  Static
+                                    # call sites against a self-bearing
+                                    # formals list keep the raw position.
+                                    _bind_pos_167f = _fpos
+                                    if (_lead_recv_167f and _fpos >= 0
+                                            and any(
+                                                _vattr(_re167, "role", "") == "receiver"
+                                                for _re167 in
+                                                self._edge_out(_csite, "ast"))):
+                                        _bind_pos_167f = _fpos - 1
+                                    if _bind_pos_167f < 0 or len(_cargs) <= _bind_pos_167f:
                                         continue
                                     # Fix 53-perf: same frame-cap as the 52k
                                     # dep recursion — the 52s callsite bridge
@@ -4030,7 +6059,7 @@ class GraphAnalyzer:
                                     self._pb_dep_depth = _pd52s + 1
                                     try:
                                         _res = self.parameters_back(
-                                            _cargs[_fpos], context_vid=None,
+                                            _cargs[_bind_pos_167f], context_vid=None,
                                             max_depth=max_depth - depth)
                                     finally:
                                         self._pb_dep_depth = _pd52s
@@ -4045,6 +6074,40 @@ class GraphAnalyzer:
                                 _pidx = int(_pidx)
                             except (TypeError, ValueError):
                                 _pidx = 0
+                            # Fix 155e (CVE-2026-61649): PHP param NODES carry
+                            # no index attribute — the position lives on the
+                            # ctor→param own edge ('index': '0'/'1').  Reading
+                            # the node attr made _pidx ALWAYS 0, so the bridge
+                            # matched the FIRST actual at every site
+                            # (probeA2: RSSDashlet ctor $def ← arg0 $id
+                            # instead of arg1 $opts — the only reason the
+                            # static harness detected was that its $id was
+                            # itself request-tainted).  Own-edge index first,
+                            # then 52t-style declaration order of the ctor's
+                            # param children.
+                            if self.language == "php":
+                                _pidx155 = None
+                                for _oe155 in self._edge_in(up_vid, "own"):
+                                    _oi155 = _vattr(_oe155, "index", "")
+                                    if _oi155 not in ("", None):
+                                        try:
+                                            _pidx155 = int(_oi155)
+                                        except (TypeError, ValueError):
+                                            _pidx155 = None
+                                        break
+                                if _pidx155 is None:
+                                    _fp155 = [
+                                        pe.target for pe in
+                                        sorted(self._edge_out(_ctor_fn2, "own"),
+                                               key=lambda e: e.target)
+                                        if _vattr(self.graph.vs[pe.target],
+                                                  "label", "")
+                                        == NodeLabel.PARAMETER.value]
+                                    try:
+                                        _pidx155 = _fp155.index(up_vid)
+                                    except ValueError:
+                                        _pidx155 = 0
+                                _pidx = _pidx155
                             # sibling new-calls of the same class
                             # Fix 52s-4: class keys can carry quotes (dual-node
                             # stub form 'ClassName'); strip and retry.
@@ -4097,25 +6160,81 @@ class GraphAnalyzer:
                                                 break
                                     _memo3[_cls_short] = list(_found)
                                     _sites52s = list(_found)
+                            # Fix 155d (CVE-2026-61649): PHP dynamic-new
+                            # ctor sites.  `new $cls(...)` — the class
+                            # EXPRESSION is data (op name starts with '$') —
+                            # never resolves a class, so its use edge binds a
+                            # '$cls' stub that matches no ctor and the site
+                            # is invisible to every 52s lookup: each ctor
+                            # param of each class dead-ends as an unresolved
+                            # entry parameter.  A dynamic new can construct
+                            # ANY corpus class, so union ALL dynamic-new
+                            # sites into the candidate set (sound
+                            # over-approximation mirroring the Fix 155c
+                            # receiver-dispatch fan).  php only; the site
+                            # list is memoized once; capped to bound fan-out
+                            # on dynamic-new-heavy corpora.
+                            if self.language == "php":
+                                _dyn155 = getattr(self, "_dynnew_sites", None)
+                                if _dyn155 is None:
+                                    _dyn155 = []
+                                    for v3 in self._nlbl.get(
+                                            NodeLabel.OPERATOR.value, []):
+                                        if _vattr(self.graph.vs[v3],
+                                                  "type", "") != "new":
+                                            continue
+                                        if str(_vattr(self.graph.vs[v3],
+                                                      "name", "")).startswith("$"):
+                                            _dyn155.append(v3)
+                                    self._dynnew_sites = _dyn155
+                                if _dyn155:
+                                    for _dv in _dyn155[:64]:
+                                        if _dv not in _sites52s:
+                                            _sites52s.append(_dv)
                             for _nv in _sites52s:
-                                for _ae in self._edge_out(_nv, "ast"):
-                                    if _vattr(_ae, "role", "") != "arg":
-                                        continue
-                                    _ai = _vattr(_ae, "index")
+                                # Fix 155e (CVE-2026-61649): the actual's
+                                # position is the ast-arg edge's 'arg_index'
+                                # ('0'/'1'); the edge's 'index' attr is EMPTY
+                                # on php ast args, so the old read made _ai 0
+                                # and the bridge always took the FIRST arg.
+                                # Fallback: positional order among the site's
+                                # arg edges (52t-style, sorted by vid).
+                                _aedges155 = [
+                                    ae for ae in
+                                    sorted(self._edge_out(_nv, "ast"),
+                                           key=lambda e: e.target)
+                                    if _vattr(ae, "role", "") == "arg"]
+                                for _aepos155, _ae in enumerate(_aedges155):
+                                    _ai155 = _vattr(_ae, "arg_index", "")
+                                    if _ai155 in ("", None):
+                                        _ai155 = _vattr(_ae, "index", "")
                                     try:
-                                        _ai = int(_ai)
+                                        _ai = int(_ai155)
                                     except (TypeError, ValueError):
-                                        _ai = 0
+                                        _ai = _aepos155
                                     if _ai == _pidx:
                                         _argv = _ae.target
                                         break
                                 if _argv is not None:
                                     break
                             if _argv is not None:
-                                _res = self.parameters_back(
-                                    _argv, context_vid=None, max_depth=max_depth - depth)
-                                if _res is not None and _res.is_controllable:
-                                    return self._cached(cache_key, _res)
+                                # Fix 155f (CVE-2026-61649): a ternary/
+                                # conditional actual (`new $cls($id,
+                                # isset(...) ? $x : array())`, MySugar.php:168)
+                                # is a BRANCH node with no dfg in-edges —
+                                # tracing from the branch itself dead-ends.
+                                # Expand to the branch's VALUE arms
+                                # (iftrue/iffalse; the guard condition is
+                                # excluded — it never flows into the result)
+                                # and trace each arm; a plain actual passes
+                                # through unchanged.
+                                _argvs155 = self._155_branch_arg_arms(_argv)
+                                for _av155 in _argvs155:
+                                    _res = self.parameters_back(
+                                        _av155, context_vid=None,
+                                        max_depth=max_depth - depth)
+                                    if _res is not None and _res.is_controllable:
+                                        return self._cached(cache_key, _res)
                                 # fall through to entry-param fallback below
                     if not list(self._get_dfg_sources(up_vid)):
                         # For Java/Kotlin: check if this is a framework-injected
@@ -4222,6 +6341,28 @@ class GraphAnalyzer:
                             chain=[{"step": "annotated_source", "vid": up_vid,
                                     "name": uname, "code": 1}],
                             path=new_path, expr_lineno=_vattr(uv, "lineno", 0)))
+                if (self.language == "php" and uname == "$GLOBALS"
+                        and ulabel == NodeLabel.IDENTIFIER.value):
+                    # Fix 149a companion: `$GLOBALS['X']['key']` used directly
+                    # as a value (arg-position form — the dfg anchors at the
+                    # $GLOBALS base, member children hang off ast/member
+                    # edges).  Consult the global-snapshot store through the
+                    # first member child; non-snapshot globals fall through.
+                    _g149name = None
+                    for _e149 in self._edge_out(up_vid, "member"):
+                        _cn149 = _vattr(self.graph.vs[_e149.target], "name", "")
+                        if _cn149 and self._global_snapshot_store_source(_cn149):
+                            _g149name = _cn149
+                            break
+                    if _g149name:
+                        return self._cached(cache_key, AnalysisResult(
+                            code=1,
+                            reason=(f"global-snapshot store '$GLOBALS[{_g149name}]' "
+                                    f"(superglobal snapshot, PHP global reference)"),
+                            chain=[{"step": "global_snapshot_source", "vid": up_vid,
+                                    "name": f"$GLOBALS.{_g149name}", "code": 1}],
+                            path=new_path,
+                            expr_lineno=_vattr(uv, "lineno", 0)))
                 if self._is_source_variable(uname):
                     # $_SERVER/$_FILES have mixed controllability per key — check if all
                     # member children in this file are non-source keys
@@ -4491,6 +6632,14 @@ class GraphAnalyzer:
                     # hook name in arg0 when only arg1 flows to return).
                     _bk_passthrough = None
                     _is_safe_call = False
+                    # Fix 191f (CVE-2025-67325): inside an upload DESTINATION
+                    # walk, extension/filename extractors are NOT sanitizers —
+                    # the extension they return IS the client-chosen payload.
+                    # ``$ext = pathinfo($file['rename'], PATHINFO_EXTENSION);
+                    #  $imgPath = $dir.($key+1).'.'.$ext;`` must stay tainted
+                    # (QloApps qlohotelreview GT); outside this context both
+                    # keep the builtin_knowledge safe=True verdict.
+                    _extract191 = False
                     if utype == "call":
                         _callee = self._resolve_callee_name(up_vid)
                         if _callee:
@@ -4498,14 +6647,17 @@ class GraphAnalyzer:
                             if _bk and _callee in _bk:
                                 _entry = _bk[_callee]
                                 if isinstance(_entry, dict):
-                                    if _entry.get("safe"):
+                                    _extract191 = self._is_upload_dst_filename_extractor(_callee)
+                                    if _extract191:
+                                        _bk_passthrough = {0}
+                                    elif _entry.get("safe"):
                                         _is_safe_call = True
                                     elif not _entry.get("safe"):
                                         _bk_passthrough = set(_entry.get("passthrough", []))
                         # Also check function summary (user-defined functions
                         # whose return value was determined safe by
                         # build_function_summaries, e.g. checkbox→h→htmlspecialchars)
-                        if not _is_safe_call:
+                        if not _is_safe_call and not _extract191:
                             _up_taint = _vattr(uv, "taint_type", "")
                             if _up_taint == "safe":
                                 _is_safe_call = True
@@ -4670,6 +6822,14 @@ class GraphAnalyzer:
                         and not _js_prop_read:
                     callee = self._qualify_callee(
                         up_vid, self._resolve_callee_name(up_vid))
+                    # Fix 169e (CVE-2024-44065): framework request-source
+                    # accessor call — see _framework_source_callee.
+                    if callee and self._framework_source_callee(callee):
+                        return self._cached(cache_key, AnalysisResult(
+                            code=1, reason=f"framework source member '{callee}' (Fix 169e)",
+                            chain=[{"step": "framework_source_member", "vid": up_vid,
+                                    "name": callee, "code": 1}],
+                            path=new_path, expr_lineno=_vattr(uv, "lineno", 0)))
                     # Fix 52g: a repair call nested as an ARG of a non-safe
                     # outer call does not decide the outer return value
                     # (same semantics as the 52f safe short-circuit veto).
@@ -4829,6 +6989,35 @@ class GraphAnalyzer:
                                     if _src_recv_99:
                                         # Fix 99 veto — source receiver; the
                                         # same-name safe def is a hijack.
+                                        break
+                                    # Fix 178c (CVE-2026-133637, Apache Struts
+                                    # S2-081): java OWN-SOURCE veto.  The call
+                                    # op carries its own taint_type="source"
+                                    # from enrich_taint — for
+                                    # `constraintViolation.getMessage()` that is
+                                    # the Fix 79/178a typed-receiver proof
+                                    # (receiver DECLARED as ConstraintViolation,
+                                    # a registered type-qualified source member).
+                                    # A same-NAME def that is not even a use
+                                    # target of this call (here
+                                    # ValidatorSupport.getMessage, summarised
+                                    # "safe" because its body returns a field)
+                                    # is a bare-name coincidence, not callee
+                                    # identity (Fix 101 doctrine: a bare-name
+                                    # 'safe' is a veto that needs identity
+                                    # proof).  Letting it preempt Rule 3c killed
+                                    # the GT chain on the full 6.12.0 tree
+                                    # (BeanValidationInterceptor :138 → :141)
+                                    # while the plugin-only mini fired — the
+                                    # enrich annotation is the more specific
+                                    # evidence for THIS call and wins.  The
+                                    # direct use-target branch above is left
+                                    # as is (its def IS bound to the call); the
+                                    # python-scoped 99/142h vetoes keep their
+                                    # own semantics.  Java-gated on purpose:
+                                    # the PHP bare-name calibration (Fix 97/131)
+                                    # is anchor-tested separately.
+                                    if self.language == "java" and up_taint == "source":
                                         break
                                     # Fix 142h: same identity proof as the
                                     # direct branch — a different-class
@@ -5611,6 +7800,25 @@ class GraphAnalyzer:
                                 # deliberately NOT in this set.
                                 _orm_builder = callee.rsplit(".", 1)[-1] in _ORM_QUERY_BUILDER_METHODS
                                 _pt_hit = None
+                                # Fix 167h3 (2026-12-02): _rep167h MUST be
+                                # initialized here, outside the
+                                # ``if not _orm_builder`` branch.  The 167h
+                                # repaired-algebra below is evaluated for
+                                # ORM-builder callees too (e.g. a plain
+                                # ``.update()`` matched by the Fix 92 set),
+                                # and an unbound local raised NameError
+                                # inside the enclosing try — the whole
+                                # unresolved-call analysis aborted and the
+                                # taint chain through it was lost.
+                                # Live proof: langflow repro
+                                # file_content_retriever.py:171
+                                # (txt_path.write_text) disappeared on
+                                # 6c204197 and returns with this line
+                                # (probe unbound167: "UNBOUND update
+                                # lang=python"); TREE2 FastMCP pair and
+                                # the full REPRO gate are the
+                                # regression guards.
+                                _rep167h = None
                                 # NOTE (Fix 130 investigation, 2026-11-20): do
                                 # NOT exclude 'array' pseudo-calls here.  The
                                 # array-literal arg scan is the ONLY channel
@@ -5625,10 +7833,114 @@ class GraphAnalyzer:
                                 # stub-intersection hole (see Fix 130).
                                 if not _orm_builder:
                                     _dbg_pbarms = os.environ.get("KM_DBG_PBARMS")
+                                    # Fix 167g (CVE-2026-32871 FastMCP): the
+                                    # unresolved-call arg passthrough must
+                                    # respect builtin_knowledge passthrough
+                                    # indices — an argument NOT in the list
+                                    # never flows into the call's return.
+                                    # str.replace(old, new) embeds only the
+                                    # REPLACEMENT (arg 1): a tainted f-string
+                                    # key as arg 0 (FastMCP _build_url's
+                                    # `placeholder` built from the tainted
+                                    # path-param NAME) leaked through
+                                    # `.replace(placeholder, ...)` and kept
+                                    # the FIXED (quote-encoded) tree firing
+                                    # httpx.Request.  Plain calls consult
+                                    # KNOWLEDGE[<callee>], method calls
+                                    # KNOWLEDGE['__method__.<callee>'] — the
+                                    # 167b widening of __method__.replace to
+                                    # ["this", 1] becomes live here.  Python-
+                                    # gated: PHP/Java tables keep their legacy
+                                    # walk-everything semantics (anchor-safe);
+                                    # callees without a knowledge entry are
+                                    # unfiltered (legacy behavior).
+                                    _bkpt_167g = None
+                                    if self.language == "python":
+                                        try:
+                                            _cal167 = self._resolve_callee_name(up_vid)
+                                            if _cal167:
+                                                _bk167 = self._load_builtin_knowledge(self.language)
+                                                if _bk167:
+                                                    _ent167 = None
+                                                    if utype == OperatorType.METHOD_CALL.value:
+                                                        # Fix 167i (CVE-2026-32871 FastMCP):
+                                                        # _resolve_callee_name renders method
+                                                        # calls receiver-qualified
+                                                        # ("path_params.items", "quote.replace"),
+                                                        # so the __method__.<name> lookup
+                                                        # missed for every non-bare resolution
+                                                        # and the passthrough filter + 167h
+                                                        # receiver walk never armed — the
+                                                        # empty-shell fallback then severed
+                                                        # loop-target binding (param_value
+                                                        # stayed inconclusive past a tainted
+                                                        # .items()) and hid the quote() repair
+                                                        # on chained calls.  Use the METHOD
+                                                        # TAIL segment: __method__.<tail> is
+                                                        # keyed by the bare method name.
+                                                        _mk167 = f"__method__.{_cal167.rsplit('.', 1)[-1]}"
+                                                        if _mk167 in _bk167:
+                                                            _ent167 = _bk167[_mk167]
+                                                    elif _cal167 in _bk167:
+                                                        _ent167 = _bk167[_cal167]
+                                                    if (isinstance(_ent167, dict)
+                                                            and not _ent167.get("safe")):
+                                                        _bkpt_167g = set(
+                                                            _ent167.get("passthrough", []))
+                                        except Exception:
+                                            _bkpt_167g = None
+                                    # Fix 167h (CVE-2026-32871 FastMCP): the
+                                    # passthrough index set may name the
+                                    # RECEIVER slot ('this') — the arg loop
+                                    # below only visits role=arg children,
+                                    # so the receiver channel was never
+                                    # walked even when the knowledge entry
+                                    # certifies the result embeds it.
+                                    # FastMCP's fixed tree:
+                                    # quote(str(param_value), safe="")
+                                    #   .replace(".", "%2E") — the receiver
+                                    # of the inner .replace IS the quote()
+                                    # repair call; skipping it made the
+                                    # body chain inconclusive and the afr
+                                    # deps fallback resurrected the taint
+                                    # past the sanitizer (fixed tree kept
+                                    # firing httpx.Request).  Resolve the
+                                    # receiver vid here, walk it after the
+                                    # args, and carry BOTH verdicts:
+                                    # code=1 (taint) into _pt_hit, code=2
+                                    # (proven repair) into _rep167h.
+                                    _recv167h = None
+                                    if (self.language == "python"
+                                            and utype == OperatorType.METHOD_CALL.value
+                                            and _bkpt_167g is not None
+                                            and "this" in _bkpt_167g):
+                                        try:
+                                            for _ae in self._edge_out(up_vid, "ast"):
+                                                if _vattr(_ae, "role", "") != "receiver":
+                                                    continue
+                                                _rv167h = _ae.target
+                                                if _vattr(self.graph.vs[_rv167h], "label", "") in (
+                                                        NodeLabel.IDENTIFIER.value,
+                                                        NodeLabel.OPERATOR.value):
+                                                    _recv167h = _rv167h
+                                                break
+                                        except Exception:
+                                            _recv167h = None
+                                    _rep167h = None
                                     try:
                                         for _ae in self._edge_out(up_vid, "ast"):
                                             if _vattr(_ae, "role", "") != "arg":
                                                 continue
+                                            if _bkpt_167g is not None:
+                                                _aidx167 = _vattr(_ae, "arg_index", None)
+                                                if isinstance(_aidx167, str):
+                                                    try:
+                                                        _aidx167 = int(_aidx167)
+                                                    except (TypeError, ValueError):
+                                                        _aidx167 = None
+                                                if (_aidx167 is not None
+                                                        and _aidx167 not in _bkpt_167g):
+                                                    continue
                                             _av = _ae.target
                                             if _vattr(self.graph.vs[_av], "label", "") in (
                                                     NodeLabel.IDENTIFIER.value, NodeLabel.OPERATOR.value):
@@ -5641,8 +7953,41 @@ class GraphAnalyzer:
                                                 if _pr.code == 1:
                                                     _pt_hit = (_av, _pr)
                                                     break
+                                                # Fix 167h: a proven repair on a
+                                                # passthrough member must not
+                                                # vanish into inconclusive (the
+                                                # empty-shell fallback below
+                                                # records inconclusive AFTER
+                                                # this block and beats any
+                                                # exhaustion-level repair).
+                                                # Collected here, decided after
+                                                # all members are walked.
+                                                if (_pr.code == 2
+                                                        and _rep167h is None
+                                                        and self.language == "python"):
+                                                    _rep167h = (_av, _pr)
                                     except Exception:
                                         _pt_hit = None
+                                    # Fix 167h: walk the receiver when the
+                                    # knowledge entry certifies 'this' flows
+                                    # into the result.  Bounded like every
+                                    # other recursive member walk; the loop
+                                    # phi cycle (url_path = url_path.replace(
+                                    # ...)) terminates via the max_depth
+                                    # floor, never recursion.
+                                    if (_recv167h is not None and _pt_hit is None):
+                                        try:
+                                            _prr167h = self.parameters_back(
+                                                _recv167h, context_vid=up_vid,
+                                                max_depth=max(max_depth - depth, 6))
+                                            if _prr167h is not None:
+                                                if _prr167h.code == 1:
+                                                    _pt_hit = (_recv167h, _prr167h)
+                                                elif (_prr167h.code == 2
+                                                        and _rep167h is None):
+                                                    _rep167h = (_recv167h, _prr167h)
+                                        except Exception:
+                                            pass
                                 if _pt_hit is not None:
                                     _av, _pr = _pt_hit
                                     return self._cached(cache_key, AnalysisResult(
@@ -5650,6 +7995,55 @@ class GraphAnalyzer:
                                         reason=f"unresolved call passthrough: arg traces to source ({_pr.reason[:60]})",
                                         chain=[{"step": "call_arg", "vid": _av,
                                                 "name": _vattr(self.graph.vs[_av], "name", ""), "code": 1}] + _pr.chain[:2],
+                                        path=new_path + [_av],
+                                        expr_lineno=_vattr(self.graph.vs[up_vid], "lineno", 0)))
+                                # Fix 167h (CVE-2026-32871 FastMCP): passthrough
+                                # algebra.  The passthrough index set (or, for
+                                # unfiltered callees, the walked args) IS the
+                                # certified dataflow into this call's return.
+                                # All members walked, none traces to a source
+                                # (no code=1), at least one carries a PROVEN
+                                # repair (code=2) — the return is repaired.
+                                # Without this, the repair died at the
+                                # empty-shell inconclusive fallback and the
+                                # caller-side channels (afr deps, 52k dep
+                                # chase) resurrected the taint past the
+                                # sanitizer: FastMCP's fixed tree kept
+                                # reporting httpx.Request because
+                                # quote(str(param_value), safe="") was
+                                # invisible once its member verdict turned
+                                # inconclusive.  code=1 always wins first
+                                # (checked above); this only fires on the
+                                # no-taint-found path.  Python-gated like
+                                # 167g (PHP/Java tables keep legacy
+                                # walk-everything semantics, anchor-safe).
+                                # Fix 167h2 (regression, 2026-12-02): the
+                                # comment above claimed python-gating but
+                                # the code was NOT gated (only
+                                # _bkpt_167g/_recv167h were) — PHP
+                                # unresolved-call passthroughs hitting ANY
+                                # arg code=2 short-circuited to "repaired"
+                                # BEFORE the 145c receiver passthrough and
+                                # the remaining PHP fallback channels could
+                                # establish controllability, killing TP
+                                # chains corpus-wide (anchor osticket task
+                                # 8564 -17 rows: 16x CVI 1000 XSS +
+                                # class.cli.php:104 1017 + i18n.php:314
+                                # 10003; repro CalDAVProvider 1008,
+                                # EmployerService 1006, MySQLi 1006 all
+                                # 1→0).  Both the recording above and this
+                                # return now carry the language gate;
+                                # MySQLi mini A/B (task 8569 HEAD=1 row,
+                                # 8572 ungated=0, 8573 gated=1) is the
+                                # causality proof.
+                                if (_rep167h is not None
+                                        and self.language == "python"):
+                                    _av, _pr = _rep167h
+                                    return self._cached(cache_key, AnalysisResult(
+                                        code=2,
+                                        reason=f"unresolved call passthrough: member repaired ({_pr.reason[:60]})",
+                                        chain=[{"step": "call_arg_repaired", "vid": _av,
+                                                "name": _vattr(self.graph.vs[_av], "name", ""), "code": 2}] + _pr.chain[:2],
                                         path=new_path + [_av],
                                         expr_lineno=_vattr(self.graph.vs[up_vid], "lineno", 0)))
                                 # Fix 145c (CVE-2026-124468 OpenEMR): php
@@ -5759,6 +8153,103 @@ class GraphAnalyzer:
                                                     "code": 1}] + _rr.chain[:2],
                                             path=new_path + [_rsrc],
                                             expr_lineno=_vattr(uv, "lineno", 0)))
+                                # Fix 193a (CVE-2026-57308 Apache Syncope): java
+                                # receiver passthrough on unresolved method
+                                # calls — the 145c php doctrine.  JPAAuditEventDAO
+                                # builds `queryString += " ORDER BY " +
+                                # pageable.getSort().stream().map(clause ->
+                                # ...).collect(Collectors.joining(","))` and
+                                # hands it to createNativeQuery; `pageable` is
+                                # a proven-tainted parameter (cg-bound from
+                                # the REST handler), but every hop is an
+                                # external Spring Data / JDK stream method
+                                # bound to an empty-shell stub and none takes
+                                # a tainted ARG, so the arg walk found nothing
+                                # and the chain parked at `collect` while the
+                                # receiver was provably tainted.  Walk the
+                                # receiver (dfg in-edge that is not an ast arg
+                                # of this op) and carry its code=1.  Gate:
+                                # receiver must itself resolve code=1 — this
+                                # never manufactures a verdict, it only carries
+                                # one across the accessor hop; boolean/int/
+                                # Class accessors (length, isEmpty, ...) are
+                                # excluded (_JAVA_RECEIVER_PT_NON_VALUE_TAILS).
+                                if (self.language == "java"
+                                        and utype in (OperatorType.METHOD_CALL.value,
+                                                      OperatorType.STATIC_CALL.value)
+                                        and callee.rsplit(".", 1)[-1]
+                                        not in _JAVA_RECEIVER_PT_NON_VALUE_TAILS):
+                                    _arg_vids193 = set()
+                                    try:
+                                        for _ae in self._edge_out(up_vid, "ast"):
+                                            if _vattr(_ae, "role", "") == "arg":
+                                                _arg_vids193.add(_ae.target)
+                                    except Exception:
+                                        _arg_vids193 = set()
+                                    # Fix 193b (CVE-2026-57308 Apache Syncope):
+                                    # the java receiver DFG is bidirectional
+                                    # (call op ↔ receiver param), so this walk
+                                    # must not re-enter a node that an
+                                    # ENCLOSING receiver frame is still
+                                    # resolving.  `pageable.getSort().
+                                    # stream().map().collect()`'s receiver
+                                    # walk reached the `pageable` parameter,
+                                    # whose BFS walked straight back into the
+                                    # same call op, whose receiver walk
+                                    # re-entered `pageable` — 691 nested
+                                    # queries until the hop budget died and
+                                    # the real call-site binding (code=1 from
+                                    # `pageable(auditQuery)`) was never
+                                    # dequeued.  The outer frame owns that
+                                    # question and keeps exploring its other
+                                    # branches, so a re-entry adds nothing.
+                                    _rs_stack193 = getattr(self, "_pb_recv_stack", None)
+                                    if _rs_stack193 is None:
+                                        _rs_stack193 = set()
+                                        self._pb_recv_stack = _rs_stack193
+                                    _recv_hit193 = None
+                                    try:
+                                        _tail193 = str(callee).rsplit(".", 1)[-1]
+                                        for _re in self._edge_in(up_vid, "dfg"):
+                                            _rsrc = _re.source
+                                            if _rsrc in _arg_vids193:
+                                                continue
+                                            _rl = _vattr(self.graph.vs[_rsrc], "label", "")
+                                            if _rl not in (NodeLabel.IDENTIFIER.value,
+                                                           NodeLabel.PARAMETER.value,
+                                                           NodeLabel.OPERATOR.value):
+                                                continue
+                                            if (_rl == NodeLabel.IDENTIFIER.value
+                                                    and str(self.graph.vs[_rsrc]["name"] or "")
+                                                    == _tail193):
+                                                continue  # the callee identifier itself
+                                            if _rsrc in _rs_stack193:
+                                                continue  # receiver cycle (Fix 193b)
+                                            # Full frame budget (like 137h): the
+                                            # receiver may sit several cg hops
+                                            # from the source (handler → logic
+                                            # → DAO), a 6-frame floor parks it.
+                                            _rs_stack193.add(_rsrc)
+                                            try:
+                                                _rr = self.parameters_back(
+                                                    _rsrc, context_vid=up_vid)
+                                            finally:
+                                                _rs_stack193.discard(_rsrc)
+                                            if _rr.code == 1:
+                                                _recv_hit193 = (_rsrc, _rr)
+                                                break
+                                    except Exception:
+                                        _recv_hit193 = None
+                                    if _recv_hit193 is not None:
+                                        _rsrc, _rr = _recv_hit193
+                                        return self._cached(cache_key, AnalysisResult(
+                                            code=1,
+                                            reason=f"receiver passthrough (java): ({_rr.reason[:70]})",
+                                            chain=[{"step": "call_receiver", "vid": _rsrc,
+                                                    "name": _vattr(self.graph.vs[_rsrc], "name", ""),
+                                                    "code": 1}] + (_rr.chain or [])[:2],
+                                            path=new_path + [_rsrc],
+                                            expr_lineno=_vattr(uv, "lineno", 0)))
                                 # Empty shell: no return, no params, no taint
                                 # annotation. Stop taint propagation through
                                 # this call's DFG upstream.
@@ -5790,6 +8281,53 @@ class GraphAnalyzer:
                                     and _vattr(uv, "type", "") == "method_call"
                                     and str(callee).rsplit(".", 1)[-1]
                                     in _PY_CONTAINER_MUTATORS_142J)
+                                # Fix 191g (CVE-2025-67325): inside the
+                                # DESTINATION-path walk of an upload sink an
+                                # unresolved method is a filename TRANSFORM,
+                                # not a fresh-object accessor.  QloApps
+                                # qlohotelreview builds the extension through
+                                # ``Tools::strtolower(Tools::substr(
+                                # $_FILES[$k]['name'][$i], -5))``; PrestaShop
+                                # generates the ``Tools extends ToolsCore``
+                                # alias at runtime, so only ToolsCore is on
+                                # disk and the static call never resolves —
+                                # the extension leg died inconclusive and the
+                                # whole destination path fell back to "safe"
+                                # through a sibling arithmetic leg.  The 4d-2
+                                # doctrine (``$repo->find($id)`` returns a
+                                # fresh object) governs general code; this
+                                # walk is already scoped to an upload
+                                # DESTINATION path, where a transform of the
+                                # client filename keeps the attacker-chosen
+                                # extension.  Proven taint only: the arg must
+                                # itself resolve code=1, so the rule can
+                                # never manufacture a verdict.
+                                if (self.language == "php"
+                                        and getattr(self, "_upload_dst_arg_depth", 0) > 0):
+                                    for _ae191g in self._edge_out(up_vid, "ast"):
+                                        if _vattr(_ae191g, "role", "") != "arg":
+                                            continue
+                                        _av191g = _ae191g.target
+                                        if _vattr(self.graph.vs[_av191g], "label", "") not in (
+                                                NodeLabel.IDENTIFIER.value,
+                                                NodeLabel.OPERATOR.value):
+                                            continue
+                                        _pr191g = self.parameters_back(
+                                            _av191g, context_vid=up_vid,
+                                            max_depth=max(max_depth - depth, 6))
+                                        if _pr191g is not None and _pr191g.code == 1:
+                                            return self._cached(cache_key, AnalysisResult(
+                                                code=1,
+                                                reason=(f"upload-dst transform '{callee}' "
+                                                        f"passes arg taint "
+                                                        f"({_pr191g.reason[:60]})"),
+                                                chain=[{"step": "upload_dst_transform",
+                                                        "vid": _av191g,
+                                                        "name": _vattr(self.graph.vs[_av191g],
+                                                                       "name", ""),
+                                                        "code": 1}] + (_pr191g.chain or [])[:2],
+                                                path=new_path + [_av191g],
+                                                expr_lineno=_vattr(uv, "lineno", 0)))
                                 if callee == "array" or _py_mut_142j:
                                     pass
                                 elif inconclusive_fallback is None:
@@ -5893,11 +8431,11 @@ class GraphAnalyzer:
                                 # Check ALL branches in the node's chain,
                                 # not just the innermost one. A variable can
                                 # be protected by a parent branch constraint.
+                                _bg195_skip = False
                                 for branch_vid in cur_branch_chain:
                                     if self.check_branch_constraint(
                                             branch_vid, uname):
-                                        return self._cached(cache_key,
-                                        AnalysisResult(
+                                        _bg195 = AnalysisResult(
                                             code=-1,
                                             reason=f"branch constraint on "
                                                    f"'{uname}' in "
@@ -5908,7 +8446,36 @@ class GraphAnalyzer:
                                                     "name": uname,
                                                     "code": -1}],
                                             path=new_path,
-                                            expr_lineno=_vattr(uv, "lineno", 0)))
+                                            expr_lineno=_vattr(uv, "lineno", 0))
+                                        # Fix 195b (CVE-2026-9198 Langflow): the guarded node may be
+                                        # ONE caller's actual of a formal parameter reached over a function
+                                        # boundary.  The param's dfg in-edges are per-caller bindings, so
+                                        # the branch guard is a PER-CALLER verdict and must not decide the
+                                        # parameter for every other caller: lfx/custom/validate.py
+                                        # `exec(code_obj)` takes `code` from api/v1/validate.py
+                                        # `validate_code(code.code)` (request body) AND from
+                                        # template_validation.py `validate_code(code_value)` inside
+                                        # `if code_value and isinstance(code_value, str)`.  The guarded
+                                        # caller, reached first, returned -1 for the whole walk while PB
+                                        # started AT the parameter still said code=1 (same definition, two
+                                        # verdicts).  Keep the -1 as the exhausted fallback and let the
+                                        # sibling callers' actuals be explored like any other BFS branch;
+                                        # a controllable sibling wins, an all-guarded parameter still ends
+                                        # at the same -1 (single-caller Fix 20a outcome unchanged).
+                                        # python-gated: validated on python corpora only.
+                                        if (crossed_function_boundary
+                                                and self.language == "python"
+                                                and _vattr(self.graph.vs[cur_vid], "label", "")
+                                                == NodeLabel.PARAMETER.value):
+                                            if (param_fallback is None
+                                                    or str(param_fallback.reason or "").startswith(
+                                                        "unresolved entry parameter")):
+                                                param_fallback = _bg195
+                                            _bg195_skip = True
+                                            break
+                                        return self._cached(cache_key, _bg195)
+                                if _bg195_skip:
+                                    continue
 
                 # Continue BFS
                 if ulabel in (NodeLabel.IDENTIFIER.value,
@@ -6372,13 +8939,17 @@ class GraphAnalyzer:
 
         # 策略 3: 在 call 的 own/ast 父节点的子节点中查找 this/self identifier
         parent_vid = None
-        for e in self.graph.es.select(_target=call_vid):
+        # Fix 170 (perf): own/ast in-edges via the label adjacency index
+        # (merged in edge order) instead of an edge-table scan per call.
+        for e in sorted((e for _lb in ("own", "ast") for e in self._edge_in(call_vid, _lb)),
+                        key=lambda _e: _e.index):
             elabel = _vattr(e, "label", "")
             if elabel in ("own", "ast"):
                 parent_vid = e.source
                 break
         if parent_vid is not None:
-            for e in self.graph.es.select(_source=parent_vid):
+            for e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(parent_vid, _lb)),
+                            key=lambda _e: _e.index):
                 elabel = _vattr(e, "label", "")
                 if elabel not in ("own", "ast"):
                     continue
@@ -6538,6 +9109,161 @@ class GraphAnalyzer:
                 stack.append((e.target, d + 1))
         return False
 
+    # Fix 187 (CVE-2026-111223): PHP file-write sinks whose target is a
+    # daemon/system configuration file.  The CONTENT argument is then an
+    # injection surface (CWE-74): the file is consumed by a privileged
+    # daemon/interpreter (strongswan charon, mpd, php-fpm, cron, sshd ...),
+    # so user-controlled text placed in it — even in a "data" key — can
+    # restructure the directive stream (pfSense ipsec.inc:1844 login_banner
+    # -> :1858 file_put_contents("{$g['varetc_path']}/ipsec/strongswan.conf")
+    # -> `}' closes attr{} and plants charon.start-scripts, root exec on
+    # restart).  Evidence-based extension list: the three pfSense CVEs of
+    # the family (strongswan.conf / mpd.secret / php.ini) plus the daemon
+    # config shapes named in the same advisory series (sshguard, Unbound,
+    # OpenVPN *.ovpn, crontab, *_script.sh).  `.php` targets stay with the
+    # Fix 77 predicate (reported under CVI 1017 as before).
+    _PHP_DAEMON_CONFIG_EXTS = (
+        ".conf", ".ini", ".cnf", ".cfg", ".secret", ".secrets", ".ovpn", ".sh")
+    _PHP_DAEMON_CONFIG_NAMES = (
+        "crontab", "sshd_config", "sudoers", "authorized_keys",
+        "hosts", "fstab", "rc.conf", "sysctl.conf",
+        # Fix 188 (CVE-2026-111222): pfSense /var/db/zoneinfo — the web UI
+        # timezone (system.php:288, validation = is_timezone() "does not end
+        # in '/'") is written there by system_timezone_configure()
+        # (system.inc:2380 file_put_contents("/var/db/zoneinfo", $timezone
+        # . "\n")) and read back by the root shell script rc.php_ini_setup
+        # (:164-165 TIMEZONE=$(cat /var/db/zoneinfo)) into the php.ini
+        # heredoc (:220 date.timezone="${TIMEZONE}") — a quote + newline
+        # injects directives (auto_prepend_file -> PHP as root on php-fpm
+        # restart; Netgate SA-26_29).
+        "zoneinfo")
+
+    def _php_daemon_config_leaf(self, raw: str) -> bool:
+        """True when a const string leaf names a daemon config file."""
+        s = str(raw or "").strip().strip("'\"").lower()
+        if not s or s.endswith(".php"):
+            return False
+        base = s.rsplit("/", 1)[-1]
+        return (base.endswith(self._PHP_DAEMON_CONFIG_EXTS)
+                or base in self._PHP_DAEMON_CONFIG_NAMES)
+
+    def _php_daemon_config_target_in_subtree(self, vid: int) -> bool:
+        """Fix 187: True when a const string leaf in this (path) subtree
+        names a daemon/system configuration file (see the table above).
+        Same depth-limited AST walk as _php_exec_target_in_subtree."""
+        stack = [(vid, 0)]
+        seen: set[int] = set()
+        while stack:
+            cur, d = stack.pop()
+            if cur in seen or d > 8:
+                continue
+            seen.add(cur)
+            cv = self.graph.vs[cur]
+            if _vattr(cv, "label", "") == "const":
+                raw = str(_vattr(cv, "name", "") or _vattr(cv, "value", "") or "")
+                if self._php_daemon_config_leaf(raw):
+                    return True
+                continue
+            for e in self._edge_out(cur, "ast"):
+                stack.append((e.target, d + 1))
+        return False
+
+    def _php_write_handle_daemon_config(self, handle_vid: int) -> bool:
+        """Fix 187 (fwrite/fputs form): follow the handle identifier's
+        incoming dfg edges (<= 3 hops) to the ``fopen(<path>, "w")`` call
+        that defined it and apply the daemon-config predicate to the
+        fopen path argument.  pfSense vpn.inc:266 ``$fd = fopen(
+        ".../mpd.secret", "w")`` -> :285 ``fwrite($fd, $mpdsecret)``."""
+        frontier = [handle_vid]
+        seen: set[int] = {handle_vid}
+        for _ in range(3):
+            nxt: list[int] = []
+            for fv in frontier:
+                for e in self._edge_in(fv, "dfg"):
+                    sv = self.graph.vs[e.source]
+                    if _vattr(sv, "label", "") != "operator":
+                        if e.source not in seen:
+                            seen.add(e.source)
+                            nxt.append(e.source)
+                        continue
+                    if _vattr(sv, "type", "") != "call":
+                        continue
+                    _cn = str(_vattr(sv, "name", "") or "")
+                    if _cn.rsplit("\\", 1)[-1].rsplit("::", 1)[-1].lower() not in ("fopen", "fopen_wr"):
+                        continue
+                    args = [ae.target for ae in self._edge_out(e.source, "ast")
+                            if _vattr(ae, "role", "") == "arg"]
+                    if args and self._php_daemon_config_target_in_subtree(args[0]):
+                        return True
+            frontier = nxt
+        return False
+
+    # --- Fix 170 (perf): one-shot indexes replacing per-call whole-graph scans -----
+    # Measured 2026-12-03 on the osticket anchor (367k nodes / 855k edges):
+    # parameters_back spent 98% of a 40-minute sink loop in helpers that did
+    # ``for v in self.graph.vs`` / ``es.select(_source=...)`` per call (a Python
+    # level O(V)/O(E) scan each time).  Every lookup below is answered from an
+    # index built once per analyzer; the predicates are kept byte-for-byte.
+
+    def _php_class_children_index(self) -> dict[str, set[str]]:
+        """parent class name -> direct subclass names (built once)."""
+        idx = getattr(self, "_php_class_children", None)
+        if idx is None:
+            idx = {}
+            for cvi in self._nlbl.get("class", ()):
+                cv = self.graph.vs[cvi]
+                if _vattr(cv, "type", "") != "class":
+                    continue
+                _parent = _vattr(cv, "inherits_from", "")
+                _cn = _vattr(cv, "name", "")
+                if _parent and _cn:
+                    idx.setdefault(_parent, set()).add(_cn)
+            self._php_class_children = idx
+        return idx
+
+    def _php_file_class_order_index(self) -> dict[str, list[tuple[int, str]]]:
+        """file -> [(lineno, class name), ...] sorted by lineno (built once).
+        External stub classes carry lineno 0 and are skipped, exactly as the
+        legacy line-order fallback did."""
+        idx = getattr(self, "_php_file_class_order", None)
+        if idx is None:
+            idx = {}
+            for cvi in self._nlbl.get("class", ()):
+                cv = self.graph.vs[cvi]
+                if _vattr(cv, "type", "") != "class":
+                    continue
+                _f = _vattr(cv, "file_path", "") or _vattr(cv, "path", "")
+                _cl = _vattr(cv, "lineno", 0) or 0
+                _cn = _vattr(cv, "name", "") or ""
+                if _f and _cl > 0 and _cn:
+                    idx.setdefault(_f, []).append((_cl, _cn))
+            for _f in idx:
+                idx[_f].sort()
+            self._php_file_class_order = idx
+        return idx
+
+    def _type_name_index(self) -> dict[tuple[str, str], list[int]]:
+        """(type, name) -> [vid, ...] (built once) for guard lookups that
+        previously walked every vertex looking for e.g. assign nodes with a
+        given name."""
+        idx = getattr(self, "_tname", None)
+        if idx is None:
+            idx = {}
+            for v in self.graph.vs:
+                _vn = _vattr(v, "name", "") or ""
+                if _vn:
+                    idx.setdefault((_vattr(v, "type", "") or "", _vn), []).append(v.index)
+            self._tname = idx
+        return idx
+
+    def _successors_all(self, vid: int) -> list[int]:
+        """Out-neighbours over ALL edge labels in O(deg) (igraph native),
+        falling back to the legacy edge scan only if the binding lacks it."""
+        try:
+            return self.graph.successors(vid)
+        except AttributeError:
+            return [e.target for e in self.graph.es.select(_source=vid)]
+
     def _php_class_closure(self, class_name: str) -> set[str]:
         """Fix 76c: class_name plus all TRANSITIVE subclass names
         (``inherits_from`` records the direct parent only).  Memoized per
@@ -6548,14 +9274,7 @@ class GraphAnalyzer:
             self._php_class_closure_memo = _memo
         if class_name in _memo:
             return _memo[class_name]
-        children: dict[str, set[str]] = {}
-        for cv in self.graph.vs:
-            if (_vattr(cv, "label", "") == "class"
-                    and _vattr(cv, "type", "") == "class"):
-                _parent = _vattr(cv, "inherits_from", "")
-                _cn = _vattr(cv, "name", "")
-                if _parent and _cn:
-                    children.setdefault(_parent, set()).add(_cn)
+        children = self._php_class_children_index()
         result = {class_name}
         frontier = [class_name]
         while frontier:
@@ -6607,17 +9326,9 @@ class GraphAnalyzer:
             _memo = {}
             self._php_file_class_order_memo = _memo
         if fkey not in _memo:
-            lst = []
-            for clsv in self.graph.vs:
-                if (_vattr(clsv, "label", "") == "class"
-                        and _vattr(clsv, "type", "") == "class"
-                        and (_vattr(clsv, "file_path", "") or _vattr(clsv, "path", "")) == fkey):
-                    _cl = _vattr(clsv, "lineno", 0) or 0
-                    _cn = _vattr(clsv, "name", "") or ""
-                    if _cl > 0 and _cn:
-                        lst.append((_cl, _cn))
-            lst.sort()
-            _memo[fkey] = lst
+            # Fix 170 (perf): per-file class order from the one-shot index
+            # instead of walking every vertex once per file.
+            _memo[fkey] = list(self._php_file_class_order_index().get(fkey, ()))
         best = ""
         for _cl, _cn in _memo[fkey]:
             if _cl <= lno:
@@ -6638,7 +9349,16 @@ class GraphAnalyzer:
             return []
         pfile = _vattr(v, "file_path", "") or _vattr(v, "path", "")
         results: list[tuple[int, int]] = []
-        for sib in self._nname.get(("identifier", pname), []):
+        # Fix 170 (perf): the loop keeps same-file (or file-less stub)
+        # candidates only — start from the Fix 128 same-file bucket instead
+        # of the whole-graph name bucket (vertex order preserved).
+        if pfile:
+            _nf = self._ensure_nfile()
+            _sibs = sorted(set(_nf.get(("identifier", pname, pfile), ()))
+                           | set(_nf.get(("identifier", pname, ""), ())))
+        else:
+            _sibs = self._nname.get(("identifier", pname), [])
+        for sib in _sibs:
             sv = self.graph.vs[sib]
             if _vattr(sv, "type", "") not in ("field", "property"):
                 continue
@@ -6651,16 +9371,233 @@ class GraphAnalyzer:
                 assign_vid = le.source
                 if _vattr(self.graph.vs[assign_vid], "type", "") not in ("assign", "aug_assign"):
                     continue
+                # Fix 155a (CVE-2026-61649): the write is often nested in a
+                # control-flow block (`if (!empty($def['url'])) { $this->url
+                # = $def['url']; }` — RSSDashlet ctor).  The direct own
+                # parent is then a branch node, the one-hop lookup below
+                # lost the writer FUNCTION, wctx fell back to the assign op
+                # and every downstream ctor-param resolution died.  Walk
+                # the own-ancestor chain to the enclosing function (Fix
+                # 34b doctrine: full own subtree, both directions).
                 wfunc = None
-                for oe in self._edge_in(assign_vid, "own"):
-                    pn = self.graph.vs[oe.source]
-                    if _vattr(pn, "label", "") == NodeLabel.FUNCTION.value:
-                        wfunc = oe.source
+                _ow = assign_vid
+                _seen_ow = set()
+                while _ow is not None and _ow not in _seen_ow:
+                    _seen_ow.add(_ow)
+                    _ow_parents = [oe.source for oe in self._edge_in(_ow, "own")]
+                    if not _ow_parents:
+                        break
+                    _ow = _ow_parents[0]
+                    if _vattr(self.graph.vs[_ow], "label", "") == NodeLabel.FUNCTION.value:
+                        wfunc = _ow
                         break
                 for re_ in self._edge_out(assign_vid, "ast"):
                     if _vattr(re_, "role", "") == "rhs":
                         results.append((re_.target, wfunc if wfunc is not None else assign_vid))
         return results
+
+    def _receiver_typed_store_link(self, reader_class: str, cand: int) -> bool:
+        """Fix 147a (CVE-2026-71548): third sound G3 linkage for
+        cross-file property stores.
+
+        The WRITE site's LHS receiver is a member chain ``$this-><field>``
+        (SuiteCRM MVC: ``$this->bean->user_parameters = ...`` inside the
+        module controller) while the READ site's receiver is ``$this``
+        inside the bean class itself.  The two classes share no extends
+        relationship, so G3's inheritance terms reject the pair even though
+        both expressions denote the same object at runtime.
+
+        Resolution: methods called on ``$this-><field>`` in the WRITER's
+        file whose name is defined by exactly ONE class in the corpus
+        (unique-method-definition inference — e.g. build_report_query is
+        defined only by AOR_Report).  When that class EQUALS the reader's
+        enclosing class, the stored value flows to the read.  Strictly
+        equality: a resolved subclass may shadow the property, so subclass
+        hits are not admitted."""
+        if not reader_class:
+            return False
+        memo = getattr(self, "_rtsl_memo", None)
+        if memo is None:
+            memo = self._rtsl_memo = {}
+        _key = (reader_class, cand)
+        if _key in memo:
+            return memo[_key]
+        memo[_key] = False  # pessimistic default against recursion
+        result = self._receiver_typed_store_link_impl(reader_class, cand)
+        memo[_key] = result
+        return result
+
+    def _receiver_typed_store_link_impl(self, reader_class: str, cand: int) -> bool:
+        cv = self.graph.vs[cand]
+        wfp = _vattr(cv, "file_path", "") or _vattr(cv, "path", "")
+        if not wfp:
+            return False
+        # LHS receiver chain: cand <- dfg(member-base flow) <- <field>(prop)
+        # <- member <- $this.  At write sites the base flows through a dfg
+        # edge (forward_slice), at call sites through member edges —
+        # collect field names whose property node is member-rooted at $this.
+        field_names: set[str] = set()
+        for de in self._edge_in(cand, "dfg"):
+            bv = self.graph.vs[de.source]
+            if _vattr(bv, "type", "") != "property":
+                continue
+            for me in self._edge_in(de.source, "member"):
+                if _vattr(self.graph.vs[me.source], "type", "") == "this":
+                    _fn = _vattr(bv, "name", "") or ""
+                    if _fn:
+                        field_names.add(_fn)
+                    break
+        for me in self._edge_in(cand, "member"):
+            bv = self.graph.vs[me.source]
+            if _vattr(bv, "type", "") != "property":
+                continue
+            for me2 in self._edge_in(me.source, "member"):
+                if _vattr(self.graph.vs[me2.source], "type", "") == "this":
+                    _fn = _vattr(bv, "name", "") or ""
+                    if _fn:
+                        field_names.add(_fn)
+                    break
+        if not field_names:
+            return False
+        # methods invoked on $this-><field> in the writer's file:
+        # method_call whose callee property node's member base chain is
+        # $this -> <field> -> callee.
+        method_names: set[str] = set()
+        for _ln, mvid in self._nfile_lineno.get(
+                (NodeLabel.OPERATOR.value, wfp), []):
+            mv = self.graph.vs[mvid]
+            if _vattr(mv, "type", "") != "method_call":
+                continue
+            for ae in self._edge_out(mvid, "ast"):
+                if _vattr(ae, "role", "") != "callee":
+                    continue
+                callee = self.graph.vs[ae.target]
+                if _vattr(callee, "type", "") != "property":
+                    continue
+                for ce in self._edge_in(ae.target, "member"):
+                    mid = self.graph.vs[ce.source]
+                    if (_vattr(mid, "type", "") == "property"
+                            and (_vattr(mid, "name", "") or "") in field_names
+                            and any(_vattr(self.graph.vs[e3.source], "type", "") == "this"
+                                    for e3 in self._edge_in(ce.source, "member"))):
+                        _mn = _vattr(callee, "name", "") or ""
+                        if _mn:
+                            method_names.add(_mn)
+                        break
+        if not method_names:
+            return False
+        # unique-method-definition inference: a name defined as a method by
+        # exactly one class in the corpus resolves $this-><field> to it.
+        for mn in method_names:
+            defining: set[str] = set()
+            for fvid in self._nname.get((NodeLabel.FUNCTION.value, mn), []):
+                # only real class methods: an own-parent chain that hits a
+                # class node before exhausting (top-level functions yield
+                # nothing, unlike _php_enclosing_class_name's line-order
+                # fallback which would pollute uniqueness with phantom
+                # classes).
+                cur = fvid
+                seen: set[int] = set()
+                cls = ""
+                while cur not in seen:
+                    seen.add(cur)
+                    if _vattr(self.graph.vs[cur], "type", "") == "class":
+                        cls = _vattr(self.graph.vs[cur], "name", "") or ""
+                        break
+                    nxt = None
+                    for oe in self._edge_in(cur, "own"):
+                        nxt = oe.source
+                        break
+                    if nxt is None:
+                        break
+                    cur = nxt
+                if cls:
+                    defining.add(cls)
+            if len(defining) == 1 and reader_class in defining:
+                return True
+        return False
+
+    def _member_base_is_this(self, vid: int, max_hops: int = 4) -> bool:
+        """Fix 148d helper: True when vid's member-base chain roots at a
+        ``$this`` node within max_hops (``$this->x``, ``$this->bean->x``).
+        Used to separate same-object receiver shapes ($this write → $this
+        read) from fetch-element receivers (ORM collection subscript)."""
+        cur = {vid}
+        for _ in range(max_hops):
+            nxt: set[int] = set()
+            for cv in cur:
+                for me in self._edge_in(cv, "member"):
+                    sv = self.graph.vs[me.source]
+                    if _vattr(sv, "type", "") == "this":
+                        return True
+                    nxt.add(me.source)
+            if not nxt:
+                return False
+            cur = nxt
+        return False
+
+    def _trace_write_node_value(self, write_vid: int, skip_vid: int | None = None):
+        """Fix 147b: bounded dfg trace from the WRITE property node's value
+        dfg in-edge sources, skipping the receiver-flow edge (member-base
+        dfg from a $this-rooted property) and the already-traced RHS."""
+        bases: set[int] = set()
+        # Fix 148b (CVE-2026-71548 anchor fallout): skip the write node's
+        # DIRECT member base — the receiver — whatever its node type.
+        # `$p->text = X` has an identifier receiver: a tainted handle
+        # (tainted-key fetch `$phrases[$lang]` from a $_POST foreach)
+        # must not bleed into the stored VALUE.  Same principle the
+        # $this-rooted case below already encodes: a tainted base object
+        # is not a tainted property value.
+        for me in self._edge_in(write_vid, "member"):
+            bases.add(me.source)
+        for de in self._edge_in(write_vid, "dfg"):
+            bv = self.graph.vs[de.source]
+            if _vattr(bv, "type", "") != "property":
+                continue
+            for me in self._edge_in(de.source, "member"):
+                if _vattr(self.graph.vs[me.source], "type", "") == "this":
+                    bases.add(de.source)
+                    break
+        # Fix 148c: vids belonging to the write's own assignment statement
+        # (the ast subtree rooted at the write's assign operator).  Sources
+        # inside it are the primary RHS adjudication's territory — 147b only
+        # rescues value delivered from OUTSIDE the statement (Fix 123
+        # corpus-wide return DFG landing the callee's return variable on the
+        # write node).
+        own_stmt_vids: set[int] = set()
+        for ae in self._edge_in(write_vid, "ast"):
+            root = ae.source
+            stack = [root]
+            while stack:
+                cur = stack.pop()
+                if cur in own_stmt_vids:
+                    continue
+                own_stmt_vids.add(cur)
+                for oe in self._edge_out(cur, "ast"):
+                    stack.append(oe.target)
+        for de in self._edge_in(write_vid, "dfg"):
+            if de.source in bases or de.source == skip_vid:
+                continue
+            # Fix 148c (CVE-2026-71548 anchor fallout): skip sources inside
+            # the write's own assignment statement — the assign's RHS subtree
+            # is the primary RHS adjudication's territory (the caller traces
+            # the rhs subtree root directly).  147b exists for value delivered
+            # from OUTSIDE the statement: Fix 123's corpus-wide return DFG
+            # lands the callee's return variable (or call node) directly on
+            # the write node (`$this->bean->user_parameters =
+            # requestToUserParameters()` is delivered via the callee's
+            # `$params` @aor_utils.php:178 — task 7304 GT).  Re-adjudicating
+            # same-statement edges from this second entry point flipped
+            # verdicts the primary trace had already judged: osTicket task
+            # 7321 kept 10 XSS rows alive via `$t->text = $content`
+            # (class.dynamic_forms.php:263, raw $_POST) linked to keyed reads
+            # of a disjoint object_hash family in class.translation.php.
+            if de.source in own_stmt_vids:
+                continue
+            r = self._trace_dfg_direct(de.source, max_depth=20)
+            if r is not None and r.is_controllable:
+                return r
+        return None
 
     def _php_is_ctor_param_store(self, rhs_vid: int, writer_func_vid: int) -> bool:
         """Fix 76d: True when the stored RHS identifier is a use of a formal
@@ -6721,14 +9658,9 @@ class GraphAnalyzer:
         if wname in _memo:
             names = _memo[wname]
         else:
-            names = {wname}
-            for cv in self.graph.vs:
-                if (_vattr(cv, "label", "") == "class"
-                        and _vattr(cv, "type", "") == "class"
-                        and _vattr(cv, "inherits_from", "") == wname):
-                    _cn = _vattr(cv, "name", "")
-                    if _cn:
-                        names.add(_cn)
+            # Fix 170 (perf): direct subclasses from the one-shot children
+            # index instead of walking every vertex on every memo miss.
+            names = {wname} | set(self._php_class_children_index().get(wname, ()))
             _memo[wname] = names
         # Fix 76c: restrict to the reader's own instance set when known.
         if reader_class_name:
@@ -6889,6 +9821,29 @@ class GraphAnalyzer:
 
         # Formal params: own children with label=parameter
         param_vids = self._find_own_children(func_vid, child_label=NodeLabel.PARAMETER.value)
+        # Fix 167j (CVE-2026-32871 FastMCP): python method `self` alignment.
+        # A python method's formal-param own-children include `self` as the
+        # first entry (param nodes carry no index attribute — enumeration
+        # order IS the numbering: self=0, first real param=1, ...), while the
+        # actual-arg list EXCLUDES the receiver (`self` binds to the call's
+        # receiver, whose ast edge is role=receiver; role=arg edges number
+        # 0,1,2 from the first real argument).  The positional map therefore
+        # bound every formal param one actual arg to the RIGHT:
+        # ``self._build_url(route.path, path_params, base_url)`` bound
+        # path_template→path_params, so a clean template param inherited the
+        # NEXT arg's taint.  In FastMCP's FIXED (quote-encoded) tree that
+        # poisoned the receiver-side walk (url_path ← path_template ←
+        # wrongly-bound path_params) into code=1, which outranked the quote()
+        # repair (167h algebra: code=1 wins first) and kept httpx.Request
+        # firing after the fix commit.  Skip the implicit receiver slot when
+        # the call HAS a receiver; `cls` (classmethod) is the same slot.
+        # PHP/Java/JS methods declare no receiver param, so the name check
+        # never matches them — python-scoped by construction.
+        _recv_167j = any(_vattr(e, "role", "") == "receiver"
+                         for e in self._edge_out(call_vid, "ast"))
+        if (_recv_167j and param_vids
+                and _vattr(self.graph.vs[param_vids[0]], "name", "") in ("self", "cls")):
+            param_vids = param_vids[1:]
         formal: dict[int, tuple[int, str]] = {}
         for pvid in param_vids:
             pv = self.graph.vs[pvid]
@@ -6900,8 +9855,15 @@ class GraphAnalyzer:
         arg_counter = 0
         for e in self._edge_out(call_vid, "ast"):
             if _vattr(e, "role") == "arg":
-                idx = _vattr(e, "index")
-                actual_args[int(idx) if idx else arg_counter] = e.target
+                # Fix 167j: ast arg edges carry ``arg_index`` (0,1,2...);
+                # ``index`` is empty on them, so the old read silently fell
+                # to the counter.  Read the canonical attribute first and
+                # treat 0 as a valid index (the legacy ``if idx`` idiom
+                # misread index-0 as unset).
+                idx = _vattr(e, "arg_index", None)
+                if idx in (None, ""):
+                    idx = _vattr(e, "index", None)
+                actual_args[int(idx) if idx not in (None, "") else arg_counter] = e.target
                 arg_counter += 1
 
         # Classify formal params by actual arg controllability
@@ -6949,9 +9911,21 @@ class GraphAnalyzer:
                 if (_x != func_vid
                         and _vattr(self.graph.vs[_x], "label", "") == NodeLabel.RETURN.value):
                     return_vids.append(_x)
-                for _e in self.graph.es.select(_source=_x):
-                    if _vattr(_e, "label", "") in ("own", "ast"):
-                        _stk.append(_e.target)
+                # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its
+                # own returns — do not descend into it.  Without this gate
+                # the route handler's `return Response(...)` became a return
+                # of the app-factory `_create_app`, and `serve(self._app)`
+                # inherited the handler's request.* member-chain taint.
+                # Mirrors the function_summary.py gate (Fix 173).
+                if (_x != func_vid
+                        and _vattr(self.graph.vs[_x], "label", "") == NodeLabel.FUNCTION.value
+                        and _vattr(self.graph.vs[_x], "language", "") == "python"
+                        and _vattr(self.graph.vs[_x], "raw_type", "") in ("FunctionDef", "AsyncFunctionDef")):
+                    continue
+                # Fix 170 (perf): own/ast out-edges in edge order via the index
+                for _e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(_x, _lb)),
+                                 key=lambda _e2: _e2.index):
+                    _stk.append(_e.target)
         if not return_vids:
             return AnalysisResult(code=3,
                                   reason=f"No return in func vid={func_vid}",
@@ -7018,6 +9992,35 @@ class GraphAnalyzer:
                             return arm
             if sub.is_controllable:
                 return sub
+            # Fix 167k (CVE-2026-32871 FastMCP): the callee's OWN
+            # sanitization is authoritative.  When the return-expression
+            # walk concludes REPAIRED (code=2 — a registered sanitizer
+            # neutralized the flow inside the callee, e.g. FastMCP's fixed
+            # _build_url quote()-encoding its path params), surface that
+            # verdict instead of falling through to the caller_deps
+            # ladder: "Return depends on caller vars" is a data-dependency
+            # over-approximation, and the 52k caller-scope dep chase
+            # re-reports taint the callee already killed (the fixed tree
+            # kept firing httpx.Request through the tainted path_params
+            # arg even though quote() repaired it).  Controllable still
+            # wins (checked above); the consult gate at the call site
+            # already honors is_repaired (6700) — this only stops AFR from
+            # degrading a verified repair into "deps".
+            # Fix 167k2 (CVE-2026-32871, gates round2 anchor task 8620
+            # +0/-3): the repair-over-deps short-circuit is python-gated.
+            # Ungated it repeated the 167h/167h2 bug class — the verdict
+            # flip applied to PHP too and killed three baseline osticket
+            # rows (dynamic-form.inc.php:147, helptopic.inc.php:394,
+            # dynamic-form-fields-view.tmpl.php:35, all CVI 1000
+            # __()/get() echo chains), where the callee's own return walk
+            # concludes repaired while the caller-deps ladder was the
+            # channel that re-derived the taint (chain: echo <- __ <-
+            # getFieldType <- get <- $_GET/$_POST).  For PHP the
+            # caller_deps over-approximation is the historical, anchor-
+            # baselined behavior; the FastMCP fixed-tree kill that needs
+            # this short-circuit is python-only.
+            if sub.is_repaired and self.language == "python":
+                return sub
             if sub.has_deps:
                 caller_deps.extend(sub.deps)
 
@@ -7032,7 +10035,9 @@ class GraphAnalyzer:
                 depth_guard_43g.add(ename)
                 fn_fp = _vattr(self.graph.vs[func_vid], "file_path", "") or ""
                 fn_ln0 = _vattr(self.graph.vs[func_vid], "lineno", 0)
-                for sib in self._nname.get(("identifier", ename), []):
+                # Fix 170 (perf): same-file bucket (Fix 128 index); the
+                # file filter below is kept, so the admitted set is unchanged.
+                for sib in self._ensure_nfile().get(("identifier", ename, fn_fp), ()):
                     svv = self.graph.vs[sib]
                     if (_vattr(svv, "file_path", "") or "") != fn_fp:
                         continue
@@ -7229,6 +10234,65 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    # ── Fix 191d2 (CVE-2025-67325) ──
+    def _php_arith_yields_number(self, op_vid: int) -> bool:
+        """Is this PHP ``+ - * / % **`` operator PROVABLY producing a number?
+
+        PHP ``+`` is overloaded: ``array + array`` is a UNION that keeps
+        every element of both operands, so element taint survives and may
+        be echoed / concatenated downstream (osticket anchor:
+        ``$fields = array(...) + $cdata`` → ``echo $path`` /
+        ``echo $label``; ``$queues = array(0 => '…') + $queues`` →
+        ``echo $id`` / ``echo $name``).  Pruning such a node as "the
+        result is a number" silently dropped six CVI 1000 rows.
+
+        The prune is only sound when an operand is a numeric literal:
+        PHP coerces ``"…" + 1`` to int/float, so a literal guarantees the
+        result is a number and no string payload survives.  That keeps the
+        QloApps case (``$key + 1``) and stays conservative everywhere else
+        — an operator between two unproven operands keeps flowing.
+
+        Every channel that prunes arithmetic (start node, main BFS, weak
+        def-chain walker) must consult this same predicate (Fix 105
+        discipline).
+        """
+        _cache = getattr(self, "_arith_num_cache", None)
+        if _cache is None:
+            _cache = self._arith_num_cache = {}
+        hit = _cache.get(op_vid)
+        if hit is not None:
+            return hit
+
+        def _numeric(vid: int, depth: int = 0) -> bool:
+            v = self.graph.vs[vid]
+            if _vattr(v, "label", "") == "const" and \
+                    _vattr(v, "type", "") in _PHP_NUMERIC_LITERAL_TYPES:
+                return True
+            # (int)/(float) casts and unary +/- over a numeric literal are
+            # numeric too (``-1`` arrives as unary over the literal).
+            if depth >= 2:
+                return False
+            vtype = _vattr(v, "type", "")
+            if vtype == "type_cast" and _vattr(v, "name", "") in (
+                    "int", "integer", "float", "double", "real"):
+                return True
+            name = _vattr(v, "name", "")
+            # 空合并等运算仍可能返回数组，不能传递数值证明。
+            if ((vtype == "binary_op" and name in _PHP_ARITH_BINARY_OPS)
+                    or (vtype == "unary_op" and name in ("+", "-"))):
+                for e in self._edge_out(vid, "ast"):
+                    if _vattr(e, "role", "") in ("left", "right", "operand", "expr"):
+                        if _numeric(e.target, depth + 1):
+                            return True
+            return False
+
+        verdict = any(
+            _numeric(e.target)
+            for e in self._edge_out(op_vid, "ast")
+            if _vattr(e, "role", "") in ("left", "right", "operand", "expr"))
+        _cache[op_vid] = verdict
+        return verdict
+
     # ── Fix 142h (CVE-2026-104126 JumpServer): safe-veto identity proof ──
     #
     # Rule 3a2's safe-defer treats the FIRST function use-target's (or any
@@ -7362,11 +10426,17 @@ class GraphAnalyzer:
         reader_file_classes = self._file_class_names(reader_fp)
 
         # Iterate same-name property nodes across the whole graph.
-        for cand in self._nname.get(("identifier", prop_name), []):
+        # Fix 170 (perf): only field/property nodes are admitted below, so pull
+        # them from the one-shot (type, name) index instead of walking every
+        # same-name identifier in the graph (vertex order preserved).
+        _cands = sorted(set(self._type_name_index().get(("field", prop_name), ()))
+                        | set(self._type_name_index().get(("property", prop_name), ())))
+        for cand in _cands:
             if cand == start_vid:
                 continue
             cv = self.graph.vs[cand]
-            if _vattr(cv, "type", "") not in ("field", "property"):
+            if (_vattr(cv, "label", "") != "identifier"
+                    or _vattr(cv, "type", "") not in ("field", "property")):
                 continue
             cand_fp = _vattr(cv, "file_path", "") or _vattr(cv, "path", "")
             if not cand_fp:
@@ -7445,6 +10515,17 @@ class GraphAnalyzer:
                     or (reader_class and reader_class in writer_file_classes)
                 )
                 if not linked:
+                    # Fix 147a (CVE-2026-71548): receiver-typed linkage.
+                    # The WRITE's LHS receiver is a member chain
+                    # `$this-><field>` (SuiteCRM MVC: the module controller
+                    # stores `$this->bean->user_parameters = ...`) while the
+                    # READ's receiver is `$this` inside the bean class
+                    # itself — the two classes share no extends edge, so
+                    # every G3 term above rejects what is the SAME object.
+                    # Admit the pair when `$this-><field>` resolves to the
+                    # reader's class via unique-method-definition inference.
+                    linked = self._receiver_typed_store_link(reader_class, cand)
+                if not linked:
                     continue
             # Fix 76d-2: constructor-param stores must resolve ONLY through
             # the reader-class-closure-restricted resolver.  The generic
@@ -7497,6 +10578,36 @@ class GraphAnalyzer:
                     path=[start_vid, cand, rhs_vid],
                     expr_lineno=_vattr(sv, "lineno", 0))
             r = self._trace_dfg_direct(rhs_vid, max_depth=20)
+            if r is None or not r.is_controllable:
+                # Fix 147b (CVE-2026-71548): the corpus-wide return DFG
+                # (Fix 123) delivers a tainted return DIRECTLY to the WRITE
+                # property node, bypassing the RHS call node entirely
+                # (`$this->bean->user_parameters = requestToUserParameters()`
+                # — the call node carries no dfg in-edge, the write node
+                # carries the return edge).  Trace the write node's value
+                # dfg sources, skipping the receiver-flow edge from its
+                # member base (a tainted base object is not a tainted
+                # property value).
+                _r147b = self._trace_write_node_value(cand, skip_vid=rhs_vid)
+                if _r147b is not None and _r147b.is_controllable:
+                    # Fix 148d (CVE-2026-71548 anchor fallout): a $this-
+                    # rooted WRITE (self-record save path — osTicket
+                    # CustomDataTranslation::save `$this->text =
+                    # encodeComplex($this->text)` re-encodes the record that
+                    # saveTranslations just tainted) only proves same-OBJECT
+                    # flow to reads whose receiver is ALSO $this-rooted
+                    # (SuiteCRM GT: write `$this->bean->user_parameters`,
+                    # read `$this->user_parameters` @AOR_Report.php:1581).
+                    # Fetch-element reads (`$mo[$msgid]->text` from an ORM
+                    # collection in translate()) are record-key-blind across
+                    # the DB round-trip: the writes only ever store
+                    # server-computed object_hash families (form title /
+                    # instructions tags) while the echo sinks read disjoint
+                    # dept-name tags — no runtime flow exists.
+                    _w_this = self._member_base_is_this(cand)
+                    _r_this = self._member_base_is_this(start_vid)
+                    if not (_w_this and not _r_this):
+                        r = _r147b
             if r is None or not r.is_controllable:
                 # Fix 52u: full backward analysis (parameters_back) as the
                 # 4th pass — the stored value may traverse call chains and
@@ -7704,7 +10815,8 @@ class GraphAnalyzer:
         base_fp = _vattr(self.graph.vs[base_vid], "file_path", "") or ""
         cand_bases = [base_vid]
         if base_name and base_fp:
-            for sib in self._nname.get(("identifier", base_name), []):
+            # Fix 170 (perf): same-file bucket (Fix 128 index); filters kept.
+            for sib in self._ensure_nfile().get(("identifier", base_name, base_fp), ()):
                 if sib == base_vid:
                     continue
                 svv = self.graph.vs[sib]
@@ -8029,12 +11141,12 @@ class GraphAnalyzer:
         rfp = _vattr(rv, "file_path", "") or _vattr(rv, "path", "")
         if not rname or not rfp:
             return ""
-        for cand2 in self._nname.get((rlabel, rname), []):
+        # Fix 170 (perf): same-file same-name bucket from the Fix 128 index
+        # instead of the whole-graph name bucket + per-candidate Vertex/file
+        # compare (common names such as $this/$row carry thousands of
+        # foreign-file entries, and this runs once per PB frame).
+        for cand2 in self._ensure_nfile().get((rlabel, rname, rfp), ()):
             if cand2 == rhs_vid:
-                continue
-            c2 = self.graph.vs[cand2]
-            c2_fp = _vattr(c2, "file_path", "") or _vattr(c2, "path", "")
-            if c2_fp != rfp:
                 continue
             # cand2 must be an assign lhs
             for e in self._edge_in(cand2, "ast"):
@@ -8258,6 +11370,27 @@ class GraphAnalyzer:
 
     def _trace_dfg_direct(self, start_vid: int, max_depth: int = 20,
                           file_path: str = "") -> AnalysisResult | None:
+        """Fix 170d (perf): memoized wrapper for the no-source case.
+
+        The trace is a pure function of (start node, depth, file filter); the
+        graph is frozen during the sink loop.  Without the memo, every reader
+        of the same property re-traces the same stored value from scratch
+        (osticket anchor: BigInteger.php ``is_negative`` — 36 stores x every
+        reader sink = minutes of identical BFS work)."""
+        _cache = getattr(self, "_trace_dfg_memo", None)
+        if _cache is None:
+            _cache = self._trace_dfg_memo = {}
+        _key = (start_vid, max_depth, file_path)
+        if _key in _cache:
+            return _cache[_key]
+        _r = self._trace_dfg_direct_uncached(start_vid, max_depth, file_path)
+        if len(_cache) >= 30000:
+            _cache.clear()
+        _cache[_key] = _r
+        return _r
+
+    def _trace_dfg_direct_uncached(self, start_vid: int, max_depth: int = 20,
+                                   file_path: str = "") -> AnalysisResult | None:
         """Simplified DFG backward trace for def-chain resolution.
 
         Unlike parameters_back(), this does NOT trigger def-chain recursion,
@@ -8296,6 +11429,16 @@ class GraphAnalyzer:
                 # Fix 14: type cast operators also sanitize taint.
                 # (int), (float), (bool) etc. destroy string content.
                 if _vattr(uv, "type", "") == "type_cast" and _vattr(uv, "name", "") in _TYPE_CAST_SAFE:
+                    continue
+                # Fix 191d (CVE-2025-67325): PHP arithmetic operators yield a
+                # number — prune like a sanitizer (weak walker must share the
+                # main BFS verdicts, Fix 105 discipline).
+                # Fix 191d2: numeric-literal evidence only (array union keeps
+                # its element taint).
+                if (self.language == "php"
+                        and _vattr(uv, "type", "") == "binary_op"
+                        and _vattr(uv, "name", "") in _PHP_ARITH_BINARY_OPS
+                        and self._php_arith_yields_number(up_vid)):
                     continue
                 # Format-string sanitizer call node on the BFS path
                 # (e.g. echo sprintf('%d', $x)): prune like a sanitizer when
@@ -8491,6 +11634,62 @@ class GraphAnalyzer:
         except Exception:
             return False
 
+    def _framework_source_callee(self, callee: str) -> bool:
+        """Fix 169e (CVE-2024-44065): is this resolved callee a framework
+        request-source accessor (``$this->input->post(...)`` → 'input.post')?
+
+        The framework cross-product (request_object_names x request_methods)
+        is registered in the SourceRegistry as *member* names, and the
+        member-chain walk only consults it for a VARIABLE read
+        (``_is_source_via_member_chain``).  A call operator node is not a
+        member read: the PHP normalizer gives it the bare method name
+        ('post') and the receiver chain (``$this->input``) is a separate
+        sibling path, so the walk at the call evaluates 'post' — no hit —
+        and the CI3 Input accessor returned code 3 (unresolved) at every
+        call site.  Passing the resolved qualified callee down the member
+        walk would match, but that walk also applies member-only semantics
+        (subscript-key guards, chain pruning) that a call node does not
+        share; ask the registry directly instead.
+
+        Framework-gated by the registry itself: ``is_framework_request_method``
+        returns False unless a framework config was applied, so a project
+        with no detected framework never matches here.
+
+        PHP-only (review note, 167h2 doctrine: every new short-circuit gets
+        an explicit language gate).  The PHP registry keys request
+        accessors by request-OBJECT name (``$this->input`` is the CI_Input
+        instance by framework convention, CI_Model::__get), so the
+        qualified callee alone is proof.  Java/JavaScript registries key by
+        bare ``(qualifier, member)`` pairs and their engines deliberately
+        require a typed-receiver proof before ``request.getParameter`` /
+        ``req.query`` counts as a source (Fix 133 / Fix 139a) — this
+        name-only short-circuit would bypass that precision gate there.
+        """
+        if not callee or self._source_registry is None:
+            return False
+        if self.language != 'php':
+            return False
+        clean = callee.replace("::", ".").lstrip("\\")
+        if "." not in clean:
+            return False
+        obj, _, method = clean.rpartition(".")
+        if not obj or not method:
+            return False
+        # The receiver may carry its own qualifier ('$this.input.post' /
+        # 'CI_Input.post'); the registry keys request objects by bare name.
+        tails = [obj.rsplit(".", 1)[-1].lstrip("$"), obj.lstrip("$")]
+        try:
+            is_req = getattr(self._source_registry,
+                             "is_framework_request_method", None)
+            if is_req is None:
+                return False
+            for tail in tails:
+                if tail and is_req(tail, method):
+                    return True
+        except Exception:
+            return False
+        return False
+
     def _is_source_variable(self, name: str, file_path: str = "") -> bool:
         if not name:
             return False
@@ -8676,10 +11875,30 @@ class GraphAnalyzer:
                 return False
             if parent_name == "$_FILES":
                 has_source_member = False
-                for key in chain_names:
-                    if key in _FILES_SOURCE_MEMBERS:
+                # Fix 191c (CVE-2025-67325): the PHP normalizer flattens
+                # ``$_FILES[$k]['name'][$i]`` into the ``$k`` property node
+                # with 'name' / $i as member-OUT children and the call-arg
+                # edge lands on the ``$k`` node — in the upload DESTINATION
+                # walk the source member ('name') therefore sits BELOW vid,
+                # so the key scan must include that bounded subtree (same
+                # shape Fix 106 handled in _uploaded_file_tmp_name_source).
+                # Legacy context keeps the upward-chain-only verdict.
+                _keys191 = list(chain_names)
+                if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+                    _stack191 = [vid]
+                    for _ in range(16):
+                        if not _stack191:
+                            break
+                        _c191 = _stack191.pop()
+                        for _e191 in self._edge_out(_c191, "member"):
+                            _n191 = str(_vattr(self.graph.vs[_e191.target], "name", "")).strip("'\"")
+                            if _n191:
+                                _keys191.append(_n191)
+                            _stack191.append(_e191.target)
+                for key in _keys191:
+                    if key in self._files_source_members():
                         has_source_member = True
-                    if key in _FILES_NON_SOURCE_MEMBERS:
+                    if key in self._files_non_source_members():
                         return True
                 # $_FILES requires a source member (name/type) in the chain.
                 # Bare $_FILES[key] with a dynamic key is not a scalar source.
@@ -8688,6 +11907,50 @@ class GraphAnalyzer:
                 return False
             cur_vid = parent_vid
         return False
+
+    def _is_upload_dst_filename_extractor(self, callee: str) -> bool:
+        """Fix 191f/191i (CVE-2025-67325): inside the DESTINATION-path walk of
+        an upload sink, ``pathinfo()`` / ``basename()`` are NOT sanitizers —
+        the extension / trailing name they return IS the client-chosen
+        payload (QloApps qlohotelreview ``$ext = pathinfo($file['rename'],
+        PATHINFO_EXTENSION); $imgPath = $dir.($key+1).'.'.$ext`` →
+        ``ImageManager::resize``).  Outside this context both keep the
+        builtin_knowledge ``safe=True`` verdict, where they are ordinary
+        filename juggling for XSS/path sinks.  Single source of truth for
+        every site that has to make this decision (call-site knowledge gate,
+        repair-function gate, assign-RHS bridge)."""
+        if self.language != "php":
+            return False
+        if getattr(self, "_upload_dst_arg_depth", 0) <= 0:
+            return False
+        if not callee:
+            return False
+        tail = str(callee).replace("::", ".").lstrip("\\").rsplit(".", 1)[-1]
+        return tail.lower() in ("pathinfo", "basename")
+
+    def _files_non_source_members(self) -> frozenset:
+        """Fix 191c (CVE-2025-67325): the $_FILES keys treated as
+        server-generated non-sources, context-sensitively.  Inside the
+        DESTINATION-path walk of an upload sink (``_upload_dst_arg_depth >
+        0``) the client-supplied original filename 'name' is a SOURCE — it
+        is the CWE-434 payload (the extension the attacker picked lands
+        under the web root: QloApps qlohotelreview ``$ext = pathinfo(
+        Tools::substr($_FILES[$input]['name'][$key], -5), ...); $imgPath =
+        $dir.($key+1).'.'.$ext; ImageManager::resize($tmp, $imgPath)``).
+        Outside that context the module default applies unchanged: 'name'
+        is a client filename, not a server path, and must not fire path
+        traversal / RFI / XSS sinks (the pre-Fix-191c doctrine)."""
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            return _FILES_NON_SOURCE_MEMBERS - {"name"}
+        return _FILES_NON_SOURCE_MEMBERS
+
+    def _files_source_members(self) -> frozenset:
+        """Fix 191c: the $_FILES member keys that ARE user-controlled — see
+        ``_files_non_source_members`` ('name' joins only inside an upload
+        destination walk)."""
+        if getattr(self, "_upload_dst_arg_depth", 0) > 0:
+            return _FILES_SOURCE_MEMBERS | {"name"}
+        return _FILES_SOURCE_MEMBERS
 
     def _is_server_member_blocked(self, vid: int) -> bool:
         return self._is_superglobal_member_blocked(vid)
@@ -8773,7 +12036,7 @@ class GraphAnalyzer:
         For ``$_GET['dl']`` — given the ``$_GET`` vid — returns ``"dl"``.
         Returns ``""`` if no member child is found.
         """
-        for e in self.graph.es.select(_source=vid, label=EdgeLabel.MEMBER.value):
+        for e in self._edge_out(vid, EdgeLabel.MEMBER.value):  # Fix 170 (perf)
             _mn = _vattr(self.graph.vs[e.target], "name", "")
             if _mn:
                 return _mn.strip("'\"")
@@ -8874,7 +12137,7 @@ class GraphAnalyzer:
             return False
 
         # 2. Branch body must contain die/exit (terminate on blacklisted path).
-        for oe in self.graph.es.select(_source=branch_vid, label=EdgeLabel.OWN.value):
+        for oe in self._edge_out(branch_vid, EdgeLabel.OWN.value):  # Fix 170 (perf)
             body_vid = oe.target
             body_stack = [body_vid]
             body_visited = set()
@@ -8891,7 +12154,7 @@ class GraphAnalyzer:
                 for e in self._edge_out(bv, "ast"):
                     body_stack.append(e.target)
                 # own edges cover nested blocks
-                for e in self.graph.es.select(_source=bv, label=EdgeLabel.OWN.value):
+                for e in self._edge_out(bv, EdgeLabel.OWN.value):  # Fix 170 (perf)
                     body_stack.append(e.target)
                 # don't descend into nested branches' conditions — handled by
                 # their own branch nodes (stop at first level of die search)
@@ -8980,7 +12243,9 @@ class GraphAnalyzer:
                 _queue = [bvid]
                 while _queue:
                     _cur = _queue.pop(0)
-                    for _ae in self.graph.es.select(_source=_cur):
+                    # Fix 170 (perf): ast/own out-edges in edge order via the index
+                    for _ae in sorted((e for _lb in ("ast", "own") for e in self._edge_out(_cur, _lb)),
+                                      key=lambda _e: _e.index):
                         _el = _vattr(_ae, "label", "")
                         if _el not in ("ast", "own"):
                             continue
@@ -9051,6 +12316,14 @@ class GraphAnalyzer:
         """
         # 1. builtin_knowledge
         _callee = self._resolve_callee_name(call_vid)
+        # Fix 191f (CVE-2025-67325): in an upload DESTINATION walk the
+        # extension/filename extractors are passthrough, never sanitizers
+        # (the extracted extension is the client-chosen payload).
+        if (_callee and self.language == "php"
+                and getattr(self, "_upload_dst_arg_depth", 0) > 0
+                and _callee.replace("::", ".").rsplit(".", 1)[-1]
+                in ("pathinfo", "basename")):
+            return False
         _reg_verdict = None
         _reg_knows = False
         if _callee:
@@ -9631,16 +12904,11 @@ class GraphAnalyzer:
                         ctor_fn = None
                     if ctor_fn is None and class_name:
                         want_fullname = f"{class_name.lstrip(chr(39)).rstrip(chr(39))}.__construct"
-                        for fv in self.graph.vs:
-                            if (_vattr(fv, "label")
-                                    == NodeLabel.FUNCTION.value
-                                    and _vattr(fv, "fullname", "")
-                                    == want_fullname
-                                    and any(True for _ in
-                                            self.graph.es.select(
-                                                _source=fv.index,
-                                                label="own"))):
-                                ctor_fn = fv.index
+                        # Fix 170 (perf): exact-fullname function bucket from
+                        # the Fix 63 index instead of walking every vertex.
+                        for fvi in self._ffull.get(want_fullname, ()):
+                            if any(True for _ in self._edge_out(fvi, "own")):
+                                ctor_fn = fvi
                                 break
             if ctor_fn is not None:
                 break
@@ -9751,12 +13019,11 @@ class GraphAnalyzer:
             return False
         ctor_fn = None
         want_fullname = f"{class_name.strip(chr(39)).strip(chr(34))}.__construct"
-        for fv in self.graph.vs:
-            if (_vattr(fv, "label") == NodeLabel.FUNCTION.value
-                    and _vattr(fv, "fullname", "") == want_fullname
-                    and any(True for _ in self.graph.es.select(
-                        _source=fv.index, label="own"))):
-                ctor_fn = fv.index
+        # Fix 170 (perf): exact-fullname function bucket from the Fix 63
+        # index instead of walking every vertex per call.
+        for fvi in self._ffull.get(want_fullname, ()):
+            if any(True for _ in self._edge_out(fvi, "own")):
+                ctor_fn = fvi
                 break
         if ctor_fn is None:
             return False
@@ -9830,16 +13097,16 @@ class GraphAnalyzer:
                    and str(_vattr(v, "name", "")).lower() == "curl_setopt"]
         for c in setopts:
             rel.add(c)
-            for e in self.graph.es.select(_source=c, label="ast"):
+            for e in self._edge_out(c, "ast"):  # Fix 170 (perf)
                 rel.add(e.target)
         frontier = list(rel)
         for _ in range(5):
             nxt = []
             for u in frontier:
-                for e in self.graph.es.select(_target=u, label="dfg"):
+                for e in self._edge_in(u, "dfg"):  # Fix 170 (perf)
                     if e.source not in rel:
                         rel.add(e.source); nxt.append(e.source)
-                for e in self.graph.es.select(_source=u, label="dfg"):
+                for e in self._edge_out(u, "dfg"):  # Fix 170 (perf)
                     if e.target not in rel:
                         rel.add(e.target); nxt.append(e.target)
             if not nxt:
@@ -9934,45 +13201,44 @@ class GraphAnalyzer:
             or _vattr(self.graph.vs[setopt_vid], "path", "")
         setopt_line = int(_vattr(self.graph.vs[setopt_vid], "lineno", 0)
                           or 0)
-        for v in self.graph.vs:
-            _via_db_probe = False
-            if (_vattr(v, "type", "") == "assign"
-                    and _vattr(v, "name", "") == url_name):
-                vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
-                vln = int(_vattr(v, "lineno", 0) or 0)
-                if setopt_file and vf != setopt_file:
-                    continue
-                if setopt_line and vln and vln > setopt_line:
-                    continue
-                kids = [e.target for e in self.graph.es.select(
-                    _source=v.index, label="ast")]
-                rhs = None
-                for k in kids:
-                    if _vattr(self.graph.vs[k], "label", "") !=                             NodeLabel.IDENTIFIER.value:
-                        rhs = k
-                        break
-                if rhs is None:
-                    continue
-                rv = self.graph.vs[rhs]
-                if _vattr(rv, "type", "") != "binary_op":
-                    continue
-                # leftmost ast child of the concat (earliest ast edge =
-                # leftmost operand in phply insertion order)
-                subs = sorted(((e.index, e.target) for e in
-                               self.graph.es.select(
-                                   _source=rhs, label="ast")))
-                if not subs:
-                    continue
-                left = self.graph.vs[subs[0][1]]
-                if _vattr(left, "type", "") not in ("const", "constant",
-                                                    "string"):
-                    continue
-                # const node names carry their PHP quotes ('...' or "...")
-                lit = (_vattr(left, "name", "") or "").strip("'\u0022")
-                if re.match(
-                        r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s<>()"
-                        u"\u005c\u005c]+", lit):
-                    return True
+        # Fix 170 (perf): candidate assigns from the one-shot (type, name)
+        # index; the file/line filters below are unchanged.  ast kids via the
+        # label adjacency index instead of an edge-table scan per candidate.
+        for vi in self._type_name_index().get(("assign", url_name), ()):
+            v = self.graph.vs[vi]
+            vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
+            vln = int(_vattr(v, "lineno", 0) or 0)
+            if setopt_file and vf != setopt_file:
+                continue
+            if setopt_line and vln and vln > setopt_line:
+                continue
+            kids = [e.target for e in self._edge_out(vi, "ast")]
+            rhs = None
+            for k in kids:
+                if _vattr(self.graph.vs[k], "label", "") !=                             NodeLabel.IDENTIFIER.value:
+                    rhs = k
+                    break
+            if rhs is None:
+                continue
+            rv = self.graph.vs[rhs]
+            if _vattr(rv, "type", "") != "binary_op":
+                continue
+            # leftmost ast child of the concat (earliest ast edge =
+            # leftmost operand in phply insertion order)
+            subs = sorted(((e.index, e.target) for e in
+                           self._edge_out(rhs, "ast")))
+            if not subs:
+                continue
+            left = self.graph.vs[subs[0][1]]
+            if _vattr(left, "type", "") not in ("const", "constant",
+                                                "string"):
+                continue
+            # const node names carry their PHP quotes ('...' or "...")
+            lit = (_vattr(left, "name", "") or "").strip("'\u0022")
+            if re.match(
+                    r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s<>()"
+                    u"\u005c\u005c]+", lit):
+                return True
         return False
 
     def _fixed_host_location_guard(self, header_vid: int) -> bool:
@@ -10014,37 +13280,36 @@ class GraphAnalyzer:
             url_name = _vattr(a0, "name", "")
             hfile = _vattr(hv, "file_path", "") or _vattr(hv, "path", "")
             hline = int(_vattr(hv, "lineno", 0) or 0)
-            for v in self.graph.vs:
-                if (_vattr(v, "type", "") == "assign"
-                        and _vattr(v, "name", "") == url_name):
-                    vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
-                    vln = int(_vattr(v, "lineno", 0) or 0)
-                    if hfile and vf != hfile:
-                        continue
-                    if hline and vln and vln > hline:
-                        continue
-                    kids = [e.target for e in self.graph.es.select(
-                        _source=v.index, label="ast")]
-                    rhs = None
-                    for k in kids:
-                        if _vattr(self.graph.vs[k], "label", "") != \
-                                NodeLabel.IDENTIFIER.value:
-                            rhs = k
-                            break
-                    if rhs is None:
-                        continue
-                    rv = self.graph.vs[rhs]
-                    if _vattr(rv, "type", "") != "binary_op":
-                        continue
-                    subs = sorted(((e.index, e.target) for e in
-                                   self.graph.es.select(
-                                       _source=rhs, label="ast")))
-                    if not subs:
-                        continue
-                    left = self.graph.vs[subs[0][1]]
-                    if _vattr(left, "label", "") == NodeLabel.CONST.value:
-                        if _lit_pinned(_vattr(left, "name", "") or ""):
-                            return True
+            # Fix 170 (perf): candidate assigns from the one-shot (type, name)
+            # index; the file/line filters below are unchanged.
+            for vi in self._type_name_index().get(("assign", url_name), ()):
+                v = self.graph.vs[vi]
+                vf = _vattr(v, "file_path", "") or _vattr(v, "path", "")
+                vln = int(_vattr(v, "lineno", 0) or 0)
+                if hfile and vf != hfile:
+                    continue
+                if hline and vln and vln > hline:
+                    continue
+                kids = [e.target for e in self._edge_out(vi, "ast")]
+                rhs = None
+                for k in kids:
+                    if _vattr(self.graph.vs[k], "label", "") != \
+                            NodeLabel.IDENTIFIER.value:
+                        rhs = k
+                        break
+                if rhs is None:
+                    continue
+                rv = self.graph.vs[rhs]
+                if _vattr(rv, "type", "") != "binary_op":
+                    continue
+                subs = sorted(((e.index, e.target) for e in
+                               self._edge_out(rhs, "ast")))
+                if not subs:
+                    continue
+                left = self.graph.vs[subs[0][1]]
+                if _vattr(left, "label", "") == NodeLabel.CONST.value:
+                    if _lit_pinned(_vattr(left, "name", "") or ""):
+                        return True
         return False
 
     def _isset_dim_literal_whitelist(self, call_vid: int,
@@ -10081,17 +13346,16 @@ class GraphAnalyzer:
         if not dim_ok:
             return False
         # base must be assigned an array literal somewhere
-        for v in self.graph.vs:
+        # Fix 170 (perf): same-name assigns from the one-shot (type, name) index
+        for v in (self.graph.vs[_vi] for _vi in self._type_name_index().get(("assign", base_name), ())):
             av = v.attributes()
-            if (_vattr(v, "type", "") == "assign"
-                    and _vattr(v, "name", "") == base_name):
-                for ae in self._edge_out(v.index, "ast"):
-                    if _vattr(ae, "role", "") != "rhs":
-                        continue
-                    rv = self.graph.vs[ae.target]
-                    if (_vattr(rv, "type", "") == "call"
-                            and _vattr(rv, "name", "") == "array"):
-                        return True
+            for ae in self._edge_out(v.index, "ast"):
+                if _vattr(ae, "role", "") != "rhs":
+                    continue
+                rv = self.graph.vs[ae.target]
+                if (_vattr(rv, "type", "") == "call"
+                        and _vattr(rv, "name", "") == "array"):
+                    return True
         return False
 
     def _negated_whitelist_guard_before(self, sink_vid: int,
@@ -10254,14 +13518,13 @@ class GraphAnalyzer:
             return None
         best = None
         best_ln = -1
-        for ve in self.graph.vs:
-            if (_vattr(ve, "type", "") == "assign"
-                    and _vattr(ve, "name", "") == v_name):
-                ve_file = _vattr(ve, "file_path", "") or _vattr(ve, "path", "")
-                ve_line = int(_vattr(ve, "lineno", 0) or 0)
-                if ve_file == v_file and 0 < ve_line < v_line and ve_line > best_ln:
-                    best = ve.index
-                    best_ln = ve_line
+        # Fix 170 (perf): same-name assigns from the one-shot (type, name) index
+        for ve in (self.graph.vs[_vi] for _vi in self._type_name_index().get(("assign", v_name), ())):
+            ve_file = _vattr(ve, "file_path", "") or _vattr(ve, "path", "")
+            ve_line = int(_vattr(ve, "lineno", 0) or 0)
+            if ve_file == v_file and 0 < ve_line < v_line and ve_line > best_ln:
+                best = ve.index
+                best_ln = ve_line
         return best
 
     def _subtree_has_superglobal(self, vid: int, depth: int = 0) -> bool:
@@ -10516,15 +13779,16 @@ class GraphAnalyzer:
                 b_file = (_vattr(self.graph.vs[bvid], "file_path", "")
                           or _vattr(self.graph.vs[bvid], "path", ""))
                 if a0_name and b_file:
-                    for ve in self.graph.vs:
-                        if (_vattr(ve, "type", "") == "assign"
-                                and _vattr(ve, "name", "") == a0_name
+                    # Fix 170 (perf): same-file same-name assigns before the
+                    # guard line come from the one-shot (type, name) index
+                    # instead of a whole-graph walk; ast kids via the label
+                    # adjacency index.  Predicate unchanged.
+                    for vei in self._type_name_index().get(("assign", a0_name), ()):
+                        ve = self.graph.vs[vei]
+                        if (0 < int(_vattr(ve, "lineno", 0) or 0) < b_line
                                 and (_vattr(ve, "file_path", "")
-                                     or _vattr(ve, "path", "")) == b_file
-                                and 0 < int(_vattr(ve, "lineno", 0) or 0)
-                                < b_line):
-                            for ke in self.graph.es.select(
-                                    _source=ve.index, label="ast"):
+                                     or _vattr(ve, "path", "")) == b_file):
+                            for ke in self._edge_out(vei, "ast"):
                                 if (_vattr(ke, "role", "") == "rhs"
                                         and self._is_one_way_digest_of(
                                             ke.target, var_name)):
@@ -10565,7 +13829,7 @@ class GraphAnalyzer:
             return False
         if str(_vattr(ev, "name", "")) not in self._ONE_WAY_DIGEST_FUNCS:
             return False
-        for ae in self.graph.es.select(_source=expr_vid, label="ast"):
+        for ae in self._edge_out(expr_vid, "ast"):  # Fix 170 (perf)
             if _vattr(ae, "role", "") == "arg":
                 if self._subtree_contains_name(
                         ae.target, var_name, depth=0, follow_dfg=False):
@@ -10729,7 +13993,8 @@ class GraphAnalyzer:
                 # full-node linear scan (O(V) per call, igraph seq select).
                 # The _nname index already buckets identifiers by name —
                 # iterate only same-name candidates instead.
-                for ov_vid in self._nname.get((NodeLabel.IDENTIFIER.value, name), []):
+                # Fix 170 (perf): same-file bucket (Fix 128 index); filter kept.
+                for ov_vid in self._ensure_nfile().get((NodeLabel.IDENTIFIER.value, name, fp), ()):
                     ov = self.graph.vs[ov_vid]
                     if _vattr(ov, "file_path", "") == fp and _vattr(ov, "taint_type", "") == "source":
                         found = True
@@ -10738,6 +14003,75 @@ class GraphAnalyzer:
             return found
         except Exception:
             return False
+
+    def _owning_function(self, vid: int):
+        """Nearest enclosing function/method node (Fix 149f).
+
+        Returns the innermost function whose [start, end] line range in
+        the same file contains vid's line, or None for file-level code.
+        Used to scope name-approximate heuristics to one function body
+        instead of one file.
+
+        Why line ranges and not graph edges: the identifiers this must
+        classify are exactly the ones WITHOUT reliable structural
+        parents — method-call receivers (``$seed->retrieve(...)``) hang
+        off member edges only, and string-interpolation property reads
+        (``"... {$seed->table_name} ..."``) carry no ast/own edges at
+        all.  Function extents are computed once from the own-subtree of
+        each function/method node (max descendant lineno), so edge-less
+        reads still resolve.  Innermost match wins (closures nest inside
+        their host's range).
+        """
+        try:
+            ranges = getattr(self, "_fnrange_cache", None)
+            if ranges is None:
+                ranges = self._fnrange_cache = self._build_function_ranges()
+            v = self.graph.vs[vid]
+            fp = _vattr(v, "file_path", "")
+            ln = _vattr(v, "lineno", 0) or 0
+            if not fp or not ln:
+                return None
+            best = None
+            for start, end, fvid in ranges.get(fp, ()):  # sorted by start
+                if start > ln:
+                    break
+                if ln <= end:
+                    best = fvid  # keep innermost (largest start ≤ ln)
+            return best
+        except Exception:
+            return None
+
+    def _build_function_ranges(self):
+        """{file_path: [(start, end, vid)] sorted by start} (Fix 149f)."""
+        by_fp = {}
+        for i, v in enumerate(self.graph.vs):
+            if _vattr(v, "label", "") not in ("function", "method"):
+                continue
+            fp = _vattr(v, "file_path", "")
+            if not fp:
+                continue
+            by_fp.setdefault(fp, []).append(
+                (_vattr(v, "lineno", 0) or 0, i))
+        out = {}
+        for fp, items in by_fp.items():
+            rng = []
+            for start, fvid in items:
+                end = start
+                seen = {fvid}
+                stack = [fvid]
+                while stack:
+                    cur = stack.pop()
+                    ln = _vattr(self.graph.vs[cur], "lineno", 0) or 0
+                    if ln > end:
+                        end = ln
+                    for e in self._edge_out(cur, "own"):
+                        if e.target not in seen:
+                            seen.add(e.target)
+                            stack.append(e.target)
+                rng.append((start, end, fvid))
+            rng.sort()
+            out[fp] = rng
+        return out
 
     def _mutator_loaded_bean(self, vid: int, name: str) -> bool:
         """Fix 146c (CVE-2026-100365): ORM mutator receiver taint.
@@ -10779,9 +14113,46 @@ class GraphAnalyzer:
             fp = _vattr(self.graph.vs[vid], "file_path", "")
             found = False
             if fp:
-                for ov_vid in self._nname.get((NodeLabel.IDENTIFIER.value, name), []):
+                # Fix 149f (CVE-2026-63214): the file-scoped approximation
+                # cross-pollutes same-NAME locals across sibling functions.
+                # SuiteCRM's service layer reuses `$seed` in a dozen
+                # methods: `get_entry` calls `$seed->retrieve($id)` (:123)
+                # while `get_entries_count` reads `$seed->table_name` from
+                # a FRESHLY constructed bean and other methods read
+                # `$seed->db` / `$seed->module_dir` — every such property
+                # read was branded a second-order source by the file-wide
+                # walk (task7387: :1203 GT reason shadowed by
+                # `$seed.table_name`, :1058 receiver `$seed.db`,
+                # :1005/:1007 RFI `$seed.module_dir` — none of those beans
+                # ever loaded a row).  The mutator call and the property
+                # read must live in the SAME function scope (own-parent
+                # chain), matching the docstring's own claim ("a local
+                # bean variable that calls a mutator ... subsequent
+                # property read on the same variable").
+                read_fn = self._owning_function(vid)
+                read_ln = _vattr(self.graph.vs[vid], "lineno", 0) or 0
+                # Fix 170 (perf): same-file bucket (Fix 128 index); filter kept.
+                _ov_bucket = (self._ensure_nfile().get((NodeLabel.IDENTIFIER.value, name, fp), ())
+                              if fp else self._nname.get((NodeLabel.IDENTIFIER.value, name), []))
+                for ov_vid in _ov_bucket:
                     ov = self.graph.vs[ov_vid]
                     if _vattr(ov, "file_path", "") != fp:
+                        continue
+                    if self._owning_function(ov_vid) != read_fn:
+                        continue
+                    # Fix 149g (CVE-2026-63214): the mutator call must
+                    # precede (or share) the property-read line — the
+                    # docstring's "SUBSEQUENT property read".  Order-blind
+                    # matching branded pre-mutator reads as stored data:
+                    # SugarBean::build_related_list reads
+                    # `$template->object_name` at :5573 (inside the
+                    # limitQuery die-message string) while the row loop's
+                    # `$template->retrieve()` sits at :5586 — the read
+                    # observes a freshly-passed template bean, not a
+                    # DB-loaded one (task7392 row :5568 FP).  AOR chain
+                    # reads (:223/:441/:499/:692) all follow their
+                    # retrieve (:206/:439/:675) and stay admitted.
+                    if (_vattr(ov, "lineno", 0) or 0) > read_ln:
                         continue
                     for e in self._edge_out(ov_vid, "member"):
                         if _vattr(self.graph.vs[e.target], "name", "") in muts:
@@ -10855,6 +14226,16 @@ class GraphAnalyzer:
                 if self._is_subscript_key_of_non_superglobal(parent_vid):
                     continue
                 return chain
+            # Fix 149a (CVE-2026-63214): PHP global-snapshot store — the
+            # chain roots at $GLOBALS (e.g. "$GLOBALS.RAW_REQUEST.rest_data").
+            # If the second segment names a global var that stores a
+            # superglobal snapshot (`global $X; $X = $_REQUEST;`), every
+            # subscript read under $GLOBALS['X'] is snapshotted user input.
+            if (self.language == "php" and parent_name == "$GLOBALS"
+                    and chain.count(".") >= 2):
+                _gvar149 = chain.split(".", 2)[1]
+                if _gvar149 and self._global_snapshot_store_source(_gvar149):
+                    return chain
             # Fix 146c (CVE-2026-100365): ORM mutator receiver — the chain
             # root is a bean variable that called ->retrieve() somewhere in
             # this file (SugarBean mutator loads the DB row into the
@@ -11077,6 +14458,14 @@ class GraphAnalyzer:
         clean = clean.replace("::", ".")
         if "\\" in clean:
             clean = clean.rsplit("\\", 1)[-1]
+        # Fix 191f (CVE-2025-67325): extension/filename extractors are NOT
+        # repairs inside an upload DESTINATION walk — the extension they
+        # extract from the client filename is the CWE-434 payload itself.
+        # Outside that context they keep their repair verdict.
+        if (self.language == "php"
+                and getattr(self, "_upload_dst_arg_depth", 0) > 0
+                and clean.rsplit(".", 1)[-1] in ("pathinfo", "basename")):
+            return False
         # Fix 48a: registry-first semantics.  If the L1/L2/L3 registry has a
         # binding for this function, its per-svid verdict is authoritative —
         # the svid-blind global set must NOT override it (strip_tags is
@@ -11089,13 +14478,16 @@ class GraphAnalyzer:
                 return True
             if self._registry_knows(clean):
                 return False
-        if clean in _REPAIR_FUNCTIONS:
+        # Fix 162f: union this analyzer's language-scoped bare names
+        # (Rails 'tag' must not repair PHP html::tag).
+        _rep162f = _repair_set_for_lang(self.language)
+        if clean in _rep162f:
             return True
         # For fluent API chains (e.g. "EntityQuery.use().from().where().queryOne"),
         # check the final method segment.
         dot = clean.rfind(".")
         tail = clean[dot + 1:] if dot >= 0 else clean
-        if tail != clean and tail in _REPAIR_FUNCTIONS:
+        if tail != clean and tail in _rep162f:
             return True
         # Fix 42v: bare 'preg_replace' is NOT unconditionally safe (an
         # arbitrary pattern can pass anything through), but the whitelist
@@ -11135,6 +14527,28 @@ class GraphAnalyzer:
                 # prototype iterator, safe: True).  Mirror of the dfg
                 # builder's _is_safe_callee qualified precedence (Fix 78).
                 return bool(entry.get("safe"))
+        # Fix 150 (CVE-2026-69134): registry short-tail fallback.  The
+        # per-svid repair registry (L1/L2/L3) is keyed by the names tamper
+        # FILTER_FUNCTIONS declares — short names like suitecrm's
+        # quote/quoteIdentifier.  A property-receiver method call reaches
+        # this check as a QUALIFIED rendered name ("$seed.db.quote",
+        # "Variable($seed).db.quote"), so the registry-first lookup on the
+        # full name missed and the svid-scoped framework sanitizer was
+        # silently ignored: SoapHelperWebService :1109/:1111/:1121 wrap
+        # every interpolation in $seed->db->quote(...) yet rows :1113/:1122
+        # still fired (task7412).  Mirrors the existing GLOBAL-set tail
+        # check above, but against the registry so per-svid semantics hold
+        # (quote is bound to {1005,1006} only — XSS/other families keep
+        # tracing).  Placed AFTER the Fix 69 source-member veto and the
+        # Fix 78e qualified builtin authority so both keep precedence.
+        if tail != clean:
+            _t150 = self._registry_safe_for_sink(tail)
+            if _t150 is not None:
+                if _t150:
+                    return True
+                if self._registry_knows(tail):
+                    return False
+        if bk:
             if tail != clean:
                 entry = bk.get(tail)
                 if entry and entry.get("safe"):
@@ -11163,9 +14577,21 @@ class GraphAnalyzer:
     # remains the fallback for functions the registry doesn't know (historic
     # FP fixes like cleanValue / Format.input stay effective, zero
     # regression).
-    def _set_sink_svid(self, svid):
-        """Scanner sets the current sink's CVI id before taint analysis."""
+    def _set_sink_svid(self, svid, candidates=None):
+        """Scanner sets the current sink's CVI id before taint analysis.
+
+        Fix 169b2: *candidates* carries every svid whose rule claims the
+        sink.  For a single candidate it equals ``svid``; when several rules
+        claim it (PHP echo → CVI_1000 + CVI_10002) ``svid`` is None and the
+        candidate set is what the registry consults (see
+        ``_registry_safe_for_sink``).
+        """
         self._sink_svid = svid
+        if candidates:
+            self._sink_svid_candidates = frozenset(
+                int(c) for c in candidates if str(c).lstrip('-').isdigit())
+        else:
+            self._sink_svid_candidates = frozenset()
 
     def _get_repair_registry(self):
         if self._repair_registry is None:
@@ -11202,16 +14628,51 @@ class GraphAnalyzer:
 
     def _registry_safe_for_sink(self, clean: str) -> bool | None:
         """None = registry has no binding (caller falls back to global set);
-        True/False = registry verdict for the current sink svid."""
+        True/False = registry verdict for the current sink svid.
+
+        Fix 169b2 (CVE-2024-44065 Cloudlog): multi-candidate sinks.  The
+        scanner's Fix 48j resolution yields a single svid only when exactly
+        one rule claims the sink name; PHP ``echo``/``print`` are claimed by
+        both CVI_1000 and the legacy CVI_10002 (``print_r``: 1000+1012,
+        ``eval``: 1009+10003), so for the most common XSS sink ``_sink_svid``
+        was always None and the per-svid registry — the only place a
+        framework registers its sanitizers with family scoping (Fix 69
+        sanitize_text_field, Fix 169b xss_clean) — was never consulted.
+        builtin_knowledge had masked this with a svid-blind safe=True for
+        xss_clean; once that entry became ``safe: False`` (it never
+        sanitised SQL) every ``echo xss_clean($_POST[..])`` in a
+        CodeIgniter corpus reported as XSS (probe task8730/8731: 3/3).
+
+        Semantics with a candidate set: a name the registry binds to ANY
+        candidate svid is a repair for this sink (the sink's families are
+        exactly the candidates; a sanitizer registered for one of them
+        sanitises the sink output for that family, and the reporting rule
+        is the first passing candidate).  A name the registry knows but
+        binds to none of the candidates returns None — the svid-blind
+        legacy fallback keeps deciding (global set / builtin_knowledge), so
+        the candidate mode is strictly ADDITIVE over the legacy behaviour:
+        it can only turn a trace into "repaired" when a framework
+        registered the sanitizer for this sink's family, never the reverse
+        (json_encode/addslashes/filter_var stay legacy-repaired at echo).
+        """
         svid = getattr(self, '_sink_svid', None)
-        if svid is None:
+        cands = getattr(self, '_sink_svid_candidates', None) or frozenset()
+        if svid is None and not cands:
             return None
         reg = self._get_repair_registry()
         lang = self.language or ''
         for store in (reg._rule, reg._summary, reg._builtin):
             if lang in store and clean in store[lang]:
-                if svid in store[lang][clean]:
+                bound = store[lang][clean]
+                if svid is not None:
+                    if svid in bound:
+                        return True
+                elif cands & set(bound):
                     return True
+        if svid is None:
+            # multi-candidate mode: no positive registry knowledge → leave
+            # the verdict to the legacy svid-blind fallback.
+            return None
         return False
 
     def _load_builtin_knowledge(self, language: str = None) -> dict:
@@ -11618,10 +15079,12 @@ class GraphAnalyzer:
             cur = queue.pop(0)
             if cur == vid:
                 return True
-            for e in self.graph.es.select(_source=cur):
-                if e.target not in visited:
-                    visited.add(e.target)
-                    queue.append(e.target)
+            # Fix 170 (perf): igraph-native out-neighbours (O(deg)) instead
+            # of a Python-level scan of the whole edge table per BFS step.
+            for tgt in self._successors_all(cur):
+                if tgt not in visited:
+                    visited.add(tgt)
+                    queue.append(tgt)
         return False
 
     def _get_condition_root(self, branch_vid: int) -> int | None:
@@ -11678,8 +15141,61 @@ class GraphAnalyzer:
                 return True
         return False
 
+    def _php_preg_pattern_fully_anchored(self, call_vid: int) -> bool:
+        """Fix 162d (CVE-2026-62643): is the ``preg_match`` pattern at
+        ``call_vid`` a full-string validator (``^...$`` both anchors)?
+
+        Mirrors the anchoring discipline ``check_branch_constraint``
+        already applies to regex BRANCH guards (``^`` and ``$`` anchors
+        mean the pattern constrains the WHOLE string).  A prefix-anchored
+        pattern validates only the prefix — ``if (!preg_match(
+        '~^https?://~i', $realurl))`` proves the SCHEME while host and
+        path stay attacker-controlled, which is exactly the Roundcube
+        modcss SSRF surface (is_local_url bypass family).  Dynamic
+        (non-const) patterns carry no anchoring evidence and are not
+        credited.  Returns False on any parse doubt.
+        """
+        try:
+            pat_vid = None
+            for ae in self._edge_out(call_vid, "ast"):
+                if str(_vattr(ae, "arg_index", "") or "") == "0":
+                    pat_vid = ae.target
+                    break
+            if pat_vid is None:
+                for ae in self._edge_out(call_vid, "ast"):
+                    if _vattr(ae, "role", "") == "arg":
+                        pat_vid = ae.target
+                        break
+            if pat_vid is None:
+                return False
+            pv = self.graph.vs[pat_vid]
+            if _vattr(pv, "label", "") != NodeLabel.CONST.value:
+                return False
+            raw = str(_vattr(pv, "name", "") or "").strip("'\"")
+            if len(raw) < 3:
+                return False
+            delim = raw[0]
+            if delim.isalnum() or delim in ("\\", " "):
+                return False
+            closing = delim
+            if delim in "([{<":
+                closing = ")]}>"["([{<".index(delim)]
+            end = raw.rfind(closing)
+            if end <= 0:
+                return False
+            pattern = raw[1:end]
+            return pattern.startswith("^") and pattern.endswith("$")
+        except Exception:
+            return False
+
     def _check_validation_call_matches(self, call_vid: int, call_name: str, var_name: str) -> bool:
         """Check if a validation call references *var_name*."""
+        # Fix 162d (CVE-2026-62643): preg_match only validates the whole
+        # value when its pattern is anchored at both ends.  Prefix-only
+        # patterns (scheme/host prefix checks) must not be credited as
+        # function-level guards — see _php_preg_pattern_fully_anchored.
+        if call_name == "preg_match" and not self._php_preg_pattern_fully_anchored(call_vid):
+            return False
         if call_name == "check_input_parameter":
             _ai = 0
             for ae in self._edge_out(call_vid, "ast"):
@@ -11713,6 +15229,29 @@ class GraphAnalyzer:
             if self._check_validation_call_matches(ov, ov_name, var_name):
                 return True
         return False
+
+    def _validation_call_ops(self, file_path: str) -> list[tuple[int, int, str]]:
+        """Fix 184 (perf)：按文件缓存 type-validation 调用节点索引。
+
+        `_has_function_level_guard` step 4 原先对 guard 行之前的**所有**
+        operator 节点逐个做两次 ``graph.vs[]`` 属性取（3000 行 PHP 文件动辄
+        上万节点），而该函数被 ``_parameters_back_impl`` 的 10 处调用点反复
+        触发 —— CI 扫描因此退化成二次复杂度（php-only 400 秒级 → 小时级）。
+        这里只保留与原逻辑完全相同的判据（type ∈ _CALL_TYPES 且
+        name ∈ _TYPE_VALIDATION_FUNCS），每文件构建一次。
+        """
+        ops = self._val_call_ops_by_file.get(file_path)
+        if ops is None:
+            ops = []
+            for _ln, _vid in self._nfile_lineno.get((NodeLabel.OPERATOR.value, file_path), []):
+                _v = self.graph.vs[_vid]
+                if _vattr(_v, "type", "") not in _CALL_TYPES:
+                    continue
+                _nm = _vattr(_v, "name", "")
+                if _nm in _TYPE_VALIDATION_FUNCS:
+                    ops.append((_ln, _vid, _nm))
+            self._val_call_ops_by_file[file_path] = ops
+        return ops
 
     def _has_function_level_guard(self, vid: int, var_name: str) -> bool:
         """Check if *any* branch in the same function contains a guard
@@ -11809,6 +15348,20 @@ class GraphAnalyzer:
                                         return True
                                 _ai += 1
                         continue
+                    # Fix 162d (CVE-2026-62643): preg_match is only a
+                    # full-content validator when its pattern is anchored
+                    # at BOTH ends (^...$) — the same discipline
+                    # check_branch_constraint applies to regex branch
+                    # guards.  Prefix-anchored patterns validate only the
+                    # prefix: `!preg_match('~^https?://~i', $realurl)`
+                    # proves the scheme while host/path stay
+                    # attacker-controlled (Roundcube modcss SSRF surface);
+                    # the write-side counterpart
+                    # `preg_match('/^https?:\/\//i', $attrib['href'])`
+                    # gated the session-stored URL the same way.
+                    if (sv_name == "preg_match"
+                            and not self._php_preg_pattern_fully_anchored(sv)):
+                        continue
                     # Check if the call references var_name.  Do NOT require
                     # role=="arg" edges: the PHP normalizer emits call
                     # arguments (and static method-name nodes) as plain ast
@@ -11836,7 +15389,7 @@ class GraphAnalyzer:
         # If file_path is empty (e.g. for property/member nodes), try
         # to inherit it from the member-chain parent or AST owner.
         if not _gv_file:
-            for me in self.graph.es.select(_target=_guard_vid, label=EdgeLabel.MEMBER.value):
+            for me in self._edge_in(_guard_vid, EdgeLabel.MEMBER.value):  # Fix 170 (perf)
                 _pf = _vattr(self.graph.vs[me.source], "file_path", "") or _vattr(self.graph.vs[me.source], "path", "")
                 if _pf:
                     _gv_file = _pf
@@ -11844,21 +15397,44 @@ class GraphAnalyzer:
                         _gv_lineno = _vattr(self.graph.vs[me.source], "lineno", 0)
                     break
         if not _gv_file:
-            for oe in self.graph.es.select(_target=_guard_vid, label=EdgeLabel.OWN.value):
+            for oe in self._edge_in(_guard_vid, EdgeLabel.OWN.value):  # Fix 170 (perf)
                 _pf = _vattr(self.graph.vs[oe.source], "file_path", "") or _vattr(self.graph.vs[oe.source], "path", "")
                 if _pf:
                     _gv_file = _pf
                     break
         if _gv_file:
             import bisect as _bisect2
-            op_list = self._nfile_lineno.get((NodeLabel.OPERATOR.value, _gv_file), [])
+            # Fix 184 (perf)：只遍历本文件里的 type-validation 调用点（原实现扫
+            # 全文件 operator 且每次切片复制），判据与过滤保持原样。
+            op_list = self._validation_call_ops(_gv_file)
             _gv_ln_int = int(_gv_lineno or 0)
             idx = _bisect2.bisect_left(op_list, (_gv_ln_int, 0))
-            for _, ov in op_list[:idx]:
-                ov_type = _vattr(self.graph.vs[ov], "type", "")
-                ov_name = _vattr(self.graph.vs[ov], "name", "")
-                if ov_type not in _CALL_TYPES or ov_name not in _TYPE_VALIDATION_FUNCS:
-                    continue
+            # Fix 187c (CVE-2026-111219 pfSense): when the use site sits
+            # inside a function and the name is a function-local variable,
+            # the standalone-guard scan is bounded to the ENCLOSING function.
+            # PHP/Python locals are per-function: an ``is_numeric($x['k'])``
+            # in an earlier function of the same file says nothing about a
+            # same-named local of a later function.  Observed: vpn.inc:148
+            # ``is_numeric($pppoecfg['n_pppoe_maxlogin'])`` (vpn_pppoe_configure)
+            # was credited as a post-guard for the ``&$pppoecfg`` parameter of
+            # vpn_pppoe_updatesecret (:261) — the ``$pppoecfg['username']``
+            # leg of the mpd.secret write (:285) resolved code=-1 and the
+            # explode() passthrough fell to "return inconclusive".  Superglobals
+            # ($_GET/$_POST/...) are request-scoped, not function-scoped — they
+            # keep the whole-file window (pre-existing behaviour, anchor-safe).
+            # So do attribute / subscript chains (``self.url``, ``$this->x``,
+            # ``$arr['k']``): object state is shared across methods, and the
+            # old window is the only thing that credits a guard in a sibling
+            # method.  Only a plain local gets the function-bounded window.
+            _lo_int = 0
+            _vn = str(var_name)
+            if (func_vid is not None
+                    and not _vn.startswith("$_")
+                    and not any(_c in _vn for _c in (".", "->", "["))):
+                _lo_int = int(_vattr(self.graph.vs[func_vid], "lineno", 0) or 0)
+            i0 = _bisect2.bisect_left(op_list, (_lo_int, 0))
+            for i in range(i0, idx):
+                _, ov, ov_name = op_list[i]
                 if self._check_validation_call_matches(ov, ov_name, var_name):
                     return True
         return False
@@ -12323,7 +15899,9 @@ class GraphAnalyzer:
                            index: int | None = None) -> list[int]:
         """Vertex IDs of children linked via own or ast edges."""
         children: list[int] = []
-        for e in self.graph.es.select(_source=parent_vid):
+        # Fix 170 (perf): own/ast out-edges in edge order via the index
+        for e in sorted((e for _lb in ("own", "ast") for e in self._edge_out(parent_vid, _lb)),
+                        key=lambda _e: _e.index):
             elabel = _vattr(e, "label")
             if elabel not in ("own", "ast"):
                 continue
