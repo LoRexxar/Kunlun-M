@@ -4451,6 +4451,13 @@ class GraphAnalyzer:
                             continue
                 tgt_summary = _vattr(tgt, "func_summary_type", "")
                 if tgt_taint == "safe" or tgt_summary == "safe":
+                    # Fix 199b (CVE-2026-7873 / GT CVE-2026-10561): under the
+                    # python bare-name fan-out a safe use target vetoes only
+                    # when every real same-named def is safe (Fix 97
+                    # unanimity); otherwise keep walking the use targets.
+                    if (self.language == "python"
+                            and not self._py_safe_veto_unanimous(start_vid)):
+                        continue
                     return self._cached(cache_key, AnalysisResult(
                         code=-1,
                         reason=f"safe function '{_vattr(tgt, 'name', '')}' at sink arg",
@@ -6682,6 +6689,11 @@ class GraphAnalyzer:
                                     if _fvid < self.graph.vcount():
                                         _fv = self.graph.vs[_fvid]
                                         if _vattr(_fv, "func_summary_type", "") == "safe":
+                                            # Fix 199b: python bare-name
+                                            # fan-out needs unanimity.
+                                            if (self.language == "python"
+                                                    and not self._py_safe_veto_unanimous(up_vid)):
+                                                break
                                             _is_safe_call = True
                                             break
                     for ae in self._edge_out(up_vid, "ast"):
@@ -6973,6 +6985,14 @@ class GraphAnalyzer:
                             _hj_142h = self._safe_veto_hijack_pred(up_vid, utype == "method_call")
                             if _hj_142h is not None and _hj_142h(ue.target):
                                 continue
+                            # Fix 199b (CVE-2026-7873 / GT CVE-2026-10561):
+                            # the same identity question for the untyped /
+                            # no-same-class-def shape — a safe use target
+                            # defers this route only when every real
+                            # same-named python def is safe.
+                            if (self.language == "python"
+                                    and not self._py_safe_veto_unanimous(up_vid)):
+                                continue
                             # Fix 131: defer (see comment above) — stash the
                             # sanitation proof, keep walking sibling routes.
                             if repaired_result is None:
@@ -7046,6 +7066,11 @@ class GraphAnalyzer:
                                     # same-class def.
                                     _hj_142h = self._safe_veto_hijack_pred(up_vid, utype == "method_call")
                                     if _hj_142h is not None and _hj_142h(sv_vid):
+                                        continue
+                                    # Fix 199b: same-channel consistency —
+                                    # the same-name shortcut is a veto too.
+                                    if (self.language == "python"
+                                            and not self._py_safe_veto_unanimous(up_vid)):
                                         continue
                                     if os.environ.get("KUNLUN_SAFE_DBG"):
                                         with open("/tmp/kunlun_safe_dbg.log", "a") as _f:
@@ -10408,6 +10433,52 @@ class GraphAnalyzer:
         cache[call_vid] = pred
         return pred
 
+    def _py_safe_veto_unanimous(self, call_vid: int) -> bool:
+        """Fix 199b (CVE-2026-7873 / GT CVE-2026-10561): may a 'safe' use
+        target veto THIS python call?
+
+        The python normalizer binds a bare-name method call to EVERY
+        same-named real def (duck-typing fan-out); the scanner's safe-cut
+        already treats such a call as provably safe only when ALL candidates
+        are safe (Fix 97: "python 侧存在非 safe（含未知/外部占位）候选时保守
+        保留"), but the analyzer's veto sites (sink-arg pre-check, Rule 3
+        defer + same-name shortcut, assign-RHS, ``_is_safe_function_call``)
+        kept ANY-safe.  Langflow 1.9.3: ``python_repl.run(self.python_code)``
+        (langchain PythonREPL.run -> exec, the 10561 GT) fans out to 8 real
+        `run` defs; three are own-safe (other classes' httpx wrappers) and
+        the ANY veto killed the GT on every full-tree scan while the 2-file
+        mini (no same-name safe def) still detected it.
+
+        Unanimity is required over REAL in-language defs only (FUNCTION
+        nodes with this analyzer's language that are not external
+        placeholders): a def is "safe" when func_summary_type or taint_type
+        says so, anything else (passthrough / source / unknown / no summary)
+        contradicts the veto.  With no real def the question is vacuous
+        (True) — external hubs and cross-language nodes keep their calibrated
+        semantics.  Non-python callers never reach here (gated at the call
+        sites), so PHP/Java keep their anchor-calibrated ANY-safe veto.
+        Memoized per call op: summaries are final before analysis starts."""
+        cache = getattr(self, "_py_unanimous_199b", None)
+        if cache is None:
+            cache = self._py_unanimous_199b = {}
+        got = cache.get(call_vid)
+        if got is not None:
+            return got
+        ok = True
+        for ue in self._edge_out(call_vid, "use"):
+            tv = self.graph.vs[ue.target]
+            if _vattr(tv, "label", "") != NodeLabel.FUNCTION.value:
+                continue
+            if (_vattr(tv, "language", "") != self.language
+                    or _vattr(tv, "is_external", False)):
+                continue
+            if (_vattr(tv, "func_summary_type", "") != "safe"
+                    and _vattr(tv, "taint_type", "") != "safe"):
+                ok = False
+                break
+        cache[call_vid] = ok
+        return ok
+
     def _cached(self, key, result: AnalysisResult) -> AnalysisResult:
         # Fix 20b: when a pinned concat was traversed on the way to a CTRL
         # decision, remember it.  The verdict itself is resolved by the
@@ -12439,12 +12510,23 @@ class GraphAnalyzer:
                 return False
             return True
         # 3. func_summary_type via use edge
+        _any_safe_199b = False
         for ue in self._edge_out(call_vid, "use"):
             fvid = ue.target
             if fvid < self.graph.vcount():
                 fv = self.graph.vs[fvid]
                 if _vattr(fv, "func_summary_type", "") == "safe":
-                    return True
+                    _any_safe_199b = True
+                    break
+        if _any_safe_199b:
+            # Fix 199b (CVE-2026-7873 / GT CVE-2026-10561): python bare-name
+            # fan-out — the call is provably safe only when every real
+            # same-named def is safe (Fix 97 unanimity, the scanner's
+            # calibration); one same-name safe def is a hijack otherwise.
+            if (self.language == "python"
+                    and not self._py_safe_veto_unanimous(call_vid)):
+                return False
+            return True
         return False
 
     def _callback_arg_is_safe(self, call_vid: int) -> bool:
