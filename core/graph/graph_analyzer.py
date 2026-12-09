@@ -1864,6 +1864,115 @@ class GraphAnalyzer:
         except Exception:
             return None
 
+    def _is_agent_tool_factory_param(self, param_vid: int) -> str | None:
+        """Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): is this entry
+        parameter an argument of an LLM agent tool function that its
+        enclosing factory hands back to the agent runtime by name?
+
+        PraisonAI Interactive registers its agent-centric tools by
+        returning a list of nested closures from a factory
+        (cli/features/agent_tools.py create_agent_centric_tools ->
+        ``return [acp_create_file, acp_edit_file, acp_delete_file, ...]``;
+        agents_generator.py:1092-1120 extends every agent's tools_list
+        with them under approval_mode="auto").  The agent runtime invokes
+        each tool with the MODEL-generated argument mapping, so no CG
+        edge from scanned code ever binds those parameters.
+        acp_create_file(filepath, content) -> "create file {filepath}" ->
+        ActionOrchestrator.create_plan -> _create_fallback_plan
+        ``re.search(..., prompt_lower).group(1)`` -> ActionStep.target ->
+        _apply_step ``workspace / step.target`` -> write_text / unlink /
+        rename: arbitrary file write/delete outside the workspace
+        (GHSA-jfxc-v5g9-38xr; 4.5.113 adds resolve()+startswith).
+
+        Graph-local proof (own + ast edges only; the only name match is
+        inside the factory's own scope, where the bare name IS the nested
+        def): param --own--> function F --own--> enclosing function G
+        (a nested def, not a class/file member) and one of G's own
+        ``return`` statements hands back a REGISTRY: F together with at
+        least one sibling closure of G, each as a direct ast value child
+        — the ``return [tool_a, tool_b, ...]`` registration list.
+        The registry shape is what separates an agent tool factory from
+        the other closure factories of the same runtime, which return a
+        single closure: typer command factories (``create_run_command``
+        -> ``return run_command``, registered via ``app.command()``),
+        decorators / hooks / relays / middleware wrappers.  Those carry
+        CLI arguments or the wrapped call's own arguments, not
+        model-generated tool calls — accepting the single-return form
+        armed all 65 closure factories of praisonai 4.5.112 and let the
+        typer ``--priority`` option of ``run_command`` surface as the
+        "source" of ~110 unrelated sinks.
+        Armed by the ``agent_tool_factories`` registry flag (marker:
+        praisonaiagents / praisonai in the project config) — a project
+        without the agent runtime never enters.  Returns
+        '<factory>.<tool>' or None.
+        """
+        try:
+            g = self.graph
+            func_vid = None
+            for e in self._edge_in(param_vid, "own"):
+                if _vattr(g.vs[e.source], "label", "") == "function":
+                    func_vid = e.source
+                    break
+            if func_vid is None:
+                return None
+            pname = _vattr(g.vs[param_vid], "name", "") or ""
+            if pname in ("self", "cls"):
+                return None
+            memo = getattr(self, "_atf196_memo", None)
+            if memo is None:
+                memo = {}
+                self._atf196_memo = memo
+            if func_vid not in memo:
+                memo[func_vid] = self._agent_tool_factory_returns(func_vid)
+            tag = memo[func_vid]
+            if tag is None:
+                return None
+            return tag
+        except Exception:
+            return None
+
+    def _agent_tool_factory_returns(self, func_vid: int) -> str | None:
+        """Fix 196a helper (memoised per nested function): '<factory>.<fn>'
+        when func_vid is a nested def that its enclosing function returns
+        in a registry (``return [tool_a, tool_b, ...]``: the same return
+        statement hands back func_vid and at least one sibling closure of
+        the factory by bare name), else None."""
+        g = self.graph
+        fname = _vattr(g.vs[func_vid], "name", "") or ""
+        if not fname or fname.startswith("_"):
+            return None
+        # F --own--> enclosing factory G (a nested def inside a function)
+        factory_vid = None
+        for e in self._edge_in(func_vid, "own"):
+            if _vattr(g.vs[e.source], "label", "") == "function":
+                factory_vid = e.source
+                break
+        if factory_vid is None:
+            return None
+        # G's nested closures, by name (the only name match: inside G's
+        # own scope, where a bare name IS that nested def)
+        nested = set()
+        for e in self._edge_out(factory_vid, "own"):
+            if _vattr(g.vs[e.target], "label", "") == "function":
+                nested.add(_vattr(g.vs[e.target], "name", "") or "")
+        # G's own return statements: one of them hands back a registry of
+        # >= 2 of G's closures (F among them) as direct ast value children
+        for e in self._edge_out(factory_vid, "own"):
+            if _vattr(g.vs[e.target], "label", "") != "return":
+                continue
+            returned = set()
+            for e2 in self._edge_out(e.target, "ast"):
+                t = g.vs[e2.target]
+                if (_vattr(t, "label", "") == "identifier"
+                        and _vattr(t, "type", "") == "variable"
+                        and _vattr(e2, "role", "") == "value"
+                        and (_vattr(t, "name", "") or "") in nested):
+                    returned.add(_vattr(t, "name", "") or "")
+            if fname in returned and len(returned) >= 2:
+                gname = _vattr(g.vs[factory_vid], "name", "") or ""
+                return f"{gname}.{fname}"
+        return None
+
     def _extends_closure_reaches(self, class_name: str, roots: tuple) -> bool:
         """Bounded BFS over the NAME-keyed extends map: does the class's
         extends closure reach any of ``roots`` (bare names)?
@@ -5569,6 +5678,35 @@ class GraphAnalyzer:
                                         f"'{uname}' ({_pf194}, Prefect "
                                         f"step entry)"),
                                 chain=[{"step": "prefect_pull_step_source",
+                                        "vid": up_vid, "name": uname,
+                                        "code": 1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0)))
+                    # Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): LLM
+                    # agent tool-factory entry params.  The parameters of
+                    # the nested tool closures a factory returns by name
+                    # (``return [acp_create_file, ...]``) carry the
+                    # MODEL-generated tool-call arguments — a data-driven
+                    # dispatch where no CG edge from scanned code can ever
+                    # bind them (mirrors 165a / 167a / 194c).  Armed only
+                    # by the agent_tool_factories registry flag (project
+                    # marker), so a non-agent project never sees it.
+                    if (self.language == "python"
+                            and self._source_registry is not None
+                            and getattr(self._source_registry,
+                                        "agent_tool_factories", False)):
+                        _atf196 = self._is_agent_tool_factory_param(up_vid)
+                        if _atf196 is not None:
+                            logger.debug(
+                                "entry parameter '%s' vid=%d (agent tool-factory entry %s, controllable)",
+                                uname, up_vid, _atf196,
+                            )
+                            return self._cached(cache_key, AnalysisResult(
+                                code=1,
+                                reason=(f"agent tool-call parameter "
+                                        f"'{uname}' ({_atf196}, LLM tool "
+                                        f"factory entry)"),
+                                chain=[{"step": "agent_tool_factory_source",
                                         "vid": up_vid, "name": uname,
                                         "code": 1}],
                                 path=new_path,

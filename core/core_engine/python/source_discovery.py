@@ -66,6 +66,11 @@ class SourceRegistry:
         # graph_analyzer 的部署 pull-step 入口参数源检查
         # （_is_prefect_pull_step_param）以此为门。
         self.prefect_pull_steps: bool = False
+        # Fix 196a (CVE-2026-39305 PraisonAI): marker 检测到 LLM agent 运行时
+        # （praisonaiagents / praisonai）时置 True — graph_analyzer 的
+        # 「tool 工厂返回的嵌套函数」入口形参源检查
+        # （_is_agent_tool_factory_param）以此为门。
+        self.agent_tool_factories: bool = False
 
     def add_source_member(self, name):
         """注册一个 source 变量/属性"""
@@ -733,6 +738,34 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
         registry.prefect_pull_steps = True
         logger.debug('[SourceDiscovery] Prefect deployment pull-step entry '
                      'params armed (prefect marker)')
+
+    # 2g. Fix 196a (CVE-2026-39305 PraisonAI <=4.5.112): LLM agent tool
+    #     factory entry params.  PraisonAI Interactive registers its
+    #     agent-centric tools by returning a list of nested closures from a
+    #     factory (cli/features/agent_tools.py create_agent_centric_tools
+    #     -> [acp_create_file, acp_edit_file, acp_delete_file, ...];
+    #     agents_generator.py:1092-1120 extends every agent's tools_list
+    #     with them under approval_mode="auto").  The agent runtime invokes
+    #     each tool with the MODEL-generated argument mapping (prompt /
+    #     end-user chat / prompt-injected tool output), so no CG edge from
+    #     scanned code can ever bind those parameters — the same
+    #     framework-dispatch boundary as 165a / 167a / 194c.
+    #     acp_create_file(filepath, content) -> "create file {filepath}"
+    #     -> ActionOrchestrator.create_plan -> _create_fallback_plan
+    #     re.search(...).group(1) -> ActionStep.target -> _apply_step
+    #     workspace / step.target -> write_text / unlink / rename
+    #     (GHSA-jfxc-v5g9-38xr, fixed in 4.5.113 by resolve()+startswith).
+    #     The registry flag arms graph_analyzer's entry-param source check
+    #     (_is_agent_tool_factory_param: the nested function must be
+    #     handed back in a registry — one return statement listing it with
+    #     sibling closures of its enclosing factory); a project without
+    #     the agent-runtime marker never sees it.
+    if _config_files_contain(project_dir,
+                             ('requirements.txt', 'setup.py', 'pyproject.toml'),
+                             ('praisonaiagents', 'praisonai')):
+        registry.agent_tool_factories = True
+        logger.debug('[SourceDiscovery] LLM agent tool-factory entry params '
+                     'armed (praisonaiagents marker)')
 
     # 3. 遍历 AST 发现用户自定义 source producer
     if tree and hasattr(tree, 'body'):
