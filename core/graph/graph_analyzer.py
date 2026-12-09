@@ -116,6 +116,15 @@ _JAVA_RECEIVER_PT_NON_VALUE_TAILS: frozenset[str] = frozenset({
     "canEqual",
 })
 
+# Fix 198a (CVE-2026-45744 Termix): leaves of a NON-container member chain
+# (`req.query.cmd.length`, `req.body.items.length`) that are numeric
+# prototypes, not request values.  Applies from chain depth 2 on only — a
+# depth-1 property of a request container (`req.query.length`) is a query
+# parameter the attacker names, whatever the name.
+_TS_MEMBER_NON_VALUE_LEAVES: frozenset[str] = frozenset({
+    "length",
+})
+
 _REPAIR_FUNCTIONS: frozenset[str] = frozenset({
     # PHP — well-known sanitizer/encoding functions
     "htmlspecialchars", "htmlentities", "strip_tags", "urlencode",
@@ -14244,6 +14253,58 @@ class GraphAnalyzer:
             if self._mutator_loaded_bean(parent_vid, parent_name):
                 return chain
             cur_vid = parent_vid
+
+        # Fix 198a (CVE-2026-45744 Termix): tree-sitter TypeScript member
+        # chain — third graph structure.  The TS normalizer renders every
+        # member_expression as a field identifier whose BASE hangs off it
+        # via ast[role=operand] (`req.query.path` = field 'path'
+        # --ast(operand)--> field 'req.query' --ast(operand)--> 'req') and
+        # emits no `member` edge, so neither structure above ever fires:
+        # `req.query` alone resolved code=1 while every property read of a
+        # request container (`req.query.path`, `req.body.cmd`,
+        # `req.params.id`) parked inconclusive, and a whole Express app
+        # produced zero taint verdicts (Termix task 10020: 97 rows, all
+        # presence-of-sink; JS twin of the same handler is reported via
+        # the operator member chain).  Walk the operand chain: the first
+        # base whose dotted path is a registered source makes the read a
+        # source.  Depth 1 (`req.query.<anything>`) is a request
+        # parameter under ANY name; deeper reads (`req.body.a.b`) are
+        # attacker-chosen JSON structure too, except numeric leaves
+        # (`.length`) that carry no request value.
+        if (self.language == "typescript"
+                and _vattr(self.graph.vs[vid], "label", "") == NodeLabel.IDENTIFIER.value
+                and _vattr(self.graph.vs[vid], "type", "") in ("field", "property")):
+            _cur198 = vid
+            _seen198 = {_cur198}
+            _depth198 = 0
+            _ft198 = _vattr(self.graph.vs[vid], "full_text", "")
+            if (_ft198 and _ft198 != str(name)
+                    and self._is_source_variable(_ft198, _fpath119g)):
+                # the dotted path itself is the registered source
+                # (`req.query` read as the OBJECT of `req.query[key]`:
+                # Rule 2b passes the bare property name only)
+                return _ft198
+            for _ in range(10):
+                _base198 = None
+                for _ae in self._edge_out(_cur198, "ast"):
+                    if _vattr(_ae, "role", "") != "operand":
+                        continue
+                    _tv198 = self.graph.vs[_ae.target]
+                    if (_vattr(_tv198, "label", "") == NodeLabel.IDENTIFIER.value
+                            and _vattr(_tv198, "type", "") in ("field", "property")):
+                        _base198 = _ae.target
+                        break
+                if _base198 is None or _base198 in _seen198:
+                    break
+                _seen198.add(_base198)
+                _depth198 += 1
+                _bft198 = _vattr(self.graph.vs[_base198], "full_text", "")
+                if (_bft198 and self._is_source_variable(_bft198, _fpath119g)):
+                    if (_depth198 > 1
+                            and str(name).rsplit(".", 1)[-1] in _TS_MEMBER_NON_VALUE_LEAVES):
+                        return None
+                    return _bft198
+                _cur198 = _base198
 
         return None
 
