@@ -969,9 +969,19 @@ class DataFlowBuilder(BaseEdgeBuilder):
                               and raw_type in ("subscript_expression",
                                                 "element_access_expression")):
                             # subscript: 取第一个 operand (the object) 作为 DFG source
+                            # Fix 198b (CVE-2026-45744 Termix): the old code took
+                            # EVERY operand (object AND index) and then replaced
+                            # the whole real_rhs list with the first pierce's
+                            # children — `const c = table[req.query.k as string]`
+                            # pierced to [table, as] → [k] and linked ONLY the
+                            # tainted KEY to c, dropping the value's object.
+                            # The value of `obj[key]` comes from obj; the key
+                            # only selects.  Take the object operand and keep
+                            # the other RHS candidates.
                             operand_nodes = self._get_ast_children(rvid, role=AstRole.OPERAND.value)
                             if operand_nodes:
-                                real_rhs = operand_nodes
+                                real_rhs = ([operand_nodes[0]]
+                                            + [x for x in real_rhs if x != rvid])
                                 changed = True
                                 break
                 rhs_nodes = real_rhs

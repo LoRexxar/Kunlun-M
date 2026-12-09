@@ -2320,6 +2320,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     sub_arg_vids = [
                                         e.source for e in graph.es.select(_target=op_vid, label="dfg")
                                         if _vattr(graph.vs[e.source], "label") != "function"
+                                        # Fix 198b (CVE-2026-45744 Termix): the INDEX of a
+                                        # TypeScript `obj[key]` only selects a value of
+                                        # obj; it is not a value source of the lookup
+                                        # result (`exec(table[id])` with `id` from
+                                        # req.params is a constant table row).
+                                        and e.source not in analyzer._ts_subscript_index_vids(op_vid)
                                     ]
                                 checked_any = False
                                 u = None

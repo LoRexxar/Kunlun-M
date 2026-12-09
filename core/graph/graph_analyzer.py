@@ -5316,6 +5316,11 @@ class GraphAnalyzer:
             for up_vid in self._get_dfg_sources(cur_vid):
                 if up_vid in visited:
                     continue
+                # Fix 198b (CVE-2026-45744 Termix): never walk the INDEX of a
+                # TypeScript `obj[key]` upward (see _ts_subscript_index_vids);
+                # weak walker shares the main BFS verdict (Fix 105 discipline).
+                if up_vid in self._ts_subscript_index_vids(cur_vid):
+                    continue
                 # Skip DFG edges marked as branch-safe (pre-processed).
                 # (cur_vid) shares a branch scope with the sink.  Cross-scope
                 # branch-safe marks should not block BFS traversal — e.g.
@@ -6691,6 +6696,12 @@ class GraphAnalyzer:
                             if _role == "arg" and _arg_idx is not None and _arg_idx not in _bk_passthrough:
                                 continue
                         child_vid = ae.target
+                        # Fix 198b (CVE-2026-45744 Termix): TypeScript
+                        # `obj[key]` — the index only SELECTS a value of
+                        # obj; it is not a value source of the lookup result
+                        # (`hosts[req.params.id]` is a table row).
+                        if child_vid in self._ts_subscript_index_vids(up_vid):
+                            continue
                         cv = self.graph.vs[child_vid]
                         child_name = _vattr(cv, "name", "")
                         child_type = _vattr(cv, "type", "")
@@ -11424,6 +11435,11 @@ class GraphAnalyzer:
             for up_vid in self._get_dfg_sources(cur_vid):
                 if up_vid in visited:
                     continue
+                # Fix 198b (CVE-2026-45744 Termix): never walk the INDEX of a
+                # TypeScript `obj[key]` upward (see _ts_subscript_index_vids);
+                # weak walker shares the main BFS verdict (Fix 105 discipline).
+                if up_vid in self._ts_subscript_index_vids(cur_vid):
+                    continue
                 # 文件限制：如果指定了 file_path，跳过不同文件的节点
                 if file_path:
                     up_fp = _vattr(self.graph.vs[up_vid], "file_path", "") or _vattr(self.graph.vs[up_vid], "path", "")
@@ -11832,6 +11848,42 @@ class GraphAnalyzer:
             except Exception:
                 pass
         return False
+
+    def _ts_subscript_index_vids(self, op_vid: int) -> frozenset[int]:
+        """Fix 198b (CVE-2026-45744 Termix): INDEX operands of a TypeScript
+        computed member access ``obj[key]`` (normalizer: ``[]`` binary_op,
+        raw_type ``subscript_expression``, ast[operand] children in source
+        order — object first).
+
+        The selected VALUE comes from ``obj``; the key only selects it.
+        Walking the key upward reports the lookup TABLE row as attacker
+        data whenever the key is a request parameter — Termix reads
+        ``sshSessions[sessionId]`` / ``hosts[req.params.id]`` on nearly
+        every route (70 ``req.params.id`` uses), each would have become a
+        9702/9705 row.  Same doctrine the DFG builder applies to PHP
+        array-offset member edges ("the subscript value comes from the
+        array, not from the index key").  A source CONTAINER stays
+        reportable through its own object operand (``req.body[k]`` →
+        field 'body', full_text ``req.body``).
+        """
+        if self.language != "typescript":
+            return frozenset()
+        _memo = getattr(self, "_ts198_idx_memo", None)
+        if _memo is None:
+            _memo = {}
+            self._ts198_idx_memo = _memo
+        if op_vid in _memo:
+            return _memo[op_vid]
+        uv = self.graph.vs[op_vid]
+        idx: frozenset[int] = frozenset()
+        if (_vattr(uv, "label", "") == NodeLabel.OPERATOR.value
+                and _vattr(uv, "raw_type", "") == "subscript_expression"):
+            operands = [ae.target for ae in self._edge_out(op_vid, "ast")
+                        if _vattr(ae, "role", "") == "operand"]
+            if len(operands) >= 2:
+                idx = frozenset(operands[1:])
+        _memo[op_vid] = idx
+        return idx
 
     def _is_subscript_key_of_non_superglobal(self, vid: int) -> bool:
         """Check if a superglobal node (e.g., $_GET['format']) is used as an
