@@ -126,6 +126,12 @@ class SourceRegistry:
         self.source_producers = {}            # func_name -> SourceInfo
         self.framework_request_methods = {}  # (qualifier, member) -> SourceInfo
         self.framework = ''                   # 检测到的框架名
+        # Fix 201a (CVE-2026-133677): every framework detected anywhere under
+        # the scan root.  ``framework`` keeps the walk-up answer of the scan
+        # root itself (often '' for component-marker layouts like OFBiz where
+        # the markers live in subdirs); shape gates that need "is framework X
+        # present in this scan" must read THIS set, not the single string.
+        self.frameworks = set()
         self.annotated_param_names = set()     # 通过注解标记的可控参数名
 
     def add_source_member(self, name, source_info=None):
@@ -285,6 +291,19 @@ _FRAMEWORK_CONFIGS = {
         ],
         'source_members': set(),  # Dubbo URL parameters are config, not user input
     },
+    # Fix 201a (CVE-2026-133677 Apache OFBiz 24.09): marker-based detection —
+    # every component dir (framework/base, applications/order, ...) carries
+    # ofbiz-component.xml, so a java file resolves the framework on the same
+    # walk-up that reads pom.xml/build.gradle.  Deliberately NO name-based
+    # source_members: the OFBiz service-context source is a graph-local
+    # parameter/call SHAPE (method with a DispatchContext-typed parameter
+    # reading its Map parameter via GraphAnalyzer
+    # _ofbiz_service_context_call_source), not a registrable member name —
+    # a global 'context.get' member would taint every Map.get in every corpus.
+    'ofbiz': {
+        'detect_packages': [],
+        'source_members': set(),
+    },
 }
 
 
@@ -316,6 +335,13 @@ def _detect_framework(project_dir):
     path_walked = [start]
     detect_dir = start
     while True:
+        # Fix 201a (CVE-2026-133677): OFBiz component marker.  Checked before
+        # the build files — OFBiz components have no per-component pom/gradle,
+        # the only per-component marker is ofbiz-component.xml itself.
+        if os.path.isfile(os.path.join(detect_dir, 'ofbiz-component.xml')):
+            for d in path_walked:
+                _FRAMEWORK_DETECT_CACHE[d] = ('ofbiz', [])
+            return 'ofbiz', []
         pom_xml = os.path.join(detect_dir, 'pom.xml')
         build_gradle = os.path.join(detect_dir, 'build.gradle')
         build_gradle_kts = os.path.join(detect_dir, 'build.gradle.kts')
@@ -557,6 +583,7 @@ def discover_sources(project_dir, tree, file_path=None, controlled_list=None):
     framework, deps = _detect_framework(project_dir)
     if framework:
         registry.framework = framework
+        registry.frameworks.add(framework)
         config = _FRAMEWORK_CONFIGS.get(framework, {})
         for member in config.get('source_members', set()):
             if isinstance(member, set):
@@ -628,11 +655,18 @@ def discover_project_sources(project_dir, controlled_list=None):
             dirs[:] = [d for d in dirs if d not in (
                 '.git', '.hg', 'node_modules', 'build', 'target',
                 'dist', 'out', '.gradle', '__pycache__')]
-            if not any(m in files for m in ('pom.xml', 'build.gradle', 'build.gradle.kts')):
+            if not any(m in files for m in ('pom.xml', 'build.gradle',
+                                            'build.gradle.kts',
+                                            'ofbiz-component.xml')):
                 continue
             fw, _deps = _detect_framework(root)
             if fw:
                 found_frameworks.add(fw)
+        # Fix 201a (CVE-2026-133677): publish every sub-tree framework onto
+        # the registry.  source_members stay per-framework (a monorepo mixing
+        # spring + ofbiz must not gain ofbiz members under spring dirs, and
+        # vice versa); the framework PRESENCE set is what shape gates read.
+        registry.frameworks.update(found_frameworks)
         for fw in sorted(found_frameworks):
             if fw == registry.framework:
                 continue

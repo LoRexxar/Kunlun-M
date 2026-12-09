@@ -51,6 +51,15 @@ _JAVA_REQUEST_PREFIXES: frozenset[str] = frozenset({
     "servletRequest", "httpReq",
 })
 
+# Fix 201a (CVE-2026-133677 Apache OFBiz 24.09): OFBiz service-context read
+# accessors. A service method's Map parameter IS the request-parameter
+# store — OFBiz invokes a service from a controller request by handing the
+# REQUEST PARAMETERS in as that Map — so reads through these members yield
+# attacker-controlled input.  The DispatchContext co-parameter proof lives
+# in GraphAnalyzer._ofbiz_service_context_call_source.
+_OFBIZ_CONTEXT_READ_MEMBERS: frozenset[str] = frozenset(
+    {"get", "remove", "getOrDefault"})
+
 # $_SERVER keys that are NOT directly user-controlled (server config / runtime info).
 # Keys not in this set (HTTP_*, REQUEST_URI, PHP_SELF, QUERY_STRING, etc.)
 # are treated as user-controlled sources.
@@ -2137,6 +2146,94 @@ class GraphAnalyzer:
                 if an in self._SPRING_HANDLER_MAPPING_ANNOS:
                     return an
             return None
+        except Exception:
+            return None
+
+    # Fix 201a (CVE-2026-133677 Apache OFBiz 24.09): a service method's
+    # ``Map`` parameter IS the request-parameter store.  OFBiz invokes a
+    # service from a controller request by handing the REQUEST PARAMETERS
+    # in as the service context Map (signature ``(DispatchContext dctx,
+    # Map<String, ? extends Object> context)``), so reads via get/remove/
+    # getOrDefault on that Map are attacker-controlled input.
+    # CVE-2026-133677: massPrintOrders/sendPrintFromScreen read
+    # screenLocation out of the service context and render it through
+    # ScreenFactory → FlexibleLocation.resolveLocation, which honors file:
+    # URLs — attacker-controlled screen-definition load → embedded script
+    # execution (RCE).
+    # Graph-local proof, Fix 172d shape (own edges only, nothing
+    # name-searched):
+    #   call ``X.get(...)`` --own*--> enclosing FUNCTION
+    #     FUNCTION --own--> parameter typed DispatchContext   (service method)
+    #     X is that function's Map-typed parameter name       (context store)
+    # The member name alone proves nothing ('get' exists in every corpus —
+    # task 10243 fans one bare `context.get` out to 14 unrelated corpus
+    # definitions); the DispatchContext co-parameter is what makes the
+    # receiver an OFBiz service context.
+    def _own_enclosing_function(self, vid: int, max_hops: int = 24):
+        """Fix 201a: nearest FUNCTION ancestor via own edges (Fix 155a walk
+        shape)."""
+        cur = vid
+        seen = set()
+        for _ in range(max_hops):
+            if cur in seen:
+                return None
+            seen.add(cur)
+            parents = [oe.source for oe in self._edge_in(cur, "own")]
+            if not parents:
+                return None
+            cur = parents[0]
+            if _vattr(self.graph.vs[cur], "label", "") == NodeLabel.FUNCTION.value:
+                return cur
+        return None
+
+    def _ofbiz_service_context_call_source(self, call_vid: int) -> str | None:
+        """Fix 201a: is this java call a read of an OFBiz service context
+        Map parameter?  Returns the source reason string or None."""
+        if (self.language != "java"
+                or self._source_registry is None):
+            return None
+        # Fix 201a: framework presence.  The scanner registry carries the
+        # walk-up answer of the scan ROOT in ``framework`` (often '' for
+        # OFBiz — the ofbiz-component.xml markers live in component subdirs,
+        # discover_project_sources finds them but never overwrites the
+        # single string); the multi-framework ``frameworks`` set is the
+        # authoritative presence signal.
+        _fw201 = getattr(self._source_registry, "framework", "")
+        _fws201 = getattr(self._source_registry, "frameworks", None) or set()
+        if "ofbiz" not in _fws201 and _fw201 != "ofbiz":
+            return None
+        try:
+            cv = self.graph.vs[call_vid]
+            op_name = str(_vattr(cv, "name", "") or "")
+            if "." not in op_name:
+                return None
+            recv_name, member = op_name.rsplit(".", 1)
+            if member not in _OFBIZ_CONTEXT_READ_MEMBERS or not recv_name:
+                return None
+            method_vid = self._own_enclosing_function(call_vid)
+            if method_vid is None:
+                return None
+            _has_dctx = False
+            _recv_is_map_param = False
+            for e in self._edge_out(method_vid, "own"):
+                pv = self.graph.vs[e.target]
+                jt = str(_vattr(pv, "java_type", "") or "")
+                if not jt:
+                    continue
+                bare = jt.split("<", 1)[0].rsplit(".", 1)[-1].strip()
+                if bare == "DispatchContext":
+                    _has_dctx = True
+                if (bare == "Map"
+                        and str(_vattr(pv, "name", "") or "") == recv_name):
+                    _recv_is_map_param = True
+            if not (_has_dctx and _recv_is_map_param):
+                return None
+            logger.debug(
+                "OFBiz service context read '%s.%s' vid=%d (method vid=%d, request-parameter store)",
+                recv_name, member, call_vid, method_vid,
+            )
+            return (f"OFBiz service context parameter '{recv_name}' "
+                    f"('{member}' read; request-parameter store)")
         except Exception:
             return None
 
@@ -6597,6 +6694,29 @@ class GraphAnalyzer:
                                     "name": _c68, "code": -1}],
                             path=[start_vid, up_vid],
                             expr_lineno=_vattr(sv, "lineno", 0)))
+                # Fix 201a (CVE-2026-133677 Apache OFBiz 24.09): reads of an
+                # OFBiz service method's Map parameter are request-parameter
+                # sources.  The call's own dotted name alone proves nothing
+                # ('context.get' collides with every Map.get); the proof is
+                # graph-local — the enclosing function has a DispatchContext-
+                # typed parameter and the receiver is one of its Map-typed
+                # parameters (_ofbiz_service_context_call_source).
+                if (self.language == 'java'
+                        and ulabel == NodeLabel.OPERATOR.value
+                        and utype in _CALL_TYPES):
+                    _ob201 = self._ofbiz_service_context_call_source(up_vid)
+                    if _ob201:
+                        return self._cached(cache_key, AnalysisResult(
+                            code=1,
+                            reason=_ob201,
+                            chain=[{"step": "ofbiz_service_context_source",
+                                    "vid": up_vid,
+                                    "name": _vattr(self.graph.vs[up_vid],
+                                                   "name", ""),
+                                    "code": 1}],
+                            path=[start_vid, up_vid],
+                            expr_lineno=_vattr(self.graph.vs[up_vid],
+                                               "lineno", 0)))
                 # Fix 93 (CVE-2026-29080): python member-chain receiver
                 # sources — `request.args.get('k')` is the canonical Flask
                 # idiom, semantically `request.args['k']`.  The method-call op
