@@ -734,7 +734,25 @@ class Directory(object):
                     if self.black_path_list:
                         # 按路径分隔符拆分，逐组件精确匹配（避免子串误匹配如 'docs' in 'htdocs'）
                         dir_parts = directory.replace('\\', '/').rstrip('/').split('/')
+                        # Fix 201c (CVE-2026-133677 Apache OFBiz): src/main/* 子树是
+                        # 包命名空间，不是常规目录。Maven/Gradle 布局里 src/main/
+                        # 之下按构建约定只有生产源码（和它的包目录）——OFBiz 的
+                        # org.apache.ofbiz.content.output / *.thirdparty.* /
+                        # *.test.* 包在这里撞上通用黑名单名（output/thirdparty/
+                        # test），整棵子树被当垃圾目录跳过：CVE-2026-133677 的
+                        # GT 服务方法 OutputServices.sendPrintFromScreen 从未进
+                        # 图，链在收集层就断了。src/main 之下通用目录名不再适用；
+                        # 通配符文件模式（*.pyc 等）照常生效；src/test/ 等常规
+                        # 测试树不含 src/main，仍照常过滤。
+                        _pkg_namespace = False
+                        for _i in range(len(dir_parts) - 1):
+                            if dir_parts[_i] == 'src' and dir_parts[_i + 1] == 'main':
+                                _pkg_namespace = True
+                                break
                         for black_path in self.black_path_list:
+                            if _pkg_namespace and not black_path.startswith('*'):
+                                # generic dir names don't apply inside src/main/*
+                                continue
                             # 精确匹配目录名或文件名（避免误匹配如 test_controller.php）
                             if black_path == filename or black_path in dir_parts:
                                 is_black = True
