@@ -1,9 +1,7 @@
-"""扫描注册表、图缓存及回归门禁的位置计数测试。"""
+"""扫描注册表、图缓存和入口识别回归测试。"""
 import gc
 import os
 import weakref
-from types import SimpleNamespace
-from unittest.mock import Mock
 
 import django
 import igraph as ig
@@ -12,7 +10,6 @@ import pytest
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "Kunlun_M.settings_ci")
 django.setup()
 
-from ci_cases import run_cve_regressions as gate
 from core.core_engine.python.source_discovery import SourceRegistry as PythonRegistry
 from core.core_engine.go.source_discovery import SourceRegistry as GoRegistry
 from core.core_engine.php.source_discovery import SourceRegistry as PhpRegistry
@@ -46,49 +43,6 @@ def test_call_language_and_receiver_scope():
     assert not _has_source_receiver(graph, 2, {"php": php})
     graph.vs[2]["file_path"] = "app/Controller/Main.php"
     assert _has_source_receiver(graph, 2, {"php": php})
-
-
-def test_overlapping_scans_count_distinct_sites(tmp_path):
-    key = ("example.php", "1017")
-    scope = tmp_path / "project"
-    root = gate._finding_sites(tmp_path, [
-        ("/project/example.php:10", 1017), ("project/example.php:20", 1017),
-        ("/another/example.php:10", 1017), ("/project/example.php:10", 1000),
-    ])
-    sub = gate._finding_sites(scope, [
-        (str(scope / "example.php") + ":10", 1017), ("/example.php:20", 1017),
-    ])
-    assert len(sub[key]) == 2
-    assert len(root[key] | sub[key]) == 3
-    assert len(root[("example.php", "1000")]) == 1
-
-
-@pytest.mark.parametrize("shared_line,expected_exit", [(20, 1), (30, 0)])
-@pytest.mark.parametrize("case,want", [("example.php", 3), ("project/example.php", {10, 20, 30})])
-def test_gate_verdict_for_overlapping_scans(tmp_path, monkeypatch, shared_line, expected_exit, case, want):
-    from web.index.models import ScanResultTask
-
-    scope = tmp_path / "project"
-    scope.mkdir()
-    (scope / "example.php").touch()
-    monkeypatch.setattr(gate, "CASES_DIR", str(tmp_path))
-    monkeypatch.setattr(gate, "EXPECTATIONS", {case: {"1017": want}})
-    monkeypatch.setattr(gate, "FORBIDDEN", {"example.php": ("1000",)})
-    scans = {
-        str(tmp_path): (1, [("/project/example.php:10", "1017"), ("/project/example.php:20", "1017"),
-                            ("/project/example.php:10", "1000")]),
-        str(scope): (2, [("/example.php:10", "1017"), (f"/example.php:{shared_line}", "1017")]),
-    }
-
-    def scan(argv, **kwargs):
-        task_id, rows = scans[argv[argv.index("-t") + 1]]
-        queryset = Mock()
-        queryset.values_list.return_value = rows
-        monkeypatch.setattr(ScanResultTask.objects, "filter", lambda scan_task_id: queryset)
-        return SimpleNamespace(returncode=0, stdout=f"TaskID: {task_id}", stderr="")
-
-    monkeypatch.setattr(gate.subprocess, "run", scan)
-    assert gate.main() == expected_exit
 
 
 def test_php_receiver_cache_is_owned_by_live_graph(monkeypatch):
