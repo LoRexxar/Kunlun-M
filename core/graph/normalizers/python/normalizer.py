@@ -392,6 +392,24 @@ class Normalizer:
                 ast_node.value, add_node, add_edge, ctx_stack, file_path, depth,
             )
 
+        # ---- Named expression / walrus (Fix 197a, CVE-2026-42858) -----
+        # ``if url := request.data.get('url'):`` assigns AND is the test
+        # expression.  ast.NamedExpr had no walker and hit the generic
+        # fallback, which creates the target identifier and the value
+        # call but returns None: the ``if`` got no ast[condition] edge
+        # (its name degraded to "NamedExpr"), the target stayed an
+        # edge-less orphan and every later use of the variable was
+        # unreachable (the Open edX ``get_metadata_xml_from_url(url)`` sink
+        # of enterprise_customer_sso_configuration.py parked at "unresolved
+        # entry parameter" while the same ``request_data.get(...)`` on a
+        # plain assignment resolved code=1 one line above).  Model it as an
+        # assign operator so DFG builder #1 (RHS -> LHS) carries the value
+        # into the target and the branch gets its condition edge.
+        if isinstance(ast_node, ast.NamedExpr):
+            return self._walk_namedexpr(
+                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
+            )
+
         # ---- Leaf nodes -----------------------------------------------
         if isinstance(ast_node, ast.Name):
             return self._walk_name(
@@ -1747,6 +1765,55 @@ class Normalizer:
         return pos
 
     # ===================================================================
+    # Operators: NamedExpr (walrus, Fix 197a, CVE-2026-42858)
+    # ===================================================================
+
+    def _walk_namedexpr(self, node: ast.NamedExpr, add_node, add_edge,
+                        ctx_stack, file_path, depth) -> int:
+        """``target := value`` — an assignment that is also an expression.
+
+        Same shape as Assign (operator type ``assign`` with ast[LHS] target
+        and ast[RHS] value, ``raw_type`` tells them apart) so the generic
+        DFG assign rule and every assign-aware analysis see the binding.
+        The returned position is the operator, which is what the enclosing
+        ``if``/``while``/comprehension receives as its condition/value.
+        """
+        lineno = node.lineno if hasattr(node, "lineno") else 0
+        end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
+
+        name = f"{self._expr_text(node.target)} := ..."
+
+        pos = add_node({
+            "label": NodeLabel.OPERATOR.value,
+            "name": name,
+            "lineno": lineno,
+            "end_lineno": end_lineno,
+            "language": self.language,
+            "attrs": {
+                "type": OperatorType.ASSIGN.value,
+                "raw_type": "NamedExpr",
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        # target → LHS
+        target_pos = self._walk_node(
+            node.target, add_node, add_edge, ctx_stack, file_path, 0,
+        )
+        if target_pos is not None:
+            self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
+
+        # value → RHS
+        val_pos = self._walk_node(
+            node.value, add_node, add_edge, ctx_stack, file_path, 0,
+        )
+        if val_pos is not None:
+            self._ast_edge(add_edge, pos, val_pos, AstRole.RHS.value)
+
+        return pos
+
+    # ===================================================================
     # Operators: Call
     # ===================================================================
 
@@ -2458,6 +2525,8 @@ class Normalizer:
             return f"{self._expr_text(node.body)} if {self._expr_text(node.test)} else {self._expr_text(node.orelse)}"
         if isinstance(node, ast.Starred):
             return f"*{self._expr_text(node.value)}"
+        if isinstance(node, ast.NamedExpr):
+            return f"{self._expr_text(node.target)} := {self._expr_text(node.value)}"
         if isinstance(node, ast.Lambda):
             args = self._build_param_strs(node.args)
             return f"lambda {', '.join(args)}: ..."
