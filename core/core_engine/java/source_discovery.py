@@ -133,6 +133,13 @@ class SourceRegistry:
         # present in this scan" must read THIS set, not the single string.
         self.frameworks = set()
         self.annotated_param_names = set()     # 通过注解标记的可控参数名
+        # Fix 202 (CVE-2026-133731): OFBiz entities whose entity-auto
+        # create/update service is bound to a controller request →
+        # {entity_name: set(field_names)}.  Populated by
+        # discover_project_sources when OFBiz is present; the analyzer gates
+        # GenericValue query-return sources on it
+        # (GraphAnalyzer._ofbiz_entity_query_return_source).
+        self.ofbiz_writable_entities = {}
 
     def add_source_member(self, name, source_info=None):
         """添加可控成员名"""
@@ -682,6 +689,24 @@ def discover_project_sources(project_dir, controlled_list=None):
         if found_frameworks:
             logger.debug('[AST][Java] Project-wide frameworks under {}: {}'.format(
                 project_dir, sorted(found_frameworks)))
+        # Fix 202 (CVE-2026-133731): OFBiz request-bound writable entities.
+        # GenericValue field reads on these entities carry attacker-set
+        # values (entity-auto service maps request parameters onto entity
+        # fields by name; the controller request-map is the write path).
+        # Non-OFBiz scans: empty map ⇒ zero effect.
+        if 'ofbiz' in found_frameworks or registry.framework == 'ofbiz':
+            try:
+                from core.core_engine.java.ofbiz_entity import (
+                    discover_ofbiz_writable_entities as _ob_ent_discover,
+                )
+                registry.ofbiz_writable_entities = _ob_ent_discover(project_dir)
+                if registry.ofbiz_writable_entities:
+                    logger.info('[AST][Java] OFBiz request-bound writable entities: %d (e.g. %s)',
+                                len(registry.ofbiz_writable_entities),
+                                ', '.join(sorted(registry.ofbiz_writable_entities)[:8]))
+            except Exception as _obe:
+                logger.debug('[AST][Java] ofbiz entity discovery failed: {}'.format(_obe))
+                registry.ofbiz_writable_entities = {}
     except Exception as e:
         logger.debug('[AST][Java] discover_project_sources failed: {}'.format(e))
     return registry

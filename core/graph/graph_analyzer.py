@@ -60,6 +60,15 @@ _JAVA_REQUEST_PREFIXES: frozenset[str] = frozenset({
 _OFBIZ_CONTEXT_READ_MEMBERS: frozenset[str] = frozenset(
     {"get", "remove", "getOrDefault"})
 
+# Fix 202 (CVE-2026-133731): the query calls whose RETURN is an OFBiz entity
+# record (GenericValue).  Builder form ``EntityQuery.use(d).from("E")...
+# .queryOne()`` ends in a queryOne/queryList/queryPage member; delegator
+# form ``delegator.findOne("E", ...)``/``findList``/``findAll`` takes the
+# entity as arg0.  Compared case-insensitively (graph member names keep
+# source casing).
+_OFBIZ_ENTITY_QUERY_MEMBERS: frozenset[str] = frozenset(
+    {"queryone", "querylist", "querypage", "findone", "findlist", "findall"})
+
 # $_SERVER keys that are NOT directly user-controlled (server config / runtime info).
 # Keys not in this set (HTTP_*, REQUEST_URI, PHP_SELF, QUERY_STRING, etc.)
 # are treated as user-controlled sources.
@@ -2237,11 +2246,104 @@ class GraphAnalyzer:
         except Exception:
             return None
 
+    def _ofbiz_resolve_entity_name(self, call_v):
+        """Fix 202: entity name behind an OFBiz entity-query call op.
+
+        Builder form — the fluent chain is flattened into nested segment
+        ops whose names are prefixes of one another
+        (``EntityQuery.use().from().where().cache().queryOne``); the
+        entity literal is a const-string ast child of the segment op
+        whose name ends ``.from``.  Delegator form — ``findOne``/
+        ``findList``/``findAll`` take the entity as their own string-lit
+        arg0.  Bounded walk; no ``from`` segment ⇒ None (split
+        ``var.where(...).queryOne()`` shapes stay undetected — narrow
+        design).
+        """
+        op_name = str(_vattr(call_v, "name", "") or "")
+        if not op_name or "." not in op_name:
+            return None
+        member = op_name.rsplit(".", 1)[-1].split("(", 1)[0]
+        direct_arg = member.lower() in ("findone", "findlist", "findall")
+        cur = call_v
+        for _hop in range(12):
+            seg_name = str(_vattr(cur, "name", "") or "")
+            if direct_arg or seg_name.endswith(".from"):
+                for e in self._edge_out(cur.index if hasattr(cur, "index") else cur, "ast"):
+                    child = self.graph.vs[e.target]
+                    if (str(_vattr(child, "label", "")) == "const"
+                            and str(_vattr(child, "type", "")) == "string"):
+                        lit = str(_vattr(child, "name", "") or "").strip()
+                        if len(lit) >= 2 and lit[0] == lit[-1] and lit[0] in ('"', "'"):
+                            lit = lit[1:-1]
+                        if lit:
+                            return lit
+            if direct_arg:
+                return None
+            nxt = None
+            for e in self._edge_out(cur.index if hasattr(cur, "index") else cur, "ast"):
+                child = self.graph.vs[e.target]
+                if str(_vattr(child, "label", "")) != "operator":
+                    continue
+                cname = str(_vattr(child, "name", "") or "")
+                if seg_name and cname and seg_name.startswith(cname) and cname != seg_name:
+                    nxt = child
+                    break
+            if nxt is None:
+                return None
+            cur = nxt
+        return None
+
+    def _ofbiz_entity_query_return_source(self, call_vid: int) -> str | None:
+        """Fix 202 (CVE-2026-133731 Apache OFBiz 24.09): is this java call an
+        entity query whose record fields carry attacker-set values?
+
+        An entity-auto create/update service maps request parameters onto
+        entity fields by name (EntityAutoService), so a GenericValue read
+        back from ``EntityQuery...from("E")...queryOne()`` holds values an
+        attacker wrote — when E's create/update service is actually bound
+        to a controller request (SourceRegistry.ofbiz_writable_entities,
+        populated by discover_project_sources via ofbiz_entity.py).
+        Returns the source reason string or None."""
+        if (self.language != "java"
+                or self._source_registry is None):
+            return None
+        reg = self._source_registry
+        _fw201 = getattr(reg, "framework", "")
+        _fws201 = getattr(reg, "frameworks", None) or set()
+        if "ofbiz" not in _fws201 and _fw201 != "ofbiz":
+            return None
+        writable = getattr(reg, "ofbiz_writable_entities", None) or {}
+        if not writable:
+            return None
+        try:
+            cv = self.graph.vs[call_vid]
+            op_name = str(_vattr(cv, "name", "") or "")
+            if "." not in op_name:
+                return None
+            member = op_name.rsplit(".", 1)[-1].split("(", 1)[0]
+            if member.lower() not in _OFBIZ_ENTITY_QUERY_MEMBERS:
+                return None
+            entity = self._ofbiz_resolve_entity_name(cv)
+            if not entity:
+                return None
+            if entity not in writable:
+                _by_lower = {k.lower(): k for k in writable}
+                if entity.lower() not in _by_lower:
+                    return None
+            logger.debug(
+                "OFBiz entity query return '%s' on request-bound entity '%s' vid=%d",
+                member, entity, call_vid,
+            )
+            return (f"OFBiz entity record '{entity}' "
+                    f"('{member}' query; entity-auto request-bound store)")
+        except Exception:
+            return None
+
     def _soap_registered_names(self):
         """Fix 152 (CVE-2026-97377): handler names registered on a nusoap
-        SOAP server in this scan.  Project-scoped pairing: the scan
-        instantiates soap_server/nusoap_server somewhere, and a method
-        call ``->register('<literal>', ...)`` names a handler function.
+         SOAP server in this scan.  Project-scoped pairing: the scan
+         instantiates soap_server/nusoap_server somewhere, and a method
+         call ``->register('<literal>', ...)`` names a handler function.
         arg0 must be a string literal — bare ``->register()`` (DI
         container / whoops family) never matches; SuiteCRM 7.15.1 full
         tree audit: the only string-literal ``->register(`` call sites
@@ -6710,6 +6812,24 @@ class GraphAnalyzer:
                             code=1,
                             reason=_ob201,
                             chain=[{"step": "ofbiz_service_context_source",
+                                    "vid": up_vid,
+                                    "name": _vattr(self.graph.vs[up_vid],
+                                                   "name", ""),
+                                    "code": 1}],
+                            path=[start_vid, up_vid],
+                            expr_lineno=_vattr(self.graph.vs[up_vid],
+                                               "lineno", 0)))
+                    # Fix 202 (CVE-2026-133731): an OFBiz entity query return
+                    # (GenericValue) on a request-bound writable entity is an
+                    # attacker-set store — the entity-auto service mapped
+                    # request parameters onto those fields by name
+                    # (_ofbiz_entity_query_return_source).
+                    _ob202 = self._ofbiz_entity_query_return_source(up_vid)
+                    if _ob202:
+                        return self._cached(cache_key, AnalysisResult(
+                            code=1,
+                            reason=_ob202,
+                            chain=[{"step": "ofbiz_entity_query_source",
                                     "vid": up_vid,
                                     "name": _vattr(self.graph.vs[up_vid],
                                                    "name", ""),
