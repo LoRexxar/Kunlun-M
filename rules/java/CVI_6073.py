@@ -27,7 +27,7 @@ class CVI_6073(SingleRuleMixin):
 
         # 部分配置
         self.match_mode = "function-param-regex"
-        self.match = r'Velocity\.evaluate\s*\(|Velocity\.merge\s*\(|VelocityEngine\.evaluate\s*\(|\.process\s*\(\s*rootMap|new\s+Template\s*\(\s*["\x27][^"\x27]*["\x27],\s*new\s+StringReader|FlexibleStringExpander\.expandString\s*\(|executeMacro\s*\(|GroovyUtil\.eval\s*\(|FreeMarkerWorker\.renderTemplate(FromString)?\s*\('
+        self.match = r'Velocity\.evaluate\s*\(|Velocity\.merge\s*\(|VelocityEngine\.evaluate\s*\(|\.process\s*\(\s*rootMap|new\s+Template\s*\(\s*["\x27][^"\x27]*["\x27],\s*new\s+StringReader|FlexibleStringExpander\.expandString\s*\(|FlexibleStringExpander\.getInstance\s*\(|executeMacro\s*\(|GroovyUtil\.eval\s*\(|FreeMarkerWorker\.renderTemplate(FromString)?\s*\('
 
         # for regex
         self.unmatch = []
@@ -55,6 +55,15 @@ class CVI_6073(SingleRuleMixin):
             #    expressions with ${param} interpolated into the Groovy
             #    source (CVE-2026-82960).
             "FlexibleStringExpander.expandString",
+
+            # Fix 203c (CVE-2026-129841 OFBiz portal-page EL injection): the
+            # STATIC factory ``FlexibleStringExpander.getInstance(template)``
+            # compiles its arg0 into a live ${...} evaluator; entity-stored
+            # values (request-bound writable entity, Fix 202 source) passed
+            # as arg0 become attacker-controlled template code at the menu
+            # render boundary. Literal/const arg0 (widget XML attributes)
+            # stays rejected by the const gate below.
+            "FlexibleStringExpander.getInstance",
 
             "MacroScreenRenderer.executeMacro",
 
