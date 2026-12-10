@@ -1105,6 +1105,21 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # only — keeps other languages' NEW handling untouched.
         if self._language == "php":
             call_types.add(OperatorType.NEW.value)
+        # Fix 203a (CVE-2026-129841): java ``new X(args)`` ctor arg→param
+        # binding.  The java normalizer emits the NEW op with arg_index ast
+        # children and a use edge straight to the real ctor function, but
+        # NEW was only ever added for php (Fix 157j) — java ctor params
+        # never received call-site taint, so PB died at every ctor-wrapped
+        # flow with "unresolved entry parameter '<param>'" (OFBiz
+        # ModelMenuItem ctor: portalPage entity field →
+        # FlexibleStringExpander.getInstance, the CVE-2026-129841 ELi
+        # boundary).  Java ctors declare no receiver param, so arg_index N
+        # ↔ own param N aligns directly; the self/this shift below keys on
+        # declared param names and stays a no-op for java ctors.  Python
+        # keeps Fix 96d (CALL→__init__ redirect), php keeps Fix 157j
+        # (NEW→__construct redirect); other languages untouched.
+        elif self._language == "java":
+            call_types.add(OperatorType.NEW.value)
 
         for v in self.graph.vs:
             if self._vlabel[v.index] != NodeLabel.OPERATOR.value:
