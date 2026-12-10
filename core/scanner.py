@@ -2409,6 +2409,63 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 return None, None
 
                             r, u = _deep_trace_args(arg_vid)
+                            # Fix 203b (CVE-2026-129841 OFBiz portal-page
+                            # EL injection): a java receiver-call operator
+                            # arg (``portalPage.getString(...)``) carries
+                            # its taint on the RECEIVER, not on its
+                            # sub-args.  _deep_trace_args descends only
+                            # into sub-args (string constants here) and
+                            # concludes code=2 "all sub-args safe", which
+                            # skips the authoritative parameters_back
+                            # below — the whole ctor-wrapped entity-record
+                            # flow (Fix 203a ctor arg binding → Fix 202
+                            # entity-record source) was invisible to the
+                            # sink loop (mini probe OB202P=0, 0 rows).
+                            # Run PB on the operator vid itself: PB pops
+                            # the op, walks the receiver dfg in-edge (the
+                            # Fix 193a channel) and resolves the Fix 202
+                            # entity-record source.  Narrow gates: java
+                            # only (php/python/js concat and binary
+                            # chains keep the deep-trace semantics),
+                            # receiver-call operator types only, and the
+                            # verdict is consumed only when controllable
+                            # — a non-controllable PB falls through to
+                            # the pre-existing deep-trace verdict, so
+                            # this branch can only ADD findings.
+                            if (lang == 'java'
+                                    and (
+                                        _vattr(graph.vs[arg_vid], 'type', '') in (
+                                            'method_call', 'static_call')
+                                        # Fix 203b GT#2: the entity-read
+                                        # idiom wraps the accessor in a
+                                        # ``(String)`` reference cast — the
+                                        # java normalizer emits it as a
+                                        # type_cast operator (lineno 0)
+                                        # whose dfg source is the wrapped
+                                        # call.  Reference casts preserve
+                                        # taint; primitive casts
+                                        # ((int)/(long)/...) destroy the
+                                        # payload and stay excluded.
+                                        or (_vattr(graph.vs[arg_vid], 'type', '') == 'type_cast'
+                                            and str(_vattr(graph.vs[arg_vid], 'name', '')).strip('()').lower() == 'string'))
+                                    and not (r is not None and r.is_controllable)):
+                                _r203b = analyzer.parameters_back(arg_vid)
+                                if (_r203b is not None
+                                        and _r203b.is_controllable):
+                                    if _import_gate(_r203b):
+                                        if not found_unconfirmed:
+                                            found_unconfirmed = True
+                                            unconfirmed_result = _r203b
+                                        continue
+                                    found_controllable = True
+                                    result = _r203b
+                                    if i == _cfg_content_idx:
+                                        _cfg_content_hit = True
+                                    elif _cfg_handle_form and i == 0:
+                                        # Fix 187b parity: keep looping so
+                                        # the content arg is still evaluated.
+                                        continue
+                                    break
                             if r is not None:
                                 if r.is_controllable:
                                     if _import_gate(r):
