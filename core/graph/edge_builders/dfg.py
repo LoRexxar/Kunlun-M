@@ -998,6 +998,24 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # LHS 应为 identifier 或 const
             lhs_label = self._vlabel[lhs_vid]
             if lhs_label not in (NodeLabel.IDENTIFIER.value, NodeLabel.CONST.value):
+                # Fix 210 (CVE-2026-133679 OFBiz): java member assignment
+                # `this.<field> = <expr>`.  The java normalizer models an
+                # explicit-receiver member target as an OPERATOR
+                # (method_call, name='this.<field>') whose field identifier is
+                # an ast role=right child — so this guard dropped the pair
+                # outright, the stored value never reached the field, and a
+                # READ of that field in another method dead-ended on an
+                # untainted property node:
+                #   ProductStoreSurveyWrapper:50
+                #     this.surveyTemplate = productStoreSurveyAppl.getString()
+                #   -> :98 this.render(surveyTemplate)
+                #   -> SurveyWrapper:185 FlexibleLocation.resolveLocation()
+                #      (the CVE's path-traversal sink, reported unreachable)
+                # Handled here (the generic identifier/CONST pair below cannot
+                # express it); the helper applies the same safe-callee gate.
+                if (lhs_label == NodeLabel.OPERATOR.value
+                        and self._language == "java"):
+                    self._java_member_assign_flow(lhs_vid, rhs_nodes)
                 continue
 
             # RHS 可以是 identifier、const 或 operator（如函数调用）
@@ -1080,6 +1098,56 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 self._add_dfg_edge(
                                     child_vid, lhs_vid, DfgType.FORWARD_SLICE.value
                                 )
+
+    def _java_member_assign_flow(self, lhs_vid: int,
+                                 rhs_nodes: list) -> None:
+        """Fix 210 (CVE-2026-133679 OFBiz): java member-assignment value flow.
+
+        ``this.<field> = <expr>`` (and the non-this ``obj.<field> = <expr>``)
+        is emitted by the java normalizer as an assign whose LHS child is an
+        OPERATOR (method_call, name='this.<field>') carrying the field
+        identifier as an ast role=right child.  ``_analyze_assignments`` bails
+        out on a non-identifier LHS, so the stored value was never connected to
+        the field at all: ProductStoreSurveyWrapper:50
+        ``this.surveyTemplate = productStoreSurveyAppl.getString(..)`` left the
+        field untainted, the :98 read ``this.render(surveyTemplate)`` and the
+        inherited call SurveyWrapper:185
+        ``FlexibleLocation.resolveLocation(templatePath)`` therefore traced
+        back to an "unresolved entry parameter" and the CVE's path-traversal
+        sink stayed dark.
+
+        Only the member NAME roles are linked (right/callee/value), never an
+        indexed target's index operand, and the RHS keeps the same
+        safe-callee veto as the generic pair so a sanitizer call stored into a
+        field stays clean.
+        """
+        for rhs_vid in rhs_nodes:
+            rhs_label = self._vlabel[rhs_vid]
+            if rhs_label not in (NodeLabel.IDENTIFIER.value,
+                                 NodeLabel.CONST.value,
+                                 NodeLabel.OPERATOR.value):
+                continue
+            if (rhs_label == NodeLabel.OPERATOR.value
+                    and self._vtype[rhs_vid] in _CALL_TYPES_DFG):
+                callee = self._get_callee_name(rhs_vid)
+                if callee and self._is_safe_callee(callee, self._language):
+                    # Fix 69 parity: a BARE receiver-form method ('get') is
+                    # framework-ambiguous and keeps its edge.
+                    _bare = ('.' not in callee and '::' not in callee
+                             and not callee.startswith('$')
+                             and self._vtype[rhs_vid] in
+                             ('method_call', 'member_call'))
+                    if not _bare:
+                        continue
+            for _role in ("right", "callee", "value"):
+                for _ch in self._ast_role_from.get((lhs_vid, _role), []):
+                    if self._vlabel[_ch] != NodeLabel.IDENTIFIER.value:
+                        continue
+                    if self._vname[_ch] in ("this", "self", "$this"):
+                        continue
+                    if _ch == rhs_vid:
+                        continue
+                    self._add_dfg_edge(rhs_vid, _ch, DfgType.SAME.value)
 
     # -- 分析步骤 2：参数传递 -------------------------------------------------
 
