@@ -1207,6 +1207,116 @@ class DataFlowBuilder(BaseEdgeBuilder):
             for func_vid in self._get_cg_targets(vid):
                 self._bind_call_args_to(vid, func_vid)
 
+            # Fix 211b (CVE-2026-133679 OFBiz): java explicit constructor
+            # delegation ``this(...)`` (Fix 211a emits the op).  The callee
+            # identifier is 'this', so no use/cg target ever resolves and the
+            # generic loop above is a no-op — the delegating ctor's arguments
+            # must be bound here, to the selected ctor of the ENCLOSING class.
+            # OFBiz ProductStoreSurveyWrapper: the 3-arg ctor :65 delegates
+            # into the 4-arg ctor :42 whose body holds the
+            # ``this.surveyTemplate = appl.getString(...)`` field write; the
+            # 4-arg ctor's parameter otherwise stays an entry parameter and
+            # parameters_back died at the :50 receiver ("unresolved method
+            # 'getString'").
+            if (self._language == "java"
+                    and self._vtype[vid] == OperatorType.METHOD_CALL.value
+                    and self._is_java_ctor_delegation(vid)):
+                self._bind_ctor_delegation(vid)
+
+    def _is_java_ctor_delegation(self, vid: int) -> bool:
+        """Fix 211b: is this java METHOD_CALL op an explicit constructor
+        delegation ``this(...)``?  The normalizer names the op 'this' with
+        raw_type ExplicitConstructorInvocation; the raw_type check is the
+        authoritative signal, the name check guards against foreign ops
+        that merely carry a 'this' name."""
+        if str(_vattr(self.graph.vs[vid], "raw_type", "")) != \
+                "ExplicitConstructorInvocation":
+            return False
+        for cv in self._ast_role_from.get((vid, "callee"), []):
+            if self._vlabel[cv] == NodeLabel.IDENTIFIER.value \
+                    and self._vname[cv] == "this":
+                return True
+        return False
+
+    def _bind_ctor_delegation(self, vid: int) -> None:
+        """Fix 211b (CVE-2026-133679 OFBiz): bind ``this(...)`` delegation
+        arguments into the selected ctor of the enclosing class.
+
+        Candidate set = file-backed constructors of the enclosing class
+        (ctor fullname 'Cls.Cls' in the Fix 203e fullname index).  Selection
+        applies the Fix 203d strict rule — known arg/param java_type
+        mismatch disqualifies, unknown pairs are neutral, a KNOWN match
+        scores +2 — and binds NOTHING on a tie or when no candidate
+        survives (a wrong ctor boundary is worse than a missing one).  The
+        scoring is deliberately mirrored here instead of shared with
+        _resolve_java_ctor_overload: that path is gate-proven for NEW ops
+        (CVE-2026-129841) and must stay byte-identical.
+
+        Java ctors declare no receiver param, so arg_index N ↔ own param N
+        aligns directly (same shape as the NEW binding)."""
+        cls = self._java_enclosing_class_name(vid)
+        if not cls:
+            return
+        cands = [
+            c for c in self._func_fullname_index.get(f"{cls}.{cls}", [])
+            if self._vfile_path[c]
+            and _vattr(self.graph.vs[c], "type", "") == "constructor"
+        ]
+        if not cands:
+            return
+        arg_children = self._get_ast_children_by_arg_index(vid)
+        if not arg_children:
+            return
+        arg_types = [self._java_new_arg_strict_type(av)
+                     for _idx, av in sorted(arg_children.items())]
+        survivors: list[tuple[int, int]] = []
+        for cand in cands:
+            params = self._get_own_children_by_index(cand)
+            pts = [_vattr(self.graph.vs[params[k]], "java_type", "")
+                   for k in sorted(params.keys())]
+            n_args, n_params = len(arg_types), len(pts)
+            if n_args != n_params:
+                varargs = bool(pts) and ("..." in pts[-1]
+                                         or pts[-1].endswith("[]"))
+                if not (varargs and n_args >= n_params - 1):
+                    continue
+            score = 0
+            ok = True
+            for i in range(min(n_args, n_params)):
+                ct, pt = arg_types[i], pts[i]
+                if not ct or not pt:
+                    score += 1  # unknown pair → neutral
+                elif ct.split(".")[-1] == pt.split(".")[-1]:
+                    score += 2  # known match
+                else:
+                    ok = False  # known mismatch → ctor not applicable
+                    break
+            if ok:
+                survivors.append((score, cand))
+        if not survivors:
+            return
+        survivors.sort(key=lambda t: -t[0])
+        if len(survivors) > 1 and survivors[0][0] == survivors[1][0]:
+            return  # ambiguous → bind nothing
+        ctor_vid = survivors[0][1]
+        param_map = self._get_own_children_by_index(ctor_vid)
+        for arg_idx, arg_vid in arg_children.items():
+            param_vid = param_map.get(arg_idx)
+            if param_vid is not None:
+                # Mirror the generic binding tail's overload guard: skip a
+                # KNOWN arg/param type mismatch (never fires for a ctor the
+                # strict selection above already vetted, kept for symmetry).
+                param_jt = _vattr(self.graph.vs[param_vid], "java_type", "")
+                if param_jt and param_jt not in ("", "Object"):
+                    arg_jt = _vattr(self.graph.vs[arg_vid], "java_type", "")
+                    if not arg_jt:
+                        arg_jt = self._resolve_arg_java_type(arg_vid)
+                    if arg_jt and arg_jt not in ("", "Object"):
+                        if not self._java_type_compatible(arg_jt, param_jt):
+                            continue
+                self._add_dfg_edge(arg_vid, param_vid,
+                                   DfgType.FORWARD_SLICE.value)
+
     def _bind_call_args_to(self, vid: int, func_vid: int) -> None:
         """Fix 97 (CVE-2026-29080): 单个 use 目标的实参→形参绑定。
 

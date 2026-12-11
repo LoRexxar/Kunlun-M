@@ -238,6 +238,28 @@ class Normalizer:
             return self._walk_super_call(ast_node, add_node, add_edge,
                                           ctx_stack, file_path, depth)
 
+        # Fix 211a (CVE-2026-133679 OFBiz): explicit constructor delegation
+        # ``this(...)`` — ljavalang parses it as ExplicitConstructorInvocation
+        # (distinct from SuperConstructorInvocation), but this normalizer had
+        # no branch, so the statement fell into the generic child walk: its
+        # argument nodes were emitted WITHOUT a call operator and without an
+        # own-edge into the delegating ctor's body.  OFBiz
+        # ProductStoreSurveyWrapper chains all request-shaped taint through
+        # exactly this hop — the 3-arg ctor :65 delegates
+        # ``this(productStoreSurveyAppl, partyId, passThru, null)`` into the
+        # 4-arg ctor :42, and the :50 ``this.surveyTemplate =
+        # productStoreSurveyAppl.getString("surveyTemplate")`` field write
+        # lives ONLY in :42.  Without the hop the 4-arg ctor's parameter
+        # stays an entry parameter (no caller-side dfg in-edge) and
+        # parameters_back died at the :50 receiver with "unresolved method
+        # 'getString' — return inconclusive".  Mirror _walk_super_call: emit
+        # a METHOD_CALL op named 'this' (raw_type keeps the AST node type so
+        # the dfg builder can recognize the delegation) with a THIS callee
+        # identifier and arg_index-tagged arguments.
+        if node_type == "ExplicitConstructorInvocation":
+            return self._walk_ctor_delegation(ast_node, add_node, add_edge,
+                                              ctx_stack, file_path, depth)
+
         # ---- Control flow ---------------------------------------------
         if node_type == "ReturnStatement":
             return self._walk_return(ast_node, add_node, add_edge, ctx_stack,
@@ -1428,6 +1450,44 @@ class Normalizer:
         for idx, arg in enumerate(arguments):
             arg_pos = self._walk_node(arg, add_node, add_edge, ctx_stack,
                                        file_path, idx)
+            if arg_pos is not None:
+                self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
+                               extra={"arg_index": idx})
+
+        return pos
+
+    def _walk_ctor_delegation(self, node, add_node, add_edge,
+                              ctx_stack, file_path, depth) -> int:
+        """Fix 211a (CVE-2026-133679 OFBiz): explicit constructor delegation
+        ``this(...)`` — mirror of _walk_super_call for the ExplicitConstructor-
+        Invocation node (see the dispatch-site comment for the OFBiz chain
+        this hop carries)."""
+        lineno, _ = self._loc(node)
+        node_type = type(node).__name__
+
+        arguments = getattr(node, "arguments", []) or []
+
+        pos = add_node({
+            "label": NodeLabel.OPERATOR.value,
+            "name": "this",
+            "lineno": lineno,
+            "language": self.language,
+            "attrs": {
+                "type": OperatorType.METHOD_CALL.value,
+                "raw_type": node_type,
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        # Emit 'this' as THIS identifier (the callee)
+        this_pos = self._emit_identifier(add_node, "this", lineno,
+                                         IdentifierType.THIS)
+        self._ast_edge(add_edge, pos, this_pos, AstRole.CALLEE.value)
+
+        for idx, arg in enumerate(arguments):
+            arg_pos = self._walk_node(arg, add_node, add_edge, ctx_stack,
+                                      file_path, idx)
             if arg_pos is not None:
                 self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
                                extra={"arg_index": idx})
