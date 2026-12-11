@@ -96,6 +96,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._cls_extends: dict[str, str] = {}
         self._cls_decl_names: set[str] = set()
         self._subtype_closure_cache: dict[str, tuple[str, ...]] = {}
+        # Fix 203e (CVE-2026-133679): populated by the edge loop below —
+        # MUST exist before that loop runs (init-order: these used to live
+        # next to the function-index section, which is after the loop, and
+        # the AttributeError silently skipped the whole builder).
+        self._func_fullname_multi: dict[str, list[int]] = {}
+        self._fn_param_count: dict[int, int] = {}
 
         # ── 预缓存节点属性 — 避免 15s+ 的 _vattr/graph.vs 开销 ──
         n = graph.vcount()
@@ -157,6 +163,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             self._vname[e.target]
             elif elabel == "own":
                 self._own_to[e.target].append(e.source)
+                # Fix 203e: declared parameter count per function node
+                if (self._vlabel[e.source] == NodeLabel.FUNCTION.value
+                        and self._vlabel[e.target] == NodeLabel.PARAMETER.value):
+                    self._fn_param_count[e.source] = \
+                        self._fn_param_count.get(e.source, 0) + 1
             elif elabel == "dfg":
                 self._dfg_to[e.target].append(e.source)
             elif elabel == "use":
@@ -172,6 +183,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         # ── 函数节点索引：替代 vs.select(label="function") 的 O(V) 遍历 ──
         self._func_fullname_idx: dict[str, int] = {}
+        # Fix 203e (CVE-2026-133679): fullname → ALL function vids.  Java
+        # overloads share one fullname key ('SurveyWrapper.render' carries
+        # both render(String) and render(URL,Writer)); the single-value
+        # index silently keeps only one, so arity-aware lookup needs the
+        # full candidate list.  Dicts initialized before the edge loop.
         self._func_name_file_idx: dict[str, dict[str, int]] = defaultdict(dict)
         self._func_name_ext_idx: dict[str, list[int]] = defaultdict(list)
 
@@ -182,6 +198,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             fn = self._vfullname[i]
             if fn:
                 self._func_fullname_idx[fn] = i
+                self._func_fullname_multi.setdefault(fn, []).append(i)
             name = self._vname[i]
             if not name:
                 continue
@@ -368,7 +385,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if _implicit_this or _explicit_this:
                 _enc = self._enclosing_class_name_ast(graph, vid)
                 if _enc:
-                    _iv = self._java_lookup_method(graph, _enc, callee_name)
+                    # Fix 203e: java dispatch is overload-aware — pass the
+                    # call-site argument count (ast role=arg children of the
+                    # call operator) so a different-arity own-class method
+                    # cannot shadow the inherited overload.
+                    _arity = None
+                    if language == "java":
+                        _arity = sum(
+                            1 for _tgt, _role in self._ast_src_from.get(vid, ())
+                            if _role == "arg")
+                    _iv = self._java_lookup_method(
+                        graph, _enc, callee_name, arity=_arity)
                     if _iv is not None:
                         if (vid, _iv) not in self._use_pairs:
                             self._use_pairs.add((vid, _iv))
@@ -1857,7 +1884,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         return out
 
     def _java_lookup_method(self, graph: "ig.Graph", cls: str,
-                            name: str) -> int | None:
+                            name: str, arity: int | None = None) -> int | None:
         """Own-class + extends-chain method lookup (file-backed only).
 
         Handles dotted declared types (``Base64.Decoder`` → try
@@ -1865,12 +1892,40 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         superclass chain — implicit-this calls in a subclass execute
         inherited methods (ByteArrayParser.endElement's setResult lives
         in TypeParserImpl).
+
+        Fix 203e (CVE-2026-133679): when the call-site argument count is
+        known (``arity``), the walk is overload-aware.  A name-only hit
+        let ProductStoreSurveyWrapper's own no-arg ``render()`` shadow the
+        inherited ``SurveyWrapper.render(String)`` — the call
+        ``this.render(surveyTemplate)`` bound to the zero-arg override,
+        ``SurveyWrapper.render`` kept no caller, and PB died at
+        "unresolved entry parameter 'templatePath'" before the sink.
+        Java dispatch picks the closest class declaring a compatible
+        overload: a class carrying the NAME but no arity match must NOT
+        terminate the walk.  On no arity match anywhere the lookup
+        returns None (bind nothing rather than bind a wrong overload);
+        the 143b caller then falls through to the generic path, which is
+        exactly where these sites went before this fix.  ``arity=None``
+        keeps the legacy name-only behavior byte-for-byte.
         """
         if not cls or not name:
             return None
         cands = [cls]
         if "." in cls:
             cands.append(cls.rsplit(".", 1)[-1])
+        if arity is not None:
+            for c in cands:
+                for k in [c] + self._java_superclass_chain(c):
+                    best = None
+                    for fv in self._func_fullname_multi.get(f"{k}.{name}", ()):
+                        if not self._vfile_path[fv]:
+                            continue
+                        if self._fn_param_count.get(fv, 0) == arity:
+                            best = fv
+                            break
+                    if best is not None:
+                        return best
+            return None
         for c in cands:
             for k in [c] + self._java_superclass_chain(c):
                 fv = self._func_fullname_idx.get(f"{k}.{name}")
