@@ -21,7 +21,11 @@ class CVI_7004(SingleRuleMixin):
         # OAuth2 fetch_token sends client_secret to token_url -- if
         # tenant_subdomain redirects token_url, credentials exfiltrate
         # (CVE-2026-89111, SAP cloud-sdk-python).
-        self.method_sinks = ["fetch_token", "fetch_token_from", "request_token"]
+        # Fix 204 (audit 2026-12-11): `request_token` is NOT a library API --
+        # it is a generic business-method name (auth/session helpers) and the
+        # bare-name match reported 626 FP rows across 6 projects.  Keep only
+        # the oauthlib-specific spellings.
+        self.method_sinks = ["fetch_token", "fetch_token_from"]
         # Library-boundary sinks: no framework source exists inside the
         # library for back-trace -- the vuln boundary is the public API
         # parameter (e.g. tenant_subdomain, CVE-2026-89111).  Report on
@@ -43,7 +47,7 @@ class CVI_7004(SingleRuleMixin):
         # types the receiver from the with-binding (Fix 134 typed-receiver
         # over the Fix 192a `<async with>` binding edge).  Both the sync
         # Client and the AsyncClient verb set, enumerated explicitly.
-        self.match = r"requests\.get|requests\.post|requests\.put|requests\.delete|requests\.head|requests\.patch|requests\.options|requests\.request|requests\.Session\.get|requests\.Session\.post|requests\.Session\.put|requests\.Session\.delete|requests\.Session\.head|requests\.Session\.patch|requests\.Session\.options|requests\.Session\.request|requests\.Session\.send|urllib\.request\.urlopen|urllib\.request\.urlretrieve|urlopen|http\.client\.HTTPConnection|http\.client\.HTTPSConnection|aiohttp\.ClientSession|httpx\.Client|httpx\.get|httpx\.post|httpx\.request|httpx\.Client\.get|httpx\.Client\.post|httpx\.Client\.put|httpx\.Client\.delete|httpx\.Client\.head|httpx\.Client\.patch|httpx\.Client\.options|httpx\.Client\.request|httpx\.Client\.send|httpx\.AsyncClient\.get|httpx\.AsyncClient\.post|httpx\.AsyncClient\.put|httpx\.AsyncClient\.delete|httpx\.AsyncClient\.head|httpx\.AsyncClient\.patch|httpx\.AsyncClient\.options|httpx\.AsyncClient\.request|httpx\.AsyncClient\.send|treq\.get|treq\.post|fetch_token|fetch_token_from|request_token"
+        self.match = r"requests\.get|requests\.post|requests\.put|requests\.delete|requests\.head|requests\.patch|requests\.options|requests\.request|requests\.Session\.get|requests\.Session\.post|requests\.Session\.put|requests\.Session\.delete|requests\.Session\.head|requests\.Session\.patch|requests\.Session\.options|requests\.Session\.request|requests\.Session\.send|urllib\.request\.urlopen|urllib\.request\.urlretrieve|urlopen|http\.client\.HTTPConnection|http\.client\.HTTPSConnection|aiohttp\.ClientSession|httpx\.Client|httpx\.get|httpx\.post|httpx\.request|httpx\.Client\.get|httpx\.Client\.post|httpx\.Client\.put|httpx\.Client\.delete|httpx\.Client\.head|httpx\.Client\.patch|httpx\.Client\.options|httpx\.Client\.request|httpx\.Client\.send|httpx\.AsyncClient\.get|httpx\.AsyncClient\.post|httpx\.AsyncClient\.put|httpx\.AsyncClient\.delete|httpx\.AsyncClient\.head|httpx\.AsyncClient\.patch|httpx\.AsyncClient\.options|httpx\.AsyncClient\.request|httpx\.AsyncClient\.send|treq\.get|treq\.post|fetch_token|fetch_token_from"
 
     def main(self, regex_string, sink_args=None):
         if sink_args:
