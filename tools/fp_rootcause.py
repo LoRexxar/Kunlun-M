@@ -43,8 +43,9 @@ def classify(result_type):
 
 
 def fetch(conn, rule=None):
-    q = ("select cvi_id, result_type, coalesce(verification_notes,''), coalesce(verified_by,'') "
-         "from index_scanresulttask where is_active=1 and verification_status='fp'")
+    q = ("select cvi_id, result_type, coalesce(verification_notes,''), coalesce(verified_by,''), "
+         "coalesce(vulfile_path,'') from index_scanresulttask "
+         "where is_active=1 and verification_status='fp'")
     args = ()
     if rule:
         q += " and cvi_id=?"
@@ -52,21 +53,48 @@ def fetch(conn, rule=None):
     return conn.execute(q, args).fetchall()
 
 
+def dedupe_key(rule, vulfile_path):
+    """Approximate identity of a finding across repeated scans.
+
+    The same source file re-scanned from a different checkout prefix
+    (/tmp/cve-*/pfsense-src..., Kunlun-M/cve_regressions/..., lib/ vs
+    src/ trees) yields the same rule + basename + line.  basename+line is
+    deliberately coarse: it is a LOWER bound on duplication (two different
+    files sharing a name collapse), never an upper bound.
+    """
+    path, _, line = (vulfile_path or "").rpartition(":")
+    base = path.rsplit("/", 1)[-1]
+    return (rule, base, line)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rule")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--top", type=int, default=12)
+    ap.add_argument("--unique", action="store_true",
+                    help="collapse repeat-scan duplicates (rule+basename+line)")
     a = ap.parse_args()
 
     conn = sqlite3.connect(f"file:{os.path.abspath(DB)}?mode=ro", uri=True)
     rows = fetch(conn, a.rule)
+    raw_total = len(rows)
+    if a.unique:
+        seen = set()
+        deduped = []
+        for r in rows:
+            k = dedupe_key(r[0], r[4])
+            if k in seen:
+                continue
+            seen.add(k)
+            deduped.append(r)
+        rows = deduped
     total = len(rows)
 
     by_mech = collections.Counter()
     by_rule_mech = collections.defaultdict(collections.Counter)
     rule_total = collections.Counter()
-    for rule, rt, notes, vb in rows:
+    for rule, rt, notes, vb, _vp in rows:
         key, label, anchor = classify(rt)
         by_mech[(label, anchor)] += 1
         by_rule_mech[rule][label] += 1
@@ -82,7 +110,12 @@ def main():
         }, ensure_ascii=False, indent=1))
         return
 
-    print(f"# active fp = {total}{'  (rule ' + a.rule + ')' if a.rule else ''}\n")
+    head = f"# active fp = {total}"
+    if a.unique and raw_total != total:
+        head += f"  (deduped from {raw_total}, -{raw_total - total} repeat-scan rows)"
+    if a.rule:
+        head += f"  (rule {a.rule})"
+    print(head + "\n")
     print("| 机制 | 条数 | 占比 | 生成点 |")
     print("|---|---|---|---|")
     for (label, anchor), n in by_mech.most_common(10):
