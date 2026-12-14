@@ -31,6 +31,23 @@ class CVI_7004(SingleRuleMixin):
         # parameter (e.g. tenant_subdomain, CVE-2026-89111).  Report on
         # presence + main() filtering instead of taint proof.
         self.require_taint = False
+        # Fix 214: presence 只给"请求动作"类 sink，不给客户端构造器。
+        # aiohttp.ClientSession / httpx.Client / requests.Session /
+        # http.client.HTTPConnection 的参数是 base_url/timeout 等配置，
+        # 无污点证据时 presence 报出即 FP（存量 77 条：aiohttp.ClientSession
+        # 46、httpx.Client 18、httpx.AsyncClient.get 13）。OAuth2 library
+        # 边界（fetch_token/fetch_token_from）与 qualified 请求方法保留
+        # presence 权限（Fix 60 的 requests.get 判例不受影响）。
+        self.presence_sinks = [
+            "fetch_token", "fetch_token_from",
+            "requests.get", "requests.post", "requests.put", "requests.delete",
+            "requests.head", "requests.patch", "requests.options", "requests.request",
+            "requests.Session.send",
+            "urllib.request.urlopen", "urllib.request.urlretrieve", "urlopen",
+            "httpx.get", "httpx.post", "httpx.request",
+            "httpx.Client.send", "httpx.AsyncClient.send",
+            "treq.get", "treq.post",
+        ]
         # Fix 134 (CVE-2026-64849 MLflow): session-form HTTP sinks.
         # `session = requests.Session(); session.post(tainted_url)` is the
         # same SSRF sink family as module-level requests.post, but the
