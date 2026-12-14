@@ -44,6 +44,10 @@ class CVI_9703(SingleRuleMixin):
         # 任意路径。库/SDK 边界无框架 source，presence + main() 常量过滤即报告
         # （同 fix35 CVI_9512 模式）。
         self.require_taint = False
+        # Fix 213：presence 权限只给 copyBinaryFile（n8n 库边界）。fs.* 家族
+        # 仍要求污点证据——否则 path.join(config.root, x) 这类内部路径在
+        # presence 模式下全量报出（存量 198 条 FP）。
+        self.presence_sinks = ["copyBinaryFile"]
 
     def main(self, regex_string, sink_args=None):
         """

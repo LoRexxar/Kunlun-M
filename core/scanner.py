@@ -3338,6 +3338,27 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if any_arg_repaired:
                             matched_rule = None
                             continue
+                        # Fix 213: explicit presence_sinks whitelist.  A rule
+                        # that opts into presence reporting for ONE library
+                        # boundary (e.g. CVI_9703 n8n copyBinaryFile) must not
+                        # thereby turn every other sink it matches (the whole
+                        # fs.* family) into a taint-free report.  The old
+                        # per-rule require_taint=False flag broadened presence
+                        # to all sinks; 9703's fs family then reported
+                        # path.join(config.root, ...) call sites (198 FPs).
+                        # Declaring presence_sinks restricts presence rights
+                        # to the named sinks; everything else keeps full taint
+                        # semantics (same spirit as the 53b/60 method_sinks
+                        # gate below, but author-declared and exact).
+                        _presence_allow = getattr(matched_rule, 'presence_sinks', None)
+                        if _presence_allow:
+                            _ps_norm = str(sink_name or '').lower().replace('::', '.')
+                            _ps_bare = _ps_norm.rsplit('.', 1)[-1]
+                            _ps_set = {str(_p).lower() for _p in _presence_allow}
+                            if _ps_norm not in _ps_set and _ps_bare not in _ps_set:
+                                matched_rule = None
+                                continue
+
                         # Fix 53b: presence mode only for the sink names the
                         # rule explicitly nominated.  require_taint=False used
                         # to apply to EVERY sink of the rule — for CVI_1011
