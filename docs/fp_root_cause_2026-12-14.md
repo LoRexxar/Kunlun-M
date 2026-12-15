@@ -93,3 +93,21 @@ python3 tools/fp_rootcause.py --json
 ```
 
 工具只读打开库（`mode=ro`），按 `result_type` 前缀归类到引擎机制，不需要 `taint_chain` 全表扫描。
+
+## 引擎修复进展（2026-12-15 更新）
+
+| Fix | 内容 | 夹具验证 | anchor osticket A/B |
+|---|---|---|---|
+| 212 | Magento 框架识别 + webapi.xml 入口源 | ci 12/9/0 | — |
+| 213 | presence_sinks 声明式白名单（9703 仅 copyBinaryFile） | 3 例 A/B | exact |
+| 214 | 7004 presence 不给客户端构造器 | 77 行家族 | exact |
+| 216 | 属性存储回退"取元素读"形状闸（`[$k]->prop`，图归一化丢下标只能看源码文本） | FP 形状消除、同对象流保留 | exact（该语料为普通对象读，不走此形状） |
+| 217 | 子树扫描布尔语境剪枝（`$_POST && $user ? 'ok':'bad'` 存常量型 FP） | 布尔 FP 消除、真支数据流保留 | exact（该语料不含此形状） |
+| 215 | G3 stub 链接收紧 | A/B 零变化→**已回滚** | exact（证明假链接不走该子句） |
+
+实测结论：osticket 的 721 条 = 未解析调用透传 303 + `text` 属性普通对象读 284 + 其它 135。
+Fix 215 的 A/B（721 exact）证明跨文件属性假链的链接路径是 `_receiver_typed_store_link`
+或同文件继承分支，不是 G3 单向引用子句；284 条 `text` 家族是**跨对象普通读**
+（`$this->text` 写 → `$obj->text` 读），形状闸覆盖不到，需要实例身份分析（写读者
+对象同一性）才能收窄，属下一个引擎改动。`Format::htmlchars` 包装实测本就断链
+（夹具 /tmp/xc1），不是该家族的成因。
