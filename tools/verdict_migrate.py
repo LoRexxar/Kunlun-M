@@ -35,14 +35,14 @@ def main():
     args = (a.target_like,) if a.target_like else ()
 
     unjudged = c.execute(
-        f"""select r.id, r.cvi_id, r.vulfile_path, t.target_path
+        f"""select r.id, r.cvi_id, r.vulfile_path, t.target_path, r.scan_project_id
             from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
-            where r.is_active=1 and r.verification_status='' and coalesce(r.verified_by,'')=''
+            where r.is_active=1 and (r.verification_status='' or r.verification_status is null)
             {like}""", args).fetchall()
     print(f"unjudged active rows: {len(unjudged)}")
 
     moved = Counter()
-    for rid, rule, vp, target in unjudged:
+    for rid, rule, vp, target, proj in unjudged:
         src = c.execute(
             """select verification_status, verification_notes, verified_by, verified_at
                from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
@@ -50,6 +50,21 @@ def main():
                  and r.verification_status<>'' and coalesce(r.verified_by,'')<>''
                order by r.id desc limit 1""",
             (target, rule, vp)).fetchone()
+        if not src or not src[0]:
+            # 回退：同 target 的已判行常被重扫取代（状态被清空），从
+            # verdict_event 事件流重放（审计判定逐条留痕，source 按行匹配）。
+            ev = c.execute(
+                """select e.new_status, e.notes, e.actor
+                   from verdict_event e
+                   join index_scanresulttask r0 on r0.id=e.vul_id
+                   join index_scantask t0 on t0.id=r0.scan_task_id
+                   where e.cvi_id=? and r0.vulfile_path=?
+                     and e.new_status in ('fp','tp','verified','confirmed')
+                     and (t0.target_path=? or r0.scan_project_id=?)
+                   order by e.id desc limit 1""",
+                (rule, vp, target, proj)).fetchone()
+            if ev and ev[0]:
+                src = (ev[0], ev[1], ev[2], None)
         if not src or not src[0]:
             continue
         status, notes, by, at = src
