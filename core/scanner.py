@@ -1890,6 +1890,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # arg0 is the file HANDLE, not a path; its PB passthrough
                     # through the fopen() path is a heuristic that must not
                     # pre-empt the content-arg check (see the deferral below).
+                    # Fix 221: Fix 218 后 fwrite/fputs 在 _PATH_SINK_INDEX 有了
+                    # arg0 条目（path_only_idx == 0），原 `path_only_idx < 0`
+                    # 守卫把 187b 绑定整条分支变成死码——6087 句柄形态检出被
+                    # 意外杀死。绑定判据只依赖句柄目标，与 path_only_idx 无关，
+                    # 守卫删除。
                     _cfg_handle_form = False
                     if (lang == 'php' and len(arg_vids) >= 2
                             and sink_name_lower == 'file_put_contents'
@@ -1898,7 +1903,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         _cfg_content_idx = 1
                     elif (lang == 'php' and len(arg_vids) >= 2
                             and sink_name_lower in ('fwrite', 'fputs')
-                            and path_only_idx < 0
                             and analyzer._php_write_handle_daemon_config(arg_vids[0])):
                         _cfg_content_idx = 1
                         _cfg_handle_form = True
@@ -1944,7 +1948,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # content arg must be traced in that case.
                         if (path_only_idx >= 0 and i != path_only_idx
                                 and not (lang == 'php'
-                                         and sink_name_lower == 'file_put_contents'
+                                         and sink_name_lower in ('file_put_contents',
+                                                                 # Fix 221: 句柄形态
+                                                                 # （fwrite/fputs）内容参
+                                                 # 同样要放行给 _cfg_content_idx
+                                                 # 绑定（Fix 187b），否则 6087
+                                                 # 提名链死在本闸。
+                                                                 'fwrite', 'fputs')
                                          and i == 1
                                          and path_only_idx < len(arg_vids)
                                          and (analyzer._php_exec_target_in_subtree(
