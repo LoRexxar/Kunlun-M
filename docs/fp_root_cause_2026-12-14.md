@@ -111,3 +111,54 @@ Fix 215 的 A/B（721 exact）证明跨文件属性假链的链接路径是 `_re
 （`$this->text` 写 → `$obj->text` 读），形状闸覆盖不到，需要实例身份分析（写读者
 对象同一性）才能收窄，属下一个引擎改动。`Format::htmlchars` 包装实测本就断链
 （夹具 /tmp/xc1），不是该家族的成因。
+
+## 2026-12-16 实例身份分析证伪（`text` 跨对象普通读切片）与方向纠偏
+
+对上述「实例身份分析收窄」假设做了链路级取证（task 10334 图 workspace/10334，
+探针镜像 scanner 全阶段：php SourceRegistry + enrich_taint + build_function_summaries），
+**结论：该假设对 `text` 家族不成立——链是真实数据流，任何收窄都会误杀经典存储
+XSS 形状，按 `text-translation-osticket` 同判例归 wontfix，不做引擎切割。**
+
+实证（wrapper-trace + dfg BFS 逐跳复刻，全部图上真实边）：
+
+1. 报告链（apikey.inc.php:25 `echo $title`）：`__('...')` → `_gettext`/`translate`
+   → `$p->text` 读（translation.php:942，plain var `$p = static::lookup(...)`）
+   → **cross-file property store hop** → `$this->text = static::encodeComplex($this->text)`
+   写（translation.php:1019，`save()` 自复写）→ `_trace_dfg_direct(encodeComplex)` = code 1。
+2. 该 pass-c 的完整 dfg 路径（BFS 逐跳）：`encodeComplex@1019` ← `$this->text` 读@1019
+   ← 自写@1019 ← `$encoded`@1002（Fix 123 return DFG）← `$encoded .= "\x03{$key}\x03{$text}"`
+   @1000 ← foreach `$data` ← `encodeComplex` 形参 `$data`@997 ← **调用点绑定** `$ht`@1031
+   （`create($ht)` 形参）← ajax.i18n.php:84 `CustomDataTranslation::create(array(...))`
+   数组字面量 ← **`'text' => $phrase`（:86，RAW 值）** ← `foreach ($_POST as $lang => $phrase)`
+   (:69) ← `$_POST`。全链 field 一致（`'text'` 键 → `$ht['text']` → `$this->text`），无下标误配。
+3. 语义核实（源码实锤）：`updateTranslations` 的**更新分支**写入是
+   `trim(Format::sanitize($phrase))`（"Avoid XSS injection"），但**新建分支
+   `create(array('text' => $phrase, ...))` 是裸值**——即 staff 翻译编辑 POST →
+   记录 → `translate()` 回显，是真实的二阶存储流（staff-only 特权域输入→同域 UI 输出，
+   与 `text-translation-osticket` wontfix 判例同一语义）。
+4. 与受保护 TP 夹具的关系：夹具 `$this->x=$_POST → echo $obj->x` 与本家族结构相同
+   （类内属性写 + plain-var 属性读 + 真实裸超全局值）。按写读者实例做同一性切割，
+   在本家族与夹具之间**不存在可判定的结构差异**（`$p` 来自 ORM fetch、`$obj` 来自
+   `new`——切割 ORM fetch 读又会误杀「$_POST 写 DB 他请求回显」判例）。故证伪。
+5. 附带纠正 2026-12-11 审计的行级归因：`apikey.inc.php:25` 等行 notes 把入口归因为
+   `$lang` foreach 键（数组键写入）——键路径存在但**值路径（create 的 `'text' => $phrase`）
+   同样是裸 $_POST**，家族定性不因此改变（都是特权域流），但归因记录以本节为准。
+
+### 各家族去向（2026-12-16 对账）
+
+- **cross-file-property-store**：`text`/`name`/`_body`/`_choices`/`recipients` 等
+  osticket 翻译/邮件模板属性切片 = 上述真实流（wontfix）；pfSense `qenabled`
+  切片已被 Fix 218 消除（2026-12-16 复测 pfsense 产出 0 行，DB 为存量判定行）。
+  家族整体不再做「跨对象切割」，判 wontfix。
+- **unresolved-call-passthrough**：osticket 247 行影子切片同上 wontfix；其余
+  （OFBiz `UtilMisc.toMap` 等净化型中间层透传，docs §2.1）仍按 P1#4（净化返回判定）方向。
+- **superglobal-member-chain / pfsense-printf-errmsg**：主力切片 = pfSense
+  `$_REQUEST` 下标链（pfsense.csv 748 行中 408 行）。逐跳取证（status_dhcpv6_leases:235
+  `echo $data['mystate']`，13 跳）：链经 `$pools` ← array_munge `$new` ← `$leases`
+  ← `$slease` ← `$slease['dnsreg'] = kea_earlydnsreg_enabled(...)` 的**返回流**——
+  单字段（`dnsreg`）返回值污点**染污整个 `$slease` 容器**再被无关字段（`mystate`）
+  回显继承 = **容器字段粒度问题**（字段敏感缺失）；且链尾 source 归因
+  （"via subscript member chain"）疑似按泛化键名（`if`/`zone`）反推
+  `$_REQUEST['if']` 同名下标（**推演**，下轮指纹确认）。下轮目标=容器字段粒度收窄
+  或键名反推断链，守卫：field 一致路径（create `'text'` 流、`_answers['subject']`
+  存储型 XSS）必须照报。
