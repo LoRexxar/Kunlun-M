@@ -37,19 +37,36 @@ def main():
     unjudged = c.execute(
         f"""select r.id, r.cvi_id, r.vulfile_path, t.target_path, r.scan_project_id
             from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
-            where r.is_active=1 and (r.verification_status='' or r.verification_status is null)
+            where r.is_active=1 and (
+                r.verification_status='' or r.verification_status is null
+                or exists (
+                    select 1 from verdict_event e
+                     where e.vul_id=r.id
+                       and e.new_status in ('fp','tp','verified','confirmed')
+                       and e.id=(select max(e2.id) from verdict_event e2 where e2.vul_id=r.id)
+                       and coalesce(r.verification_status,'') <> e.new_status))
             {like}""", args).fetchall()
     print(f"unjudged active rows: {len(unjudged)}")
 
     moved = Counter()
     for rid, rule, vp, target, proj in unjudged:
+        # 优先自愈：行自身的最新事件就是权威判定（扫描迁移会把 status
+        # 重置为 stale/空，但 verdict_event 不受影响——三次实测：task
+        # 10282/10284/10288 重扫后 716/717 行被改写）。
         src = c.execute(
-            """select verification_status, verification_notes, verified_by, verified_at
-               from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
-               where t.target_path=? and r.cvi_id=? and r.vulfile_path=?
-                 and r.verification_status<>'' and coalesce(r.verified_by,'')<>''
-               order by r.id desc limit 1""",
-            (target, rule, vp)).fetchone()
+            """select new_status, notes, actor, created_at
+               from verdict_event
+               where vul_id=? and new_status in ('fp','tp','verified','confirmed')
+               order by id desc limit 1""",
+            (rid,)).fetchone()
+        if not src or not src[0]:
+            src = c.execute(
+                """select verification_status, verification_notes, verified_by, verified_at
+                   from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
+                   where t.target_path=? and r.cvi_id=? and r.vulfile_path=?
+                     and r.verification_status<>'' and coalesce(r.verified_by,'')<>''
+                   order by r.id desc limit 1""",
+                (target, rule, vp)).fetchone()
         if not src or not src[0]:
             # 回退：同 target 的已判行常被重扫取代（状态被清空），从
             # verdict_event 事件流重放（审计判定逐条留痕，source 按行匹配）。
