@@ -1,10 +1,10 @@
 {
   "meta": {
     "target": "/home/ubuntu/.hermes/hermes-agent/Kunlun-M/ci_cases",
-    "task_id": 71,
-    "project_id": 71,
-    "started_at": "2026-12-15T15:09:24.233152+00:00",
-    "finished_at": "2026-12-15T15:09:25.680351+00:00",
+    "task_id": 72,
+    "project_id": 72,
+    "started_at": "2026-12-15T16:53:56.379844+00:00",
+    "finished_at": "2026-12-15T16:53:57.807308+00:00",
     "fail_on": "none",
     "include_unconfirm": false,
     "with_vendor": false,
@@ -78,7 +78,7 @@
   "missing": [],
   "unexpected": [
     {
-      "id": 939,
+      "id": 951,
       "cvi_id": "1000",
       "rule_name": "Reflected XSS",
       "severity": "medium",
@@ -89,7 +89,7 @@
       "source_code": "echo"
     },
     {
-      "id": 940,
+      "id": 952,
       "cvi_id": "1011",
       "rule_name": "RCE",
       "severity": "critical",
@@ -103,7 +103,7 @@
   "forbidden": [],
   "vulnerabilities": [
     {
-      "id": 931,
+      "id": 943,
       "cvi_id": "7000",
       "rule_name": "命令注入",
       "severity": "high",
@@ -114,7 +114,7 @@
       "source_code": "os.system"
     },
     {
-      "id": 932,
+      "id": 944,
       "cvi_id": "7000",
       "rule_name": "命令注入",
       "severity": "high",
@@ -125,7 +125,7 @@
       "source_code": "os.system"
     },
     {
-      "id": 933,
+      "id": 945,
       "cvi_id": "7000",
       "rule_name": "命令注入",
       "severity": "high",
@@ -136,7 +136,7 @@
       "source_code": "subprocess.call"
     },
     {
-      "id": 934,
+      "id": 946,
       "cvi_id": "7000",
       "rule_name": "命令注入",
       "severity": "high",
@@ -147,7 +147,7 @@
       "source_code": "os.system"
     },
     {
-      "id": 935,
+      "id": 947,
       "cvi_id": "7001",
       "rule_name": "代码执行",
       "severity": "high",
@@ -158,7 +158,7 @@
       "source_code": "eval"
     },
     {
-      "id": 936,
+      "id": 948,
       "cvi_id": "7000",
       "rule_name": "命令注入",
       "severity": "high",
@@ -169,7 +169,7 @@
       "source_code": "os.system"
     },
     {
-      "id": 937,
+      "id": 949,
       "cvi_id": "3100",
       "rule_name": "命令注入",
       "severity": "high",
@@ -180,7 +180,7 @@
       "source_code": "exec"
     },
     {
-      "id": 938,
+      "id": 950,
       "cvi_id": "3002",
       "rule_name": "XSS",
       "severity": "medium",
@@ -191,7 +191,7 @@
       "source_code": "document.write"
     },
     {
-      "id": 939,
+      "id": 951,
       "cvi_id": "1000",
       "rule_name": "Reflected XSS",
       "severity": "medium",
@@ -202,7 +202,7 @@
       "source_code": "echo"
     },
     {
-      "id": 940,
+      "id": 952,
       "cvi_id": "1011",
       "rule_name": "RCE",
       "severity": "critical",
@@ -213,7 +213,7 @@
       "source_code": "system"
     },
     {
-      "id": 941,
+      "id": 953,
       "cvi_id": "1005",
       "rule_name": "SQLI",
       "severity": "high",
@@ -224,7 +224,7 @@
       "source_code": "mysql_query"
     },
     {
-      "id": 942,
+      "id": 954,
       "cvi_id": "6003",
       "rule_name": "Command Injection",
       "severity": "high",
