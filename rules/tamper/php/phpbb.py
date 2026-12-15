@@ -12,12 +12,12 @@ def detect(project_dir, language='php'):
 
 FILTER_FUNCTIONS = {
     '$request->variable': {'safe_for': [1000, 1001, 1004]},  # type-enforced input
-    '$this->db->sql_escape': {'safe_for': [1004]},
+    '$this->db->sql_escape': {'safe_for': [1006]},
 }
 
 EXTRA_SINKS = [
-    ("->sql_query(", [1004]),
-    ("->sql_build_query(", [1004]),
+    ("->sql_query(", [1006]),
+    ("->sql_build_query(", [1006]),
     ("redirect(", [1013]),
     ("include(", [1003]),
 ]

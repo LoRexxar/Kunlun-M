@@ -48,9 +48,9 @@ CONTROLLED_SOURCES = [
 ]
 
 EXTRA_SINKS = [
-    ("->createQuery(", [1004]),
-    ("->executeQuery(", [1004]),
-    ("Connection::executeQuery(", [1004]),
+    ("->createQuery(", [1006]),
+    ("->executeQuery(", [1006]),
+    ("Connection::executeQuery(", [1006]),
     ("->render(", [1000]),
     ("->renderView(", [1000]),
     ("->redirect(", [1013]),

@@ -24,6 +24,6 @@ CONTROLLED_SOURCES = [
 ]
 
 EXTRA_SINKS = [
-    ("$DB->query(", [1004]),
+    ("$DB->query(", [1006]),
     ("rcube_utils::http_get(", [1005]),
 ]
