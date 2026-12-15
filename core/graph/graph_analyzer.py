@@ -9829,6 +9829,46 @@ class GraphAnalyzer:
                 return True
         return False
 
+    def _read_src_line(self, fp: str, ln: int) -> str:
+        """Fix 216: cached single-line source read (shape checks need the
+        real expression text; the normalizer drops `[$k]` subscripts from
+        member chains, so `$mo[$msgid]->text` and `$mo->text` are
+        structurally identical in the graph)."""
+        cache = getattr(self, "_src_line_cache", None)
+        if cache is None:
+            cache = self._src_line_cache = {}
+        key = (fp, ln)
+        if key in cache:
+            return cache[key]
+        text = ""
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as fh:
+                for i, l in enumerate(fh, 1):
+                    if i == ln:
+                        text = l
+                        break
+        except OSError:
+            text = ""
+        cache[key] = text
+        return text
+
+    def _read_base_is_fetch_element(self, vid: int, max_hops: int = 4) -> bool:
+        """Fix 216 helper: True when the read's member-base chain contains a
+        subscript/array-fetch node (``$mo[$msgid]->text``).  Fetch-element
+        reads are record-key-blind: the array element carries a DB record,
+        so a ``$this``-rooted write on a DIFFERENT instance cannot be linked
+        to it (osticket ORM translation map, 284 FP rows)."""
+        v = self.graph.vs[vid]
+        fp = _vattr(v, "file_path", "") or _vattr(v, "path", "")
+        ln = _vattr(v, "lineno", 0) or 0
+        name = _vattr(v, "name", "") or ""
+        if not fp or not ln or not name:
+            return False
+        line = self._read_src_line(fp, ln)
+        if not line:
+            return False
+        return re.search(r"\[[^\]]*\]\s*->\s*" + re.escape(name) + r"\b", line) is not None
+
     def _member_base_is_this(self, vid: int, max_hops: int = 4) -> bool:
         """Fix 148d helper: True when vid's member-base chain roots at a
         ``$this`` node within max_hops (``$this->x``, ``$this->bean->x``).
@@ -10923,6 +10963,22 @@ class GraphAnalyzer:
             #      branch stores php://input, merged read later)
             #   c) bounded dfg trace as fallback (catches stores whose
             #      source enters via intermediate variables)
+            # Fix 216: receiver-shape gate for the subtree-scan passes too.
+            # Fix 148d's guard (write $this-rooted + read NOT $this-rooted =
+            # different objects) was only applied to the _r147b path; passes
+            # (a)/(b) early-returned BEFORE it, so a $this-rooted write was
+            # happily linked to a fetch-element read on a different object —
+            # osticket `$mo[$msgid]->text` (ORM collection element) chained to
+            # CustomDataTranslation::$this->text writes, 284 FP rows.  The
+            # same-object shapes ($this write -> $this read) keep their
+            # verdicts unchanged.
+            _w_this216 = self._member_base_is_this(cand)
+            if _w_this216 and self._read_base_is_fetch_element(start_vid):
+                # Fix 216: $this-rooted write -> fetch-element read is a
+                # different-object shape (record-key-blind).  Skip the whole
+                # candidate — every pass (a/b/c/147b/52u) would only be
+                # speculatively chaining records that never meet.
+                continue
             hit = self._store_value_hits_superglobal(rhs_vid)
             if not hit:
                 hit = self._same_name_store_hits_superglobal(rhs_vid)
