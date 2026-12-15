@@ -29,6 +29,18 @@ logger = logging.getLogger("KunlunLog")
 # Constants
 # ---------------------------------------------------------------------------
 
+
+# Fix 217: expression shapes that yield TRUTH VALUES, not data.  Superglobal
+# reads inside them never contribute payload to a stored value.
+_BOOLEAN_OPERATORS = {"&&", "||", "!", "and", "or", "xor",
+                      "==", "===", "!=", "!==", "<", ">", "<=", ">=", "<=>"}
+_BOOLEAN_PREDICATES = {"isset", "empty", "is_array", "is_string", "is_numeric",
+                       "is_int", "is_integer", "is_null", "is_bool", "is_object",
+                       "is_float", "is_double", "is_scalar", "is_callable",
+                       "is_file", "is_dir", "file_exists", "array_key_exists",
+                       "defined", "in_array", "ctype_alnum", "ctype_alpha",
+                       "ctype_digit"}
+
 _SUPERGLOBALS: frozenset[str] = frozenset({
     # PHP superglobals ($_SESSION excluded — server-side session data, not direct user input)
     # ($argc/$argv excluded — CLI-only sources, not web-controllable)
@@ -11539,6 +11551,20 @@ class GraphAnalyzer:
                 snm = _vattr(src, "name", "")
                 if snm and snm in _SUPERGLOBALS:
                     return snm
+            # Fix 217: boolean-context pruning.  A superglobal that only
+            # drives a condition contributes NO data to the stored value:
+            # `$this->v = ($_POST && $user) ? 'ok' : 'bad'` stores a constant,
+            # yet the subtree scan counted the bare `$_POST` in the `&&`
+            # operand and reported it as a store source.  Boolean operators
+            # and predicate calls yield truth values, never payload — do not
+            # descend into their operands/arguments.
+            op = _vattr(v, "operator", "") or ""
+            nm2 = (nm or "").lower()
+            tv = _vattr(v, "type", "") or ""
+            if op in _BOOLEAN_OPERATORS or (
+                    tv in ("call", "function_call", "method")
+                    and nm2 in _BOOLEAN_PREDICATES):
+                continue
             for e in self._edge_out(vid, "ast"):
                 stack.append((e.target, depth + 1))
         return ""
