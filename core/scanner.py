@@ -270,6 +270,13 @@ _PATH_SINK_INDEX = {
     # $_FILES members are non-sources; no path-only context ever activated
     # the client-filename source).  arg0 is the server tmp path.
     "move_uploaded_file": 1,
+    # Fix 218: PHP 流句柄写入 fwrite($handle, $data) / fputs 同构。arg0 是
+    # 句柄（fopen/popen 的产物），arg1 是内容——"写什么"不改变"写到哪"。
+    # pfSense auth.inc 的 fwrite(popen($cmd,'w'), $_POST 派生内容) 是 483 条
+    # 1017 FP 的根因（内容污点被当成路径污点）；句柄本身来自带污点 fopen 路径
+    # 时污点在 arg0，照报（库内 20 条 TP 的形态，实测保真）。
+    "fwrite": 0,
+    "fputs": 0,
 }
 
 # Fix 167e (CVE-2026-32871 FastMCP): SSRF URL-position sinks.  The
