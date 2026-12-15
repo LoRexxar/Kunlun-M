@@ -55,6 +55,13 @@ _MAX_TRACE_DEPTH = 15
 # without a summary keep the analyzer's own scan-time trace as their
 # channel — the summary is an optimization, not the only verdict path.
 _TRACE_CALL_BUDGET = 500_000  # _trace_return_value invocations per function
+
+# Fix 219: 内容摧毁型 PHP 类型转换（镜像 graph_analyzer._TYPE_CAST_SAFE，
+# 独立常量以避免循环导入）。这些转换的返回值不再携带字符串污点。
+_TYPE_CAST_SAFE_RETURN: frozenset[str] = frozenset({
+    "int", "integer", "float", "double", "real",
+    "bool", "boolean", "array", "object",
+})
 _trace_budget_state = {"n": 0, "cut": False, "active": False}
 
 
@@ -1301,10 +1308,18 @@ def _trace_return_value(
         if callee == "array":
             return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
 
-        # 3d. type_cast → 追踪内部表达式（passthrough）
-        #     (int)$x, (string)$x, (bool)$x — 类型转换不消除污点，
-        #     结果取决于内部表达式。递归追踪 ast 子节点。
+        # 3d. type_cast → 分流：
+        #     Fix 219: (int)/(float)/(bool)/(array)/(object) 类型转换摧毁
+        #     字符串内容——与 graph_analyzer Fix 14/_TYPE_CAST_SAFE 同语义。
+        #     该表此前只在参数回溯（_parameters_back_entry/中程 walk）生效，
+        #     函数摘要的 return 聚合却把 type_cast 当 passthrough 穿透：
+        #     Quipux `function limpiar_numero($v) { return (int)$v; }` 的
+        #     调用点因此仍报（276 条 numeric-coercion FP 的根因）。
+        #     安全转换的返回值即 safe；(string) 等保内容转换继续穿透追踪。
         if vtype == "type_cast":
+            cast_name = (_vattr(v, "name", "") or "").lower()
+            if cast_name in _TYPE_CAST_SAFE_RETURN:
+                return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
             for inner in [t for t, r, _ in eidx["ast_ch"].get(start_vid, [])]:
                 sub = _trace_return_value(graph, inner, own_vids, param_idx, visited, eidx, depth + 1)
                 if sub["origin_type"] in ("source", "param", "safe"):
