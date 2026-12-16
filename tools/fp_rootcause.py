@@ -44,7 +44,7 @@ def classify(result_type):
 
 def fetch(conn, rule=None):
     q = ("select cvi_id, result_type, coalesce(verification_notes,''), coalesce(verified_by,''), "
-         "coalesce(vulfile_path,'') from index_scanresulttask "
+         "vulfile_path, scan_project_id, source_code, id from index_scanresulttask "
          "where is_active=1 and verification_status='fp'")
     args = ()
     if rule:
@@ -53,18 +53,13 @@ def fetch(conn, rule=None):
     return conn.execute(q, args).fetchall()
 
 
-def dedupe_key(rule, vulfile_path):
-    """Approximate identity of a finding across repeated scans.
-
-    The same source file re-scanned from a different checkout prefix
-    (/tmp/cve-*/pfsense-src..., Kunlun-M/cve_regressions/..., lib/ vs
-    src/ trees) yields the same rule + basename + line.  basename+line is
-    deliberately coarse: it is a LOWER bound on duplication (two different
-    files sharing a name collapse), never an upper bound.
-    """
-    path, _, line = (vulfile_path or "").rpartition(":")
-    base = path.rsplit("/", 1)[-1]
-    return (rule, base, line)
+def dedupe_key(rule, location, project, code, result_id):
+    """项目、规则、完整路径、行号和代码均相同才合并，缺证时保留原行。"""
+    path, _, line = (location or "").rpartition(":")
+    if not (project and rule and path and line.isdecimal() and int(line) > 0
+            and code and code.strip()):
+        return ("行", result_id)
+    return project, rule, path, line, code
 
 
 def main():
@@ -73,7 +68,7 @@ def main():
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--top", type=int, default=12)
     ap.add_argument("--unique", action="store_true",
-                    help="collapse repeat-scan duplicates (rule+basename+line)")
+                    help="按项目、规则、完整路径、行号和代码去重")
     a = ap.parse_args()
 
     conn = sqlite3.connect(f"file:{os.path.abspath(DB)}?mode=ro", uri=True)
@@ -83,7 +78,7 @@ def main():
         seen = set()
         deduped = []
         for r in rows:
-            k = dedupe_key(r[0], r[4])
+            k = dedupe_key(r[0], *r[4:])
             if k in seen:
                 continue
             seen.add(k)
@@ -94,7 +89,7 @@ def main():
     by_mech = collections.Counter()
     by_rule_mech = collections.defaultdict(collections.Counter)
     rule_total = collections.Counter()
-    for rule, rt, notes, vb, _vp in rows:
+    for rule, rt, notes, vb, *_ in rows:
         key, label, anchor = classify(rt)
         by_mech[(label, anchor)] += 1
         by_rule_mech[rule][label] += 1

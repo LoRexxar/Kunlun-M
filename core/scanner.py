@@ -361,6 +361,19 @@ _SQL_QUERY_TEXT_SINK_INDEX = {
 _SQL_WRAPPER_FUNC_NAMES = frozenset(_SQL_QUERY_TEXT_SINK_INDEX)
 
 
+def _template_arg_index(lang, svid, name, argc):
+    """仅对有明确限定名、规则和参数个数的模板接口选择求值参数。"""
+    if lang != 'java' or str(svid) != '6073':
+        return None
+    if name == 'macroscreenrenderer.executemacro' and argc in (2, 3):
+        return 1  # 输出流、宏文本或宏名、可选数据模型
+    if name == 'freemarkerworker.rendertemplate' and argc == 3:
+        return 0  # 模板、上下文、输出流
+    if name in ('flexiblestringexpander.expandstring', 'groovyutil.eval') and argc == 2:
+        return 0  # 模板或表达式、求值上下文
+    return None
+
+
 def _match_sink_arg_index(table, sink_name_lower):
     """Return the dangerous-argument index for sink_name_lower from table,
     or -1 when the sink (by bare name or .-qualified tail) is absent."""
@@ -1906,7 +1919,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             and analyzer._php_write_handle_daemon_config(arg_vids[0])):
                         _cfg_content_idx = 1
                         _cfg_handle_form = True
+                    # 模板上下文和输出流不参与模板文本的污点判断。
+                    template_idx = _template_arg_index(
+                        lang, _active_svid, sink_name_lower, len(arg_vids))
+                    if template_idx is not None:
+                        # 无参数节点时引擎会补入数据流前驱，前驱序号不代表实参位置。
+                        ast_args = [e.target for e in analyzer._edge_out(sink['vid'], 'ast')
+                                    if _vattr(e, 'role', '') == 'arg']
+                        if ast_args != arg_vids:
+                            template_idx = None
                     for i, arg_vid in enumerate(arg_vids):
+                        if template_idx is not None and i != template_idx:
+                            continue
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
                         # concat has a literal scheme://host leftmost leaf,
@@ -2810,7 +2834,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # tracing. The path arg was already checked and found
                             # not controllable. Receiver tracing would re-discover
                             # the content arg flow, which is NOT a path traversal.
-                            if path_only_idx >= 0:
+                            if path_only_idx >= 0 or template_idx is not None:
                                 continue
                             # Fix 178b (CVE-2026-133637): same rule-declared
                             # arg-only skip on the args-present fallback — this
@@ -3166,6 +3190,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
+                            'template_index': template_idx,
+                            'sink_name': sink_name, 'sink_type': _stype,
                             'arg_index': _arg_idx_194e.get(_av, ''),
                         })
 

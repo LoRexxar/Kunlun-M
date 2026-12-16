@@ -95,13 +95,17 @@ class CVI_6073(SingleRuleMixin):
             if ('.expandString(' in regex_string
                     and 'FlexibleStringExpander.expandString(' not in regex_string):
                 return False
-            # Graph path: const arg is hardcoded → safe
-            if len(sink_args) >= 1:
-                arg0 = sink_args[0]
-                if arg0.get('label') == 'const' or arg0.get('type') in ('string', 'constant'):
-                    return False
-                if arg0.get('resolved_value', ''):
-                    return False
+            # 输出流即使为常量，也不能证明其后的宏文本是常量。
+            index = sink_args[0].get('template_index')
+            if index is None:
+                if sink_args[0].get('sink_name', '').lower() == 'macroscreenrenderer.executemacro':
+                    return None
+                index = 0
+            arg = sink_args[index]
+            if arg.get('label') == 'const' or arg.get('type') in ('string', 'constant'):
+                return False
+            if arg.get('resolved_value', ''):
+                return False
             return None
 
         if not isinstance(regex_string, str):
