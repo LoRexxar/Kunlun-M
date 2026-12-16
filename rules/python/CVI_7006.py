@@ -45,6 +45,11 @@ class CVI_7006(SingleRuleMixin):
         render_template_string(CONTENT) — dangerous, keep checking.
         """
         if sink_args:
+            # 已核实直接导入和单参签名的标识符解析调用，不是模板求值。
+            if (sink_args[0].get('key_parser_type') == 'opaque_keys.edx.keys.CourseKey'
+                    and sink_args[0].get('sink_type') == 'method_call'
+                    and sink_args[0].get('sink_name', '').rsplit('.', 1)[-1] == 'from_string'):
+                return False
             # render_template with any args → NOT SSTI (template name, not content)
             if context:
                 import re as _re

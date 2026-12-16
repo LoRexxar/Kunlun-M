@@ -3380,8 +3380,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             if _is_func_return:
                                 break
                             _frontier = list(set(_next))
-                        fixed_query = False
-                        if (lang == 'python' and sink_name.rsplit('.', 1)[-1] == 'execute'
+                        fixed_query = (lang == 'python' and _arg_idx_194e.get(_av) == '0'
+                                       and _vattr(graph.vs[sink['vid']], 'bound_text_literal', '') == 'fixed')
+                        if (not fixed_query and lang == 'python' and sink_name.rsplit('.', 1)[-1] == 'execute'
                                 and _avt == 'variable' and _arg_idx_194e.get(_av) == '0'):
                             rhs = _adjacent_python_rhs(graph, sink['vid'], graph.vs[_av], allow_loop=True)
                             fixed_query = (rhs is not None and _vattr(rhs, 'label', '') == 'const'
@@ -3394,6 +3395,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'return_callee': _return_callee,
                             'fixed_path_receiver': fixed_receiver,
                             'fixed_query_literal': fixed_query,
+                            'key_parser_type': _vattr(graph.vs[sink['vid']], 'key_parser_type', ''),
                             'keyword': _arg_keywords.get(_av, ''),
                             'template_index': template_idx,
                             'sink_name': sink_name, 'sink_type': _stype,

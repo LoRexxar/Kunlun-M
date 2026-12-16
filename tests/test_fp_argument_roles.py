@@ -393,3 +393,125 @@ def test_php_format_requires_complete_integer_conversions(tmp_path):
     calls = graph.vs.select(type_eq="call", name_eq="sprintf")
     found = {v["lineno"]: analyzer._format_string_arg0(v.index) for v in calls}
     assert found == {2: "%03d", 3: "%% %1$d", **{n: None for n in range(4, 11)}}
+
+
+def test_sqlalchemy_bound_text_requires_a_complete_literal_and_mapping(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "records.py"
+    sample.write_text(
+        'import sqlalchemy as dbapi\n'
+        'conn.execute(dbapi.text("SELECT :label"), {"label": value})\n'
+        'conn.execute(dbapi.text("SELECT :label, :n"), {"n": n, "label": value})\n'
+        'conn.execute(dbapi.text(query), {"label": value})\n'
+        'conn.execute(dbapi.text(f"SELECT {column}"), {"label": value})\n'
+        'conn.execute(dbapi.text("SELECT " + column), {"label": value})\n'
+        'conn.execute(other.text("SELECT :label"), {"label": value})\n'
+        'conn.execute(dbapi.text("SELECT :labels"), {"label": value})\n'
+        'conn.execute(dbapi.text("SELECT :label"), {**values})\n'
+        'conn.execute(dbapi.text("SELECT :label"), {"label": value}, extra=value)\n'
+        'conn.execute(dbapi.text("SELECT :label", value), {"label": value})\n'
+    )
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_eq="execute")
+    assert [v["lineno"] for v in calls if v["bound_text_literal"] == "fixed"] == [2, 3]
+
+
+def test_sqlalchemy_text_does_not_assume_an_unbound_or_shadowed_import():
+    import ast
+    from core.graph.normalizers.python.normalizer import _bound_text_calls
+
+    call = 'conn.execute(sa.text("SELECT :label"), {"label": value})'
+    for prefix in ("", "import other as sa\n", "import sqlalchemy as sa\nsa = other\n",
+                   "import sqlalchemy as sa\ndef rows(sa):\n    ",
+                   "import sqlalchemy as sa\nsa.text = other\n",
+                   "import sqlalchemy as sa\nfrom other import *\n"):
+        assert not _bound_text_calls(ast.parse(prefix + call))
+
+
+def test_fixed_format_fragments_require_a_unique_literal_template():
+    import ast
+    from core.graph.normalizers.python.normalizer import _fixed_format_calls
+
+    sample = ast.parse("""
+def show(cursor, value):
+    query = 'SELECT value {suffix}'
+    if value:
+        cursor.execute(query.format(suffix='WHERE id=%s'), [value])
+    cursor.execute(query.format(suffix=value), [value])
+    cursor.execute(query.format(**values), [value])
+    cursor.execute(query.format(suffix=''), [value], extra=value)
+def changed(cursor, value):
+    query = 'SELECT value {suffix}'
+    if value:
+        query = value
+    cursor.execute(query.format(suffix='WHERE id=%s'), [value])
+def conditional(cursor, value):
+    if value:
+        query = 'SELECT value {suffix}'
+    cursor.execute(query.format(suffix='WHERE id=%s'), [value])
+""")
+    assert [n.lineno for n in _fixed_format_calls(sample)] == [5]
+
+
+def test_local_query_helper_must_have_only_fixed_callers_and_fragments():
+    import ast
+    from core.graph.normalizers.python.normalizer import _fixed_format_calls
+
+    source = """
+def labels(cursor, value):
+    main = 'SELECT label {condition}'
+    other = 'SELECT alias {condition}'
+    if value:
+        part = 'WHERE id=%s'
+    else:
+        part = ''
+    def run(template):
+        statement = template.format(condition=part)
+        cursor.execute(statement, [value])
+    run(main)
+    run(other)
+"""
+    assert [n.lineno for n in _fixed_format_calls(ast.parse(source))] == [11]
+    for change in (source.replace("run(other)", "run(value)"),
+                   source.replace("part = ''", "part = value"),
+                   source + "    callback = run\n",
+                   source + "    run(*args)\n",
+                   source.replace("def run", "@decorate\n    def run")):
+        assert not _fixed_format_calls(ast.parse(change))
+
+
+def test_key_parser_needs_direct_import_and_exact_signature(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from rules.python.CVI_7006 import CVI_7006
+
+    sample = tmp_path / "keys.py"
+    sample.write_text(
+        "from opaque_keys.edx.keys import CourseKey as Key\n"
+        "Key.from_string(value)\n"
+        "Key.from_string(value, context)\n"
+        "Key.from_string(*values)\n"
+        "other.from_string(value)\n"
+        "CourseKey.from_string(value)\n"
+    )
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_eq="from_string")
+    rule = CVI_7006()
+    skipped = []
+    for call in calls:
+        arg = dict(key_parser_type=call["key_parser_type"], sink_type=call["type"],
+                   sink_name=call["name"], label="identifier")
+        if rule.main("", [arg]) is False:
+            skipped.append(call["lineno"])
+    assert skipped == [2]
+
+
+def test_key_parser_rebinding_keeps_template_checks():
+    import ast
+    from core.graph.normalizers.python.normalizer import _direct_imports
+
+    key = 'opaque_keys.edx.keys.CourseKey'
+    for body in ("Key = alternate", "def show(Key): pass", "Key.from_string = render",
+                 "from other import Key", "from other import *"):
+        tree = ast.parse("from opaque_keys.edx.keys import CourseKey as Key\n" + body)
+        assert not _direct_imports(tree, {key}, 'from_string')
