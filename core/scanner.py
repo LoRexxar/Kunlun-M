@@ -451,25 +451,47 @@ def _adjacent_python_rhs(graph, call_vid, node, *, allow_loop=False):
 
 
 def _fixed_path_receiver(graph, call_vid):
-    """仅接受直接构造或相邻同块简单赋值的 pathlib.Path 字面量。"""
+    """从写入接收者逐段验证 pathlib.Path，拒绝动态根目录和动态路径段。"""
     from utils.igraph_compat import _vattr
 
-    for edge in graph.es.select(_source=call_vid, label='ast'):
-        if _vattr(edge, 'role', '') != 'receiver':
-            continue
-        node = graph.vs[edge.target]
+    def children(vid, role):
+        return [graph.vs[e.target] for e in graph.es[graph.incident(vid, mode='out')]
+                if e['label'] == 'ast' and _vattr(e, 'role', '') == role]
+
+    def literal(v):
+        # 插值字符串也可能带 const/string 标签。
+        return (_vattr(v, 'label', '') == 'const' and _vattr(v, 'type', '') == 'string'
+                and str(_vattr(v, 'name', '')).startswith(("'", '"')))
+
+    receivers = children(call_vid, 'receiver')
+    if len(receivers) != 1:
+        return False
+    node = receivers[0]
+    statement = call_vid
+    seen = set()
+    while node.index not in seen:
+        seen.add(node.index)
         if _vattr(node, 'type', '') == 'variable':
-            node = _adjacent_python_rhs(graph, call_vid, node)
+            node = _adjacent_python_rhs(graph, statement, node)
             if node is None:
                 return False
+            # 继续解析赋值右侧时，下一层定义必须与该赋值相邻。
+            parents = [e.source for e in graph.es[graph.incident(node.index, mode='in')]
+                       if e['label'] == 'ast' and _vattr(e, 'role', '') == 'rhs']
+            if len(parents) != 1:
+                return False
+            statement = parents[0]
+            continue
+        if _vattr(node, 'type', '') == 'binary_op' and _vattr(node, 'name', '') == '/':
+            left, right = children(node.index, 'left'), children(node.index, 'right')
+            if len(left) != 1 or len(right) != 1 or not literal(right[0]):
+                return False
+            node = left[0]
+            continue
         if _vattr(node, 'type', '') != 'call' or _vattr(node, 'name', '') != 'Path':
             return False
-        args = [graph.vs[e.target] for e in graph.es.select(_source=node.index, label='ast')
-                if _vattr(e, 'role', '') == 'arg']
-        # 规范化器也会给插值字符串打上 const/string，须确认普通引号开头。
-        return bool(args) and _pathlib_binding(graph, node) and all(
-            _vattr(a, 'label', '') == 'const' and _vattr(a, 'type', '') == 'string'
-            and str(_vattr(a, 'name', '')).startswith(("'", '"')) for a in args)
+        args = children(node.index, 'arg')
+        return bool(args) and _pathlib_binding(graph, node) and all(map(literal, args))
     return False
 
 

@@ -247,3 +247,52 @@ def test_query_literal_does_not_cross_loop_rebinding(tmp_path):
                    if e["role"] == "arg" and graph.vs[e.target]["name"] == "query")
         found[call["lineno"]] = _adjacent_python_rhs(graph, call.index, arg, allow_loop=True) is not None
     assert found == {4: True, 8: False}
+
+
+def test_path_join_requires_fixed_root_and_each_segment(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _fixed_path_receiver
+
+    sample = tmp_path / "joined.py"
+    sample.write_text("from pathlib import Path\n"
+                      "def report(label, other):\n"
+                      "    folder = Path('reports')\n"
+                      "    output = folder / 'daily' / 'report.txt'\n"
+                      "    output.write_text(label)\n"
+                      "    (Path('reports') / 'file').write_text(label)\n"
+                      "    (Path(label) / 'file').write_text(label)\n"
+                      "    (Path('reports') / f'{label}').write_text(label)\n"
+                      "    (other / 'file').write_text(label)\n"
+                      "    output = Path('reports') / 'file'\n"
+                      "    if label:\n"
+                      "        output = Path(label)\n"
+                      "    output.write_text(label)\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_eq="write_text")
+    assert {v["lineno"]: _fixed_path_receiver(graph, v.index) for v in calls} == {
+        5: True, 6: True, 7: False, 8: False, 9: False, 13: False,
+    }
+
+
+def test_php_argument_guards_stay_scoped(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.scanner import _match_sink_arg_index, _PATH_SINK_INDEX
+
+    sample = tmp_path / "labels.php"
+    sample.write_text('<?php\n'
+                      'header("Location: report.php?label={$label}");\n'
+                      'header("Location: " . $label);\n'
+                      'fwrite($channels[0], $label);\n')
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="header")
+    assert {v["lineno"]: [analyzer._fixed_host_location_guard(v.index, allow_relative=k)
+                          for k in (False, True)] for v in calls} == {
+        2: [False, True], 3: [False, False],
+    }
+    write = graph.vs.select(type_eq="call", name_eq="fwrite")[0]
+    args = [e.target for e in graph.es.select(_source=write.index, label="ast") if e["role"] == "arg"]
+    assert len(args) == 2 and _match_sink_arg_index(_PATH_SINK_INDEX, "fwrite") == 0
+    assert not analyzer._php_exec_target_in_subtree(args[0])
+    assert not analyzer._php_write_handle_daemon_config(args[0])
