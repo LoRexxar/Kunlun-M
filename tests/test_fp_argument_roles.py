@@ -296,3 +296,55 @@ def test_php_argument_guards_stay_scoped(tmp_path):
     assert len(args) == 2 and _match_sink_arg_index(_PATH_SINK_INDEX, "fwrite") == 0
     assert not analyzer._php_exec_target_in_subtree(args[0])
     assert not analyzer._php_write_handle_daemon_config(args[0])
+
+
+def test_joinpath_preserves_dynamic_segments_and_unknown_receivers(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _fixed_path_receiver
+
+    sample = tmp_path / "segments.py"
+    sample.write_text("from pathlib import Path\n"
+                      "def save(label, other):\n"
+                      "    Path('a').joinpath('b', 'c').write_text(label)\n"
+                      "    Path(label).joinpath('b').write_text(label)\n"
+                      "    Path('a').joinpath(label).write_text(label)\n"
+                      "    Path('a').joinpath('b', label).write_text(label)\n"
+                      "    other.joinpath('b').write_text(label)\n"
+                      "    Path('a').joinpath(*label).write_text(label)\n"
+                      "    Path('a').joinpath('b').joinpath('c').write_bytes(label)\n"
+                      "    Path('a').joinpath('b').joinpath(label).write_bytes(label)\n"
+                      "    Path('a', *label).write_text(label)\n"
+                      "    Path('a').joinpath(f'{label}').write_bytes(label)\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_in=["write_text", "write_bytes"])
+    actual = {v["lineno"]: _fixed_path_receiver(graph, v.index) for v in calls}
+    assert actual == {n: n in (3, 9) for n in range(3, 13)}
+
+
+def test_curl_payload_option_requires_exact_ast_and_rule(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _curl_payload_option
+
+    sample = tmp_path / "options.php"
+    sample.write_text("<?php\n"
+                      "curl_setopt($h, CURLOPT_POSTFIELDS, $label);\n"
+                      "curl_setopt($h, CURLOPT_USERPWD, $label);\n"
+                      "curl_setopt($h, CURLOPT_PROXYUSERPWD, $label);\n"
+                      "curl_setopt($h, CURLOPT_COOKIE, $label);\n"
+                      "curl_setopt($h, CURLOPT_URL, $label);\n"
+                      "curl_setopt($h, $option, $label);\n"
+                      "curl_setopt($h, CURLOPT_PROXY, $label);\n"
+                      "curl_setopt($h, $flag ? CURLOPT_POSTFIELDS : CURLOPT_URL, $label);\n"
+                      "curl_setopt($h, 'CURLOPT_POSTFIELDS', $label);\n"
+                      "$client->curl_setopt($h, CURLOPT_POSTFIELDS, $label);\n")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    checked = {}
+    for call in graph.vs.select(name_eq="curl_setopt"):
+        if call["type"] not in ("call", "method_call"):
+            continue
+        args = [e.target for e in graph.es.select(_source=call.index, label="ast") if e["role"] == "arg"]
+        checked[call["lineno"]] = _curl_payload_option(graph, call.index, args, 1001)
+        assert not _curl_payload_option(graph, call.index, args, None)
+        assert not _curl_payload_option(graph, call.index, args, 1017)
+        assert not _curl_payload_option(graph, call.index, args[::-1], 1001)
+    assert checked == {n: 2 <= n <= 5 for n in range(2, 12)}

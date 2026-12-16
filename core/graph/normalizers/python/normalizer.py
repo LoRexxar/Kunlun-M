@@ -1836,6 +1836,13 @@ class Normalizer:
             callee_name = self._expr_text(node.func) or "<call>"
             op_type = OperatorType.CALL.value
 
+        # 归一化会展开列表，部分表达式也可能没有对应的参数边。
+        # 在展开前保留路径构造实参是否全部为普通字符串字面量。
+        path_attrs = {}
+        if (callee_name in ('Path', 'joinpath') and node.args and not node.keywords
+                and all(isinstance(a, ast.Constant) and isinstance(a.value, str)
+                        for a in node.args)):
+            path_attrs['path_arg_kind'] = 'literal_strings'
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": callee_name,
@@ -1846,6 +1853,7 @@ class Normalizer:
                 "type": op_type,
                 "callee": callee_name,
                 "raw_type": "Call",
+                **path_attrs,
             },
         })
 

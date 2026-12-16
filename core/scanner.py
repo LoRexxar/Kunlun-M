@@ -488,11 +488,40 @@ def _fixed_path_receiver(graph, call_vid):
                 return False
             node = left[0]
             continue
+        if _vattr(node, 'path_arg_kind', '') != 'literal_strings':
+            return False
+        if _vattr(node, 'type', '') == 'method_call' and _vattr(node, 'name', '') == 'joinpath':
+            parents = children(node.index, 'receiver')
+            if len(parents) != 1:
+                return False
+            node = parents[0]
+            continue
         if _vattr(node, 'type', '') != 'call' or _vattr(node, 'name', '') != 'Path':
             return False
         args = children(node.index, 'arg')
         return bool(args) and _pathlib_binding(graph, node) and all(map(literal, args))
     return False
+
+
+def _curl_payload_option(graph, vid, args, svid):
+    """仅在直接调用、实参顺序和选项常量均明确时区分数据与目标地址。"""
+    from utils.igraph_compat import _vattr
+
+    if str(svid) != '1001' or len(args) != 3:
+        return False
+    call = graph.vs[vid]
+    if _vattr(call, 'type', '') != 'call' or _vattr(call, 'name', '') != 'curl_setopt':
+        return False
+    edges = [e for e in graph.es[graph.incident(vid, mode='out')]
+             if e['label'] == 'ast' and _vattr(e, 'role', '') == 'arg']
+    if len(edges) != 3 or any(
+            e.target != args[i] or str(_vattr(e, 'arg_index', '')) != str(i)
+            or _vattr(e, 'keyword', '') for i, e in enumerate(edges)):
+        return False
+    opt = graph.vs[args[1]]
+    return (_vattr(opt, 'type', '') in ('constant', 'const')
+            and _vattr(opt, 'name', '') in (
+                'CURLOPT_POSTFIELDS', 'CURLOPT_USERPWD', 'CURLOPT_PROXYUSERPWD', 'CURLOPT_COOKIE'))
 
 
 def _template_arg_index(lang, svid, name, argc):
@@ -2087,6 +2116,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             template_idx = None
                     for i, arg_vid in enumerate(arg_vids):
                         if template_idx is not None and i != template_idx:
+                            continue
+                        if (i == 2 and lang == 'php' and sink_name_lower == 'curl_setopt'
+                                and _curl_payload_option(graph, sink['vid'], arg_vids, _active_svid)):
                             continue
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
