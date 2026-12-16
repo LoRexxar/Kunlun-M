@@ -212,3 +212,59 @@ osticket 附件哈希存储，非请求可控）+ CVI_1009 class.util.php:81（`
 
 **收尾顺序**：`anchor_baseline --regen`（重写基线 684 行）→ `verdict_migrate`
 自愈回迁 → 基线 json 与引擎改动同批 commit。
+
+## 2026-12-16（14:00-15:30 轮）pfsense 实测差分收口：4 丢行终审 + 25 新增逐条 + precise-inheritance 抽验翻案
+
+**pfsense 实测削减终值（task 10359 vs 去重基线 737 键，src/ 前缀归一化）**：737→686 键，
+丢 76（74fp + 2 真 tp 能力缺口行）/ 增 25（24fp + 1tp）= **净 -50fp**。
+verdict_migrate 回迁 623 + 全库 active 未判定=0；tp 3976→3947 恰为 29 条有据翻案零丢失；行总数前后一致 17554。
+
+### 4 条丢行终审（旧 tp 落在丢行里）
+
+| 行 | 终审 | 源码实锤依据 |
+|---|---|---|
+| interfaces.inc:5545 (1002) | **fp 翻案** ×2 行 | `file_get_contents($wancfg['adv_dhcp6_config_file_override_path'])`——路径=接口配置字段（DHCP6 覆盖功能的设计输入），内容仅入 dhcp6c 配置不回显；引擎链 `superglobal $_REQUEST via subscript member chain`=键名反推伪链（224 目标族）。km_cron_loop campaign tp 无行级依据（同批已被 audit-20261211 纠错多行），与 3 条源码级 fp 判定一致 |
+| voucher.inc:502 (1017) | **fp 翻案** ×1 行 | `fwrite($fd,"$voucher,$value\n")`：$voucher=HMAC 校验预生成券码（受限字符集）、$value=服务端生成；路径=vardb_path+配置树键名 $cpzone（全语料 grep 证伪「请求派生」）+工具输出 $roll。旧 tp notes 写的是 :451（不同物理行） |
+| status_ipsec_sad.php:47 (1017) | **tp 维持**（notes 纠漂移）×4 行 | `fwrite($fd,"delete {$_POST['src']}...")` 写入 `popen("/sbin/setkey -c","w")` 命令流零转义=setkey 指令注入（SAD/SPD 篡改）。判 tp=请求直控进命令解释器流（auth.inc:777/GRR 同判例）。**引擎现状属预期非 224 误杀**：Fix 218 后内容实参不构成路径污点（CVI_1017 路径主张本不成立），popen 管道流注入=已记录能力缺口（A3 夹具） |
+| uploadconfig.php:48 (1017) | **tp 维持**（notes 纠漂移）×4 行 | `fwrite($fd,$_POST['config'])`→config_install()+reboot——请求直控全系统配置安装。判 tp=请求直控进系统级原语（diag_edit:78 同判例；「不以 installer 语义判 FP」铁律）。能力缺口同上（config_install 非 sink 建模） |
+
+原 notes 漂移形态实锤：status_ipsec_sad/uploadconfig 两键的 tp notes 字面描述的是
+diag_edit.php:78（另一文件）——批量判定拷贝污染；voucher tp notes 描述 :451；判定方向可对但依据错，按「修正依据=正常产出」重写。
+
+### +25 新增逐条（Fix 224e 伪 sanitizer 唤醒型增量 = 24fp + 1tp）
+
+| 组 | 判 | 依据 |
+|---|---|---|
+| filterparser.php:45 | fp | CLI stdin 日志格式化器（`tail filter.log \| filterparser.php`），stdout 非 Web 上下文 |
+| ipsec_keepalive.php:71/84/89/93 ×4 | fp | CLI debug echo（g_get('debug') 门内），$conid=config P2 条目；全文无 $_POST（「annotated source $_POST」归因不成立） |
+| captiveportal/index.php:114/121 | fp | $bg_src/$logo_src=get_captive_portal_bg/logo()（config 元素名/常量默认值） |
+| captiveportal/index.php:129 | fp | $redirurl 双闸：is_URL(...,true) http/https scheme 白名单（util.inc:3770）+ :126 htmlspecialchars——javascript: URI 与属性逃逸均不可达 |
+| captiveportal/index.php:133/134/135 | fp | :133 $logouturl 本地构造（伪链 ikev2_retransmit_jitter）；:134 $sessionid=会话库服务端生成；:135 $cpzone=strtolower($_REQUEST['zone']) 但 :58 空配置 return 闸 + config_get_path 字面键匹配（无 .. 归一化，键=XML 元素名安全字符集）→ 注入不可达 |
+| captiveportal/index.php:97 (1007) | fp | include 路径固定前后缀 + $cpzone 同 :58 闸（.. 段不可能作为配置键存在）→ LFI 不可达 |
+| captiveportal/index.php:151/177 (1013) | fp | Location 目标 host=ourhostname 服务端构造/相对 URL 查询参数位；PHP header CRLF 防护；urlencode 覆盖 |
+| openvpn_connect_async.php:49 | fp | 全文无 $_POST（grep 0）；$output=openvpn_get_active_servers()（escapeshellarg 包裹会话标识）；唯一调用方 openvpn.connect_async.sh（CLI 管道） |
+| firewall_aliases.php:59/263 | fp | $tab 经 :41 `preg_replace("/\W/","")` 白名单字符集闸 |
+| status_openvpn.php:81 | fp | 三重校验闸（is_numeric(vpnid)+username 字符集 preg+is_port）+ 输出 base64_encode 中和 |
+| system_routes_edit.php:137 (1002) | fp | $id 双闸 is_numericint（:44 id / :46 dup）→ 路径无遍历（'dup' 键名反推伪链） |
+| dyn_dns_status.widget.php:110 (1002) | fp | $filename=conf_path+dyndns config 字段（hostname escapeshellarg） |
+| services_dhcpv6_edit.php:224 (1013) | fp | $if 进相对 URL 查询参数位，PHP header CRLF 防护，无开放重定向 |
+| vpn_ipsec_phase1.php:1485 | fp | $pconfig['encryption'] 唯一赋值 :110=config 树（非请求）；$keylen 有 is_numericint 闸 |
+| ipsec.widget.php:378 | fp | $activetab=$user_settings[...]['default_tab']（用户 widget 设置 config 值；'default_tab' 键名反推伪链） |
+| interfaces.inc:3789 (6087) | fp | 无线 sysctl 脚本写入器全变量核查：:3487-3499 均字面量、:3542/:3547/:3552/:3557 均 escapeshellarg——注入不可能。前版 tp 系 221 轮「同 35221 家族」类比继承未做行级转义核查（注：:3801/:3814 家族行同理存疑，移交 precise-inheritance 簇抽验） |
+| diag_command.php:48 (1016) | **tp** | `move_uploaded_file($_FILES['ulfile']['tmp_name'], tmp_path."/".$_FILES['ulfile']['name'])`——目标文件名=裸客户端可控（../ 遍历→任意文件写/webshell）。同 diag_edit:78 判例；认证墙/页面自带 root shell 不作 fp 理由 |
+
+### precise-inheritance 抽验翻案（36 行，误继承/判定漂移）
+
+| 键 | 翻案 | 依据 |
+|---|---|---|
+| status_graph.php:265/266/345 ×15 行 | tp→fp 全键归一 | :68-78 白名单闸：$curif=$_POST['if'] 后逐一比对 $ifdescrs 键（wan/lan/optN/enc0/ovpn<s\|c><vpnid>/ipsecN 系统标识符），未命中 header+exit 硬返回；PHP8 == 无松散绕过。此前 tp 判词「取自请求参数未转义」只看 :67 直流未看闸 |
+| voucher.inc:547/548 ×10 行 | 归一 fp | unlink 路径=固定目录+配置键名+工具输出 roll；两侧旧 notes 均漂移（tp 侧 :451 冒名+「$cpzone 请求派生」已证伪；fp 侧 auth.inc/IKEv2 冒名） |
+| interfaces.inc:1367/1371 ×8 行 | tp→fp | `file_put_contents(tmp_path/{$gifif}_router...)`：系统 tmp 路径+is_ipaddrv4/v6 内容闸；tp 侧 notes=diag_edit.php:78 冒名 |
+| auth.inc:1487 ×2 行 | tp→fp | @ldap_bind 认证绑定调用非 LDAP 过滤串；campaign 批量误标 |
+
+**方法论沉淀**：①「丢行终审」的正确姿势=先看引擎链正身（伪链族 vs 直连 $_POST）再看行级源码——
+链正身决定退出产出是否预期（224 伪链族=FP 削减战果；直连流消失=Fix 218 路径/内容分离的预期能力缺口），
+行级源码决定 tp/fp（与链正身解耦）。②notes 判定漂移（批量拷贝冒名）三层形态已全部实锤：
+跨文件冒名（diag_edit.php:78）、跨行冒名（:451/:5218）、跨语料冒名（vuln.php:4）——
+判定方向可能碰巧正确但依据全错，按「修正依据=正常产出」重写。③家族类比继承（「同 X 家族」）
+必须补行级证据再落账（interfaces.inc:3789 的 escapeshellarg 全覆盖即反例）。
