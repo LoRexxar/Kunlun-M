@@ -63,6 +63,25 @@ class CVI_7005(SingleRuleMixin):
         send_file(BytesIO_obj) → False (content, not path)
         """
         if sink_args:
+            first = sink_args[0]
+            name = first.get('sink_name')
+            if first.get('sink_type') == 'method_call':
+                # 日期时间替换的关键字不符合文件移动接口的目标参数签名。
+                if (name == 'Path.replace' and len(sink_args) == 1
+                        and first.get('keyword') == 'tzinfo'):
+                    return False
+                # 路径直接取自常量接收者，内容、编码、模式不影响文件位置。
+                if first.get('fixed_path_receiver'):
+                    return False
+            # 内置 open 的第一个位置参数或 file 关键字指定路径。
+            if name == 'open' and first.get('sink_type') == 'call':
+                for arg in sink_args:
+                    if (arg.get('keyword') == 'file' or
+                            (not arg.get('keyword') and arg.get('arg_index') == '0')):
+                        if (arg.get('label') == 'const' and arg.get('type') == 'string'
+                                and str(arg.get('name', '')).startswith(("'", '"'))):
+                            return False
+                        break
             # Fix 156c (CVE-2026-133968): the hardcoded-path veto must hold
             # only when EVERY argument is a constant.  Two-arg copy/rename
             # sinks carry the attacker-controlled destination in arg1 while

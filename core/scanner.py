@@ -361,6 +361,25 @@ _SQL_QUERY_TEXT_SINK_INDEX = {
 _SQL_WRAPPER_FUNC_NAMES = frozenset(_SQL_QUERY_TEXT_SINK_INDEX)
 
 
+def _fixed_path_receiver(graph, call_vid):
+    """仅接受直接构造且路径各段均为字符串字面量的 Path 实例。"""
+    from utils.igraph_compat import _vattr
+
+    for edge in graph.es.select(_source=call_vid, label='ast'):
+        if _vattr(edge, 'role', '') != 'receiver':
+            continue
+        node = graph.vs[edge.target]
+        if _vattr(node, 'type', '') != 'call' or _vattr(node, 'name', '') != 'Path':
+            return False
+        args = [graph.vs[e.target] for e in graph.es.select(_source=edge.target, label='ast')
+                if _vattr(e, 'role', '') == 'arg']
+        # 规范化器也会给插值字符串打上 const/string，须确认普通引号开头。
+        return bool(args) and all(
+            _vattr(a, 'label', '') == 'const' and _vattr(a, 'type', '') == 'string'
+            and str(_vattr(a, 'name', '')).startswith(("'", '"')) for a in args)
+    return False
+
+
 def _template_arg_index(lang, svid, name, argc):
     """仅对有明确限定名、规则和参数个数的模板接口选择求值参数。"""
     if lang != 'java' or str(svid) != '6073':
@@ -490,6 +509,82 @@ def _mybatis_dollar_arg_positions(graph, sink_vid, info, nargs, target_directory
         return None
     positions = sorted(p for p in positions if 0 <= p < nargs)
     return positions or None
+
+
+def _get_rule_sink_names(rule) -> list[str]:
+    """Extract cleaned sink names from a rule object.
+
+    Handles the fact that DB vul_function is stored as a *string*
+    representation of a list (e.g. "['exec', 'query']") rather than
+    an actual list.  Falls back to the rule's ``match`` field and runs
+    it through ``parse_sink_names`` to strip regex noise.
+    """
+    from core.utils import parse_sink_names
+    raw = getattr(rule, 'vul_function', None)
+    if not raw:
+        raw = getattr(rule, 'match', None)
+    if not raw:
+        return []
+    # DB stores list as string — parse it back
+    if isinstance(raw, str):
+        raw_stripped = raw.strip()
+        if raw_stripped.startswith('['):
+            try:
+                import ast as _ast
+                parsed = _ast.literal_eval(raw_stripped)
+                if isinstance(parsed, list):
+                    raw = parsed
+                else:
+                    raw = raw_stripped
+            except Exception:
+                raw = raw_stripped
+        else:
+            raw = raw_stripped
+    if isinstance(raw, list):
+        join_str = '|'.join(str(x) for x in raw if x)
+    else:
+        join_str = str(raw)
+    if not join_str:
+        return []
+    result: list[str] = []
+    for sn in parse_sink_names(join_str):
+        if sn.class_:
+            # 前缀标志 (a:, r:) 保持冒号分隔，非前缀用点分隔
+            if sn.class_.endswith(':'):
+                name_str = f"{sn.class_}{sn.method}"
+            else:
+                name_str = f"{sn.class_}.{sn.method}"
+        else:
+            name_str = sn.method
+        # 清理但保留 a: 和 r: 前缀中的冒号
+        if name_str.startswith(('a:', 'r:')):
+            cleaned = re.sub(r'[^a-zA-Z0-9_.:]', '', name_str)
+        else:
+            cleaned = re.sub(r'[^a-zA-Z0-9_.]', '', name_str)
+        if cleaned:
+            result.append(cleaned)
+    return result
+
+
+def _presence_allowed(rule, sink_name):
+    """仅判断已匹配规则能否凭调用出现报告，调用方另核实净化与来源。"""
+    if getattr(rule, 'require_taint', True) is not False:
+        return False
+    full = str(sink_name or '').lower().replace('::', '.')
+    bare = full.rsplit('.', 1)[-1]
+    # Fix 213：显式白名单优先，防止单个库接口放宽整个规则。
+    allowed = getattr(rule, 'presence_sinks', None)
+    if allowed:
+        names = {str(name).lower() for name in allowed}
+        if full not in names and bare not in names:
+            return False
+    # Fix 53b/60：短名须由方法表提名，完整限定名允许规则直接提名。
+    methods = getattr(rule, 'method_sinks', None)
+    if not methods:
+        return True
+    methods = {str(name).lower() for name in methods}
+    nominated = {str(name).lower().replace('::', '.') for name in _get_rule_sink_names(rule)}
+    return bare in methods or ('.' in full and (full in nominated or full in methods))
 
 
 def _match_rules_for_sink(sink_name, lang_rule_list, _get_rule_sink_names):
@@ -1180,59 +1275,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         from core.utils import parse_sink_names
         from Kunlun_M.const import VulnerabilityResult
         from utils.igraph_compat import _vattr
-
-        def _get_rule_sink_names(rule) -> list[str]:
-            """Extract cleaned sink names from a rule object.
-
-            Handles the fact that DB vul_function is stored as a *string*
-            representation of a list (e.g. "['exec', 'query']") rather than
-            an actual list.  Falls back to the rule's ``match`` field and runs
-            it through ``parse_sink_names`` to strip regex noise.
-            """
-            raw = getattr(rule, 'vul_function', None)
-            if not raw:
-                raw = getattr(rule, 'match', None)
-            if not raw:
-                return []
-            # DB stores list as string — parse it back
-            if isinstance(raw, str):
-                raw_stripped = raw.strip()
-                if raw_stripped.startswith('['):
-                    try:
-                        import ast as _ast
-                        parsed = _ast.literal_eval(raw_stripped)
-                        if isinstance(parsed, list):
-                            raw = parsed
-                        else:
-                            raw = raw_stripped
-                    except Exception:
-                        raw = raw_stripped
-                else:
-                    raw = raw_stripped
-            if isinstance(raw, list):
-                join_str = '|'.join(str(x) for x in raw if x)
-            else:
-                join_str = str(raw)
-            if not join_str:
-                return []
-            result: list[str] = []
-            for sn in parse_sink_names(join_str):
-                if sn.class_:
-                    # 前缀标志 (a:, r:) 保持冒号分隔，非前缀用点分隔
-                    if sn.class_.endswith(':'):
-                        name_str = f"{sn.class_}{sn.method}"
-                    else:
-                        name_str = f"{sn.class_}.{sn.method}"
-                else:
-                    name_str = sn.method
-                # 清理但保留 a: 和 r: 前缀中的冒号
-                if name_str.startswith(('a:', 'r:')):
-                    cleaned = re.sub(r'[^a-zA-Z0-9_.:]', '', name_str)
-                else:
-                    cleaned = re.sub(r'[^a-zA-Z0-9_.]', '', name_str)
-                if cleaned:
-                    result.append(cleaned)
-            return result
 
         def _get_rule_sink_names_list(rule):
             """Return raw SinkName list from a rule (for LEGACY oldscan path)."""
@@ -3068,9 +3110,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # program name was vetoed as a hardcoded command (the
                     # ``["git", "checkout", self._commit_sha]`` GT lines
                     # never became rows although PB returned code=1).
+                    fixed_receiver = (
+                        lang == 'python' and sink_name in (
+                            'Path.write_text', 'Path.write_bytes', 'Path.read_text',
+                            'Path.read_bytes', 'Path.open', 'Path.mkdir')
+                        and _fixed_path_receiver(graph, sink['vid']))
+                    _arg_keywords = {}
                     _arg_idx_194e = {}
                     for _ae in graph.es.select(_source=sink.get('vid'), label='ast'):
                         if _vattr(_ae, 'role', '') == 'arg':
+                            _arg_keywords[_ae.target] = _vattr(_ae, 'keyword', '')
                             _arg_idx_194e[_ae.target] = str(_vattr(_ae, 'arg_index', ''))
 
                     for _av in arg_vids:
@@ -3190,6 +3239,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
+                            'fixed_path_receiver': fixed_receiver,
+                            'keyword': _arg_keywords.get(_av, ''),
                             'template_index': template_idx,
                             'sink_name': sink_name, 'sink_type': _stype,
                             'arg_index': _arg_idx_194e.get(_av, ''),
@@ -3381,69 +3432,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if any_arg_repaired:
                             matched_rule = None
                             continue
-                        # Fix 213: explicit presence_sinks whitelist.  A rule
-                        # that opts into presence reporting for ONE library
-                        # boundary (e.g. CVI_9703 n8n copyBinaryFile) must not
-                        # thereby turn every other sink it matches (the whole
-                        # fs.* family) into a taint-free report.  The old
-                        # per-rule require_taint=False flag broadened presence
-                        # to all sinks; 9703's fs family then reported
-                        # path.join(config.root, ...) call sites (198 FPs).
-                        # Declaring presence_sinks restricts presence rights
-                        # to the named sinks; everything else keeps full taint
-                        # semantics (same spirit as the 53b/60 method_sinks
-                        # gate below, but author-declared and exact).
-                        _presence_allow = getattr(matched_rule, 'presence_sinks', None)
-                        if _presence_allow:
-                            _ps_norm = str(sink_name or '').lower().replace('::', '.')
-                            _ps_bare = _ps_norm.rsplit('.', 1)[-1]
-                            _ps_set = {str(_p).lower() for _p in _presence_allow}
-                            if _ps_norm not in _ps_set and _ps_bare not in _ps_set:
-                                matched_rule = None
-                                continue
-
-                        # Fix 53b: presence mode only for the sink names the
-                        # rule explicitly nominated.  require_taint=False used
-                        # to apply to EVERY sink of the rule — for CVI_1011
-                        # (RCE) that turned classic exec/shell_exec/proc_open
-                        # calls in build-tooling (osticket cli modules running
-                        # `git describe` with literal strings) into 9 presence
-                        # FPs.  When the rule declares method_sinks, presence
-                        # reporting is limited to those bare names (library-
-                        # boundary statics); classic global sinks keep full
-                        # taint semantics.
-                        # Fix 60: the 53b gate was killing EXACT qualified
-                        # matches too.  Its job is to stop bare-suffix
-                        # (Path C) noise — receiver-agnostic 'get' matching
-                        # any obj.get().  A sink whose FULL qualified name
-                        # ('requests.get') is an explicit rule nomination
-                        # (vul_function entry or exact match of the parsed
-                        # sink-name list) is not suffix noise and must keep
-                        # presence rights.  Regression this fixed: yeti 2.5.0
-                        # passive_total.py requests.get (CVI-7004, ground
-                        # truth task 4811) went dark from task 4813 onward —
-                        # 53b (CVE-2026-118755 campaign) silently broke the
-                        # CVE-2026-63489 campaign's rule.
-                        _ms_gate = getattr(matched_rule, 'method_sinks', None)
-                        if _ms_gate:
-                            _sn_norm_p = sink_name.lower().replace('::', '.')
-                            _sn_bare_p = _sn_norm_p.rsplit('.', 1)[-1]
-                            _ms_lower = {str(_m).lower() for _m in _ms_gate}
-                            # Fix 60 (refined): only QUALIFIED nominations
-                            # ('requests.get', a receiver-qualified API the
-                            # rule author named explicitly) keep presence
-                            # rights.  A bare GLOBAL name ('exec') in the
-                            # parsed list is a wildcard signature, not a
-                            # nomination — classic globals keep full taint
-                            # semantics (53b's osticket FPs stay dead).
-                            _rule_nominated = {str(_n).lower().replace('::', '.')
-                                               for _n in _get_rule_sink_names(matched_rule)}
-                            _qualified_nomination = (
-                                '.' in _sn_norm_p
-                                and (_sn_norm_p in _rule_nominated or _sn_norm_p in _ms_lower))
-                            if not _qualified_nomination and _sn_bare_p not in _ms_lower:
-                                matched_rule = None
-                                continue
+                        if not _presence_allowed(matched_rule, sink_name):
+                            matched_rule = None
+                            continue
                         # Fix 53c: optional per-rule presence_filter regex on
                         # the sink source line.  CVI_7002 nominates bare
                         # 'execute' (Path C) to reach library-attribute chains

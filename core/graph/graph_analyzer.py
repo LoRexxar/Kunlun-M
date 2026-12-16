@@ -14019,6 +14019,17 @@ class GraphAnalyzer:
                 return True
         return False
 
+    @staticmethod
+    def _relative_location_query_prefix(literal: str) -> bool:
+        """仅匹配以本地相对路径和查询分隔符开头的固定 Location 字符串。"""
+        # PHP 图中的字符串节点保留外层引号。第一个路径段必须已完整落入
+        # 常量，禁止双斜线、反斜线、协议、插值或仅有 Location 头部。
+        if len(literal) < 2 or literal[0] not in ('"', "'") or literal[-1] != literal[0]:
+            return False
+        return bool(re.match(
+            r"^location:[ \t]*/?[a-z0-9_-][a-z0-9_.-]*(?:/[a-z0-9_.-]+)*\?",
+            literal[1:-1], re.I | re.ASCII))
+
     def _fixed_host_location_guard(self, header_vid: int) -> bool:
         """Fix 23 extension: header('Location: http://host/...') where the
         scheme://host lives inside the same string literal as the
@@ -14053,7 +14064,13 @@ class GraphAnalyzer:
             if subs:
                 left = self.graph.vs[subs[0][1]]
                 if _vattr(left, "label", "") == NodeLabel.CONST.value:
-                    return _lit_pinned(_vattr(left, "name", "") or "")
+                    literal = _vattr(left, "name", "") or ""
+                    if (self.language == "php" and _vattr(a0, "name", "") == "."
+                            and _vattr(left, "type", "") == "string"
+                            and _vattr(self.graph.es[subs[0][0]], "role", "") == "left"
+                            and self._relative_location_query_prefix(literal)):
+                        return True
+                    return _lit_pinned(literal)
         if _vattr(a0, "label", "") == NodeLabel.IDENTIFIER.value:
             url_name = _vattr(a0, "name", "")
             hfile = _vattr(hv, "file_path", "") or _vattr(hv, "path", "")
