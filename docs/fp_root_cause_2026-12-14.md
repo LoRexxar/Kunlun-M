@@ -162,3 +162,53 @@ XSS 形状，按 `text-translation-osticket` 同判例归 wontfix，不做引擎
   `$_REQUEST['if']` 同名下标（**推演**，下轮指纹确认）。下轮目标=容器字段粒度收窄
   或键名反推断链，守卫：field 一致路径（create `'text'` 流、`_answers['subject']`
   存储型 XSS）必须照报。
+
+## 2026-12-16 Fix 224（b/c/e）收官：调用返回值继承实参位 = 下标链 FP 根因引擎修复
+
+**根因语义**：resolved-pt 调用的返回值此前聚合全部 dfg 入边（含实参边），
+`config_get_path("dhcpd/{$_REQUEST['if']}/descr", ...)` 这类「受控 KEY 位查询」
+的返回值（= key 处的容器数据）继承 key 实参污点 → 整容器染污 → 无关字段回显
+全数误报（pfSense 408 行主切片）。修 = 三处：
+
+1. `function_summary._trace_return_value`：动态聚合只看「属于本函数且非实参」
+   的 dfg 入边（实参位由 callee 摘要 pt 精确覆盖；Fix 124c 返回值绑定边来自
+   callee 体内节点，用 caller param_idx 追踪会跨函数同名碰撞误绑）。
+2. graph_analyzer 224b：resolved-pt call 负证明 fallback——返回值只依赖 pt 位。
+3. 224e 三条跨调用点泄漏通道（夹具 :21 FP 逐条实锤后修复）：
+   ① dep-chaser 52k 的 dep 在函数节点解析导致 Rule 0 合并全部调用方实参
+      → `_ctxdep24e` 在派生调用点解析；
+   ② kept 实参子 pb 重启 path 截断后嵌套解析到调用方形参 → `_build_callsite_frame`
+      从完整 path 推导外层调用点、压入 Fix 83 式绑定帧（cache_key 折入防串扰）；
+   ③ 弱 tracer（`_trace_dfg_direct`）裸跨形参合并多调用点实际参数
+      → `strict_params` 歧义闸（形参归属 >1 调用点即停分支；只在 def-chain
+      调用点启用，`__()` 枢纽链单属主形参穿越与 property-store 路由保留）。
+
+**验收**（全部真实工具输出）：
+- 夹具 task 10356：FP-1 `:21` 静默 + TP-1..5 `:24/:30/:34/:38/:41` 恰 5 行照报；
+- text 翻译家族（class.auth.php `$service` ×6 行 ×4 配置）24/24 `code=1
+  cross-file property store 'text'`（167j/10157 路由不受 strict 闸影响）；
+- ci_scan 12 检出/预期 9/missing 0；
+- anchor osticket task 10354：+17/-35，5 条固定 TP 全保。
+
+**-35 丢行逐条定性 = 全 fp**（老链均为「调用返回继承实参/容器」型伪链）：
+
+| 组 | 行 | 源码实锤依据 |
+|---|---|---|
+| tasks.inc.php 387,396,401,402,403,406,407,408,412,416（10） | `$T[...]` 查询行回显 | `echo $T['id']`/`ticket__ticket_id`/`$number`/`$threadcount` 等=自增/序号/计数；`$title` 经 `Format::truncate($title_field->display(...))`（display=Format::htmlchars）；`$flag`∈{locked,overdue} 字面量；`Format::datetime($T[$date_col])` 输出恒为日期格式。老链 source=`$_GET['p']`（`$tasks=$pageNav->paginate($tasks)` 容器继承，:236 `is_numeric` 闸） |
+| tickets.tmpl.php 147,152,158,160,161,162,168,175,179,184,198（11） | 同上 `$T[...]` | 同上；另 `strtolower($T['source'])` 有 `array_key_exists($vars['source'], Ticket::getSources())` 枚举校验（class.ticket.php:3709）；`$subject` 经 display() 转义；`Format::htmlchars($dept/$assigned/$T['user__name'])` |
+| ticket-print.tmpl.php:267（staff）/ :204（client） | `echo Format::truncate($entry->title,100)` | truncate 不转义，但 thread_entry.title 写入时 `Format::strip_emoticons(Format::sanitize($vars['title'], true))`（safe_html+striptags，class.thread.php:1671）→ 标签注入不可能 = sanitizer 截断 |
+| ticket-view.inc.php:1056,1176 / ticket-open.inc.php:410,479 / class.forms.php:5200 | `echo ThreadEntryBody::clean($_POST ? $info[...] : $draft)` textarea | `clean()`=Text 分支 `Format::htmlchars(html_balance(...))` 全转义、Html 分支 safe_html 允许表 → `</textarea>` 突破被消除 |
+| department.inc.php:87 | `value="...echo $info['name']"` | 该文件 :27 `$info = Format::htmlchars(($errors && $_POST) ? $_POST : $info, true)` 渲染前统一转义 |
+| queue-column.tmpl.php:65 | `sprintf('<option...>', $class::$icon, $class, $desc)` | `$class` 来自 `QueueColumnAnnotation::getAnnotations('Ticket')` 注册表类名、`$desc=$class::getDescription()` 静态文本，零用户输入。**历史 tp 判定为污染错标**（notes 指向合成靶标 `vuln.php:4`，与本行无关——判定漂移） |
+| ticket-tasks.inc.php:142 | `echo Format::truncate($task->dept->getName(),40)` | 部门名=管理员配置内容，非攻击者可控 |
+| queue-tickets.tmpl.php:262 / mark-as.tmpl.php:39 / release.tmpl.php:71 | `$T['ticket_id']` 数值 / `print $form->getField('comments')->render()` | 后者老链=`cross-file property store 'text'`（text 翻译家族，wontfix 判例：特权域二阶流） |
+
+**+17 新增逐条定性 = 全 fp**：CVI_1017 ×16（laminas Maildir.php:522/543/610/683/894
+fwrite/unlink 内部 tempnam 临时文件；pear Mail/mimePart.php:386 fopen+432..590 fwrite
+= `encodePartToFile`/`getEncodedDataFromFile` 把邮件部件写入调用方句柄，路径来自
+osticket 附件哈希存储，非请求可控）+ CVI_1009 class.util.php:81（`array_map($key,...)`
+回调注入——`ListObject::sort($key)` 全部调用点为定值闭包
+`function($a){...}`（class.queue.php:1210/1327/2817、team.inc.php:235 等））。
+
+**收尾顺序**：`anchor_baseline --regen`（重写基线 684 行）→ `verdict_migrate`
+自愈回迁 → 基线 json 与引擎改动同批 commit。

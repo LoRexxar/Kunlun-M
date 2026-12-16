@@ -1254,8 +1254,27 @@ def _trace_return_value(
                 # 的部分（124c 返回值绑定等），按 117g 容器同型聚合，
                 # source/param 证据压过 safe/literal 摘要。
                 if result.get("origin_type") in ("safe", "literal", "param"):
+                    # Fix 224（pfSense config_get_path $_REQUEST['if'] 下标链
+                    # 408 行 FP 根因）：聚合只看「属于本函数」且「不是实参」
+                    # 的 dfg 入边。
+                    #   ① 实参边（arg→call）已被 callee 摘要的 pt 位置模型
+                    #      精确覆盖——把全部实参重新并入会把 callee 明确排除
+                    #      的 key 位参数（array_get_path 的 $path）灌回返回
+                    #      值（config_get_path pt=[0,1] 泄漏成 [0,1]，正确
+                    #      应为 [1]：返回值是 key 处的容器数据，不是 key）。
+                    #   ② Fix 124c 返回值绑定边来自 callee 体内节点——用
+                    #      caller 的 param_idx 追踪它们会把 callee 的
+                    #      $path/$default 同名形参经 Rule 1b 误绑到 caller
+                    #      形参（跨函数同名碰撞 = 跨调用点合并，Fix 127/84b
+                    #      判例：param 反向回走不健全）。
+                    #   store→load 桥（Fix 123）等本函数入边保留；跨函数
+                    #   source 证据由 _bridge_source_bfs（store_mode 纪律）
+                    #   单独覆盖。
+                    _arg_kids = {t for t, _r, _ in eidx["ast_ch"].get(start_vid, [])
+                                 if (_r or "").startswith("arg")}
                     _dyn_in = [s for s in (eidx["in"].get("dfg", {}).get(start_vid) or [])
-                               if s not in visited]
+                               if s not in visited and s not in _arg_kids
+                               and s in own_vids]
                     if _dyn_in:
                         _flows, _unres = [], False
                         for _s in _dyn_in:

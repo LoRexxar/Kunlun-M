@@ -4626,6 +4626,12 @@ class GraphAnalyzer:
         sv = self.graph.vs[start_vid]
         sname = _vattr(sv, "name", "")
 
+        # Fix 224b: negative-proof fallback — a resolved-pt call whose pt
+        # args all trace clean proves the return is clean.  Initialized HERE
+        # (not with the BFS fallbacks below) because the start-node
+        # passthrough block records it before those inits execute.
+        clean_call_fallback: AnalysisResult | None = None
+
         # Pre-check: if start node is a call to a safe function, return not controllable.
         # This catches cases where sink arg is a method_call like $field->show($input)
         # where show() is a user-defined sanitizer (marked safe by function_summary).
@@ -4688,17 +4694,30 @@ class GraphAnalyzer:
                 _pt_taint = tgt_taint or tgt_summary
                 if _pt_taint == "passthrough" and _pt_idx:
                     _args_by_idx: dict[int, int] = {}
+                    _ai_seq = 0
                     for _ae in self._edge_out(start_vid, "ast"):
                         if _vattr(_ae, "role", "") != "arg":
                             continue
+                        # Fix 224b: arg position is 'arg_index' on PHP edges
+                        # ('index' is empty there — the old int() crashed to 0
+                        # and every arg collapsed onto index 0); sequential
+                        # fallback when neither attr carries a position.
+                        _ai52 = _vattr(_ae, "arg_index", "")
+                        if _ai52 in (None, ""):
+                            _ai52 = _vattr(_ae, "index", "")
                         try:
-                            _ai = int(_vattr(_ae, "index", 0))
+                            _ai52 = int(_ai52)
                         except (TypeError, ValueError):
-                            _ai = 0
-                        _args_by_idx[_ai] = _ae.target
+                            _ai52 = _ai_seq
+                        _ai_seq += 1
+                        _args_by_idx[_ai52] = _ae.target
+                    _pt52z_seen = 0
+                    _pt52z_clean = True
+                    _pt52z_unmapped = False
                     for _pi in _pt_idx:
                         if _pi == "all":
                             # Fix 93c: 无界元数透传 — 递归全部实参。
+                            _pt52z_unmapped = True
                             for _tv in _args_by_idx.values():
                                 _sub = self.parameters_back(
                                     _tv, context_vid=context_vid,
@@ -4707,6 +4726,8 @@ class GraphAnalyzer:
                                     _sub.path = [start_vid] + (_sub.path or [])
                                     return self._cached(cache_key, _sub)
                             continue
+                        if isinstance(_pi, bool):
+                            continue
                         if isinstance(_pi, int) and _pi in _args_by_idx:
                             _sub = self.parameters_back(
                                 _args_by_idx[_pi], context_vid=context_vid,
@@ -4714,6 +4735,31 @@ class GraphAnalyzer:
                             if _sub is not None and _sub.is_controllable:
                                 _sub.path = [start_vid] + (_sub.path or [])
                                 return self._cached(cache_key, _sub)
+                            _pt52z_seen += 1
+                            if _sub is None or _sub.code not in (-1, 2):
+                                _pt52z_clean = False
+                        else:
+                            _pt52z_unmapped = True
+                    # Fix 224b: negative proof for START-node call shapes
+                    # (`echo config_get_path(...)`): every pt arg exists and
+                    # traced clean → the return is clean.  Plain calls only
+                    # (receiver channel unmodeled here); source-summary
+                    # callees must keep flowing (125c/72h stored-taint
+                    # read-back is a real TP channel).
+                    if (not _pt52z_unmapped
+                            and _pt52z_seen
+                            and _pt52z_clean
+                            and clean_call_fallback is None
+                            and _vattr(sv, "type", "") == "call"
+                            and _pt_taint not in ("source", "source:user")):
+                        clean_call_fallback = AnalysisResult(
+                            code=-1,
+                            reason=(f"call '{_vattr(tgt, 'name', '')}' return "
+                                    f"derives only from clean pt args"),
+                            chain=[{"step": "pt_clean_call", "vid": start_vid,
+                                    "name": _vattr(tgt, "name", ""), "code": -1}],
+                            path=[start_vid],
+                            expr_lineno=_vattr(sv, "lineno", 0))
                 break
 
         # Pre-check: branch constraint on start node
@@ -5534,6 +5580,14 @@ class GraphAnalyzer:
             for up_vid in self._get_dfg_sources(cur_vid):
                 if up_vid in visited:
                     continue
+                # Fix 224b: a call node's dfg in-edges are its return-value
+                # derivations — when the callee has a resolved pt summary,
+                # only pt-position args (and the receiver) may flow through.
+                _pt_keep224 = self._call_pt_keep_set(cur_vid)
+                if _pt_keep224 is not None and up_vid not in _pt_keep224:
+                    continue
+                if up_vid in self._dfg_binding_drop_set(cur_vid):
+                    continue
                 # Fix 198b (CVE-2026-45744 Termix): never walk the INDEX of a
                 # TypeScript `obj[key]` upward (see _ts_subscript_index_vids);
                 # weak walker shares the main BFS verdict (Fix 105 discipline).
@@ -5780,6 +5834,72 @@ class GraphAnalyzer:
                                 reason=f"entry parameter '{uname}' (call-bound arg not controllable)",
                                 chain=[{"step": "afr_binding", "vid": up_vid,
                                         "name": uname, "code": -1}],
+                                path=new_path,
+                                expr_lineno=_vattr(uv, "lineno", 0))
+                        continue
+                    # Fix 224e: no AFR frame — derive the call-site binding
+                    # from the walk path (see _path_callsite_binding).  Without
+                    # it Rule 0 falls through to the cross-caller expansion and
+                    # call B's tainted actual leaks into call A's verdict.
+                    _b24e = self._path_callsite_binding(up_vid, path, context_vid)
+                    if _b24e is not None:
+                        _kept24e, _call24e = _b24e
+                        # Fix 224e (leak channel #4): the kept-arg sub-pb
+                        # restarts its walk path — when the kept arg resolves
+                        # into a param of the function CONTAINING the call
+                        # (nested lookup family: fx_arr_get's '$def' actual →
+                        # fx_cfg_get's own '$def' formal), Rule 0 can no
+                        # longer derive the outer call site from the
+                        # truncated path/context (the context is the INNER
+                        # call node, which is not a call of the outer
+                        # function) and falls back to the cross-caller merge
+                        # (fixture :21 leaked :41's $_POST['d'] this way).
+                        # Push a Fix 83-style binding frame for the enclosing
+                        # function's params at its own call site (derived
+                        # from the FULL current path) around the sub-pbs.
+                        _frm24e = self._build_callsite_frame(
+                            self._get_enclosing_func_vid(_call24e),
+                            _call24e, path, context_vid)
+                        cache_key = cache_key + (("224e", _call24e,
+                                                   _frm24e.get("__sig__", (None, None))[1]
+                                                   if _frm24e else None),)
+                        if _frm24e is not None:
+                            self._afr_bindings.append(_frm24e)
+                        try:
+                            _clean24e = True
+                            for _s24e in _kept24e:
+                                if _vattr(self.graph.vs[_s24e], "label", "") == NodeLabel.CONST.value:
+                                    continue
+                                try:
+                                    self._pb_frame_depth = getattr(self, "_pb_frame_depth", 0) + 1
+                                    _r24e = self.parameters_back(
+                                        _s24e, context_vid=_call24e,
+                                        max_depth=max(max_depth - depth, 12))
+                                finally:
+                                    self._pb_frame_depth -= 1
+                                if _r24e is not None and _r24e.is_controllable:
+                                    _r24e.path = new_path + (_r24e.path or [])
+                                    return self._cached(cache_key, _r24e)
+                                if _r24e is None or getattr(_r24e, "code", None) not in (-1, 2):
+                                    _clean24e = False
+                        finally:
+                            if _frm24e is not None:
+                                self._afr_bindings.pop()
+                        if _clean24e:
+                            if param_fallback is None:
+                                param_fallback = AnalysisResult(
+                                    code=-1,
+                                    reason=f"entry parameter '{uname}' (bound to call-site args at this call)",
+                                    chain=[{"step": "callsite_bind", "vid": up_vid,
+                                            "name": uname, "code": -1}],
+                                    path=new_path,
+                                    expr_lineno=_vattr(uv, "lineno", 0))
+                        elif inconclusive_fallback is None:
+                            inconclusive_fallback = AnalysisResult(
+                                code=3,
+                                reason=f"entry parameter '{uname}' (call-site arg inconclusive at this call)",
+                                chain=[{"step": "callsite_bind", "vid": up_vid,
+                                        "name": uname, "code": 3}],
                                 path=new_path,
                                 expr_lineno=_vattr(uv, "lineno", 0))
                         continue
@@ -6289,11 +6409,21 @@ class GraphAnalyzer:
                                     if _pd52s > 4:
                                         continue
                                     self._pb_dep_depth = _pd52s + 1
+                                    # Fix 224c: this sub-pb asks whether the
+                                    # actual flows into the callee's BODY — the
+                                    # bridge call site itself must not swallow
+                                    # its own actuals as "sanitized" (see
+                                    # _is_inside_safe_call_ast).
+                                    _ex224 = getattr(self, "_safe_call_exempt_vids", None)
+                                    if _ex224 is None:
+                                        _ex224 = self._safe_call_exempt_vids = set()
+                                    _ex224.add(_csite)
                                     try:
                                         _res = self.parameters_back(
                                             _cargs[_bind_pos_167f], context_vid=None,
                                             max_depth=max_depth - depth)
                                     finally:
+                                        _ex224.discard(_csite)
                                         self._pb_dep_depth = _pd52s
                                     if _res is not None and _res.is_controllable:
                                         return self._cached(cache_key, _res)
@@ -7735,7 +7865,18 @@ class GraphAnalyzer:
                                 return self._cached(cache_key, _recv81)
                         # 映射到 call 的实参
                         if pt_param_indices:
+                            # Fix 224e: carry the derived call site into the
+                            # sub-pb — the walk path does not survive the
+                            # parameters_back boundary, and without the call
+                            # context Rule 0 merges every call site's actual
+                            # into the formal's verdict.
+                            _f24f = self._get_enclosing_func_vid(up_vid)
+                            _c24f = (self._derive_callsite(_f24f, path, context_vid)
+                                     if _f24f is not None else None)
+                            _ctx24f = _c24f if _c24f is not None else context_vid
                             arg_counter = 0
+                            _pt224_seen = 0
+                            _pt224_clean = True
                             for ae in self._edge_out(up_vid, "ast"):
                                 if _vattr(ae, "role") != "arg":
                                     continue
@@ -7755,6 +7896,7 @@ class GraphAnalyzer:
                                     if (self.language == "php"
                                             and _av_type in ("call", "method_call")
                                             and _av_name == "array"):
+                                        _pt224_seen += 1
                                         arg_counter += 1
                                         continue
                                     # Try tracing arg_vid directly via dfg first;
@@ -7769,7 +7911,7 @@ class GraphAnalyzer:
                                         self._file_read_arg_depth += 1
                                     try:
                                         dep_res = self.parameters_back(
-                                            arg_vid, context_vid,
+                                            arg_vid, _ctx24f,
                                             max(max_depth - depth, 24))
                                         if dep_res is None or not dep_res.is_controllable:
                                             arg_name = _vattr(self.graph.vs[arg_vid], "name", "")
@@ -7778,11 +7920,17 @@ class GraphAnalyzer:
                                                     arg_name, context_vid)
                                                 if dep_vid is not None:
                                                     dep_res = self.parameters_back(
-                                                        dep_vid, context_vid,
+                                                        dep_vid, _ctx24f,
                                                         max(max_depth - depth, 24))
                                     finally:
                                         if _reader_ctx:
                                             self._file_read_arg_depth -= 1
+                                    # Fix 224b: track pt-arg cleanliness for the
+                                    # negative-proof fallback below (code -1/2 =
+                                    # proven clean; const args reach here as -1).
+                                    _pt224_seen += 1
+                                    if dep_res is None or getattr(dep_res, "code", None) not in (-1, 2):
+                                        _pt224_clean = False
                                     if dep_res is not None and dep_res.is_controllable:
                                                 # Branch scope isolation: if the
                                                 # source identifier is outside the
@@ -7796,6 +7944,29 @@ class GraphAnalyzer:
                                                 else:
                                                     return self._cached(cache_key, dep_res)
                                 arg_counter += 1
+
+                            # Fix 224b: negative proof — a resolved-pt call
+                            # whose pt args all trace clean proves the return
+                            # is clean (pt = authoritative return dependency
+                            # set).  Only plain calls (no receiver channel);
+                            # surfaces at BFS exhaustion as code=-1 so the
+                            # lookup-at-controlled-key family (pfSense
+                            # config_get_path) goes silent instead of
+                            # unconfirm.  Unknown/inconclusive args block the
+                            # conclusion.
+                            if (_pt224_seen and _pt224_clean
+                                    and clean_call_fallback is None
+                                    and utype == "call"
+                                    and func_taint not in ("source", "source:user")):
+                                clean_call_fallback = AnalysisResult(
+                                    code=-1,
+                                    reason=(f"call '{callee}' return derives "
+                                            f"only from clean pt args"),
+                                    chain=[{"step": "pt_clean_call",
+                                            "vid": up_vid, "name": callee,
+                                            "code": -1}],
+                                    path=new_path,
+                                    expr_lineno=_vattr(uv, "lineno", 0))
 
                     # 4d-pre: For method calls, check if the callee's member chain
                     # root is a registered framework source (e.g. request.input,
@@ -8024,6 +8195,16 @@ class GraphAnalyzer:
                                         if _vattr(self.graph.vs[_hop], "label", "") == NodeLabel.FUNCTION.value:
                                             _ctx52k = _hop
                                             break
+                                # Fix 224e: resolve dep values against the
+                                # CALL SITE being evaluated — passing the
+                                # function node as context leaves Rule 0
+                                # without a call site and it merges every
+                                # caller's actual (fixture :21 leaked '$def'
+                                # ← :41's $_POST['d'] this way).
+                                _f52k24e = self._get_enclosing_func_vid(up_vid)
+                                _c52k24e = (self._derive_callsite(_f52k24e, path, context_vid)
+                                            if _f52k24e is not None else None)
+                                _ctxdep24e = _c52k24e if _c52k24e is not None else _ctx52k
                                 for dep_name in ret.deps:
                                     dep_vid = self._find_identifier_by_name(
                                         dep_name, _ctx52k)
@@ -8048,8 +8229,15 @@ class GraphAnalyzer:
                                         _pd = getattr(self, "_pb_dep_depth", 0)
                                         self._pb_dep_depth = _pd + 1
                                         try:
+                                            # Fix 224e: resolve the dep at the
+                                            # DERIVED CALL SITE, not the
+                                            # function node — passing _ctx52k
+                                            # (function) leaves Rule 0 without
+                                            # a call site and it merges every
+                                            # caller's actual again (fixture
+                                            # :21 leak channel #3).
                                             dep_res = self.parameters_back(
-                                                dep_vid, _ctx52k, _dep_budget)
+                                                dep_vid, _ctxdep24e, _dep_budget)
                                         finally:
                                             self._pb_dep_depth = _pd
                                         if dep_res.is_controllable:
@@ -9095,7 +9283,8 @@ class GraphAnalyzer:
                     if self._get_dfg_sources(cand):
                         # Use _trace_dfg_direct to avoid recursive
                         # parameters_back calling def-chain again
-                        r = self._trace_dfg_direct(cand, max_depth=20, file_path=start_fp)
+                        r = self._trace_dfg_direct(cand, max_depth=20, file_path=start_fp,
+                                                   strict_params=True)
                         # Fix 42n: the weak tracer resolves only raw dfg
                         # chains — it does not follow method-call returns
                         # (foreach var ← GetPayload(...) ← $this->payload ←
@@ -9156,6 +9345,8 @@ class GraphAnalyzer:
             return self._cached(cache_key, inconclusive_fallback)
         if param_fallback is not None:
             return self._cached(cache_key, param_fallback)
+        if clean_call_fallback is not None:
+            return self._cached(cache_key, clean_call_fallback)
         if repaired_result is not None:
             return self._cached(cache_key, repaired_result)
         return self._cached(cache_key, AnalysisResult(
@@ -10233,6 +10424,28 @@ class GraphAnalyzer:
         # Classify formal params by actual arg controllability
         controllable_indices: set[int] = set()
         caller_deps: list[str] = []
+        # Fix 224e: a resolved-pt callee's return value depends only on the
+        # pt-position params — the NAME of a non-pt actual (the KEY of a
+        # lookup whose return is container data at that key, pfSense
+        # config_get_path family) must not enter caller_deps either: the 52k
+        # dep-chaser resolves deps by name in the caller scope and inherits
+        # the key arg's taint (fixture :21 leaked via '$k' → $_REQUEST).
+        _pt_deps24e: set[int] | None = None
+        if func_vid is not None and 0 <= func_vid < self.graph.vcount():
+            _tp24e = (_vattr(self.graph.vs[func_vid], "taint_passthrough", [])
+                      or _vattr(self.graph.vs[func_vid], "func_summary_pt", []))
+            if _tp24e:
+                if not isinstance(_tp24e, (list, tuple, set)):
+                    _tp24e = [_tp24e]
+                if "all" not in _tp24e:
+                    _pt_deps24e = set()
+                    for _i in _tp24e:
+                        if isinstance(_i, bool):
+                            continue
+                        if isinstance(_i, int):
+                            _pt_deps24e.add(_i)
+                        elif isinstance(_i, str) and _i.lstrip("-").isdigit():
+                            _pt_deps24e.add(int(_i))
         for fidx, (pvid, pname) in formal.items():
             if fidx not in actual_args:
                 continue
@@ -10254,9 +10467,11 @@ class GraphAnalyzer:
                 if _op_res is not None and _op_res.is_controllable:
                     controllable_indices.add(fidx)
                     continue
-                caller_deps.append(aname)
+                if _pt_deps24e is None or fidx in _pt_deps24e:
+                    caller_deps.append(aname)
             else:
-                caller_deps.append(aname)
+                if _pt_deps24e is None or fidx in _pt_deps24e:
+                    caller_deps.append(aname)
 
         # Find return children
         # Fix 46e-5: returns may be nested inside branch/loop subtrees
@@ -10448,6 +10663,31 @@ class GraphAnalyzer:
                                                f"assign rhs: {r43g.reason}")
                                 return r43g
 
+        if controllable_indices:
+            # Fix 224b: with a resolved positional summary the return value
+            # depends only on pt-position params.  A controllable arg at a
+            # NON-pt position (the KEY of a lookup whose return is container
+            # data at that key, pfSense config_get_path family) must not
+            # drive this conservative verdict.  Unresolved pt keeps the old
+            # behavior; 'all' is open-ended.
+            if func_vid is not None:
+                _pt104 = (_vattr(self.graph.vs[func_vid], "taint_passthrough", [])
+                          or _vattr(self.graph.vs[func_vid], "func_summary_pt", []))
+                if _pt104:
+                    if not isinstance(_pt104, (list, tuple, set)):
+                        _pt104 = [_pt104]
+                    if "all" not in _pt104:
+                        _ptset104: set[int] = set()
+                        for _i in _pt104:
+                            if isinstance(_i, bool):
+                                continue
+                            if isinstance(_i, int):
+                                _ptset104.add(_i)
+                            elif isinstance(_i, str) and _i.lstrip("-").isdigit():
+                                _ptset104.add(int(_i))
+                        controllable_indices = {
+                            _ci for _ci in controllable_indices
+                            if _ci in _ptset104}
         if controllable_indices:
             return AnalysisResult(code=1, reason="Return depends on controllable params",
                                   deps=caller_deps,
@@ -11809,7 +12049,8 @@ class GraphAnalyzer:
             return False
 
     def _trace_dfg_direct(self, start_vid: int, max_depth: int = 20,
-                          file_path: str = "") -> AnalysisResult | None:
+                          file_path: str = "",
+                          strict_params: bool = False) -> AnalysisResult | None:
         """Fix 170d (perf): memoized wrapper for the no-source case.
 
         The trace is a pure function of (start node, depth, file filter); the
@@ -11820,17 +12061,19 @@ class GraphAnalyzer:
         _cache = getattr(self, "_trace_dfg_memo", None)
         if _cache is None:
             _cache = self._trace_dfg_memo = {}
-        _key = (start_vid, max_depth, file_path)
+        _key = (start_vid, max_depth, file_path, strict_params)
         if _key in _cache:
             return _cache[_key]
-        _r = self._trace_dfg_direct_uncached(start_vid, max_depth, file_path)
+        _r = self._trace_dfg_direct_uncached(start_vid, max_depth, file_path,
+                                             strict_params)
         if len(_cache) >= 30000:
             _cache.clear()
         _cache[_key] = _r
         return _r
 
     def _trace_dfg_direct_uncached(self, start_vid: int, max_depth: int = 20,
-                                   file_path: str = "") -> AnalysisResult | None:
+                                   file_path: str = "",
+                                   strict_params: bool = False) -> AnalysisResult | None:
         """Simplified DFG backward trace for def-chain resolution.
 
         Unlike parameters_back(), this does NOT trigger def-chain recursion,
@@ -11852,13 +12095,46 @@ class GraphAnalyzer:
         path: list[int] = [start_vid]
         while queue:
             cur_vid, depth = queue.popleft()
-            for up_vid in self._get_dfg_sources(cur_vid):
+            _srcs224e = self._get_dfg_sources(cur_vid)
+            # Fix 224e (leak channel #5): the weak walker follows raw dfg
+            # edges, and a formal parameter's in-edges are the actuals of
+            # EVERY call site (cross-caller merge).  At an ambiguous
+            # parameter (actuals from more than one call site) there is no
+            # call-site context here to choose with — merging one caller's
+            # tainted actual into another caller's verdict is exactly the
+            # pfSense lookup-family FP (fixture :21 leaked :41's $_POST['d']
+            # through the '$def' formal this way).  Follow actuals only when
+            # they all belong to a single call site; otherwise stop this
+            # branch (the authoritative scoping lives in Rule 0 / AFR).
+            if (strict_params and _srcs224e
+                    and _vattr(self.graph.vs[cur_vid], "label", "")
+                    == NodeLabel.PARAMETER.value):
+                _owners24e = set()
+                for _s24e in _srcs224e:
+                    _o24e = None
+                    for _pe24e in self._et(_s24e, "ast"):
+                        _pv24e = self.graph.vs[_pe24e]
+                        if (_vattr(_pv24e, "label", "") == NodeLabel.OPERATOR.value
+                                and _vattr(_pv24e, "type", "") in _CALL_TYPES):
+                            _o24e = _pe24e
+                            break
+                    _owners24e.add(_o24e)
+                if len(_owners24e) > 1:
+                    _srcs224e = []
+            for up_vid in _srcs224e:
                 if up_vid in visited:
                     continue
                 # Fix 198b (CVE-2026-45744 Termix): never walk the INDEX of a
                 # TypeScript `obj[key]` upward (see _ts_subscript_index_vids);
                 # weak walker shares the main BFS verdict (Fix 105 discipline).
                 if up_vid in self._ts_subscript_index_vids(cur_vid):
+                    continue
+                # Fix 224b: weak walker shares the call-node pt filter
+                # (Fix 105 discipline) — see _call_pt_keep_set.
+                _pt_keep224w = self._call_pt_keep_set(cur_vid)
+                if _pt_keep224w is not None and up_vid not in _pt_keep224w:
+                    continue
+                if up_vid in self._dfg_binding_drop_set(cur_vid):
                     continue
                 # 文件限制：如果指定了 file_path，跳过不同文件的节点
                 if file_path:
@@ -12678,11 +12954,21 @@ class GraphAnalyzer:
         operator whose callee is a known safe function, returns True.
         """
         cur = vid
+        # Fix 224c: a param-bridge sub-pb (52t: formal → call-site actual)
+        # answers "does this actual flow into the callee's BODY sinks?" —
+        # the callee's return-value safety says nothing about its params
+        # (osticket User::importFromPost($_POST['pasted']) → fopen($stuff
+        # ['tmp_name']) inside the body).  The call node entered by the
+        # bridge is exempt from the arg-swallow; nested genuine sanitizers
+        # in the actual expression still apply.
+        _exempt224 = getattr(self, "_safe_call_exempt_vids", None) or ()
         for _ in range(15):  # max AST depth
             parents = [e.source for e in self._edge_in(cur, "ast")]
             if not parents:
                 break
             for p_vid in parents:
+                if p_vid in _exempt224:
+                    continue
                 pv = self.graph.vs[p_vid]
                 plabel = _vattr(pv, "label", "")
                 ptype = _vattr(pv, "type", "")
@@ -15377,6 +15663,380 @@ class GraphAnalyzer:
     def _get_dfg_sources(self, vid: int) -> list[int]:
         """Upstream vertices via dfg edges (target=vid → source)."""
         return self._et(vid, "dfg")
+
+    def _call_pt_keep_set(self, vid: int):
+        """Fix 224b (pfSense config_get_path $_REQUEST['if'] key-leak family):
+        dfg in-edges of a CALL node assert "this value flows into the call's
+        return value".  When the callee carries a RESOLVED positional
+        passthrough summary (taint_passthrough / func_summary_pt), that model
+        is authoritative: only the pt-position args (and the receiver) can
+        reach the return value.  Everything else — non-pt args (e.g. the KEY
+        of a lookup call whose return is container data at that key) and the
+        Fix 124c return-value binding edges from callee-body nodes — is a
+        summarized channel and must not be re-walked raw (walking callee
+        bodies without the caller's param context re-opens the same-name
+        mis-binding that Fix 224 closed at the summary layer).
+
+        Returns None when no filtering applies (no callee / no resolved pt /
+        open-ended 'all') — keep-everything.  Otherwise returns the set of
+        upstream vids allowed to flow into the call's return value.
+        """
+        memo = getattr(self, "_call_pt_keep_memo", None)
+        if memo is None:
+            memo = self._call_pt_keep_memo = {}
+        if vid in memo:
+            return memo[vid]
+        keep: set[int] | None = None
+        v = self.graph.vs[vid]
+        if (_vattr(v, "label", "") == NodeLabel.OPERATOR.value
+                and _vattr(v, "type", "") in _CALL_TYPES):
+            pts: set[int] = set()
+            resolved = False
+            open_ended = False
+            for ue in self._edge_out(vid, "use"):
+                tgt = self.graph.vs[ue.target]
+                if _vattr(tgt, "label", "") != NodeLabel.FUNCTION.value:
+                    continue
+                _tp = (_vattr(tgt, "taint_passthrough", [])
+                       or _vattr(tgt, "func_summary_pt", []))
+                if not _tp:
+                    continue
+                if not isinstance(_tp, (list, tuple, set)):
+                    _tp = [_tp]
+                resolved = True
+                for _i in _tp:
+                    if _i == "all":
+                        open_ended = True
+                    elif isinstance(_i, bool):
+                        continue
+                    elif isinstance(_i, int):
+                        pts.add(_i)
+                    elif isinstance(_i, str) and _i.lstrip("-").isdigit():
+                        pts.add(int(_i))
+            if resolved and not open_ended and pts:
+                _pos_known = False
+                _args: dict[int, int] = {}
+                _recv: set[int] = set()
+                for ae in self._edge_out(vid, "ast"):
+                    role = _vattr(ae, "role", "") or ""
+                    if role == "receiver":
+                        _recv.add(ae.target)
+                    elif role == "arg":
+                        _ai = _vattr(ae, "arg_index", "")
+                        if _ai in (None, ""):
+                            _ai = _vattr(ae, "index", "")
+                        try:
+                            _ai = int(_ai)
+                        except (TypeError, ValueError):
+                            continue
+                        _pos_known = True
+                        _args[_ai] = ae.target
+                # No positional info on any arg edge → the pt model cannot be
+                # mapped onto args; do not filter (avoids dropping all args).
+                if _pos_known:
+                    # Fix 224d: the pt filter covers ARG-derived in-edges
+                    # only — a non-pt arg is the key-leak channel (the
+                    # lookup's KEY reaches the call node via arg→call dfg but
+                    # the returned VALUE is container data at that key).
+                    # Non-arg sources — Fix 124c return-expr binding edges —
+                    # are real return-value derivations (inner-call results,
+                    # stored-state read-backs) and must stay walkable: 224b
+                    # dropped them too and silenced the osticket
+                    # __()/_gettext()/translate() wrapper chain (569 anchor
+                    # rows, incl. cross-file property store 'text' flows) and
+                    # getter-style stored XSS alike.
+                    keep = set(_recv)
+                    for _pi in pts:
+                        if _pi in _args:
+                            keep.add(_args[_pi])
+                    _cut224d: set[int] = set()
+                    for _ai24, _av24 in _args.items():
+                        if _ai24 in pts:
+                            continue
+                        _stk24 = [_av24]
+                        while _stk24:
+                            _n24 = _stk24.pop()
+                            if _n24 in _cut224d:
+                                continue
+                            _cut224d.add(_n24)
+                            if len(_cut224d) > 512:
+                                break
+                            for _ae24 in self._edge_out(_n24, "ast"):
+                                _stk24.append(_ae24.target)
+                    for _s24 in (self._et(vid, "dfg") or []):
+                        if _s24 not in _cut224d:
+                            keep.add(_s24)
+        memo[vid] = keep
+        return keep
+
+    def _dfg_binding_drop_set(self, vid: int) -> set[int]:
+        """Fix 224b part B: suppress Fix 124c return-value binding edges.
+
+        The binding edge (callee-body return-expr → the call node OR its
+        assign consumer) re-opens the callee body WITHOUT the caller's param
+        context — a shared formal param then merges the args of every
+        call site (cross-call-site merge, Fix 127/84b family).  When the
+        callee carries a resolved pt summary, the return-value model is
+        authoritative and the binding edge is redundant: drop the edge into
+        a consumer that receives the value through a call to that callee
+        (the call node itself or an assign/return node whose dfg sources
+        include such a call).
+
+        Only CROSS-FRAME sources in the callee's return subtree qualify —
+        arg→param edges (source is a call ARG, not a return-expr) and
+        same-frame flows are untouched.  Unresolved callees keep the
+        binding walk (legacy behavior).
+        """
+        memo = getattr(self, "_dfg_bind_drop_memo", None)
+        if memo is None:
+            memo = self._dfg_bind_drop_memo = {}
+        if vid in memo:
+            return memo[vid]
+        drop: set[int] = set()
+        srcs = self._et(vid, "dfg") or []
+        if srcs:
+            callee_frames: set[int] = set()
+
+            def _collect_calls(node: int) -> None:
+                nv = self.graph.vs[node]
+                if (_vattr(nv, "label", "") == NodeLabel.OPERATOR.value
+                        and _vattr(nv, "type", "") in _CALL_TYPES):
+                    for ue in self._edge_out(node, "use"):
+                        t = ue.target
+                        if _vattr(self.graph.vs[t], "label", "") == NodeLabel.FUNCTION.value:
+                            callee_frames.add(t)
+
+            _collect_calls(vid)
+            for s in srcs:
+                _collect_calls(s)
+            if callee_frames:
+                cur_f = self._get_enclosing_func_vid(vid)
+                for s in srcs:
+                    F = self._get_enclosing_func_vid(s)
+                    if (F is not None and F in callee_frames and F != cur_f
+                            and self._func_pt_indices(F)
+                            and s in self._return_subtree_vids(F)):
+                        # Fix 224d: only the pure-formal passthrough shape
+                        # (`return $x` with $x the formal) is the cross-call-
+                        # site merge vector (Fix 127/84b).  A return-expr call
+                        # node or stored-state read-back is a REAL return-
+                        # value derivation — dropping those silenced the
+                        # osticket translation wrapper chain (569 rows).
+                        _sv24 = self.graph.vs[s]
+                        _slab24 = _vattr(_sv24, "label", "")
+                        _stype24 = _vattr(_sv24, "type", "")
+                        if (_slab24 == NodeLabel.PARAMETER.value
+                                or (_slab24 == "identifier"
+                                    and _stype24 == "parameter")):
+                            drop.add(s)
+        memo[vid] = drop
+        return drop
+
+    def _func_pt_indices(self, func_vid: int) -> set[int] | None:
+        """Resolved positional pt indices of a FUNCTION node.
+
+        None = unresolved (no summary) or open-ended ('all').  Empty set is
+        folded into None (an empty pt list is treated as unresolved —
+        conservative).  Fix 224b helper shared by _call_pt_keep_set and
+        _dfg_binding_drop_set.
+        """
+        if func_vid is None or func_vid >= self.graph.vcount():
+            return None
+        _tp = (_vattr(self.graph.vs[func_vid], "taint_passthrough", [])
+               or _vattr(self.graph.vs[func_vid], "func_summary_pt", []))
+        if not _tp:
+            return None
+        if not isinstance(_tp, (list, tuple, set)):
+            _tp = [_tp]
+        pts: set[int] = set()
+        for _i in _tp:
+            if _i == "all":
+                return None
+            if isinstance(_i, bool):
+                continue
+            if isinstance(_i, int):
+                pts.add(_i)
+            elif isinstance(_i, str) and _i.lstrip("-").isdigit():
+                pts.add(int(_i))
+        return pts or None
+
+    def _return_subtree_vids(self, func_vid: int) -> set[int]:
+        """Vids inside the return-expression subtrees of *func_vid* (Fix 224b).
+        Memoized per function; nested functions' returns are excluded."""
+        memo = getattr(self, "_ret_subtree_memo", None)
+        if memo is None:
+            memo = self._ret_subtree_memo = {}
+        if func_vid in memo:
+            return memo[func_vid]
+        rets: list[int] = []
+        stk = [func_vid]
+        seen: set[int] = set()
+        while stk:
+            x = stk.pop()
+            if x in seen:
+                continue
+            seen.add(x)
+            xl = _vattr(self.graph.vs[x], "label", "")
+            if x != func_vid and xl == NodeLabel.FUNCTION.value:
+                continue
+            if xl == NodeLabel.RETURN.value:
+                rets.append(x)
+            for lb in ("own", "ast"):
+                for e in self._edge_out(x, lb):
+                    stk.append(e.target)
+        vids: set[int] = set()
+        for r in rets:
+            stk = [r]
+            while stk:
+                x = stk.pop()
+                if x in vids:
+                    continue
+                vids.add(x)
+                for e in self._edge_out(x, "ast"):
+                    stk.append(e.target)
+        memo[func_vid] = vids
+        return vids
+
+    def _is_call_of(self, node: int, F: int, fname: str = "") -> int | None:
+        """Return *node* if it is a call operator resolving to function F
+        (exact use-edge target first, bare-name fallback for same-name
+        stubs), else None."""
+        nv = self.graph.vs[node]
+        if (_vattr(nv, "label", "") != NodeLabel.OPERATOR.value
+                or _vattr(nv, "type", "") not in _CALL_TYPES):
+            return None
+        for ue in self._edge_out(node, "use"):
+            if ue.target == F:
+                return node
+        if not fname:
+            fname = _vattr(self.graph.vs[F], "name", "")
+        if fname:
+            cn = self._resolve_callee_name(node)
+            if cn and cn == fname:
+                return node
+        return None
+
+    def _build_callsite_frame(self, G, inner_call: int, path, context_vid=None):
+        """Fix 83-style ``{param_vid: (arg_vid, call_vid)}`` frame for the
+        params of function *G* at the call of *G* whose return value the walk
+        is evaluating (Fix 224e leak channel #4 — see Rule 0's 224e branch).
+        Returns None when *G*, its call site, or the actual-arg mapping
+        cannot be derived — legacy cross-caller behavior then applies
+        (recall-safe fallback)."""
+        if G is None or not isinstance(G, int) or G >= self.graph.vcount():
+            return None
+        if G == inner_call:
+            return None
+        if _vattr(self.graph.vs[G], "label", "") != NodeLabel.FUNCTION.value:
+            return None
+        C = self._derive_callsite(G, path, context_vid)
+        if C is None or C == inner_call:
+            return None
+        param_vids = self._find_own_children(
+            G, child_label=NodeLabel.PARAMETER.value)
+        if not param_vids:
+            return None
+        # Fix 167j mirror: drop the implicit python receiver slot so the
+        # positional map does not shift onto the first real arg.
+        if (any(_vattr(e, "role", "") == "receiver"
+                for e in self._edge_out(C, "ast"))
+                and _vattr(self.graph.vs[param_vids[0]], "name", "")
+                in ("self", "cls")):
+            param_vids = param_vids[1:]
+        if not param_vids:
+            return None
+        actual_args: dict[int, int] = {}
+        arg_counter = 0
+        for e in self._edge_out(C, "ast"):
+            if _vattr(e, "role") == "arg":
+                idx = _vattr(e, "arg_index", None)
+                if idx in (None, ""):
+                    idx = _vattr(e, "index", None)
+                actual_args[int(idx) if idx not in (None, "") else arg_counter] = e.target
+                arg_counter += 1
+        if not actual_args:
+            return None
+        formal: dict[int, int] = {}
+        for pvid in param_vids:
+            pv = self.graph.vs[pvid]
+            pidx = _vattr(pv, "index", len(formal))
+            formal[int(pidx) if pidx else len(formal)] = pvid
+        frm: dict = {pvid: (actual_args[fidx], C)
+                     for fidx, pvid in formal.items() if fidx in actual_args}
+        if not frm:
+            return None
+        frm["__sig__"] = ("224e-enc", C, G)
+        return frm
+
+    def _derive_callsite(self, F: int, path, context_vid=None) -> int | None:
+        """Identify the call node of F whose return value the current walk
+        evaluates (Fix 224e).  Candidates: a call of F on the walk path, the
+        binding-edge source of a path node (Fix 124c: callee-body
+        return-expr → call node / assign consumer), or the explicit
+        *context_vid* carried across a sub-pb boundary (the path alone does
+        not survive `parameters_back` recursion)."""
+        fname = _vattr(self.graph.vs[F], "name", "")
+        if not fname:
+            return None
+        C = None
+        for pvid in reversed(path or ()):
+            if not isinstance(pvid, int) or pvid >= self.graph.vcount():
+                continue
+            C = self._is_call_of(pvid, F, fname)
+            if C is not None:
+                break
+            for s in self._et(pvid, "dfg"):
+                C = self._is_call_of(s, F, fname)
+                if C is not None:
+                    break
+            if C is not None:
+                break
+        if C is None and isinstance(context_vid, int) and context_vid < self.graph.vcount():
+            C = self._is_call_of(context_vid, F, fname)
+        return C
+
+    def _path_callsite_binding(self, param_vid: int, path, context_vid=None):
+        """Fix 224e (pfSense lookup-family fixture FP-1): call-site scoping
+        for parameter nodes when no AFR binding frame is active.
+
+        Rule 0's unframed fall-through expands the parameter node's
+        cross-caller dfg in-edges — ``forward_slice`` edges arrive from EVERY
+        call site's actual arg — so evaluating call A's return value inherits
+        call B's tainted actual (cross-call-site merge, Fix 127/84b family;
+        the fixture :21 verdict came from :41's ``$_POST['d']``).  Fix 83's
+        ``_afr_bindings`` frame forbids that expansion but exists only inside
+        ``analyze_function_return``.  This derives the same formal→actual
+        binding from the walk *path* (or the *context_vid* call node).
+
+        Returns ``(kept_source_vids, call_vid)`` when a call site is
+        identified and at least one source survives scoping, else ``None``
+        (legacy cross-caller behavior — recall-safe fallback).
+        """
+        F = self._get_enclosing_func_vid(param_vid)
+        if F is None or F == param_vid:
+            return None
+        fv = self.graph.vs[F]
+        if _vattr(fv, "label", "") != NodeLabel.FUNCTION.value:
+            return None
+        C = self._derive_callsite(F, path, context_vid)
+        if C is None:
+            return None
+
+        kept: list[int] = []
+        for s in self._et(param_vid, "dfg"):
+            owner = None
+            for pe in self._et(s, "ast"):
+                pv = self.graph.vs[pe]
+                if (_vattr(pv, "label", "") == NodeLabel.OPERATOR.value
+                        and _vattr(pv, "type", "") in _CALL_TYPES):
+                    owner = pe
+                    break
+            if owner is not None and owner != C and self._is_call_of(owner, F):
+                continue  # another call site's actual — the merge
+            kept.append(s)
+        if not kept:
+            return None
+        return kept, C
 
     def _find_assign_rhs_call(self, lhs_vid: int) -> int | None:
         """Find the RHS call operator of an assignment whose LHS is *lhs_vid*.
