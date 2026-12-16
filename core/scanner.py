@@ -3702,6 +3702,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         continue
 
                     # 构建污点传播链
+                    if (lang == 'php' and sink_name_lower in ('echo', 'print')
+                            and str(matched_rule.svid) in ('1000', '10002')):
+                        origin = analyzer._php_format_origin(sink['vid'])
+                        if origin is not None:
+                            result = origin
                     chain = []
                     for vid in result.path:
                         v = graph.vs[vid]

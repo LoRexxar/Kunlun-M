@@ -659,3 +659,74 @@ def test_module_import_shadowing_keeps_checks():
                  'from importlib import import_module\ndef load(import_module): pass'):
         module = ast.parse(line + '\nimport_module("example.labels")')
         assert not _direct_imports(module, {'importlib.import_module'}, None)
+
+
+def test_php_trim_requires_an_uninterrupted_literal_assignment(tmp_path):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "trim_labels.php"
+    sample.write_text("""<?php
+$title = ' label ';
+echo sprintf('%d %s', $id, trim($title));
+print sprintf('%d %s', $id, trim(' example '));
+$title = ' label ';
+if ($flag) $title = $name;
+echo sprintf('%d %s', $id, trim($title));
+echo sprintf('%d %s', $id, trim($id));
+echo sprintf('%d %s', $id, $obj->trim(' label '));
+echo sprintf('%d %s', $id, trim(' label ', $name));
+echo sprintf('%d %s', $id, htmlspecialchars($name, ENT_QUOTES));
+echo sprintf('%d %s', $id, 'prefix ' . $id);
+$title = ' label ';
+echo sprintf('%d %s', update($title), trim($title));
+echo sprintf($fmt, $id, trim('label'));
+echo sprintf('%d %s', $id, trim('label')), $name;
+function labels($id) {
+    $title = ' label ';
+    echo sprintf('%d %s', $id, trim($title));
+}
+""")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [v['lineno'] for v in calls] == [3, 4, 7, 8, 9, 10, 11, 12, 14, 15, 16, 19]
+    assert [v['lineno'] for v in calls if analyzer._php_numeric_output(v.index)] == [3, 4, 19]
+
+
+def test_php_output_origin_uses_string_slots_only(tmp_path, monkeypatch):
+    from core.graph.graph_analyzer import AnalysisResult, GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "labels.php"
+    sample.write_text("""<?php
+echo sprintf('%d %s', $id, $name);
+echo sprintf('%d %s %s', $id, $id ? 'a' : '', $name);
+echo sprintf('%1$d %1$s', $id);
+echo sprintf('%2$s %1$d', $id, $name);
+echo sprintf('%d %s', $id, htmlspecialchars($name, ENT_QUOTES));
+echo sprintf('%d %s', $id, $id ? $name : '');
+echo sprintf('%d %s', $id, $id ?: 'name');
+echo sprintf('%d %s', $id, trim($name));
+echo sprintf('%d %s', $id, 'text') . $name;
+echo sprintf('%d %s', $id, 'text'), $name;
+echo $printer->sprintf('%d %s', $id, $name);
+echo sprintf($format, $id, $name);
+echo sprintf('%d %s', $id, $unknown);
+""")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+
+    def trace(pos):
+        name = graph.vs[pos]['name'].lstrip('$')
+        if name in ('id', 'name'):
+            return AnalysisResult(code=1, reason=name, path=[pos])
+
+    monkeypatch.setattr(analyzer, 'parameters_back', trace)
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    results = {v['lineno']: analyzer._php_format_origin(v.index) for v in calls}
+    for line in (2, 3, 5, 6, 7, 9, 10, 11):
+        assert results[line].reason.endswith('name')
+    assert results[4].reason == results[8].reason == 'id'
+    assert results[12] is results[13] is None
+    assert results[14].is_inconclusive and not results[14].path

@@ -89,21 +89,51 @@ _OPERATOR_NODES = {
 _OUTPUT_SLOT = re.compile(r'%%|%(?:([1-9]\d{0,2})\$)?([ds])', re.ASCII)
 
 
-def _fixed_sprintf_slots(node):
-    """仅证明整数位和固定文本位的完整组合。重复引用须逐位检查。"""
+def _trim_literal(value, literal):
+    """只认单参直接调用。变量值须由紧邻的同块赋值提供。"""
+    if (not isinstance(value, phpast.FunctionCall) or value.name != 'trim'
+            or len(value.params) != 1 or not isinstance(value.params[0], phpast.Parameter)
+            or value.params[0].is_ref):
+        return False
+    arg = value.params[0].node
+    return isinstance(arg, str) or (literal is not None and isinstance(arg, phpast.Variable)
+                                    and arg.name == literal)
+
+
+def _literal_predecessors(statements):
+    for prev, stmt in zip(statements, statements[1:]):
+        if (not isinstance(prev, phpast.Assignment) or prev.is_ref
+                or not isinstance(prev.expr, str) or not isinstance(prev.node, phpast.Variable)
+                or not isinstance(prev.node.name, str)):
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            yield id(stmt.nodes[0]), prev.node.name
+        elif isinstance(stmt, phpast.Print):
+            yield id(stmt.node), prev.node.name
+
+
+def _sprintf_slots(node, literal=None):
+    """完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
     if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
             or not node.params or any(not isinstance(p, phpast.Parameter) or p.is_ref
                                       for p in node.params)):
-        return False
+        return None
     fmt, *values = [p.node for p in node.params]
     if not isinstance(fmt, str) or not values:
-        return False
+        return None
+    # 其他实参求值可能改写先前赋值，包括引用和有副作用的嵌套调用。
+    if literal and not all(isinstance(v, (str, int, float))
+                           or (isinstance(v, phpast.Variable) and isinstance(v.name, str))
+                           or _trim_literal(v, literal) for v in values):
+        literal = None
     used = set()
+    unresolved = set()
+    has_integer = False
     offset = implicit = 0
     while (offset := fmt.find('%', offset)) >= 0:
         match = _OUTPUT_SLOT.match(fmt, offset)
         if not match:
-            return False
+            return None
         offset = match.end()
         if match[0] == '%%':
             continue
@@ -113,14 +143,19 @@ def _fixed_sprintf_slots(node):
             index = implicit
             implicit += 1
         if index >= len(values):
-            return False
+            return None
         used.add(index)
+        has_integer |= match[2] == 'd'
         val = values[index]
-        if match[2] == 's' and not isinstance(val, str):
+        if match[2] == 's' and not isinstance(val, str) and not _trim_literal(val, literal):
             if not (isinstance(val, phpast.TernaryOp) and isinstance(val.iftrue, str)
                     and isinstance(val.iffalse, str)):
-                return False
-    return len(used) == len(values) and implicit in (0, len(values))
+                unresolved.add(index + 1)
+    if len(used) != len(values) or implicit not in (0, len(values)):
+        return None
+    if unresolved and not has_integer:
+        return None
+    return tuple(sorted(unresolved))
 
 
 class Normalizer:
@@ -161,6 +196,7 @@ class Normalizer:
         self._global_functions = not any(
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
+        self._output_literals = dict(_literal_predecessors(ast_nodes))
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -397,6 +433,7 @@ class Normalizer:
         # Body statements — own index 从参数数量之后开始，避免与 parameter index 冲突
         body_offset = len(params)
         if stmt_nodes:
+            self._output_literals.update(_literal_predecessors(stmt_nodes))
             for child_idx, child in enumerate(stmt_nodes):
                 self._walk_node(child, add_node, add_edge, ctx_stack, file_path, body_offset + child_idx)
 
@@ -628,6 +665,8 @@ class Normalizer:
                 "type": btype.value,
                 "condition": condition,
                 "raw_type": node_type_name,
+                **({"shorthand_ternary": "yes"} if node_type_name == "TernaryOp"
+                   and node.iftrue is None else {}),
             },
         })
 
@@ -843,6 +882,13 @@ class Normalizer:
                     elif isinstance(cn, phpast.Variable):
                         call_class_name = cn.name
 
+        slot_attrs = {}
+        if self._global_functions and callee_name == 'sprintf':
+            slots = _sprintf_slots(node, self._output_literals.get(id(node)))
+            if slots == ():
+                slot_attrs['fixed_output_slots'] = 'fixed'
+            elif slots:
+                slot_attrs['string_output_slots'] = ','.join(map(str, slots))
         # Determine operator type based on call kind
         if node_type_name == "FunctionCall":
             op_type = OperatorType.CALL
@@ -864,8 +910,7 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": node_type_name,
                 "fullname": f"{call_class_name}.{callee_name}" if call_class_name else callee_name,
-                **({"fixed_output_slots": "fixed"} if self._global_functions
-                   and _fixed_sprintf_slots(node) else {}),
+                **slot_attrs,
             },
         })
 

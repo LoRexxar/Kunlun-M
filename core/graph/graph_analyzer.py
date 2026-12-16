@@ -10838,6 +10838,72 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    def _php_format_origin(self, vid: int):
+        """仅校正既有输出记录的来源。缺少字符串位的边时保留记录，不能借用整数位。"""
+        if self.language != "php" or _vattr(self.graph.vs[vid], "raw_type", "") not in ("Echo", "Print"):
+            return None
+
+        def children(pos, roles):
+            return [e.target for e in self._edge_out(pos, "ast") if _vattr(e, "role", "") in roles]
+
+        parts = children(vid, ("arg",))
+        origins = []
+        formatted = False
+        seen = set()
+        for part in parts:
+            if part in seen:
+                continue
+            seen.add(part)
+            v = self.graph.vs[part]
+            if _vattr(v, "type", "") == "binary_op" and _vattr(v, "name", "") == ".":
+                parts.extend(children(part, ("left", "right")))
+                continue
+            indexes = _vattr(v, "string_output_slots", "")
+            if _vattr(v, "fixed_output_slots", "") == "fixed":
+                formatted = True
+            elif indexes:
+                formatted = True
+                slots = set(indexes.split(","))
+                origins.extend(e.target for e in self._edge_out(part, "ast")
+                               if _vattr(e, "role", "") == "arg"
+                               and str(_vattr(e, "arg_index", "")) in slots)
+            else:
+                origins.append(part)
+        if not formatted:
+            return None
+        seen.clear()
+        encoded = None
+        for origin in origins:
+            if origin in seen:
+                continue
+            seen.add(origin)
+            v = self.graph.vs[origin]
+            if _vattr(v, "label", "") == "const":
+                continue
+            if _vattr(v, "raw_type", "") == "TernaryOp":
+                # 简写条件为真时返回条件本身；普通条件仅决定分支。
+                yes = "condition" if _vattr(v, "shorthand_ternary", "") == "yes" else "iftrue"
+                origins.extend(children(origin, (yes, "iffalse")))
+                continue
+            # 编码前的来源只用于解释。无完整输出环境时不据此判断编码有效。
+            if (_vattr(v, "raw_type", "") == "FunctionCall"
+                    and _vattr(v, "name", "") in ("htmlspecialchars", "trim")):
+                for edge in self._edge_out(origin, "ast"):
+                    if _vattr(edge, "role", "") == "arg" and str(_vattr(edge, "arg_index", "")) == "0":
+                        source = self.parameters_back(edge.target)
+                        if source and source.is_controllable:
+                            if v["name"] == "trim":
+                                return AnalysisResult(code=source.code, path=[origin] + source.path,
+                                                      reason="裁剪前来源：" + source.reason)
+                            # 另一字符串位可能直接输出原值，优先记录未编码的来源。
+                            encoded = AnalysisResult(code=source.code, path=[origin] + source.path,
+                                                     reason="编码前来源，输出上下文待核：" + source.reason)
+                continue
+            source = self.parameters_back(origin)
+            if source and source.is_controllable:
+                return source
+        return encoded or AnalysisResult(reason="格式化输出的非整数部分来源待核，未证实独立来源")
+
     def _php_numeric_output(self, vid: int) -> bool:
         """仅接受整个输出的数值证明，或整数与固定文本组成的完整格式。"""
         if self.language != "php":
