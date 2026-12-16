@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Any
 
 from phply.phpparse import make_parser
@@ -85,6 +86,43 @@ _OPERATOR_NODES = {
 # Normalizer
 # ---------------------------------------------------------------------------
 
+_OUTPUT_SLOT = re.compile(r'%%|%(?:([1-9]\d{0,2})\$)?([ds])', re.ASCII)
+
+
+def _fixed_sprintf_slots(node):
+    """仅证明整数位和固定文本位的完整组合。重复引用须逐位检查。"""
+    if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
+            or not node.params or any(not isinstance(p, phpast.Parameter) or p.is_ref
+                                      for p in node.params)):
+        return False
+    fmt, *values = [p.node for p in node.params]
+    if not isinstance(fmt, str) or not values:
+        return False
+    used = set()
+    offset = implicit = 0
+    while (offset := fmt.find('%', offset)) >= 0:
+        match = _OUTPUT_SLOT.match(fmt, offset)
+        if not match:
+            return False
+        offset = match.end()
+        if match[0] == '%%':
+            continue
+        if match[1]:
+            index = int(match[1]) - 1
+        else:
+            index = implicit
+            implicit += 1
+        if index >= len(values):
+            return False
+        used.add(index)
+        val = values[index]
+        if match[2] == 's' and not isinstance(val, str):
+            if not (isinstance(val, phpast.TernaryOp) and isinstance(val.iftrue, str)
+                    and isinstance(val.iffalse, str)):
+                return False
+    return len(used) == len(values) and implicit in (0, len(values))
+
+
 class Normalizer:
     """Converts phply AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -120,6 +158,9 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         # File node
+        self._global_functions = not any(
+            type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
+            for n in ast_nodes)
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -823,6 +864,8 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": node_type_name,
                 "fullname": f"{call_class_name}.{callee_name}" if call_class_name else callee_name,
+                **({"fixed_output_slots": "fixed"} if self._global_functions
+                   and _fixed_sprintf_slots(node) else {}),
             },
         })
 

@@ -3395,6 +3395,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             'return_callee': _return_callee,
                             'fixed_path_receiver': fixed_receiver,
                             'fixed_query_literal': fixed_query,
+                            'fixed_module_import': _vattr(graph.vs[sink['vid']], 'fixed_module_import', ''),
+                            'ambiguous_execute': _vattr(graph.vs[sink['vid']], 'query_shape', '') == 'ambiguous',
                             'key_parser_type': _vattr(graph.vs[sink['vid']], 'key_parser_type', ''),
                             'keyword': _arg_keywords.get(_av, ''),
                             'template_index': template_idx,

@@ -10839,7 +10839,7 @@ class GraphAnalyzer:
         return idx.get((label, vid), ())
 
     def _php_numeric_output(self, vid: int) -> bool:
-        """只复用完整单值输出根节点的数值证明，不以局部算术推断整个拼接。"""
+        """仅接受整个输出的数值证明，或整数与固定文本组成的完整格式。"""
         if self.language != "php":
             return False
         call = self.graph.vs[vid]
@@ -10853,6 +10853,9 @@ class GraphAnalyzer:
         if len(args) != 1:
             return False
         root = self.graph.vs[args[0]]
+        if (_vattr(root, "raw_type", "") == "FunctionCall"
+                and _vattr(root, "fixed_output_slots", "") == "fixed"):
+            return True
         return (_vattr(root, "type", "") == "binary_op"
                 and _vattr(root, "name", "") in _PHP_ARITH_BINARY_OPS
                 and self._php_arith_yields_number(args[0]))

@@ -44,7 +44,7 @@ class CVI_7002(SingleRuleMixin):
         if not sink_args or (regex_string and re.search(r'\baql\b', regex_string, re.I)):
             return None
         first = sink_args[0]
-        if (first.get('sink_type') != 'method_call' or
+        if (first.get('ambiguous_execute') or first.get('sink_type') != 'method_call' or
                 first.get('sink_name') not in ('cursor.execute', 'connection.execute',
                                                'conn.execute', 'session.execute',
                                                'engine.execute', 'db.execute')):

@@ -515,3 +515,147 @@ def test_key_parser_rebinding_keeps_template_checks():
                  "from other import Key", "from other import *"):
         tree = ast.parse("from opaque_keys.edx.keys import CourseKey as Key\n" + body)
         assert not _direct_imports(tree, {key}, 'from_string')
+
+
+def test_integer_and_constant_output_needs_every_slot(tmp_path):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "labels.php"
+    sample.write_text("""<?php
+echo sprintf('%d %s', $id, 'label');
+echo sprintf('%2$s %1$d', $id, $flag ? 'a' : '');
+echo sprintf('%d %s', $id, $name);
+echo sprintf('%d %s', $id, $flag ?: 'a');
+echo sprintf('%1$d %1$s', $id);
+echo sprintf('%d %s', $id, 'a'), $name;
+echo sprintf('%d %s', $id, 'a') . $name;
+echo $obj->sprintf('%d %s', $id, 'a');
+echo sprintf('%d %s', $id, $flag ? $name : '');
+echo sprintf('%d %s', $id, Helper::clean($name));
+echo sprintf('%d %*s', $id, 'a');
+echo sprintf('%d %s', $id, 'a', $name);
+""")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert [v["lineno"] for v in calls if analyzer._php_numeric_output(v.index)] == [2, 3]
+
+
+def test_query_expansion_and_custom_receivers_keep_checks(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from rules.python.CVI_7002 import CVI_7002
+
+    sample = tmp_path / "labels.py"
+    sample.write_text("""
+class Local:
+    def execute(self, text, value): pass
+def show(cursor, value):
+    cursor.execute("SELECT label", [value])
+    cursor.execute("SELECT label", *value)
+    cursor.execute("SELECT label", [*value])
+    cursor.execute("SELECT label", value, value)
+    cursor.execute("SELECT label", **value)
+def other(cursor: Local, value):
+    cursor.execute("SELECT label", [value])
+def local(value):
+    cursor = Local()
+    cursor.execute("SELECT label", [value])
+""")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    rule = CVI_7002()
+    calls = graph.vs.select(type_eq="method_call", name_eq="execute")
+    assert len(calls) == 7
+    for v in calls:
+        first = dict(sink_type='method_call', sink_name='cursor.execute', label='const',
+                     type='string', name="'SELECT label'", arg_index='0',
+                     ambiguous_execute=v['query_shape'] == 'ambiguous')
+        assert (rule.main('', [first, {'arg_index': '1'}]) is False) == (v['lineno'] == 5)
+
+
+def test_closed_helper_excludes_deferred_calls_and_external_changes():
+    import ast
+    from core.graph.normalizers.python.normalizer import _fixed_format_calls
+
+    source = """
+def labels(cursor, value):
+    query = 'SELECT label {suffix}'
+    part = ''
+    def run(template):
+        statement = template.format(suffix=part)
+        cursor.execute(statement, [value])
+    run(query)
+    unrelated = lambda item: item
+"""
+    assert len(_fixed_format_calls(ast.parse(source))) == 1
+    for change in (source.replace("run(query)", "callback = lambda: run(query)"),
+                   source.replace("run(query)", "calls = (run(query) for item in values)"),
+                   source.replace("part = ''", "global part\n    part = ''"),
+                   source.replace("[value]", "*value"),
+                   source.replace("part = ''", "part = settings.value")):
+        assert not _fixed_format_calls(ast.parse(change))
+
+
+def test_text_import_aliases_cannot_prove_method_identity():
+    import ast
+    from core.graph.normalizers.python.normalizer import _bound_text_calls
+
+    for body in ("alias = sa\nalias.text = replacement", "setattr(sa, 'text', replacement)",
+                 "import sqlalchemy as alt\nalt.text = replacement"):
+        tree = ast.parse("import sqlalchemy as sa\n" + body +
+                         '\nconn.execute(sa.text("SELECT :label"), {"label": value})')
+        assert not _bound_text_calls(tree)
+
+
+def test_header_literals_require_matching_complete_pair():
+    from rules.java.CVI_6075 import CVI_6075
+
+    rule = CVI_6075()
+    for method in ('setHeader', 'addHeader'):
+        args = [dict(arg_index=str(i), sink_name='HttpServletResponse.' + method,
+                     type='string', label='const', name=name)
+                for i, name in enumerate(('"Example"', '"fixed"'))]
+        source = 'resp.' + method + '("Example", "fixed");'
+        assert rule.main(source, args) is False
+        assert rule.main(source + ' // example', args) is False
+        assert rule.main(source + ' display(value);', args) is None
+        assert rule.main(source.replace('"fixed"', '"fixed" + value'), args) is None
+        assert rule.main(source, args[::-1]) is None
+        assert rule.main(source, [args[0], dict(args[1], label='identifier')]) is None
+
+
+def test_module_literal_requires_standard_import_and_one_argument(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from rules.python.CVI_7001 import CVI_7001
+
+    sample = tmp_path / "loader.py"
+    sample.write_text("""from importlib import import_module
+import_module("example.labels")
+import_module(value)
+import_module(".labels")
+import_module("example.labels", package)
+import_module("example." + value)
+import_module(*args)
+""")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="call", name_eq="import_module")
+    assert [v['lineno'] for v in calls if v['fixed_module_import']] == [2]
+    arg = dict(arg_index='0', label='const', type='string', sink_name='import_module',
+               sink_type='call', fixed_module_import='importlib.import_module')
+    rule = CVI_7001()
+    assert rule.main('', [arg]) is False
+    assert rule.main('', [arg, arg]) is None
+    for change in (dict(sink_type='method_call'), dict(label='identifier'), dict(fixed_module_import='')):
+        assert rule.main('', [dict(arg, **change)]) is None
+
+
+def test_module_import_shadowing_keeps_checks():
+    import ast
+    from core.graph.normalizers.python.normalizer import _direct_imports
+
+    for line in ('from .importlib import import_module', 'from custom import import_module',
+                 'import importlib\nimportlib.import_module = other\nfrom importlib import import_module',
+                 'from importlib import import_module\nimport_module = other',
+                 'from importlib import import_module\ndef load(import_module): pass'):
+        module = ast.parse(line + '\nimport_module("example.labels")')
+        assert not _direct_imports(module, {'importlib.import_module'}, None)
