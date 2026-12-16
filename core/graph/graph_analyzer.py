@@ -14030,7 +14030,7 @@ class GraphAnalyzer:
             r"^location:[ \t]*/?[a-z0-9_-][a-z0-9_.-]*(?:/[a-z0-9_.-]+)*\?",
             literal[1:-1], re.I | re.ASCII))
 
-    def _fixed_host_location_guard(self, header_vid: int) -> bool:
+    def _fixed_host_location_guard(self, header_vid: int, *, allow_relative=False) -> bool:
         """Fix 23 extension: header('Location: http://host/...') where the
         scheme://host lives inside the same string literal as the
         'Location:' prefix — the redirect target host is pinned by the
@@ -14065,7 +14065,7 @@ class GraphAnalyzer:
                 left = self.graph.vs[subs[0][1]]
                 if _vattr(left, "label", "") == NodeLabel.CONST.value:
                     literal = _vattr(left, "name", "") or ""
-                    if (self.language == "php" and _vattr(a0, "name", "") == "."
+                    if (allow_relative and self.language == "php" and _vattr(a0, "name", "") == "."
                             and _vattr(left, "type", "") == "string"
                             and _vattr(self.graph.es[subs[0][0]], "role", "") == "left"
                             and self._relative_location_query_prefix(literal)):

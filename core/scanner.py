@@ -361,6 +361,36 @@ _SQL_QUERY_TEXT_SINK_INDEX = {
 _SQL_WRAPPER_FUNC_NAMES = frozenset(_SQL_QUERY_TEXT_SINK_INDEX)
 
 
+def _pathlib_binding(graph, node):
+    """只接受文件内唯一的直接导入。遇到参数、重绑定或无法解释的引用时保留。"""
+    from core.graph.knowledge_bridge import _graph_indexes
+    from utils.igraph_compat import _vattr
+
+    path = _vattr(node, 'file_path', '')
+    if not path:
+        return False
+    indexes = _graph_indexes(graph)
+    if 'pathlib_imports' not in indexes:
+        imports, ambiguous = {}, set()
+        for v in graph.vs:
+            fp = _vattr(v, 'file_path', '')
+            kind, name = _vattr(v, 'type', ''), _vattr(v, 'name', '') or ''
+            if kind in ('from_import', 'import'):
+                if name == 'from pathlib import Path' and fp not in imports:
+                    imports[fp] = _vattr(v, 'lineno', 0)
+                elif 'Path' in name or '*' in name:
+                    ambiguous.add(fp)
+            elif name == 'Path' and kind != 'call' and _vattr(v, 'lineno', 0):
+                if kind == 'variable' and any(
+                        _vattr(graph.vs[e.source], 'type', '') in ('call', 'from_import')
+                        and _vattr(e, 'role', '') != 'arg'
+                        for e in graph.es.select(_target=v.index, label='ast')):
+                    continue
+                ambiguous.add(fp)
+        indexes['pathlib_imports'] = {f: n for f, n in imports.items() if f not in ambiguous}
+    return 0 < indexes['pathlib_imports'].get(path, 0) < _vattr(node, 'lineno', 0)
+
+
 def _fixed_path_receiver(graph, call_vid):
     """仅接受直接构造且路径各段均为字符串字面量的 Path 实例。"""
     from utils.igraph_compat import _vattr
@@ -374,7 +404,7 @@ def _fixed_path_receiver(graph, call_vid):
         args = [graph.vs[e.target] for e in graph.es.select(_source=edge.target, label='ast')
                 if _vattr(e, 'role', '') == 'arg']
         # 规范化器也会给插值字符串打上 const/string，须确认普通引号开头。
-        return bool(args) and all(
+        return bool(args) and _pathlib_binding(graph, node) and all(
             _vattr(a, 'label', '') == 'const' and _vattr(a, 'type', '') == 'string'
             and str(_vattr(a, 'name', '')).startswith(("'", '"')) for a in args)
     return False
@@ -3361,6 +3391,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     matched_rules.sort(
                         key=lambda _r: 0 if getattr(_r, 'require_taint', True) is False else 1)
                     for candidate_rule in matched_rules:
+                        # 多规则共用 header 节点时，固定相对地址只排除重定向规则。
+                        if (lang == 'php' and sink_name_lower == 'header'
+                                and str(getattr(candidate_rule, 'svid', '')) == '1013'
+                                and analyzer._fixed_host_location_guard(
+                                    sink['vid'], allow_relative=True)):
+                            continue
                         # Fix 191e: CVI 1016 nomination requires $_FILES
                         # origin evidence on a path-only upload sink (see
                         # _files_origin_191 above); fall through to any

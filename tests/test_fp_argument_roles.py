@@ -115,3 +115,56 @@ def test_relative_redirect_needs_a_complete_local_path():
     assert not check("'Location: $target?name='")
     assert not check("'Location: reports'")
     assert not check("'Subject: report.php?label='")
+
+
+def test_print_r_does_not_decide_sibling_output():
+    from rules.php.CVI_1000 import CVI_1000
+
+    rule = CVI_1000()
+    line = "print_r($label, true); echo $other;"
+    arg = {"sink_name": "print_r", "sink_type": "call"}
+    assert rule.main(line, [arg, {"name": "true"}]) is False
+    assert rule.main(line, [{"sink_name": "echo"}]) is None
+    assert rule.main(line, [dict(arg, sink_name="printf"), {"name": "1"}]) is None
+    assert rule.main(line, [dict(arg, sink_type="method_call"), {"name": "1"}]) is None
+    assert rule.main(line) is None
+
+
+def test_macro_context_does_not_decide_template():
+    rule = CVI_6073()
+    line = "executeMacro(out, text, label.expandString(ctx));"
+    for name in ("executeMacro", "this.executeMacro", "MacroScreenRenderer.executeMacro"):
+        writer = {"sink_name": name, "label": "const"}
+        assert rule.main(line, [writer, {"label": "identifier"}, {}]) is None
+        assert rule.main(line, [dict(writer, template_index=1), {"label": "identifier"}, {}]) is None
+    assert rule.main("label.expandString(ctx)", [{"sink_name": "label.expandString"}]) is False
+
+
+def test_shadowed_path_stays_unknown(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _fixed_path_receiver
+
+    sample = tmp_path / "shadow.py"
+    sample.write_text("from pathlib import Path\ndef show(Path, value):\n"
+                      "    Path('report').write_text(value)\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    call = graph.vs.select(type_eq="method_call", name_eq="write_text")[0]
+    assert not _fixed_path_receiver(graph, call.index)
+
+
+def test_receiver_transform_keeps_dynamic_sources(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.graph.knowledge_bridge import _enrich_from_source_registry
+    from core.core_engine.python.source_discovery import SourceRegistry
+
+    sample = tmp_path / "labels.py"
+    sample.write_text("'label'.strip()\nvalue.strip()\nf'{value}'.strip()\n"
+                      "'label'.strip(chars)\ndef strip():\n    return value\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    registry = SourceRegistry()
+    registry.user_source_functions["strip"] = object()
+    calls = graph.vs.select(type_eq="method_call", name_eq="strip")
+    assert {v["lineno"]: _enrich_from_source_registry(graph, v.index, "strip", registry)
+            for v in calls} == {1: False, 2: True, 3: True, 4: True}
+    assert not graph.es.select(_source=calls[0].index, label="use")
+    assert graph.es.select(_source=calls[1].index, label="use")

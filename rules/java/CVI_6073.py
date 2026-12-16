@@ -92,13 +92,15 @@ class CVI_6073(SingleRuleMixin):
             # static expandString).  Only the static form
             # ``FlexibleStringExpander.expandString(template, ctx, ...)``
             # evaluates a caller-supplied template string (arg0).
-            if ('.expandString(' in regex_string
+            sink = sink_args[0].get('sink_name', '').lower()
+            if (sink.rsplit('.', 1)[-1] == 'expandstring' and len(sink_args) == 1
+                    and '.expandString(' in regex_string
                     and 'FlexibleStringExpander.expandString(' not in regex_string):
                 return False
             # 输出流即使为常量，也不能证明其后的宏文本是常量。
             index = sink_args[0].get('template_index')
             if index is None:
-                if sink_args[0].get('sink_name', '').lower() == 'macroscreenrenderer.executemacro':
+                if sink.rsplit('.', 1)[-1] == 'executemacro':
                     return None
                 index = 0
             arg = sink_args[index]

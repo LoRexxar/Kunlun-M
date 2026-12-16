@@ -35,20 +35,22 @@ class CVI_1000(SingleRuleMixin):
         instead of outputting to the browser. When the second argument is
         boolean true, print_r is a string function, not an XSS output sink.
         """
-        if sink_args and len(sink_args) >= 2:
+        if (sink_args and len(sink_args) == 2
+                and sink_args[0].get('sink_name', '').lower() == 'print_r'
+                and sink_args[0].get('sink_type') == 'call'):
             # Check if this is a print_r call with second arg = true
             arg1 = sink_args[1]
             val = arg1.get('resolved_value', '') or ''
             if not val:
                 val = arg1.get('name', '')
-            if val and val.strip().lower() in ('true', '1', 'true'):
+            if val and val.strip().lower() in ('true', '1'):
                 return False
 
         # Also check source code line for print_r(..., true) pattern
-        if regex_string and 'print_r' in regex_string.lower():
+        if not sink_args and regex_string and 'print_r' in regex_string.lower():
             import re
             # Match print_r(..., true) where second arg is literal true
-            if re.search(r'print_r\s*\([^)]*,\s*true\s*\)', regex_string, re.IGNORECASE):
+            if re.fullmatch(r'\s*print_r\s*\([^()]*,\s*true\s*\)\s*;?\s*', regex_string, re.IGNORECASE):
                 return False
 
         return None

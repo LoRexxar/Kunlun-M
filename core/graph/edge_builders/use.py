@@ -273,6 +273,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             lineno = self._vlineno[vid]
             op_name = self._vname[vid]
             op_type = self._vtype[vid]
+            if op_type == OperatorType.METHOD_CALL.value and _vattr(v, "language", "") == "python":
+                from core.graph.knowledge_bridge import _literal_string_transform
+                # 不能让同名函数的返回值绕过调用点，直接回流到字面量变换的赋值左侧。
+                if _literal_string_transform(graph, vid, op_name):
+                    continue
 
             # Determine call_type
             if op_type == OperatorType.STATIC_CALL.value:
