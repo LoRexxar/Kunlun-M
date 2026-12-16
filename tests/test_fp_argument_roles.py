@@ -348,3 +348,48 @@ def test_curl_payload_option_requires_exact_ast_and_rule(tmp_path):
         assert not _curl_payload_option(graph, call.index, args, 1017)
         assert not _curl_payload_option(graph, call.index, args[::-1], 1001)
     assert checked == {n: 2 <= n <= 5 for n in range(2, 12)}
+
+
+def test_php_numeric_output_only_proves_the_whole_expression(tmp_path):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "numbers.php"
+    sample.write_text("<?php\n"
+                      "echo 1000 * $value;\n"
+                      "print 1000 * ($delay + $value);\n"
+                      "echo $key + 1;\n"
+                      "echo $a + $b;\n"
+                      "echo 1000 * $value, $other;\n"
+                      "echo 1000 * $value . $other;\n"
+                      "echo $value ?? 1;\n"
+                      "echo $value . 1;\n"
+                      "echo $value * $factor;\n"
+                      "echo 1000 * $value; echo $other;\n")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    found = [(v["lineno"], analyzer._php_numeric_output(v.index)) for v in calls]
+    assert found == [(n, n <= 4) for n in range(2, 11)] + [(11, True), (11, False)]
+
+
+def test_php_format_requires_complete_integer_conversions(tmp_path):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "formats.php"
+    sample.write_text("<?php\n"
+                      "echo sprintf('%03d', $label);\n"
+                      "echo sprintf('%% %1$d', $label);\n"
+                      "echo sprintf('%1$s', $label);\n"
+                      "echo sprintf('%8.3s', $label);\n"
+                      "echo sprintf('%d' . $format, $label);\n"
+                      "echo sprintf('%c', $label);\n"
+                      "echo sprintf('%d %s', $label, $other);\n"
+                      "echo sprintf(translate('%d'), $label);\n"
+                      "echo sprintf($format, $label);\n")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="sprintf")
+    found = {v["lineno"]: analyzer._format_string_arg0(v.index) for v in calls}
+    assert found == {2: "%03d", 3: "%% %1$d", **{n: None for n in range(4, 11)}}

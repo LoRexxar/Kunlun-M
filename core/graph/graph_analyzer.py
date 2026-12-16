@@ -10838,6 +10838,25 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    def _php_numeric_output(self, vid: int) -> bool:
+        """只复用完整单值输出根节点的数值证明，不以局部算术推断整个拼接。"""
+        if self.language != "php":
+            return False
+        call = self.graph.vs[vid]
+        raw = _vattr(call, "raw_type", "")
+        if raw == "Echo":
+            if str(_vattr(call, "output_count", "")) != "1":
+                return False
+        elif raw != "Print":
+            return False
+        args = [e.target for e in self._edge_out(vid, "ast") if _vattr(e, "role", "") == "arg"]
+        if len(args) != 1:
+            return False
+        root = self.graph.vs[args[0]]
+        return (_vattr(root, "type", "") == "binary_op"
+                and _vattr(root, "name", "") in _PHP_ARITH_BINARY_OPS
+                and self._php_arith_yields_number(args[0]))
+
     # ── Fix 191d2 (CVE-2025-67325) ──
     def _php_arith_yields_number(self, op_vid: int) -> bool:
         """Is this PHP ``+ - * / % **`` operator PROVABLY producing a number?
@@ -15096,6 +15115,30 @@ class GraphAnalyzer:
 
     def _format_string_arg0(self, call_vid: int):
         """Return the *constant* format-string value of call arg0, else None."""
+        if self.language == "php":
+            # 仅接受完整的整数格式。拼接、翻译调用和多来源变量里的局部
+            # 常量无法证明整个格式串，位置参数及精度也不能遗漏字符串转换。
+            call = self.graph.vs[call_vid]
+            if (_vattr(call, "type", "") != "call"
+                    or _vattr(call, "name", "") not in ("sprintf", "printf", "vsprintf")):
+                return None
+            first = [e.target for e in self._edge_out(call_vid, "ast")
+                     if _vattr(e, "role", "") == "arg"
+                     and str(_vattr(e, "arg_index", "")) == "0"]
+            if len(first) != 1:
+                return None
+            arg = self.graph.vs[first[0]]
+            if _vattr(arg, "label", "") != "const" or _vattr(arg, "type", "") != "string":
+                return None
+            raw = _vattr(arg, "name", "") or ""
+            if (not 2 < len(raw) <= 130 or raw[0] not in "'\"" or raw[-1] != raw[0]
+                    or "\\" in raw or (raw[0] == '"' and "$" in raw)):
+                return None
+            fmt = raw[1:-1]
+            if "%" not in fmt or not re.fullmatch(
+                    r"(?:[^%]|%%|%(?:[1-9]\d*\$)?[-+ 0]*\d*[dboxX])+", fmt):
+                return None
+            return fmt
         fmt = None
         arg_counter = 0
         for ae in self._edge_out(call_vid, "ast"):

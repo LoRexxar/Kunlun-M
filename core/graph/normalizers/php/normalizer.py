@@ -952,6 +952,8 @@ class Normalizer:
                 "type": op_type.value,
                 "operator": op_symbol,
                 "raw_type": node_type_name,
+                # 多值输出中，缺失的子节点不能被误当成只有一个输出值。
+                **({"output_count": len(node.nodes)} if node_type_name == "Echo" else {}),
             },
         })
 
