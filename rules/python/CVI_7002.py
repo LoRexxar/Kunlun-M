@@ -40,50 +40,24 @@ class CVI_7002(SingleRuleMixin):
         self.presence_filter = r'\baql\s*\.\s*execute\b|\baql\.execute\b'
 
     def main(self, regex_string, sink_args=None):
-        """
-        Graph-based filtering: detect parameterized queries.
-        execute(sql, params) with 2+ args → safe (parameterized).
-        """
-        if sink_args:
-            # CVE-2026-63489 (Yeti AQL): `aql.execute(aql_string,
-            # bind_vars=aql_args, count=True, full_count=True)` looks like a
-            # parameterized call but bind_vars does NOT sanitize the
-            # identifier/expression positions — the AQL text itself is
-            # f-string assembled from user-controlled sorting/filter_aliases.
-            # AQL execution sites are identifiable from the source line
-            # (`._db.aql.execute(`); never acquit those via the params
-            # heuristic.
-            if regex_string and re.search(r'\baql\b', regex_string, re.I):
-                return None
-            names = [str(sa.get('name') or '').strip() for sa in sink_args]
-            # arg#0 may be the receiver pseudo-arg ('execute(property)') —
-            # drop it before parameterization heuristics.
-            if names and names[0].lower() in ('execute', 'aql.execute', 'aql'):
-                names = names[1:]
-            if len(names) >= 2:
-                second = names[1].lower()
-                if second in ('true', 'false', 'none', ''):
-                    return None  # option flag, not params — keep reporting
-                if any(k in second for k in ('param', 'arg', 'var', 'value', 'bind', 'seq')):
-                    return None  # bind container: identifier positions still injectable
-                return False  # classic parameterized query
+        """只在查询参数能确认为固定字符串时排除绑定值引入的误报。"""
+        if not sink_args or (regex_string and re.search(r'\baql\b', regex_string, re.I)):
             return None
-
-        # Regex fallback
-        if not regex_string:
+        first = sink_args[0]
+        if (first.get('sink_type') != 'method_call' or
+                first.get('sink_name') not in ('cursor.execute', 'connection.execute',
+                                               'conn.execute', 'session.execute',
+                                               'engine.execute', 'db.execute')):
             return None
-        execute_match = re.search(
-            r'(?:cursor|connection|conn|session|engine|db)\.execute\s*\((.+)', regex_string, re.I)
-        if execute_match:
-            args_str = execute_match.group(1).strip()
-            depth = 0
-            for i, ch in enumerate(args_str):
-                if ch in '([{':
-                    depth += 1
-                elif ch in ')]}':
-                    depth -= 1
-                elif ch == ',' and depth == 0:
-                    second_arg = args_str[i+1:].strip()
-                    if second_arg and second_arg != 'None':
-                        return False
+        # 规范器可能将一个列表实参拆成多个同索引节点。不能把首个元素当成完整语句。
+        sql = [arg for arg in sink_args if arg.get('arg_index') == '0']
+        if len(sql) != 1 or sql[0].get('keyword'):
+            return None
+        arg = sql[0]
+        literal = (arg.get('label') == 'const' and arg.get('type') == 'string'
+                   and str(arg.get('name') or '').startswith(("'", '"')))
+        if ((literal or arg.get('fixed_query_literal'))
+                and any(a.get('arg_index') == '1' and a.get('keyword', '') in
+                        ('', 'params', 'parameters') for a in sink_args)):
+            return False
         return None

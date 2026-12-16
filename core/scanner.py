@@ -391,17 +391,80 @@ def _pathlib_binding(graph, node):
     return 0 < indexes['pathlib_imports'].get(path, 0) < _vattr(node, 'lineno', 0)
 
 
+def _adjacent_python_rhs(graph, call_vid, node, *, allow_loop=False):
+    """只接受函数体的直接赋值，循环内还须排除迭代间重绑定。"""
+    from utils.igraph_compat import _vattr
+
+    def incoming(vid, label, role=None):
+        return [e.source for e in graph.es[graph.incident(vid, mode='in')]
+                if e['label'] == label and (role is None or _vattr(e, 'role', '') == role)]
+
+    def children(vid):
+        return [e.target for e in graph.es[graph.incident(vid, mode='out')]
+                if e['label'] in ('ast', 'own')]
+
+    defs = incoming(node.index, 'dfg')
+    if len(defs) != 1:
+        return None
+    lhs = graph.vs[defs[0]]
+    assigns = incoming(lhs.index, 'ast', 'lhs')
+    if (len(assigns) != 1 or _vattr(lhs, 'name', '') != _vattr(node, 'name', '')
+            or _vattr(lhs, 'type', '') != 'variable'):
+        return None
+    assign = graph.vs[assigns[0]]
+    owner = incoming(assign.index, 'own')
+    if (len(owner) != 1
+            or _vattr(graph.vs[owner[0]], 'label', '') != 'function'
+            or _vattr(assign, 'type', '') != 'assign'):
+        return None
+    call_owner = incoming(call_vid, 'own')
+    if call_owner == owner:
+        if _vattr(assign, 'lineno', 0) + 1 != _vattr(node, 'lineno', 0):
+            return None
+    elif (allow_loop and len(call_owner) == 1
+          and _vattr(graph.vs[call_owner[0]], 'type', '') == 'for'
+          and incoming(call_owner[0], 'own') == owner):
+        # 直接相邻的 for 体内只能有当前一次同名引用，包括循环头和后续语句。
+        start = _vattr(assign, 'lineno', 0)
+        stop = _vattr(graph.vs[call_owner[0]], 'lineno', 0)
+        if not 0 < start < stop or any(
+                start < _vattr(graph.vs[v], 'lineno', 0) < stop for v in children(owner[0])):
+            return None
+        todo, seen = list(call_owner), set()
+        while todo:
+            vid = todo.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            if vid != node.index and _vattr(graph.vs[vid], 'name', '') == node['name']:
+                return None
+            todo.extend(children(vid))
+        if node.index not in seen:
+            return None
+    else:
+        return None
+    rhs = [e.target for e in graph.es.select(_source=assign.index, label='ast')
+           if _vattr(e, 'role', '') == 'rhs']
+    if len(rhs) != 1 or incoming(lhs.index, 'dfg') != rhs:
+        return None
+    return graph.vs[rhs[0]]
+
+
 def _fixed_path_receiver(graph, call_vid):
-    """仅接受直接构造且路径各段均为字符串字面量的 Path 实例。"""
+    """仅接受直接构造或相邻同块简单赋值的 pathlib.Path 字面量。"""
     from utils.igraph_compat import _vattr
 
     for edge in graph.es.select(_source=call_vid, label='ast'):
         if _vattr(edge, 'role', '') != 'receiver':
             continue
         node = graph.vs[edge.target]
+        if _vattr(node, 'type', '') == 'variable':
+            node = _adjacent_python_rhs(graph, call_vid, node)
+            if node is None:
+                return False
         if _vattr(node, 'type', '') != 'call' or _vattr(node, 'name', '') != 'Path':
             return False
-        args = [graph.vs[e.target] for e in graph.es.select(_source=edge.target, label='ast')
+        args = [graph.vs[e.target] for e in graph.es.select(_source=node.index, label='ast')
                 if _vattr(e, 'role', '') == 'arg']
         # 规范化器也会给插值字符串打上 const/string，须确认普通引号开头。
         return bool(args) and _pathlib_binding(graph, node) and all(
@@ -3141,9 +3204,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # ``["git", "checkout", self._commit_sha]`` GT lines
                     # never became rows although PB returned code=1).
                     fixed_receiver = (
-                        lang == 'python' and sink_name in (
-                            'Path.write_text', 'Path.write_bytes', 'Path.read_text',
-                            'Path.read_bytes', 'Path.open', 'Path.mkdir')
+                        lang == 'python' and sink_name.rsplit('.', 1)[-1] in (
+                            'write_text', 'write_bytes', 'read_text', 'read_bytes', 'open', 'mkdir')
                         and _fixed_path_receiver(graph, sink['vid']))
                     _arg_keywords = {}
                     _arg_idx_194e = {}
@@ -3264,12 +3326,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             if _is_func_return:
                                 break
                             _frontier = list(set(_next))
+                        fixed_query = False
+                        if (lang == 'python' and sink_name.rsplit('.', 1)[-1] == 'execute'
+                                and _avt == 'variable' and _arg_idx_194e.get(_av) == '0'):
+                            rhs = _adjacent_python_rhs(graph, sink['vid'], graph.vs[_av], allow_loop=True)
+                            fixed_query = (rhs is not None and _vattr(rhs, 'label', '') == 'const'
+                                           and _vattr(rhs, 'type', '') == 'string'
+                                           and str(_vattr(rhs, 'name', '')).startswith(("'", '"')))
                         sink_args.append({
                             'name': _avn, 'type': _avt, 'label': _avl,
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
                             'fixed_path_receiver': fixed_receiver,
+                            'fixed_query_literal': fixed_query,
                             'keyword': _arg_keywords.get(_av, ''),
                             'template_index': template_idx,
                             'sink_name': sink_name, 'sink_type': _stype,

@@ -168,3 +168,82 @@ def test_receiver_transform_keeps_dynamic_sources(tmp_path):
             for v in calls} == {1: False, 2: True, 3: True, 4: True}
     assert not graph.es.select(_source=calls[0].index, label="use")
     assert graph.es.select(_source=calls[1].index, label="use")
+
+
+def test_adjacent_path_binding_and_conditional_assignment(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _fixed_path_receiver
+
+    sample = tmp_path / "assigned.py"
+    sample.write_text("from pathlib import Path\n"
+                      "def report(label):\n"
+                      "    target = Path('report')\n"
+                      "    target.write_text(label)\n"
+                      "    target = Path(label)\n"
+                      "    target.write_text('label')\n"
+                      "    if label:\n"
+                      "        target = Path('report')\n"
+                      "    target.write_text(label)\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_eq="write_text")
+    assert {v["lineno"]: _fixed_path_receiver(graph, v.index) for v in calls} == {
+        4: True, 6: False, 9: False,
+    }
+
+
+def test_method_selectors_are_not_local_variables(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "names.py"
+    sample.write_text("def show(label, first, second):\n"
+                      "    render = label\n"
+                      "    first.render(label)\n"
+                      "    second.render(render)\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    props = graph.vs.select(type_eq="property", name_eq="render")
+    local = graph.vs.select(type_eq="variable", name_eq="render")
+    assert len(props) == len(local) == 2
+    assert not graph.es.select(_source=props[0].index, _target=props[1].index, label="dfg")
+    assert not graph.es.select(_source=local[0].index, _target=props[0].index, label="dfg")
+    assert graph.es.select(_source=local[0].index, _target=local[1].index, label="dfg")
+
+
+def test_binding_is_independent_of_query_text():
+    from rules.python.CVI_7002 import CVI_7002
+
+    rule = CVI_7002()
+    sql = dict(sink_name="cursor.execute", sink_type="method_call", arg_index="0",
+               label="const", type="string", name="'SELECT ?'")
+    param = dict(name="params", arg_index="1")
+    assert rule.main("", [sql, param]) is False
+    assert rule.main("", [dict(sql, label="identifier", fixed_query_literal=True), param]) is False
+    assert rule.main("", [dict(sql, label="identifier"), dict(param, name="rows")]) is None
+    assert rule.main("", [dict(sql, name="f'...'"), param]) is None
+    assert rule.main("", [sql, sql, param]) is None
+    assert rule.main("", [dict(sql, sink_name="other.execute"), param]) is None
+    assert rule.main("", [sql, dict(param, keyword="options")]) is None
+    assert rule.main("db.aql.execute(query, values)", [sql, param]) is None
+
+
+def test_query_literal_does_not_cross_loop_rebinding(tmp_path):
+    from core.graph.graph_pipeline import build_ast_graph
+    from core.scanner import _adjacent_python_rhs
+
+    sample = tmp_path / "loop.py"
+    sample.write_text("def grouped(cursor, labels):\n"
+                      "    query = 'SELECT ?'\n"
+                      "    for label in labels:\n"
+                      "        cursor.execute(query, [label])\n"
+                      "def changed(cursor, labels):\n"
+                      "    query = 'SELECT ?'\n"
+                      "    for label in labels:\n"
+                      "        cursor.execute(query, [label])\n"
+                      "        query = label\n")
+    graph = build_ast_graph(files=[(".py", {"list": [str(sample)]})], language=["python"])
+    calls = graph.vs.select(type_eq="method_call", name_eq="execute")
+    found = {}
+    for call in calls:
+        arg = next(graph.vs[e.target] for e in graph.es.select(_source=call.index, label="ast")
+                   if e["role"] == "arg" and graph.vs[e.target]["name"] == "query")
+        found[call["lineno"]] = _adjacent_python_rhs(graph, call.index, arg, allow_loop=True) is not None
+    assert found == {4: True, 8: False}

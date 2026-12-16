@@ -4027,6 +4027,14 @@ class DataFlowBuilder(BaseEdgeBuilder):
             lambda: defaultdict(list)
         )
 
+        # Python 的 obj.method() 中 method 是属性选择器，不是同名局部变量。
+        # 接收者、实参、普通函数调用和非调用属性仍按原逻辑追溯。
+        method_selectors = set()
+        if self._language == "python":
+            for (parent, role), children in self._ast_role_from.items():
+                if role == "callee" and self._vtype[parent] == "method_call":
+                    method_selectors.update(i for i in children if self._vtype[i] == "property")
+
         for v in self.graph.vs:
             if self._vlabel[v.index] not in (
                 NodeLabel.IDENTIFIER.value,
@@ -4034,7 +4042,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             ):
                 continue
             vname = self._vname[v.index]
-            if not vname:
+            if not vname or v.index in method_selectors:
                 continue
             scope_vid = self._get_scope_parent(v.index)
             if scope_vid is None:
