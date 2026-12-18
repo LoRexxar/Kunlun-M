@@ -1,113 +1,141 @@
 #!/usr/bin/env python3
-"""Migrate verification verdicts onto superseded/rescanned rows.
-
-anchor_baseline.py (and any re-scan) creates a NEW task for the same
-target and deactivates the old rows (vul_hash dedup).  The verdict lives
-on the old row — the fresh rows come back with verification_status='' —
-so a re-scan silently discards every judgment made against that target
-(observed 2026-12-14: osticket re-scan reset 716 fp rows to blank).
-
-This tool copies the verdict (status/notes/verified_by/verified_at) from
-the most recent judged row with the same (target_path, cvi_id,
-vulfile_path) onto unjudged active rows of the latest task, and records
-the copy in verdict_event (source='migration').
-
-Usage: python3 tools/verdict_migrate.py [--dry-run] [--target-like %t-osticket%]
-"""
+"""按显式任务清单回迁判定，使用方法见 FP核账.md。"""
 import argparse
+import hashlib
+import json
+import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from .fp_compare import identity, valid_id
+else:
+    from fp_compare import identity, valid_id
 
 DB = "db/kunlun.db"
 ACTOR = "verdict-migrate"
+FINAL = {"fp", "tp", "verified", "confirmed"}
+
+
+def pattern(code):
+    # 与 web.pattern_suggest._norm_pattern 一致，仅校验事件，不作为身份键。
+    code = re.sub(r"'[^']*'|\"[^\"]*\"", "STR", code)
+    code = re.sub(r"\$\w+", "$V", code)
+    code = re.sub(r"\b\d+\b", "N", code)
+    return hashlib.md5(" ".join(code.split()).encode()).hexdigest()
+
+
+def valid_event(row):
+    return (row["new_status"] in FINAL and row["event_rule"] == row["cvi_id"]
+            and row["event_project"] == row["scan_project_id"]
+            and row["pattern_hash"] == pattern(row["source_code"])
+            and row["actor"] and row["actor"].strip() and row["created_at"])
+
+
+def plan(c, tasks, sources, snapshot, target_like):
+    if not tasks or tasks & sources or not all(map(valid_id, tasks | sources)):
+        raise ValueError("请指定有效且不重叠的任务")
+    frozen = {}
+    for row in snapshot:
+        if not valid_id(row["id"]) or row["id"] in frozen:
+            raise ValueError("快照 ID 无效或重复")
+        frozen[row["id"]] = identity(row)
+
+    history, active = defaultdict(list), defaultdict(list)
+    ids = sorted(tasks | sources)
+    params = ",".join("?" for _ in ids)
+    rows = c.execute(f"""
+        SELECT r.id, r.scan_task_id, r.scan_project_id, r.cvi_id, r.vulfile_path,
+               r.source_code, r.verification_status, r.is_active, t.target_path,
+               e.id event_id, e.new_status, e.actor, e.notes, e.created_at,
+               e.scan_project_id event_project, e.cvi_id event_rule, e.pattern_hash
+        FROM index_scanresulttask r JOIN index_scantask t ON t.id=r.scan_task_id
+        LEFT JOIN verdict_event e ON e.id=(
+            SELECT MAX(id) FROM verdict_event WHERE vul_id=r.id)
+        WHERE r.scan_task_id IN ({params}) AND (? IS NULL OR t.target_path LIKE ?)
+        """, [*ids, target_like, target_like])
+    names = [col[0] for col in rows.description]
+    for values in rows:
+        row = dict(zip(names, values))
+        key = identity(row)
+        target = row["target_path"]
+        if not key or not target or not target.strip():
+            continue
+        if row["scan_task_id"] in sources:
+            history[target, key].append(row)
+        elif row["is_active"]:
+            active[target, key].append(row)
+
+    for (target, key), candidates in active.items():
+        if len(candidates) != 1:
+            continue
+        row = candidates[0]
+        old = row["verification_status"] or ""
+        if old not in ("", "stale"):
+            continue
+        previous = history[target, key]
+        if len(previous) > 1:
+            continue
+        src = previous[0] if previous else None
+        if src:
+            if (src["scan_task_id"] >= row["scan_task_id"] or not valid_event(src)
+                    or frozen.get(src["id"], key) != key
+                    or src["verification_status"] not in (None, "", src["new_status"])):
+                continue
+        if row["event_id"] is not None:
+            # 任何末事件都阻断跨行回退。旧事件没有完整位置与代码，另核冻结身份。
+            if frozen.get(row["id"]) != key or not valid_event(row):
+                continue
+            if src and src["new_status"] != row["new_status"]:
+                continue
+            src = row
+        elif not src or old or row["id"] in frozen:
+            continue
+        yield row, src
+
+
+def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
+    moved = Counter()
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with c:
+        c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        for row, src in plan(c, set(tasks), set(sources), snapshot, target_like):
+            status = src["new_status"]
+            moved[status] += 1
+            if dry_run:
+                continue
+            c.execute("""UPDATE index_scanresulttask SET verification_status=?,
+                         verification_notes=?, verified_by=?, verified_at=? WHERE id=?""",
+                      (status, src["notes"] or "", src["actor"], src["created_at"], row["id"]))
+            c.execute("""INSERT INTO verdict_event
+                         (vul_id, old_status, new_status, source, actor, notes, cvi_id,
+                          scan_project_id, pattern_hash, created_at)
+                         VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                      (row["id"], row["verification_status"] or "", status, "migration", ACTOR,
+                       f"继承行 {src['id']}，事件 {src['event_id']}，任务 {src['scan_task_id']}",
+                       row["cvi_id"], row["scan_project_id"], src["pattern_hash"], now))
+    return moved
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--db", type=Path, default=Path(DB))
+    ap.add_argument("--task-id", type=int, action="append", required=True)
+    ap.add_argument("--source-task-id", type=int, action="append", default=[])
+    ap.add_argument("--snapshot", type=Path)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--target-like", default=None)
+    ap.add_argument("--target-like")
     a = ap.parse_args()
-
-    c = sqlite3.connect(DB, timeout=60)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    like = (" and t.target_path like ?") if a.target_like else ""
-    args = (a.target_like,) if a.target_like else ()
-
-    unjudged = c.execute(
-        f"""select r.id, r.cvi_id, r.vulfile_path, t.target_path, r.scan_project_id
-            from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
-            where r.is_active=1 and (
-                r.verification_status='' or r.verification_status is null
-                or exists (
-                    select 1 from verdict_event e
-                     where e.vul_id=r.id
-                       and e.new_status in ('fp','tp','verified','confirmed')
-                       and e.id=(select max(e2.id) from verdict_event e2 where e2.vul_id=r.id)
-                       and coalesce(r.verification_status,'') <> e.new_status))
-            {like}""", args).fetchall()
-    print(f"unjudged active rows: {len(unjudged)}")
-
-    moved = Counter()
-    for rid, rule, vp, target, proj in unjudged:
-        # 优先自愈：行自身的最新事件就是权威判定（扫描迁移会把 status
-        # 重置为 stale/空，但 verdict_event 不受影响——三次实测：task
-        # 10282/10284/10288 重扫后 716/717 行被改写）。
-        src = c.execute(
-            """select new_status, notes, actor, created_at
-               from verdict_event
-               where vul_id=? and new_status in ('fp','tp','verified','confirmed')
-               order by id desc limit 1""",
-            (rid,)).fetchone()
-        if not src or not src[0]:
-            src = c.execute(
-                """select verification_status, verification_notes, verified_by, verified_at
-                   from index_scanresulttask r join index_scantask t on t.id=r.scan_task_id
-                   where t.target_path=? and r.cvi_id=? and r.vulfile_path=?
-                     and r.verification_status<>'' and coalesce(r.verified_by,'')<>''
-                   order by r.id desc limit 1""",
-                (target, rule, vp)).fetchone()
-        if not src or not src[0]:
-            # 回退：同 target 的已判行常被重扫取代（状态被清空），从
-            # verdict_event 事件流重放（审计判定逐条留痕，source 按行匹配）。
-            ev = c.execute(
-                """select e.new_status, e.notes, e.actor
-                   from verdict_event e
-                   join index_scanresulttask r0 on r0.id=e.vul_id
-                   join index_scantask t0 on t0.id=r0.scan_task_id
-                   where e.cvi_id=? and r0.vulfile_path=?
-                     and e.new_status in ('fp','tp','verified','confirmed')
-                     and (t0.target_path=? or r0.scan_project_id=?)
-                   order by e.id desc limit 1""",
-                (rule, vp, target, proj)).fetchone()
-            if ev and ev[0]:
-                src = (ev[0], ev[1], ev[2], None)
-        if not src or not src[0]:
-            continue
-        status, notes, by, at = src
-        if a.dry_run:
-            moved[status] += 1
-            continue
-        c.execute(
-            """update index_scanresulttask
-               set verification_status=?, verification_notes=?, verified_by=?,
-                   verified_at=? where id=?""",
-            (status, notes, by, at or now, rid))
-        c.execute(
-            """insert into verdict_event
-               (vul_id, old_status, new_status, source, actor, notes, cvi_id,
-                scan_project_id, pattern_hash, created_at)
-               values (?,?,?,?,?,?,?,?,?,?)""",
-            (rid, '', status, 'migration', ACTOR,
-             f"verdict carried over from superseded row ({target})", rule, 0, '', now))
-        moved[status] += 1
-
-    if not a.dry_run:
-        c.commit()
-    print(("DRY-RUN would migrate: " if a.dry_run else "migrated: ") + str(dict(moved)))
-    print("active by status:", c.execute(
-        "select verification_status,count(*) from index_scanresulttask "
-        "where is_active=1 group by 1 order by 2 desc").fetchall())
+    snapshot = json.loads(a.snapshot.read_bytes()) if a.snapshot else []
+    uri = a.db.resolve().as_uri() + ("?mode=ro" if a.dry_run else "?mode=rw")
+    c = sqlite3.connect(uri, uri=True, timeout=60)
+    try:
+        moved = migrate(c, a.task_id, a.source_task_id, snapshot, a.target_like, a.dry_run)
+        print("预计迁移" if a.dry_run else "已迁移", dict(moved))
+    finally:
+        c.close()
 
 
 if __name__ == "__main__":
