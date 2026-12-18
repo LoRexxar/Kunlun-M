@@ -361,9 +361,6 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         # show result
         display_result(task_id)
 
-    except KeyboardInterrupt as e:
-        logger.error("[!] KeyboardInterrupt, exit...")
-        exit()
     except Exception:
         result = {
             'code': 1002,
