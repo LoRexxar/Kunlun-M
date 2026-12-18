@@ -797,6 +797,32 @@ def scan_single(target_directory, single_rule, files=None, language=None, tamper
         raise
 
 
+def _select_cached_graph(graph, info, auto_yes):
+    """候选图通过校验且实际采用后才记录来源。"""
+    if graph is None or info.get('reason'):
+        detail = (f"，PHP 未完成文件数={info['php_incomplete_files']}"
+                  if info.get('reason') == 'php_incomplete' else '')
+        logger.info('[SCAN] [GRAPH] 重建图，原因=%s%s',
+                    info.get('reason') or 'cache_unavailable', detail)
+        return None
+    if not auto_yes:
+        print(
+            f"\n[Cache] 发现已扫描过的图缓存 (scan #{info['scan_id']}, "
+            f"{info['node_count']} nodes, {info['edge_count']} edges, "
+            f"{info['created_at']})"
+        )
+        try:
+            choice = input("       加载缓存? [Y/n] ").strip().lower()
+        except EOFError:
+            choice = ''
+        if choice in ('n', 'no'):
+            logger.info('[SCAN] [GRAPH] 重建图，原因=user_declined')
+            return None
+    logger.info('[SCAN] [GRAPH] 已采用图缓存，来源任务=%s，语言=%s',
+                info['scan_id'], info['language'])
+    return graph
+
+
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
          extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None):
     """Graph-based scan — AST 图扫描引擎入口"""
@@ -977,39 +1003,20 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     if input_digest is None and (a_sid or not no_cache):
         input_digest = scan_input_digest(target_directory, files)
 
-    if not no_cache:
+    if no_cache:
+        logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
+    else:
         try:
             cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
-            if cached_graph is not None and cache_info.get("reason") is None:
-                # 有有效缓存
-                if not auto_yes:
-                    print(
-                        f"\n[Cache] 发现已扫描过的图缓存 (scan #{cache_info['scan_id']}, "
-                        f"{cache_info['node_count']} nodes, {cache_info['edge_count']} edges, "
-                        f"{cache_info['created_at']})"
-                    )
-                    try:
-                        choice = input("       加载缓存? [Y/n] ").strip().lower()
-                    except EOFError:
-                        # 非交互模式（管道/重定向 stdin），默认加载缓存
-                        choice = ''
-                    if choice in ('n', 'no'):
-                        graph = None
-                        logger.info('[SCAN] [GRAPH] User chose to rebuild graph')
-                    else:
-                        graph = cached_graph
-                else:
-                    # --yes 模式：静默加载缓存
-                    graph = cached_graph
-            # 缓存命中且有 scan_id 时，确保图保存到当前 scan 的 workspace
-            if graph is not None and a_sid:
-                try:
-                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
-                                    cache_info["file_count"])
-                except Exception as e:
-                    logger.warning('[SCAN] [GRAPH] Failed to save cached graph to workspace/%s: %s', a_sid, e)
+            graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
         except Exception as e:
-            logger.warning('[SCAN] [GRAPH] Cache check failed, will rebuild: %s', e)
+            logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
+        if graph is not None and a_sid:
+            try:
+                save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                cache_info["file_count"])
+            except Exception as e:
+                logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
 
     if graph is None:
         try:

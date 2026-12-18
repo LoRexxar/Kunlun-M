@@ -73,10 +73,8 @@ def test_php_parse_stacks_are_private(tmp_path, monkeypatch):
     _parse(tmp_path, {'retry': '<?php ($f)(); if (true) {'})
     assert len(stacks) == len({id(s) for s in stacks}) == 3
     assert all(s is not original for s in stacks)
-    monkeypatch.setattr(graph_pipeline, '_PARSE_FAILURE_COUNTS', {})
     path = str(tmp_path / 'retry.php')
     assert graph_pipeline._parse_source(path, 'php') is None
-    assert graph_pipeline._PARSE_FAILURE_COUNTS == {'php': 1}
     assert original == snapshot
     generate_file_summaries(path, '<?php function unfinished() {')
     assert original == snapshot

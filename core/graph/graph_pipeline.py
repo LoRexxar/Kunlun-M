@@ -260,35 +260,31 @@ def _parse_source(filepath: str, language: str):
 
     except Exception as e:
         import traceback
-        # Fix 58 (observability): count parse failures per language so the
-        # build summary can report parse coverage — a corpus silently going
-        # dark (parser regression, new syntax) must be visible per scan.
-        _PARSE_FAILURE_COUNTS[language] = _PARSE_FAILURE_COUNTS.get(language, 0) + 1
         logger.debug("[GraphPipeline] Parse error for %s (%s): %s\n%s", filepath, language, e, traceback.format_exc())
         return None
 
     return None
 
 
-# Fix 58: per-language parse-failure counters (see _parse_source above).
-_PARSE_FAILURE_COUNTS: dict[str, int] = {}
-
-
-def _report_parse_coverage(processed_ok: int) -> None:
-    """Emit a parse-coverage summary line. Call once per build after the
-    file loop; failure counters are global per process, so reset them
-    after reporting to keep per-scan semantics for long-lived workers."""
-    if not _PARSE_FAILURE_COUNTS:
+def _report_parse_coverage(processed_ok: int, failures: dict[str, int], status_counts: dict[str, int]) -> None:
+    """只报告本次建图实际使用的入口，预处理全失败时也要保留统计。"""
+    label = 'parse failures by language'
+    if status_counts:
+        label = 'unparsed'
+        failures = {k: v for k, v in status_counts.items() if k not in ('ok', 'ok_repaired')}
+        processed_ok = sum(status_counts.values()) - sum(failures.values())
+        if not failures:
+            logger.info("[GraphPipeline] Parse coverage: %d/%d files parsed OK (100%%)", processed_ok, processed_ok)
+    if not failures:
         return
-    failed = sum(_PARSE_FAILURE_COUNTS.values())
+    failed = sum(failures.values())
     total = processed_ok + failed
     if total <= 0:
         return
-    detail = ', '.join(f'{k}={v}' for k, v in sorted(_PARSE_FAILURE_COUNTS.items()))
+    detail = ', '.join(f'{k}={v}' for k, v in sorted(failures.items()))
     logger.warning(
-        "[GraphPipeline] Parse coverage: %d/%d files parsed OK (%.1f%%) — parse failures by language: %s",
-        processed_ok, total, 100.0 * processed_ok / total, detail)
-    _PARSE_FAILURE_COUNTS.clear()
+        "[GraphPipeline] Parse coverage: %d/%d files parsed OK (%.1f%%) — %s: %s",
+        processed_ok, total, 100.0 * processed_ok / total, label, detail)
 
 
 def _parse_tree_sitter(code: str, language: str):
@@ -391,6 +387,10 @@ def build_ast_graph(
     skipped_large = 0
     file_only_count = 0
     errors = 0
+    parse_failures = {}
+    status_counts = {}
+    # 只有成功加入图的文件才从未完成数中扣除。
+    php_incomplete = 0
 
     scan_languages = language or (pretreatment.lan if pretreatment else [])
     if files and language:
@@ -491,11 +491,14 @@ def build_ast_graph(
                             pass
 
                     # Code file: parse + normalize
+                    if detected_lang == 'php':
+                        php_incomplete += 1
                     norm_cls = normalizer_cache[detected_lang]
                     try:
                         ast_nodes = _parse_source(abs_filepath, detected_lang)
                         if ast_nodes is None:
-                            skipped_empty_ast += 1
+                            parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
+                            errors += 1
                             continue
 
                         normalizer = norm_cls()
@@ -513,6 +516,8 @@ def build_ast_graph(
                         file_node, nodes, edges = result
                         builder.add_file(file_node, nodes, edges)
                         processed_count += 1
+                        if detected_lang == 'php':
+                            php_incomplete -= 1
 
                     except Exception as e:
                         import traceback
@@ -542,8 +547,19 @@ def build_ast_graph(
             language = file_data.get("language", "")
             ast_nodes = file_data.get("ast_nodes")
 
-            if not ast_nodes:
-                skipped_empty_ast += 1
+            status = file_data.get('parse_status')
+            if language == 'php' and not status:
+                status = 'unknown'
+            if status:
+                status_counts[status] = status_counts.get(status, 0) + 1
+            php_ok = language == 'php' and status in ('ok', 'ok_repaired')
+            if language == 'php':
+                php_incomplete += 1
+            if not ast_nodes and not (php_ok and ast_nodes == []):
+                if language == 'php' and status != 'unprecom':
+                    errors += 1
+                else:
+                    skipped_empty_ast += 1
                 continue
 
             # 获取 Normalizer 类
@@ -572,6 +588,8 @@ def build_ast_graph(
                 file_node, nodes, edges = result
                 builder.add_file(file_node, nodes, edges)
                 processed_count += 1
+                if php_ok:
+                    php_incomplete -= 1
 
             except Exception as e:
                 import traceback
@@ -585,6 +603,7 @@ def build_ast_graph(
     # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
     if normalizer_cache.get("php") is not None:
         graph["php_output_version"] = _PHP_OUTPUT_VERSION
+        graph["php_incomplete_files"] = php_incomplete
 
     # ── 数据流分析（按语言分别运行） ──
     edge_count_before = graph.ecount()
@@ -608,12 +627,7 @@ def build_ast_graph(
     except Exception as e:
         logger.warning("[GraphPipeline] Edge builders 失败，跳过: %s", e)
 
-    # Fix 58 (observability): parse-coverage line right before the summary
-    # (covers both the new files path and the legacy pretreatment path).
-    try:
-        _report_parse_coverage(processed_count)
-    except Exception as _cov_e:
-        logger.debug("[GraphPipeline] coverage report failed: %s", _cov_e)
+    _report_parse_coverage(processed_count, parse_failures, status_counts)
 
     logger.info(
         "[GraphPipeline] Build complete: %d processed, %d file-only, "
@@ -690,36 +704,6 @@ def build_ast_graph(
             if input_digest is None and files:
                 input_digest = scan_input_digest(scan_target, files)
             save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
-
-            # Fix 58 (observability): parse-coverage report. Files the parser
-            # could not handle used to disappear with only a warning log;
-            # surface the loss as an explicit coverage summary so a corpus
-            # silently going dark (e.g. a parser regression) is visible in
-            # every scan's output.
-            try:
-                status_counts = {}
-                for file_data in getattr(pretreatment, 'pre_result', {}).values() \
-                        if pretreatment is not None else []:
-                    st = file_data.get('parse_status')
-                    if st:
-                        status_counts[st] = status_counts.get(st, 0) + 1
-                if status_counts:
-                    total = sum(status_counts.values())
-                    bad = {k: v for k, v in status_counts.items()
-                           if not k.startswith('ok')}
-                    if bad:
-                        logger.warning(
-                            "[GraphPipeline] Parse coverage: %d/%d files parsed "
-                            "OK (%.1f%%) — unparsed: %s",
-                            total - sum(bad.values()), total,
-                            100.0 * (total - sum(bad.values())) / total,
-                            ', '.join(f'{k}={v}' for k, v in sorted(bad.items())))
-                    else:
-                        logger.info(
-                            "[GraphPipeline] Parse coverage: %d/%d files parsed OK (100%%)",
-                            total, total)
-            except Exception as cov_e:
-                logger.debug("[GraphPipeline] coverage report failed: %s", cov_e)
         except Exception as e:
             logger.warning("[GraphPipeline] Failed to save graph: %s", e)
 
@@ -747,7 +731,7 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     查找逻辑：
       1. 查 workspace kunlun.db 的 scans 表，找 target 匹配的最新记录
-      2. 按语言核对输入摘要，加载图并校验内容哈希和 PHP 输出语义版本
+      2. 按语言核对输入摘要，加载图并校验内容哈希、PHP 输出语义版本和解析完整性
       3. 未指定语言时，另按 FileHash 记录核对源文件内容
       4. 全部通过 → 返回加载的图 + 缓存元信息
       5. 任一不通过 → 返回 (None, info_dict)
@@ -780,7 +764,6 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     scope = _language_scope(language)
     record = sr.get_by_target(target, scope or None)
     if not record:
-        logger.debug("[GraphPipeline] No cached scan for target: %s", target)
         return None, {"reason": "no_record"}
 
     info = {
@@ -795,7 +778,6 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     graph_path = record.get("graph_path")
     if not graph_path or not os.path.isfile(graph_path):
-        logger.warning("[GraphPipeline] Cached graph file missing: %s", graph_path)
         info["reason"] = "file_missing"
         return None, info
 
@@ -816,7 +798,6 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         info.update(language=scope, file_count=part[1], node_count=part[2], edge_count=part[3])
     graph = gio.load()
     if graph is None:
-        logger.warning("[GraphPipeline] Cached graph failed hash validation: %s", graph_path)
         info["reason"] = "hash_mismatch"
         return None, info
 
@@ -825,6 +806,16 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         if ("php_output_version" not in graph.attributes()
                 or graph["php_output_version"] != _PHP_OUTPUT_VERSION):
             info["reason"] = "php_output_version_changed"
+            return None, info
+
+        # 旧版图仍可直接查看。输入摘要和输出版本都不能证明解析完整。
+        incomplete = graph["php_incomplete_files"] if "php_incomplete_files" in graph.attributes() else None
+        if type(incomplete) is not int or incomplete < 0:
+            info["reason"] = "php_coverage_unknown"
+            return None, info
+        info["php_incomplete_files"] = incomplete
+        if incomplete:
+            info["reason"] = "php_incomplete"
             return None, info
 
     if scope:
@@ -846,18 +837,6 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     if changed_files:
         info["reason"] = "files_changed"
         info["changed_count"] = len(changed_files)
-        logger.info(
-            "[GraphPipeline] Cache invalidated: %d file(s) changed since cached scan %s",
-            len(changed_files), record.get("id"),
-        )
-        for fp in changed_files[:5]:
-            logger.debug("  changed: %s", fp)
-        if len(changed_files) > 5:
-            logger.debug("  ... and %d more", len(changed_files) - 5)
         return None, info
 
-    logger.info(
-        "[GraphPipeline] Loaded cached graph from scan %s: %d nodes, %d edges",
-        record.get("id"), graph.vcount(), graph.ecount(),
-    )
     return graph, info
