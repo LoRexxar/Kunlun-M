@@ -25,6 +25,7 @@ from Kunlun_M.settings import SUPER_ADMIN
 from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
 from web.index.controller import login_or_token_required
+from web.result_chains import chain_map
 from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, ScanResultTask, Rules, NewEvilFunc, Project, ProjectVendors, VendorVulns
@@ -157,32 +158,24 @@ class ProjectDetailView(View):
             })
 
         # 加载漏洞链数据
-        chain_map = {}
+        by_result = {}
         source_root = ''
-        finished_tasks = [t for t in tasks if int(t.is_finished) == 1]
-        task_ids = [t.id for t in finished_tasks]
-        if task_ids:
-            try:
-                from web.index.models import TaintChain
-                srt_ids = [tr.id for tr in taskresults]
-                for tc in TaintChain.objects.filter(scan_task__in=task_ids, vul_result__in=srt_ids).order_by('vul_result', 'chain_index', 'step_order'):
-                    chain_map.setdefault(tc.vul_result, []).append({
-                        'type': tc.node_label,
-                        'content': tc.node_name or '',
-                        'path': tc.file_path or '',
-                        'lineno': str(tc.lineno or ''),
-                        'source': tc.source_code or '',
-                        'vid': tc.vid,
-                    })
-                source_root = finished_tasks[0].source_dir or finished_tasks[0].target_path or ''
-            except Exception as e:
-                import logging
-                logging.getLogger('django').warning('[chain] load chain data failed: %s', e)
+        try:
+            # 历史摘要仅展示最近的任务，不应用它限制当前结果的关联记录。
+            finished = ScanTask.objects.filter(project_id=project.id, is_finished=1)
+            task_ids = set(finished.values_list('id', flat=True))
+            by_result = chain_map(r for r in taskresults if r.scan_task_id in task_ids)
+            latest = next((t for t in tasks if t.id in task_ids), None)
+            if latest:
+                source_root = latest.source_dir or latest.target_path or ''
+        except Exception as e:
+            import logging
+            logging.getLogger('django').warning('[chain] load chain data failed: %s', e)
 
         for taskresult in taskresults:
             taskresult.level = 0
             taskresult.vid = 0
-            taskresult.chain_nodes = chain_map.get(taskresult.id, [])
+            taskresult.chain_nodes = by_result.get((taskresult.scan_task_id, taskresult.id), [])
             taskresult.has_chain = len(taskresult.chain_nodes) > 0
 
             if taskresult.cvi_id == '9999':

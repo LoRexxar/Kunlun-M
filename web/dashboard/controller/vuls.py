@@ -8,7 +8,8 @@ from django.http import JsonResponse
 from django.views.generic import TemplateView, View
 from django.db.models import Count, F, Q
 
-from web.index.models import ScanResultTask, ScanTask, Rules, TaintChain, Project
+from web.index.models import ScanResultTask, ScanTask, Rules, Project
+from web.result_chains import chain_map, chain_summary
 from web.index.models import get_and_check_scantask_project_id
 from Kunlun_M.const import VUL_LEVEL
 
@@ -27,15 +28,6 @@ def _row_contested(r, index):
         return {'major': d['verdict'], 'major_n': d['n'], 'minor_n': d.get('minor_n', 0),
                 'recent_minor': d.get('recent_minor') or []}
     return None
-
-
-def _chain_role(idx, total, label):
-    """推断链节点的角色: source / sink / propagation"""
-    if idx == 0:
-        return 'source'
-    if idx == total - 1:
-        return 'sink'
-    return 'propagation'
 
 
 class VulListView(TemplateView):
@@ -142,17 +134,7 @@ class VulListView(TemplateView):
             rules_map[r.svid] = r
 
         # 批量获取传播链（含 source_code 和 vid）
-        vul_ids = [r.id for r in rows]
-        chain_map = {}
-        for tc in TaintChain.objects.filter(vul_result__in=vul_ids).order_by('vul_result', 'chain_index', 'step_order'):
-            chain_map.setdefault(tc.vul_result, []).append({
-                'type': tc.node_label,
-                'content': tc.node_name or '',
-                'path': tc.file_path or '',
-                'lineno': tc.lineno or 0,
-                'vid': tc.vid,
-                'source_code': tc.source_code or '',
-            })
+        by_result = chain_map(rows, list_view=True)
 
         # 批量获取项目名
         task_ids = list(set(r.scan_task_id for r in rows))
@@ -178,24 +160,7 @@ class VulListView(TemplateView):
             level_str = VUL_LEVEL[rule.level] if rule and rule.level < len(VUL_LEVEL) else ''
             rule_name = rule.rule_name if rule else r.cvi_id
 
-            chains = list(reversed(chain_map.get(r.id, [])))
-            n = len(chains)
-
-            # 构建链摘要: [Sink] name → ... → [Source] name
-            chain_summary = ''
-            if chains:
-                parts = []
-                for i, c in enumerate(chains[:8]):
-                    role = _chain_role(i, n, c['type'])
-                    name = c['content'] or c['type']
-                    fname = (c['path'] or '').split('/')[-1]
-                    if fname:
-                        parts.append(f'{fname}:{c["lineno"]} {name}')
-                    else:
-                        parts.append(name)
-                if n > 8:
-                    parts.append('...')
-                chain_summary = ' → '.join(parts)
+            chains = by_result.get((r.scan_task_id, r.id), [])
 
             task_info = task_project_map.get(r.scan_task_id)
             project_name = get_project_name(task_info.project_id) if task_info else '-'
@@ -227,7 +192,7 @@ class VulListView(TemplateView):
                     and r.verification_status in ('tp', 'fp')
                     and r.ai_verdict != r.verification_status
                 ),
-                'chain_summary': chain_summary,
+                'chain_summary': chain_summary(chains),
                 # '</script>' 会提前终止宿主 <script> 块 → 拆开斜杠（JSON/JS 均合法）
                 'chain_nodes_json': json.dumps(chains, ensure_ascii=False).replace('</script>', '<\\/script>').replace('</Script>', '<\\/Script>').replace('</SCRIPT>', '<\\/SCRIPT>'),
                 'has_chain': len(chains) > 0,

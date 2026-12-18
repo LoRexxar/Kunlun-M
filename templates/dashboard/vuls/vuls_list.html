@@ -603,13 +603,15 @@ function toggleVulDetail(row) {
   }
 }
 
-function getChainRole(idx, total) {
-  if (idx === 0) return 'source';
-  if (idx === total - 1) return 'sink';
+function getChainRole(node) {
+  if (node.conflict) return 'unknown';
+  if (node.position === 0) return 'source';
+  if (node.position === node.size - 1) return 'sink';
   return 'propagation';
 }
 
 function getRoleLabel(role) {
+  if (role === 'unknown') return '顺序未知';
   if (role === 'source') return 'SOURCE';
   if (role === 'sink') return 'SINK';
   return '传播';
@@ -633,7 +635,11 @@ function renderChainPanel(vulId) {
   var html = '';
   for (var i = 0; i < total; i++) {
     var n = nodes[i];
-    var role = getChainRole(i, total);
+    var role = getChainRole(n);
+    if (n.position === 0 && (n.size !== total || n.conflict)) {
+      html += '<div class="node-loc">组 ' + n.chain_index +
+        (n.conflict ? ' · 步号冲突，顺序未知' : '') + '</div>';
+    }
     var fname = (n.path || '').split('/').pop();
     var name = n.content || n.type;
     html += '<div class="km-vul-chain-sidebar-row' + (i === 0 ? ' active' : '') + '" data-idx="' + i + '" onclick="selectChainNode(' + vulId + ',' + i + ')">';
@@ -654,7 +660,7 @@ function selectChainNode(vulId, idx) {
   var nodes = chainDataMap[vulId];
   if (!nodes || !nodes[idx]) return;
   var n = nodes[idx];
-  var role = getChainRole(idx, nodes.length);
+  var role = getChainRole(n);
 
   var sidebar = document.getElementById('chainSidebar_' + vulId);
   sidebar.querySelectorAll('.km-vul-chain-sidebar-row').forEach(function(el) { el.classList.remove('active'); });

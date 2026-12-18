@@ -92,7 +92,8 @@ def _report_dead_code_skips() -> None:
 from utils.status import get_scan_id
 
 from Kunlun_M.settings import RUNNING_PATH
-from web.index.models import ScanResultTask, NewEvilFunc, TaintChain
+from web.index.models import ScanResultTask, NewEvilFunc
+from web.result_chains import ChainWriter
 from web.index.models import check_update_or_new_scanresult
 
 
@@ -4045,6 +4046,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     data = []
     data2 = []
     trigger_rules = []
+    chain_writer = ChainWriter(a_sid, quiet_context)
     for idx, x in enumerate(find_vulnerabilities):
         db_params = x.to_db_params(target_directory=target_directory)
         trigger = db_params['vulfile_path']
@@ -4056,30 +4058,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
         sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
         if sr:
-            step = 0
-            for chain in x.chain:
-                if type(chain) == tuple:
-                    # Fix 43m-2: restore per-node source context for the web
-                    # dataflow panel. Fix 43m blanked it for scan speed; the
-                    # real cost was per-line console logging + uncached file
-                    # reads. quiet_context is silent + per-file cached, so
-                    # persistence keeps its speed while chains regain context.
-                    node_source = quiet_context(chain[2], chain[3])
-                    node_vid = chain[4] if len(chain) >= 5 else None
-                    tc = TaintChain(
-                        scan_task=int(a_sid),
-                        vul_result=sr.id,
-                        chain_index=0,
-                        step_order=step,
-                        node_label=chain[0],
-                        node_name=chain[1],
-                        file_path=chain[2],
-                        lineno=int(float(chain[3])) if chain[3] else 0,
-                        vid=node_vid,
-                        source_code=node_source,
-                    )
-                    tc.save()
-                    step += 1
+            chain_writer.append(sr.id, x.chain)
 
         data.append(row)
         data2.append(row2)
@@ -4212,6 +4191,7 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
     data = []
     data2 = []
     trigger_rules = []
+    chain_writer = ChainWriter(a_sid, quiet_context)
     for idx, x in enumerate(find_vulnerabilities):
 
         db_params = x.to_db_params(target_directory=target_directory)
@@ -4226,30 +4206,7 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
         sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
 
         if sr:
-            step = 0
-            for chain in x.chain:
-                if type(chain) == tuple:
-                    # Fix 43m-2: restore per-node source context for the web
-                    # dataflow panel. Fix 43m blanked it for scan speed; the
-                    # real cost was per-line console logging + uncached file
-                    # reads. quiet_context is silent + per-file cached, so
-                    # persistence keeps its speed while chains regain context.
-                    node_source = quiet_context(chain[2], chain[3])
-                    node_vid = chain[4] if len(chain) >= 5 else None
-                    tc = TaintChain(
-                        scan_task=int(a_sid),
-                        vul_result=sr.id,
-                        chain_index=0,
-                        step_order=step,
-                        node_label=chain[0],
-                        node_name=chain[1],
-                        file_path=chain[2],
-                        lineno=int(float(chain[3])) if chain[3] else 0,
-                        vid=node_vid,
-                        source_code=node_source,
-                    )
-                    tc.save()
-                    step += 1
+            chain_writer.append(sr.id, x.chain)
 
         data.append(row)
         data2.append(row2)
