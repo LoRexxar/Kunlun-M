@@ -26,7 +26,11 @@ def identity(row):
             return None
         sha = actual
     rule, path = row.get("cvi_id"), row.get("vulfile_path")
-    if (valid_id(row.get("scan_project_id")) and digest(sha)
+    if not isinstance(path, str):
+        return None
+    filename, _, line = path.rpartition(":")
+    if (filename.strip() and re.fullmatch(r"[1-9][0-9]*", line)
+            and valid_id(row.get("scan_project_id")) and digest(sha)
             and all(isinstance(s, str) and s.strip() for s in (rule, path))):
         return row["scan_project_id"], rule, path, sha
 
@@ -64,11 +68,10 @@ def compare(snapshot, tasks):
             raise ValueError("任务 ID 重复或任务信息无效")
         export = export_state(task)
         states[tid] = {"状态": status, "导出": export, "有效覆盖条目": 0}
-        if export == "核验一致":
-            for field in ("raw_rows", "unique"):
-                totals[field] += task["export"][field]
         if status != "success" or export != "核验一致":
             continue
+        for field in ("raw_rows", "unique"):
+            totals[field] += task["export"][field]
         if "rows" not in task:
             states[tid]["明细"] = "仅汇总"
             continue

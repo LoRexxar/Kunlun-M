@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 if __package__:
@@ -27,11 +27,31 @@ def pattern(code):
     return hashlib.md5(" ".join(code.split()).encode()).hexdigest()
 
 
-def valid_event(row):
-    return (row["new_status"] in FINAL and row["event_rule"] == row["cvi_id"]
+def timestamp(value):
+    # Django USE_TZ 下 SQLite 保存无时区的 UTC 日期时间。
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def successful(row):
+    start, end = timestamp(row["task_created"]), timestamp(row["finished_at"])
+    return (row["is_finished"] == 1 and row["exit_code"] == 0
+            and row["project_id"] == row["scan_project_id"]
+            and start and end and start <= end)
+
+
+def valid_event(row, cutoff):
+    when = timestamp(row["created_at"])
+    return (row["event_source"] and row["event_source"].strip()
+            and row["event_source"] not in ("undo", "migration", "inherit-rescan")
+            and when and when < cutoff
+            and row["new_status"] in FINAL and row["event_rule"] == row["cvi_id"]
             and row["event_project"] == row["scan_project_id"]
             and row["pattern_hash"] == pattern(row["source_code"])
-            and row["actor"] and row["actor"].strip() and row["created_at"])
+            and row["actor"] and row["actor"].strip())
 
 
 def plan(c, tasks, sources, snapshot, target_like):
@@ -49,7 +69,8 @@ def plan(c, tasks, sources, snapshot, target_like):
     rows = c.execute(f"""
         SELECT r.id, r.scan_task_id, r.scan_project_id, r.cvi_id, r.vulfile_path,
                r.source_code, r.verification_status, r.is_active, t.target_path,
-               e.id event_id, e.new_status, e.actor, e.notes, e.created_at,
+               t.project_id, t.is_finished, t.exit_code, t.finished_at, t.created_at task_created,
+               e.id event_id, e.new_status, e.actor, e.notes, e.created_at, e.source event_source,
                e.scan_project_id event_project, e.cvi_id event_rule, e.pattern_hash
         FROM index_scanresulttask r JOIN index_scantask t ON t.id=r.scan_task_id
         LEFT JOIN verdict_event e ON e.id=(
@@ -72,6 +93,9 @@ def plan(c, tasks, sources, snapshot, target_like):
         if len(candidates) != 1:
             continue
         row = candidates[0]
+        if not successful(row):
+            continue
+        cutoff = timestamp(row["task_created"])
         old = row["verification_status"] or ""
         if old not in ("", "stale"):
             continue
@@ -80,13 +104,15 @@ def plan(c, tasks, sources, snapshot, target_like):
             continue
         src = previous[0] if previous else None
         if src:
-            if (src["scan_task_id"] >= row["scan_task_id"] or not valid_event(src)
+            if (not successful(src) or src["scan_task_id"] >= row["scan_task_id"]
+                    or timestamp(src["finished_at"]) > cutoff or not valid_event(src, cutoff)
+                    or timestamp(src["created_at"]) < timestamp(src["task_created"])
                     or frozen.get(src["id"], key) != key
                     or src["verification_status"] not in (None, "", src["new_status"])):
                 continue
         if row["event_id"] is not None:
             # 任何末事件都阻断跨行回退。旧事件没有完整位置与代码，另核冻结身份。
-            if frozen.get(row["id"]) != key or not valid_event(row):
+            if frozen.get(row["id"]) != key or not valid_event(row, cutoff):
                 continue
             if src and src["new_status"] != row["new_status"]:
                 continue
@@ -98,9 +124,9 @@ def plan(c, tasks, sources, snapshot, target_like):
 
 def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
     moved = Counter()
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with c:
         c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+        now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
         for row, src in plan(c, set(tasks), set(sources), snapshot, target_like):
             status = src["new_status"]
             moved[status] += 1
@@ -109,12 +135,13 @@ def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
             c.execute("""UPDATE index_scanresulttask SET verification_status=?,
                          verification_notes=?, verified_by=?, verified_at=? WHERE id=?""",
                       (status, src["notes"] or "", src["actor"], src["created_at"], row["id"]))
+            origin = "同 ID 历史回放" if row is src else f"来源任务 {src['scan_task_id']}"
             c.execute("""INSERT INTO verdict_event
                          (vul_id, old_status, new_status, source, actor, notes, cvi_id,
                           scan_project_id, pattern_hash, created_at)
                          VALUES (?,?,?,?,?,?,?,?,?,?)""",
                       (row["id"], row["verification_status"] or "", status, "migration", ACTOR,
-                       f"继承行 {src['id']}，事件 {src['event_id']}，任务 {src['scan_task_id']}",
+                       f"{origin}，行 {src['id']}，事件 {src['event_id']}，目标任务 {row['scan_task_id']}",
                        row["cvi_id"], row["scan_project_id"], src["pattern_hash"], now))
     return moved
 

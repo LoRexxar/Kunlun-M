@@ -2,6 +2,10 @@
 import hashlib
 import sqlite3
 import unittest
+from datetime import datetime
+from types import SimpleNamespace
+
+from web.pattern_suggest import _norm_pattern, _votes, _vote_index, suggest_for
 
 from tools.fp_compare import compare
 from tools.verdict_migrate import migrate, pattern
@@ -46,13 +50,28 @@ class CompareTests(unittest.TestCase):
             compare([OLD], [task(), task()])
 
 
+    def test_partial_export_and_path(self):
+        result = compare([OLD], [task(OLD, status="timeout"), task(OLD, id=20, status="failed")])
+        self.assertFalse(result["核验行数"])
+        self.assertEqual(result["身份统计"], {"缺覆盖证据": 1})
+        for path in ("   ", ":1", "a", "a:0", "a:-1", "a:2x", "a:"):
+            row = dict(OLD, vulfile_path=path)
+            self.assertEqual(compare([row], [task(row)])["身份统计"], {"旧身份缺证": 1})
+        row = dict(OLD, vulfile_path=r"C:\dir:a\b:21")
+        self.assertEqual(compare([row], [task(row)])["身份统计"], {"仍见": 1})
+
+
 class MigrationTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")
         self.addCleanup(self.db.close)
         self.db.executescript("""
-            CREATE TABLE index_scantask(id INTEGER PRIMARY KEY, target_path);
-            INSERT INTO index_scantask VALUES (1,'app'),(2,'app'),(3,'app');
+            CREATE TABLE index_scantask(id INTEGER PRIMARY KEY, target_path, project_id,
+                is_finished,exit_code,created_at,finished_at);
+            INSERT INTO index_scantask VALUES
+                (1,'app',2,1,0,'2025-12-01','2025-12-02'),
+                (2,'app',2,1,0,'2026-01-02','2026-01-03'),
+                (3,'app',2,1,0,'2026-01-04','2026-01-05');
             CREATE TABLE index_scanresulttask(id INTEGER PRIMARY KEY, scan_task_id,
                 scan_project_id,cvi_id,vulfile_path,source_code,verification_status,
                 is_active,verification_notes,verified_by,verified_at);
@@ -154,3 +173,89 @@ class MigrationTests(unittest.TestCase):
         self.assertFalse(self.apply([OLD]))
         with self.assertRaises(ValueError):
             migrate(self.db, [2], [2])
+
+    def test_task_eligibility(self):
+        self.row(1, 1, "fp")
+        self.event(1, "fp")
+        for tid in (1, 2):
+            for value in ("is_finished=2", "exit_code=1", "exit_code=NULL", "finished_at=NULL",
+                          "project_id=9", "is_finished=0"):
+                with self.subTest(task=tid, value=value):
+                    self.db.execute(f"UPDATE index_scantask SET {value} WHERE id=?", (tid,))
+                    self.assertFalse(self.apply(dry_run=True))
+                    self.assertFalse(self.apply())
+                    self.db.execute("""UPDATE index_scantask SET is_finished=1,exit_code=0,
+                        project_id=2,finished_at=created_at WHERE id=?""", (tid,))
+        self.db.execute("UPDATE index_scantask SET exit_code=1 WHERE id=1")
+        self.event(7, "fp")
+        self.assertFalse(self.apply([OLD]))
+        self.db.execute("UPDATE index_scantask SET is_finished=2 WHERE id=2")
+        self.db.commit()
+        self.assertFalse(migrate(self.db, [2], snapshot=[OLD]))
+
+    def test_bad_source_not_dropped(self):
+        self.row(1, 1, "fp")
+        self.event(1, "fp")
+        self.db.execute("UPDATE index_scantask SET is_finished=2 WHERE id=2")
+        self.event(7, "fp")
+        self.db.commit()
+        self.assertFalse(migrate(self.db, [3], [1, 2]))
+
+    def test_history_time_and_undo(self):
+        self.event(7, "fp")
+        for change in ("source='undo'", "source='migration'", "source='inherit-rescan'",
+                       "created_at='2026-01-03'", "created_at='invalid'"):
+            self.db.execute(f"UPDATE verdict_event SET source='human', {change}")
+            self.assertFalse(self.apply([OLD]))
+        self.db.execute("UPDATE verdict_event SET created_at='2026-01-01', source='human'")
+        self.assertEqual(self.apply([OLD]), {"fp": 1})
+        note = self.db.execute("SELECT notes FROM verdict_event WHERE source='migration'").fetchone()[0]
+        self.assertIn("同 ID 历史回放", note)
+        self.assertNotIn("来源任务 2", note)
+
+    def test_source_event_audit(self):
+        self.row(1, 1, "fp")
+        self.event(1, "fp")
+        self.db.execute("UPDATE verdict_event SET source='undo'")
+        self.assertFalse(self.apply())
+        self.db.execute("UPDATE verdict_event SET source='human',created_at='2025-01-01'")
+        self.assertFalse(self.apply())
+        self.db.execute("UPDATE verdict_event SET created_at='2026-01-01'")
+        self.assertEqual(self.apply(), {"fp": 1})
+        self.assertEqual(self.db.execute("SELECT verified_at FROM index_scanresulttask WHERE id=7")
+                         .fetchone()[0], "2026-01-01")
+        self.assertIn("来源任务 1", self.db.execute(
+            "SELECT notes FROM verdict_event WHERE source='migration'").fetchone()[0])
+
+
+class DisplayTests(unittest.TestCase):
+    v = SimpleNamespace(**OLD)
+
+    def index(self, *pairs):
+        events = [dict(vul_id=7, source=source, new_status=status, actor=source,
+                       pattern_hash="", cvi_id="42", notes=source, created_at=datetime(2026, 1, 1))
+                  for source, status in reversed(pairs)]
+        return _vote_index(_votes(events), {7: self.v})
+
+    def test_copies_and_undo(self):
+        copies = [("migration", "fp"), ("inherit-rescan", "fp")] * 6
+        for events in (copies, [("human", "fp")] + copies,
+                       [("human", "fp"), ("undo", "fp"), ("human", "fp")]):
+            self.assertFalse(any(self.index(*events).values()))
+
+    def test_independent_dispute(self):
+        index = self.index(("human", "fp"), ("audit", "fp"), ("inherit-rescan", "tp"),
+                           ("manual", "tp"), ("migration", "tp"))
+        suggestion = suggest_for(self.v, index)
+        self.assertEqual((suggestion["n"], suggestion["minor_n"]), (2, 1))
+        self.assertEqual([e["actor"] for e in suggestion["recent_minor"]], ["manual"])
+        key = ("42", _norm_pattern(OLD["source_code"]))
+        self.assertEqual(index["module"][key + ("root/a",)], index["exact"][key])
+
+    def test_rule_total(self):
+        index = self.index(*([("human", "fp")] * 9 + [("audit", "tp"), ("migration", "fp")]))
+        other = SimpleNamespace(cvi_id="42", source_code="other", vulfile_path="else:1")
+        suggestion = suggest_for(other, index)
+        self.assertEqual((suggestion["level"], suggestion["n"]), ("rule", 9))
+        self.assertIn("10 条", suggestion["reason"])
+        self.assertNotIn("人工", suggestion["reason"])

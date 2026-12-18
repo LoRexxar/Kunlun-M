@@ -344,7 +344,7 @@
     <a class="btn btn-sm btn-default" href="?confirm=unconfirmed&level=high">未确认+高危</a>
     <a class="btn btn-sm btn-default" href="?confirm=ai-unanalyzed">AI未分析 {% if ai_pending_count %}<span class="badge bg-secondary ms-1">{{ ai_pending_count }}</span>{% endif %}</a>
     <a class="btn btn-sm {% if f_confirm == 'ai-disagree' %}btn-warning{% else %}btn-default{% endif %}" href="?confirm=ai-disagree" title="AI 与人工标注不一致，需要人裁决的分歧清单">AI分歧 {% if ai_disagree_count %}<span class="badge bg-warning text-dark ms-1">{{ ai_disagree_count }}</span>{% endif %}</a>
-    <a class="btn btn-sm {% if f_confirm == 'ai-skip' %}btn-primary{% else %}btn-default{% endif %}" href="?confirm=ai-skip" title="已有同模式人工判例覆盖，点击确认即完成复核">判例待确认 {% if ai_skip_count %}<span class="badge bg-info ms-1">{{ ai_skip_count }}</span>{% endif %}</a>
+    <a class="btn btn-sm {% if f_confirm == 'ai-skip' %}btn-primary{% else %}btn-default{% endif %}" href="?confirm=ai-skip" title="已有同模式历史判例覆盖，点击确认即完成复核">判例待确认 {% if ai_skip_count %}<span class="badge bg-info ms-1">{{ ai_skip_count }}</span>{% endif %}</a>
     <a class="btn btn-sm btn-default" href="javascript:;" onclick="openDiscussions()" title="经验产出：判定教训/引擎缺陷/裁决台账（存DB）">复盘讨论件</a>
     <a class="btn btn-sm btn-default" href="?confirm=tp">已确认TP</a>
     <a class="btn btn-sm btn-default" href="?confirm=fp">已标记FP</a>
@@ -450,8 +450,8 @@
           </td>
           <td title="{{ r.result_type|escape }} · 规则: {{ r.rule_name|escape }}">
             {{ r.rule_name|truncatechars:16 }}
-            {% if r.cred and r.cred.0 == 2 %}<span class="km-pill km-pill-gray" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 例人工判定 {{ r.cred.1|floatformat:0 }}% 为FP——历史结论回馈，优先级已沉底">FP热</span>
-            {% elif r.cred and r.cred.0 == 0 %}<span class="km-pill km-pill-red" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 例人工判定 ≥90% 为TP——高价值规则，优先级置顶">TP热</span>{% endif %}
+            {% if r.cred and r.cred.0 == 2 %}<span class="km-pill km-pill-gray" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 条判定记录 {{ r.cred.1|floatformat:0 }}% 为FP——历史结论回馈，优先级已沉底">FP热</span>
+            {% elif r.cred and r.cred.0 == 0 %}<span class="km-pill km-pill-red" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 条判定记录 ≥90% 为TP——高价值规则，优先级置顶">TP热</span>{% endif %}
           </td>
           <td>
             {% if r.row_contested %}<span class="vp-pill vp-pill-amber" style="opacity:.8;font-size:.62em"
@@ -930,7 +930,7 @@ function showAiDetail(vulId) {
       var hLabel = d.human_status === 'tp' ? ['人工已确认 TP', '#16a34a'] : d.human_status === 'fp' ? ['人工已判 FP', '#dc2626'] : d.human_status === 'stale' ? ['人工标记过期', '#adb5bd'] : ['未人工复核', '#6b7280'];
       var html = '<div class="vp-compare">';
       html += '<div class="vp-stat-card"><div class="vp-sub">AI 判定</div><strong style="color:' + vLabel[1] + ';font-size:15px;">' + vLabel[0] + '</strong><div class="vp-cmp-sub">置信度 ' + (d.confidence || '-') + (d.severity_adjust ? ' · 建议' + (d.severity_adjust === 'up' ? '升级' : d.severity_adjust === 'down' ? '降级' : '维持') : '') + '</div></div>';
-      html += '<div class="vp-stat-card"><div class="vp-sub">人工判定</div><strong style="color:' + hLabel[1] + ';font-size:15px;">' + hLabel[0] + '</strong>' + (d.disagreed ? '<div class="vp-cmp-sub-warn"><i class="fa fa-exclamation-triangle"></i> 与 AI 分歧</div>' : '') + '</div>';
+      html += '<div class="vp-stat-card"><div class="vp-sub">当前判定</div><strong style="color:' + hLabel[1] + ';font-size:15px;">' + hLabel[0] + '</strong>' + (d.disagreed ? '<div class="vp-cmp-sub-warn"><i class="fa fa-exclamation-triangle"></i> 与 AI 分歧</div>' : '') + '</div>';
       html += '</div>';
       if (d.reasoning) html += '<div class="vp-mb12"><div class="vp-field-label"><i class="fa fa-brain"></i> AI 判定理由</div><div class="vp-note-ai-2">' + escapeHtml(d.reasoning) + '</div></div>';
       if (d.fix) html += '<div class="vp-mb12"><div class="vp-field-label"><i class="fa fa-wrench"></i> 修复建议</div><div class="vp-note-fix-2">' + escapeHtml(d.fix) + '</div></div>';
@@ -1058,7 +1058,7 @@ function applySuggest(vulid, verdict, n, el) {
     return;
   }
   $.post('/dashboard/vuls/' + vulid + '/verify',
-    {action: verdict, notes: '判例批量采纳: 同模式 ' + n + ' 例人工判定', csrfmiddlewaretoken: tok},
+    {action: verdict, notes: '判例采纳: 同结论 ' + n + ' 条判定记录', csrfmiddlewaretoken: tok},
     function(data) {
       if (data.code == 200) {
         el.innerText = '已采纳';
@@ -1079,7 +1079,7 @@ function applySuggestSkip(vulid, el) {
     return;
   }
   $.post('/dashboard/vuls/' + vulid + '/verify',
-    {action: 'fp', notes: '判例队列采纳: 同模式人工判例一致判 FP', csrfmiddlewaretoken: tok},
+    {action: 'fp', notes: '判例队列采纳: 同模式历史判例一致判 FP', csrfmiddlewaretoken: tok},
     function(data) {
       if (data.code == 200) {
         el.innerText = '已采纳';

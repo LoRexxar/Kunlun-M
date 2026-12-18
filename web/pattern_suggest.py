@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""模式判例建议（P3）：基于人工判定历史给未判定漏洞生成"同类判例"建议。
+"""模式判例建议（P3）：基于判定历史给未判定漏洞生成"同类判例"建议。
 
 三级匹配（由强到弱）：
-  exact  — 同规则 + 同源码模式指纹，≥2 条人工结论完全一致
+  exact  — 同规则 + 同源码模式指纹，多数方至少 2 条
   module — 同规则 + 同源码模式 + 同模块目录（前两级路径），≥2 条一致
   rule   — 同规则整体结论倾向（样本 ≥10 且一致率 ≥90%）
 
@@ -11,8 +11,6 @@
 import hashlib
 import re
 from collections import Counter, defaultdict
-
-from web.index.models import ScanResultTask, VerdictEvent
 
 _STALE = ('TP', 'tp', 'stale')
 
@@ -32,44 +30,60 @@ def _module_of(path):
 
 
 def build_suggestion_index():
-    """判定经验索引（账本驱动）。
+    """仅为界面提取判例。按追加顺序倒序读取，撤销前的旧状态不再贡献票数。"""
+    from django.db.models import Q
+    from web.index.models import ScanResultTask, VerdictEvent
 
-    经验单位 = VerdictEvent（判定事件），不是状态快照：同一漏洞多轮判定
-    每轮都贡献一次经验；互斥结论共存，exact 级带 contested 标记（少数派
-    占比 >=20% 时提示争议，而非被多数吞掉）。
-    """
-    from web.verdict_ledger import pattern_verdict_mix
-    exact = {}
-    module = {}
+    events = (VerdictEvent.objects.filter(Q(new_status__in=('tp', 'fp')) | Q(source='undo'))
+              .order_by('-id').values('vul_id', 'cvi_id', 'pattern_hash', 'new_status',
+                                      'source', 'actor', 'notes', 'created_at'))
+    votes = list(_votes(events.iterator()))
+    ids = {e['vul_id'] for e in votes}
+    meta = ScanResultTask.objects.only('id', 'vulfile_path', 'source_code').in_bulk(ids)
+    return _vote_index(votes, meta)
+
+
+def _votes(events):
+    """输入按事件号倒序，撤销和复制事件均不能作为独立判定。"""
+    revoked = set()
+    for event in events:
+        if event['source'] == 'undo':
+            revoked.add(event['vul_id'])
+        elif (event['vul_id'] not in revoked
+              and event['source'] not in ('migration', 'inherit-rescan')):
+            yield event
+
+
+def _vote_index(votes, meta):
+    exact = defaultdict(list)
+    module = defaultdict(list)
     rule_stat = defaultdict(Counter)
-    # 事件源：每条有效判定事件 = 一次经验
-    ev_qs = (VerdictEvent.objects.filter(new_status__in=('tp', 'fp'))
-             .values('vul_id', 'cvi_id', 'pattern_hash', 'new_status'))
-    vul_meta = {}
-    vul_ids = set(e['vul_id'] for e in ev_qs)
-    for v in ScanResultTask.objects.filter(id__in=vul_ids).only('id', 'vulfile_path', 'source_code'):
-        vul_meta[v.id] = v
-    for e in ev_qs:
-        verdict = e['new_status']
-        v = vul_meta.get(e['vul_id'])
-        rule_stat[e['cvi_id']][verdict] += 1
-        pat = e['pattern_hash'] or _norm_pattern(v.source_code if v else '')
-        k1 = (e['cvi_id'], pat)
-        exact.setdefault(k1, Counter())[verdict] += 1
-        k2 = (e['cvi_id'], pat, _module_of(v.vulfile_path if v else ''))
-        module.setdefault(k2, Counter())[verdict] += 1
+    for e in votes:
+        v = meta.get(e['vul_id'])
+        rule = e['cvi_id']
+        rule_stat[rule][e['new_status']] += 1
+        pat = e['pattern_hash']
+        if not pat and v and v.source_code:
+            pat = _norm_pattern(v.source_code)
+        if not pat:
+            continue
+        exact[rule, pat].append(e)
+        if v and v.vulfile_path:
+            module[rule, pat, _module_of(v.vulfile_path)].append(e)
 
     def _consistent(store, min_n=2):
         out = {}
-        for k, c in store.items():
+        for k, group in store.items():
+            c = Counter(e['new_status'] for e in group)
             verdict, n = c.most_common(1)[0]
             if n >= min_n:
                 item = {'verdict': verdict, 'n': n}
                 minor_n = sum(c.values()) - n
                 if minor_n * 5 >= n + minor_n:  # 少数派 >=20% → 争议态
-                    mix = pattern_verdict_mix(k[1], k[0])
-                    item.update(status='contested', minor_n=minor_n,
-                                recent_minor=mix.get('recent_minor_events') or [])
+                    minor = [e for e in group if e['new_status'] != verdict][:3]
+                    item.update(status='contested', minor_n=minor_n, recent_minor=[
+                        {'vul_id': e['vul_id'], 'actor': e['actor'], 'notes': (e['notes'] or '')[:120],
+                         'at': e['created_at'].strftime('%m-%d %H:%M')} for e in minor])
                 else:
                     item['status'] = 'solid'
                 out[k] = item
@@ -81,7 +95,7 @@ def build_suggestion_index():
         if total >= 10:
             verdict, n = c.most_common(1)[0]
             if n * 10 >= total * 9:  # ≥90% 一致
-                rule_tilt[svid] = {'verdict': verdict, 'n': total}
+                rule_tilt[svid] = {'verdict': verdict, 'n': n, 'total': total}
 
     return {
         'exact': _consistent(exact),
@@ -103,17 +117,17 @@ def suggest_for(v, index):
                     'reason': '同模式判定有争议：%d 例 %s vs %d 例反方——请按本项目上下文复核' % (
                         d['n'], d['verdict'].upper(), d.get('minor_n', 0))}
         return {'level': 'exact', 'verdict': d['verdict'], 'n': d['n'],
-                'reason': '同规则同代码模式已有 %d 例人工判定' % d['n']}
+                'reason': '同规则同代码模式已有 %d 条历史判定' % d['n']}
     k2 = (v.cvi_id, pat, _module_of(v.vulfile_path))
     if k2 in index['module']:
         d = index['module'][k2]
         return {'level': 'module', 'verdict': d['verdict'], 'n': d['n'],
-                'reason': '同模块同模式已有 %d 例人工判定' % d['n']}
+                'reason': '同模块同模式已有 %d 条历史判定' % d['n']}
     if v.cvi_id in index['rule']:
         d = index['rule'][v.cvi_id]
         return {'level': 'rule', 'verdict': d['verdict'], 'n': d['n'],
-                'reason': '该规则历史 %d 例人工判定 %s 占绝对多数' % (
-                    d['n'], 'FP' if d['verdict'] == 'fp' else 'TP')}
+                'reason': '该规则 %d 条历史判定中有 %d 条为 %s' % (
+                    d['total'], d['n'], 'FP' if d['verdict'] == 'fp' else 'TP')}
     return None
 
 
@@ -124,6 +138,7 @@ def rule_credibility():
     - 否则 neutral
     返回 {svid: (tier, fp_ratio, n)}；tier: 0=tp-heavy 1=neutral 2=fp-heavy
     """
+    from web.index.models import ScanResultTask
     stat = defaultdict(Counter)
     qs = (ScanResultTask.objects.filter(is_active=1)
           .exclude(verification_status='')
