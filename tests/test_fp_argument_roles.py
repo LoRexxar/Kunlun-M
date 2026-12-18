@@ -373,6 +373,48 @@ def test_php_numeric_output_only_proves_the_whole_expression(tmp_path):
     assert found == [(n, n <= 4) for n in range(2, 11)] + [(11, True), (11, False)]
 
 
+def test_php_numeric_output_integer_choices(tmp_path, monkeypatch):
+    """条件只选整数。拼接或并列输出中的其他值仍需单独检查。"""
+    from core import scanner
+    from core.graph import graph_pipeline
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "counts.php"
+    sample.write_text("""<?php
+echo 'Stock ' . ($_GET['qty'] ? 12 : 18);
+print 'Page ' . ($_GET['page'] ? 0 : 1);
+echo 'Temp ' . ($_GET['qty'] ? -1 : 0);
+echo 'Units ' . ($_GET['qty'] ? (int)$_GET['qty'] : 18);
+echo 'Stock ' . ($_GET['qty'] ? 15 : 25) . ' / ' . ($_GET['page'] ? 1 : 2);
+echo 'Stock ' . ($_GET['qty'] ?: 18);
+echo 'Stock ' . ($_GET['qty'] ? $_GET['label'] : 18);
+echo 'Stock ' . ($_GET['qty'] ? 12 : $_GET['label']);
+echo $_GET['label'] . ($_GET['qty'] ? 12 : 18);
+echo 'Stock ' . ($_GET['qty'] ? 12 : 18), $_GET['label'];
+echo 'Stock ' . ($_GET['qty'] ? 12 : 18) . $_GET['label'];
+echo 'Stock ' . ($_GET['qty'] ? caption($_GET['label']) : 18);
+echo 'Stock ' . ($_GET['qty'] ? $box->value : 18);
+echo 'Stock ' . ($_GET['qty'] ? $_GET['first'] + $_GET['second'] : 18);
+echo $_GET['label'];
+""", encoding="utf-8")
+    files = [(".php", {"list": [str(sample)], "count": 1})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [v["lineno"] for v in calls if analyzer._php_numeric_output(v.index)] == [2, 3, 4, 5, 6]
+
+    # 使用同一份真实语法图，隔离图索引和结果存储，核对最终回执。
+    receipts = []
+    monkeypatch.setattr(graph_pipeline, "build_ast_graph", lambda **kwargs: graph)
+    monkeypatch.setattr(scanner, "check_update_or_new_scanresult", lambda **kwargs: None)
+    monkeypatch.setattr(scanner.Running, "data", lambda self, data: receipts.append(data))
+    assert scanner.scan(str(tmp_path), s_sid="counts", language=["php"], files=files,
+                        special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
+    assert receipts[-1]["code"] == 1001
+    rows = receipts[-1]["result"]["vulnerabilities"]
+    assert sorted(int(r["line_number"]) for r in rows) == list(range(7, 17))
+
+
 def test_php_format_requires_complete_integer_conversions(tmp_path):
     from core.graph.graph_analyzer import GraphAnalyzer
     from core.graph.graph_pipeline import build_ast_graph

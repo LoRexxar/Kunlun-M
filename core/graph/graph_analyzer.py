@@ -10918,6 +10918,8 @@ class GraphAnalyzer:
         args = [e.target for e in self._edge_out(vid, "ast") if _vattr(e, "role", "") == "arg"]
         if len(args) != 1:
             return False
+        if _vattr(call, "integer_choice_output", "") == "yes":
+            return True
         root = self.graph.vs[args[0]]
         if (_vattr(root, "raw_type", "") == "FunctionCall"
                 and _vattr(root, "fixed_output_slots", "") == "fixed"):

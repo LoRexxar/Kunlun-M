@@ -112,6 +112,30 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
+def _integer_choice_output(expr):
+    """完整输出只由固定文本和整数二选一组成。原始语法树能区分 0 与缺省分支。"""
+    def integer(value):
+        return (type(value) is int
+                or (isinstance(value, phpast.UnaryOp) and value.op in ('+', '-')
+                    and type(value.expr) is int)
+                or (isinstance(value, phpast.Cast) and value.type in ('int', 'integer')))
+
+    pending = [expr]
+    has_choice = False
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            continue
+        if isinstance(part, phpast.BinaryOp) and part.op == '.':
+            pending.extend((part.left, part.right))
+        elif (isinstance(part, phpast.TernaryOp)
+              and integer(part.iftrue) and integer(part.iffalse)):
+            has_choice = True
+        else:
+            return False
+    return has_choice
+
+
 def _sprintf_slots(node, literal=None):
     """完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
     if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
@@ -1030,6 +1054,14 @@ class Normalizer:
         elif node_type_name == "ListAssignment":
             op_type = OperatorType.ASSIGN
 
+        output_attrs = {}
+        if node_type_name == "Echo":
+            output_attrs["output_count"] = len(node.nodes)
+            if len(node.nodes) == 1 and _integer_choice_output(node.nodes[0]):
+                output_attrs["integer_choice_output"] = "yes"
+        elif node_type_name == "Print" and _integer_choice_output(node.node):
+            output_attrs["integer_choice_output"] = "yes"
+
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": op_name,
@@ -1040,8 +1072,7 @@ class Normalizer:
                 "type": op_type.value,
                 "operator": op_symbol,
                 "raw_type": node_type_name,
-                # 多值输出中，缺失的子节点不能被误当成只有一个输出值。
-                **({"output_count": len(node.nodes)} if node_type_name == "Echo" else {}),
+                **output_attrs,
             },
         })
 
