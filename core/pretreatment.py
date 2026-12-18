@@ -6,7 +6,7 @@
 # @Contact : lorexxar@gmail.com
 
 
-from phply.phplex import lexer  # 词法分析
+from core.php_lexer import PhpLexerUnderflow, new_php_lexer
 from phply.phpparse import make_parser  # 语法分析
 from phply import phpast as php
 
@@ -274,7 +274,7 @@ class Pretreatment(object):
         - PHP8.5 pipe operator、clone with arguments
         """
         repaired_content = code_content
-        token_stream = lexer.clone()
+        token_stream = new_php_lexer()
         token_stream.input(code_content)
 
         tokens = []
@@ -350,7 +350,7 @@ class Pretreatment(object):
                     try:
                         if not self.is_unprecom:
                             parser = make_parser()
-                            all_nodes = parser.parse(code_content, debug=False, lexer=lexer.clone(), tracking=True)
+                            all_nodes = parser.parse(code_content, debug=False, lexer=new_php_lexer(), tracking=True)
                         else:
                             all_nodes = []
 
@@ -362,6 +362,10 @@ class Pretreatment(object):
                         self.pre_result[filepath]['parse_status'] = 'ok' if not self.is_unprecom else 'unprecom'
                         continue  # 解析成功，跳过 repair 逻辑
 
+                    except PhpLexerUnderflow as e:
+                        logger.warning('[AST] [ERROR] parser %s: %s', filepath, e)
+                        self.pre_result[filepath]['parse_status'] = 'lexer_underflow'
+                        continue
                     except (SyntaxError, AssertionError) as e:
                         if isinstance(e, AssertionError):
                             logger.warning('[AST] [ERROR] parser {}: {}'.format(filepath, traceback.format_exc()))
@@ -388,7 +392,7 @@ class Pretreatment(object):
 
                     try:
                         parser = make_parser()
-                        all_nodes = parser.parse(repaired_code_content, debug=False, lexer=lexer.clone(), tracking=True)
+                        all_nodes = parser.parse(repaired_code_content, debug=False, lexer=new_php_lexer(), tracking=True)
                         logger.warning('[AST] [INFO] parser {} fallback with callable-variable repair'.format(filepath))
                         self.pre_result[filepath]['ast_nodes'] = all_nodes
                         self.pre_result[filepath]['parse_status'] = 'ok_repaired'

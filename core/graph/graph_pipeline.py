@@ -239,9 +239,9 @@ def _parse_source(filepath: str, language: str):
     try:
         if language == "php":
             from phply.phpparse import make_parser
-            from phply.phplex import lexer
+            from core.php_lexer import new_php_lexer
             parser = make_parser()
-            return parser.parse(code, debug=False, lexer=lexer.clone(), tracking=True)
+            return parser.parse(code, debug=False, lexer=new_php_lexer(), tracking=True)
 
         elif language == "java":
             import javalang.parse
