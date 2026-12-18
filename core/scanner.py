@@ -3523,7 +3523,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # 回溯的其他分支可能再次命中操作数，按实际输出根节点复核。
                         if (lang == 'php' and sink_name_lower in ('echo', 'print')
                                 and str(getattr(candidate_rule, 'svid', '')) in ('1000', '10002')
-                                and analyzer._php_numeric_output(sink['vid'])):
+                                and analyzer._php_proven_output(sink['vid'])):
                             continue
                         # 多规则共用 header 节点时，固定相对地址只排除重定向规则。
                         if (lang == 'php' and sink_name_lower == 'header'

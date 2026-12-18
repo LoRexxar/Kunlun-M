@@ -10906,6 +10906,10 @@ class GraphAnalyzer:
 
     def _php_numeric_output(self, vid: int) -> bool:
         """仅接受整个输出的数值证明，或整数与固定文本组成的完整格式。"""
+        return self._php_proven_output(vid, include_labels=False)
+
+    def _php_proven_output(self, vid: int, *, include_labels=True) -> bool:
+        """仅在完整单值输出上使用文案证明，不把字符串标记为数值。"""
         if self.language != "php":
             return False
         call = self.graph.vs[vid]
@@ -10919,6 +10923,8 @@ class GraphAnalyzer:
         if len(args) != 1:
             return False
         if _vattr(call, "integer_choice_output", "") == "yes":
+            return True
+        if include_labels and _vattr(call, "label_choice_output", "") in ("text", "mixed"):
             return True
         root = self.graph.vs[args[0]]
         if (_vattr(root, "raw_type", "") == "FunctionCall"

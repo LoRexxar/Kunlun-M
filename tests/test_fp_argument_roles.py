@@ -374,7 +374,7 @@ def test_php_numeric_output_only_proves_the_whole_expression(tmp_path):
 
 
 def test_php_numeric_output_integer_choices(tmp_path, monkeypatch):
-    """条件只选整数。拼接或并列输出中的其他值仍需单独检查。"""
+    """分别核对整数与文案证明，拼接、并列和同一行其他输出不能借用证明。"""
     from core import scanner
     from core.graph import graph_pipeline
     from core.graph.graph_analyzer import GraphAnalyzer
@@ -403,12 +403,28 @@ echo 'Page ' . ($_GET['page'] + 1);
 echo 'Page ' . ($_GET['page'] ? 1 + $_GET['page'] : 0);
 echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : $_GET['label']);
 echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : 1) . $_GET['label'];
+echo 'State ' . ($_GET['qty'] ? 'in' : 'out');
+print 'Unit ' . (($_GET['qty'] ? 'kg' : '')) . '.';
+echo 'Count ' . ($_GET['qty'] ? 0 : 'none');
+echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] : 'last');
+echo 'Stock ' . ($_GET['qty'] ? ($_GET['page'] ? 'few' : 'many') : 'empty');
+echo 'State ' . ($_GET['qty'] ?: 'out');
+echo 'State ' . ($_GET['qty'] ? $_GET['label'] : 'out');
+echo 'State ' . ($_GET['qty'] ? 'in' : caption('out'));
+echo 'State ' . ($_GET['qty'] ? $box->value : 'out');
+echo 'State ' . ($_GET['qty'] ? "Item {$_GET['label']}" : 'out');
+echo 'State ' . ($_GET['qty'] ? 'in' : 'out') . $_GET['label'];
+echo 'State ' . ($_GET['qty'] ? 'in' : 'out'), $_GET['label'];
+echo 'State ' . ($_GET['qty'] ? 'in' : 'out'); print $_GET['label'];
+print $_GET['label']; echo 'State ' . ($_GET['qty'] ? 'in' : 'out');
 """, encoding="utf-8")
     files = [(".php", {"list": [str(sample)], "count": 1})]
     graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
     analyzer = GraphAnalyzer(graph, language="php")
     calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
     assert [v["lineno"] for v in calls if analyzer._php_numeric_output(v.index)] == list(range(2, 10))
+    assert [v["lineno"] for v in calls if analyzer._php_proven_output(v.index)] == (
+        list(range(2, 10)) + list(range(24, 29)) + [36, 37])
 
     # 使用同一份真实语法图，隔离图索引和结果存储，核对最终回执。
     receipts = []
@@ -419,7 +435,8 @@ echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : 1) . $_GET['label'];
                         special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
     assert receipts[-1]["code"] == 1001
     rows = receipts[-1]["result"]["vulnerabilities"]
-    assert sorted(int(r["line_number"]) for r in rows) == list(range(10, 24))
+    assert sorted(int(r["line_number"]) for r in rows) == list(range(10, 24)) + list(range(29, 38))
+    assert [r["code_content"] for r in rows if int(r["line_number"]) >= 36] == ["print", "print"]
 
 
 def test_php_format_requires_complete_integer_conversions(tmp_path):

@@ -112,8 +112,8 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
-def _integer_choice_output(expr):
-    """完整输出只由固定文本和数值二选一组成。原始语法树能区分 0 与缺省分支。"""
+def _choice_output_kind(expr):
+    """检查所有可显示的分支。条件只负责选择，简写条件本身也会显示。"""
     def integer(value):
         return (type(value) is int
                 or (isinstance(value, phpast.UnaryOp) and value.op in ('+', '-')
@@ -126,20 +126,28 @@ def _integer_choice_output(expr):
             isinstance(value, phpast.BinaryOp) and value.op in ('+', '-', '*')
             and integer(value.left) and integer(value.right))
 
-    pending = [expr]
-    has_choice = False
+    pending = [(expr, False)]
+    text = number = False
     while pending:
-        part = pending.pop()
+        part, in_choice = pending.pop()
         if isinstance(part, str):
-            continue
-        if isinstance(part, phpast.BinaryOp) and part.op == '.':
-            pending.extend((part.left, part.right))
-        elif (isinstance(part, phpast.TernaryOp)
-              and numeric_branch(part.iftrue) and numeric_branch(part.iffalse)):
-            has_choice = True
+            text |= in_choice
+        elif isinstance(part, phpast.BinaryOp) and part.op == '.':
+            # 拼接结果是文字。数值证明只用于三元分支本身，不能借给任意拼接项。
+            text |= in_choice
+            pending.extend(((part.left, False), (part.right, False)))
+        elif isinstance(part, phpast.TernaryOp):
+            # 空字符串和零都是有效的显式分支，只有 None 表示省略。
+            if part.iftrue is None:
+                return None
+            pending.extend(((part.iftrue, True), (part.iffalse, True)))
+        elif in_choice and numeric_branch(part):
+            number = True
         else:
-            return False
-    return has_choice
+            return None
+    if text:
+        return 'mixed' if number else 'text'
+    return 'numeric' if number else None
 
 
 def _sprintf_slots(node, literal=None):
@@ -1063,10 +1071,12 @@ class Normalizer:
         output_attrs = {}
         if node_type_name == "Echo":
             output_attrs["output_count"] = len(node.nodes)
-            if len(node.nodes) == 1 and _integer_choice_output(node.nodes[0]):
+        if node_type_name == "Print" or (node_type_name == "Echo" and len(node.nodes) == 1):
+            kind = _choice_output_kind(node.node if node_type_name == "Print" else node.nodes[0])
+            if kind == "numeric":
                 output_attrs["integer_choice_output"] = "yes"
-        elif node_type_name == "Print" and _integer_choice_output(node.node):
-            output_attrs["integer_choice_output"] = "yes"
+            elif kind:
+                output_attrs["label_choice_output"] = kind
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
