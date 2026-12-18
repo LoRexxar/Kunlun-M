@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 
 __all__ = ["build_ast_graph", "load_cached_graph"]
 
+# PHP 输出语义第一版包含完整整数条件文案证明，独立于输入文件摘要。
+_PHP_OUTPUT_VERSION = 1
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -579,6 +582,9 @@ def build_ast_graph(
                 errors += 1
 
     graph = builder.build()
+    # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
+    if normalizer_cache.get("php") is not None:
+        graph["php_output_version"] = _PHP_OUTPUT_VERSION
 
     # ── 数据流分析（按语言分别运行） ──
     edge_count_before = graph.ecount()
@@ -741,8 +747,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     查找逻辑：
       1. 查 workspace kunlun.db 的 scans 表，找 target 匹配的最新记录
-      2. 验证 graphmlz 文件存在且 content_hash 一致（AstGraphIO.load 内置校验）
-      3. 检查源文件是否有变动（对比 FileHash 表中记录的 MD5 与当前文件 MD5）
+      2. 按语言核对输入摘要，加载图并校验内容哈希和 PHP 输出语义版本
+      3. 未指定语言时，另按 FileHash 记录核对源文件内容
       4. 全部通过 → 返回加载的图 + 缓存元信息
       5. 任一不通过 → 返回 (None, info_dict)
 
@@ -813,6 +819,13 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         logger.warning("[GraphPipeline] Cached graph failed hash validation: %s", graph_path)
         info["reason"] = "hash_mismatch"
         return None, info
+
+    # 只限制复用，不影响 AstGraphIO 对历史任务图的直接读取。
+    if "php" in (scope or info["language"] or "").lower().split(","):
+        if ("php_output_version" not in graph.attributes()
+                or graph["php_output_version"] != _PHP_OUTPUT_VERSION):
+            info["reason"] = "php_output_version_changed"
+            return None, info
 
     if scope:
         return graph, info
