@@ -18,6 +18,7 @@ import re
 from collections import Counter
 from codecs import open
 from datetime import datetime
+from tempfile import NamedTemporaryFile
 
 from prettytable import PrettyTable
 
@@ -645,24 +646,44 @@ def _render_html(report, template_path=None):
     )
 
 
+# 空列表没有首行，沿用标准结果经过归一化后的列顺序。
+_EMPTY_CSV_HEADER = (
+    'target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_path',
+    'id', 'indirect_map', 'is_unconfirm', 'language', 'line_number', 'location',
+    'relative_file', 'rule_name', 'severity',
+)
+
+
 def dict_to_csv(vul_list, filename):
-    """
-    Write scan result to file.
-    :param vul_list:a list which contains dicts
-    :param filename:
-    :return:
-    """
-    # 排序并将 target 调整到第一列
-    header = sorted(vul_list[0].keys())
-    header.remove('target')
-    header.insert(0, 'target')
-
-    # 去除列表中的换行符
-
-    with open(filename, 'w', encoding='utf-8', errors='ignore') as f:
+    """先写完同目录临时文件，再替换指定输出，避免失败时截断上一份报告。"""
+    if not isinstance(vul_list, list):
+        raise ValueError('CSV 数据必须是列表')
+    header = _EMPTY_CSV_HEADER
+    if vul_list:
+        fields = vul_list[0].keys()
+        if 'target' not in fields or any(row.keys() - fields for row in vul_list):
+            raise ValueError('CSV 数据与首行字段不一致')
+        header = ['target'] + sorted(fields - {'target'})
+    with NamedTemporaryFile(mode='w', encoding='utf-8', newline='', delete=False,
+                            dir=os.path.dirname(os.path.abspath(filename)), suffix='.tmp') as f:
         csv_writer = csv.DictWriter(f, header)
         csv_writer.writeheader()
         csv_writer.writerows(vul_list)
+    os.replace(f.name, filename)
+
+
+def _export_csv(data, target, filename):
+    """只接受成功结束的任务回执，区分空列表和缺失结果。"""
+    if not isinstance(data, dict) or type(data.get('code')) is not int or data['code'] != 1001:
+        raise ValueError('CSV 导出缺少任务成功回执')
+    result = data.get('result')
+    rows = result.get('vulnerabilities') if isinstance(result, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r for r in rows):
+        raise ValueError('CSV 导出缺少有效结果列表')
+    rows = _normalize_vulnerabilities(rows, result.get('target_directory') or '')
+    for row in rows:
+        row['target'] = target
+    dict_to_csv(rows, filename)
 
 
 def dict_to_pretty_table(vul_list):
@@ -716,10 +737,18 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
         logger.warn("[EXPORT] {} not found".format(scan_data_file))
         return False
 
+    if output_format in ('csv', 'CSV'):
+        try:
+            with open(scan_data_file, 'r', encoding='utf-8') as f:
+                _export_csv(json.load(f), target, filename)
+        except (OSError, ValueError, TypeError, csv.Error) as exc:
+            logger.error('[EXPORT] CSV 导出失败：%s', exc)
+            return False
+        logger.info('[EXPORT] CSV 已导出至 %s', filename)
+        return True
+
     with open(scan_data_file, 'r') as f:
         scan_data = json.load(f).get('result')
-
-    os.chdir(EXPORT_PATH)
     scan_data['target'] = target
 
     target_directory = scan_data.get("target_directory") or ""
@@ -783,14 +812,6 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
                 f.seek(0)
                 f.truncate()
                 f.writelines(results)
-
-    elif output_format == 'csv' or output_format == 'CSV':
-        if len(rich_scan_data.get("vulnerabilities") or []) == 0:
-            logger.info("[EXPORT] Not found vulnerability, break export...")
-            return False
-        for vul in rich_scan_data.get('vulnerabilities'):
-            vul['target'] = rich_scan_data.get('target')
-        dict_to_csv(rich_scan_data.get('vulnerabilities'), filename)
 
     elif output_format in ['md', 'markdown', 'MD', 'MARKDOWN']:
         with open(filename, 'w+', encoding='utf-8', errors='ignore') as f:

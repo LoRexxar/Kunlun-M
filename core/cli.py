@@ -373,7 +373,10 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         raise
 
     # 输出写入文件
-    write_to_file(target=target, sid=s_sid, output_format=formatter, filename=output, template_path=template_path)
+    exported = write_to_file(target=target, sid=s_sid, output_format=formatter,
+                             filename=output, template_path=template_path)
+    if formatter in ('csv', 'CSV') and not exported:
+        raise RuntimeError('CSV 导出失败，请检查任务回执及输出路径')
 
 
 def show_info(type, key):
