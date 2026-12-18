@@ -30,6 +30,8 @@ echo 'Stock ' . ($qty ? 12 : 18);
 echo 'Temp ' . ($qty ? -1 : 0);
 echo 'Stock ' . ($qty ? $label : 18);
 echo 'Page ' . ($qty ? 1 : 2) . $label;
+echo 'Page ' . ($qty ? (int)$qty + 1 : 1);
+echo 'Page ' . ($qty ? $qty + 1 : 1);
 """, encoding='utf-8')
     files = [('.php', {'list': [str(sample)]})]
     digest = pipeline.scan_input_digest(target, files)
@@ -49,7 +51,11 @@ echo 'Page ' . ($qty ? 1 : 2) . $label;
                 for v in graph.vs.select(type_eq='call', name_eq='echo')]
 
     cold = pipeline.build_ast_graph(files=files, language=['php'])
-    assert decisions(cold) == [True, True, False, False]
+    assert decisions(cold) == [True, True, False, False, True, False]
+    previous = ig.Graph(1)
+    previous['php_output_version'] = 1
+    pipeline.save_scan_graph(previous, 1, target, ['php'], digest, 1)
+    assert pipeline.load_cached_graph(target, 'php', digest)[1]['reason'] == 'php_output_version_changed'
     graph = cold
     for scan_id in (2, 3):
         pipeline.save_scan_graph(graph, scan_id, target, ['php'], digest, 1)

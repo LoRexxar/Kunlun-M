@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 
 __all__ = ["build_ast_graph", "load_cached_graph"]
 
-# PHP 输出语义第一版包含完整整数条件文案证明，独立于输入文件摘要。
-_PHP_OUTPUT_VERSION = 1
+# 第二版支持条件文案中的双整数运算，独立于输入文件摘要。
+_PHP_OUTPUT_VERSION = 2
 
 
 # ---------------------------------------------------------------------------

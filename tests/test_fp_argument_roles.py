@@ -386,6 +386,9 @@ print 'Page ' . ($_GET['page'] ? 0 : 1);
 echo 'Temp ' . ($_GET['qty'] ? -1 : 0);
 echo 'Units ' . ($_GET['qty'] ? (int)$_GET['qty'] : 18);
 echo 'Stock ' . ($_GET['qty'] ? 15 : 25) . ' / ' . ($_GET['page'] ? 1 : 2);
+echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : 1);
+print 'Page ' . ($_GET['page'] ? 1 : 1 - (int)$_GET['page']);
+echo 'Stock ' . ($_GET['qty'] ? 2 * (int)$_GET['qty'] : 0);
 echo 'Stock ' . ($_GET['qty'] ?: 18);
 echo 'Stock ' . ($_GET['qty'] ? $_GET['label'] : 18);
 echo 'Stock ' . ($_GET['qty'] ? 12 : $_GET['label']);
@@ -396,12 +399,16 @@ echo 'Stock ' . ($_GET['qty'] ? caption($_GET['label']) : 18);
 echo 'Stock ' . ($_GET['qty'] ? $box->value : 18);
 echo 'Stock ' . ($_GET['qty'] ? $_GET['first'] + $_GET['second'] : 18);
 echo $_GET['label'];
+echo 'Page ' . ($_GET['page'] + 1);
+echo 'Page ' . ($_GET['page'] ? 1 + $_GET['page'] : 0);
+echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : $_GET['label']);
+echo 'Page ' . ($_GET['page'] ? (int)$_GET['page'] + 1 : 1) . $_GET['label'];
 """, encoding="utf-8")
     files = [(".php", {"list": [str(sample)], "count": 1})]
     graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
     analyzer = GraphAnalyzer(graph, language="php")
     calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
-    assert [v["lineno"] for v in calls if analyzer._php_numeric_output(v.index)] == [2, 3, 4, 5, 6]
+    assert [v["lineno"] for v in calls if analyzer._php_numeric_output(v.index)] == list(range(2, 10))
 
     # 使用同一份真实语法图，隔离图索引和结果存储，核对最终回执。
     receipts = []
@@ -412,7 +419,7 @@ echo $_GET['label'];
                         special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
     assert receipts[-1]["code"] == 1001
     rows = receipts[-1]["result"]["vulnerabilities"]
-    assert sorted(int(r["line_number"]) for r in rows) == list(range(7, 17))
+    assert sorted(int(r["line_number"]) for r in rows) == list(range(10, 24))
 
 
 def test_php_format_requires_complete_integer_conversions(tmp_path):

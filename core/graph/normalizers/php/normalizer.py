@@ -113,12 +113,18 @@ def _literal_predecessors(statements):
 
 
 def _integer_choice_output(expr):
-    """完整输出只由固定文本和整数二选一组成。原始语法树能区分 0 与缺省分支。"""
+    """完整输出只由固定文本和数值二选一组成。原始语法树能区分 0 与缺省分支。"""
     def integer(value):
         return (type(value) is int
                 or (isinstance(value, phpast.UnaryOp) and value.op in ('+', '-')
                     and type(value.expr) is int)
                 or (isinstance(value, phpast.Cast) and value.type in ('int', 'integer')))
+
+    def numeric_branch(value):
+        # 只证明一层双整数运算。溢出时结果可为浮点数，仍然是数值。
+        return integer(value) or (
+            isinstance(value, phpast.BinaryOp) and value.op in ('+', '-', '*')
+            and integer(value.left) and integer(value.right))
 
     pending = [expr]
     has_choice = False
@@ -129,7 +135,7 @@ def _integer_choice_output(expr):
         if isinstance(part, phpast.BinaryOp) and part.op == '.':
             pending.extend((part.left, part.right))
         elif (isinstance(part, phpast.TernaryOp)
-              and integer(part.iftrue) and integer(part.iffalse)):
+              and numeric_branch(part.iftrue) and numeric_branch(part.iffalse)):
             has_choice = True
         else:
             return False
