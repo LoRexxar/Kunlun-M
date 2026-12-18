@@ -17,7 +17,7 @@ import hashlib
 from typing import Dict, List, Optional, Set
 
 from phply import phpast as php
-from phply.phplex import lexer as _php_lexer
+from core.php_lexer import new_php_lexer
 from phply.phpparse import make_parser
 
 from core.core_engine.function_summary import FileSummary, FunctionSummary, ReturnFlowItem
@@ -556,7 +556,7 @@ def generate_file_summaries(file_path: str, file_content: str) -> FileSummary:
     try:
         parser = make_parser()
         ast_nodes = parser.parse(
-            file_content, debug=False, lexer=_php_lexer.clone(), tracking=True,
+            file_content, debug=False, lexer=new_php_lexer(), tracking=True,
         )
     except Exception as e:
         logger.warning(f"解析 PHP 文件失败 {file_path}: {e}")
