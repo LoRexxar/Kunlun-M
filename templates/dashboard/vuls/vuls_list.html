@@ -605,12 +605,14 @@ function toggleVulDetail(row) {
 
 function getChainRole(node) {
   if (node.conflict) return 'unknown';
+  if (node.type === 'branch') return 'branch';
   if (node.position === 0) return 'source';
   if (node.position === node.size - 1) return 'sink';
   return 'propagation';
 }
 
 function getRoleLabel(role) {
+  if (role === 'branch') return '分支';
   if (role === 'unknown') return '顺序未知';
   if (role === 'source') return 'SOURCE';
   if (role === 'sink') return 'SINK';

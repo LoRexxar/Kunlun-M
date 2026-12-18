@@ -417,6 +417,10 @@ echo 'State ' . ($_GET['qty'] ? 'in' : 'out') . $_GET['label'];
 echo 'State ' . ($_GET['qty'] ? 'in' : 'out'), $_GET['label'];
 echo 'State ' . ($_GET['qty'] ? 'in' : 'out'); print $_GET['label'];
 print $_GET['label']; echo 'State ' . ($_GET['qty'] ? 'in' : 'out');
+echo 'Item ' . ($_GET['qty'] ? $_GET['label'] : $_GET['page']); print $_GET['page'];
+echo 'Item ' . ($_GET['qty'] ? 'empty' : $_GET['qty']);
+echo 'Item ' . ($_GET['qty'] ? $_GET[$_GET['label']] : 'empty');
+echo 'Item ' . ($_GET['qty'] ? $_GET['unconfirmed'] : 'empty');
 """, encoding="utf-8")
     files = [(".php", {"list": [str(sample)], "count": 1})]
     graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
@@ -435,8 +439,20 @@ print $_GET['label']; echo 'State ' . ($_GET['qty'] ? 'in' : 'out');
                         special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
     assert receipts[-1]["code"] == 1001
     rows = receipts[-1]["result"]["vulnerabilities"]
-    assert sorted(int(r["line_number"]) for r in rows) == list(range(10, 24)) + list(range(29, 38))
-    assert [r["code_content"] for r in rows if int(r["line_number"]) >= 36] == ["print", "print"]
+    assert sorted(int(r["line_number"]) for r in rows) == list(range(10, 24)) + list(range(29, 38)) + [38, 38, 39, 40, 41]
+    assert [r["code_content"] for r in rows if 36 <= int(r["line_number"]) <= 37] == ["print", "print"]
+
+    # 回执说明区分条件和显示值，保留原分支节点及同一行的独立输出。
+    by_call = {(int(r["line_number"]), r["code_content"]): r for r in rows}
+    detail = {line: r["analysis"] for (line, call), r in by_call.items() if call == "echo"}
+    assert "真分支显示 $_GET 的 qty 项" in detail[29]
+    assert detail[30] == "选择条件为 $_GET 的 qty 项，真分支显示 $_GET 的 label 项，假分支显示 固定值"
+    assert by_call[30, "echo"]["chain"][-1][:2] == ("branch", "$_GET[qty]")
+    assert all("来源未知" in detail[n] for n in (31, 32, 33, 40))
+    assert "真分支显示 $_GET 的 label 项，假分支显示 $_GET 的 page 项" in detail[38]
+    assert "选择条件" not in by_call[38, "print"]["analysis"]
+    assert "假分支显示 $_GET 的 qty 项" in detail[39]
+    assert "unconfirmed" in detail[41] and by_call[41, "echo"]["is_unconfirm"] is False
 
 
 def test_php_format_requires_complete_integer_conversions(tmp_path):

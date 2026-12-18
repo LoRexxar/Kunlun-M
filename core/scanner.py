@@ -3703,11 +3703,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         continue
 
                     # 构建污点传播链
+                    explanation = None
                     if (lang == 'php' and sink_name_lower in ('echo', 'print')
                             and str(matched_rule.svid) in ('1000', '10002')):
                         origin = analyzer._php_format_origin(sink['vid'])
                         if origin is not None:
                             result = origin
+                        explanation = analyzer._php_choice_explanation(sink['vid'], result.path)
                     chain = []
                     for vid in result.path:
                         v = graph.vs[vid]
@@ -3730,6 +3732,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         author=matched_rule.author
                     )
                     vuln.analysis = result.reason
+                    if explanation:
+                        # 确认状态由原判定推断，不能受展示文字中变量名影响。
+                        original_status = vuln.is_unconfirmed
+                        vuln.analysis = explanation
+                        if vuln.is_unconfirmed != original_status:
+                            vuln.is_unconfirm = original_status
                     vuln.chain = chain
                     find_vulnerabilities.append(vuln)
                     logger.debug('[CVI-{cvi}] [GRAPH] Found: {sink}'.format(

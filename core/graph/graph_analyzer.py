@@ -10838,6 +10838,59 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    def _php_choice_explanation(self, vid, path):
+        """只解释回执末端的三元节点。分支名称记录条件，不能当作显示值来源。"""
+        if not path:
+            return None
+        branch = self.graph.vs[path[-1]]
+        if _vattr(branch, "raw_type", "") != "TernaryOp":
+            return None
+
+        # 仅直接输出或经拼接输出时，才说明分支的值。不要跨调用或借用同行其他表达式。
+        unknown = "关联节点记录三元选择条件，显示来源未知"
+        if path[0] != vid:
+            return unknown
+        for parent, child in zip(path, path[1:]):
+            node = self.graph.vs[parent]
+            if parent != vid and not (_vattr(node, "type", "") == "binary_op"
+                                      and _vattr(node, "name", "") == "."):
+                return unknown
+            roles = ("arg",) if parent == vid else ("left", "right")
+            if not any(e.target == child and _vattr(e, "role", "") in roles
+                       for e in self._edge_out(parent, "ast")):
+                return unknown
+
+        edges = self._edge_out(path[-1], "ast")
+
+        # 三项合计需留在结果说明的 100 字符内，不能截断名称造成误认。
+        def describe(role):
+            parts = [e.target for e in edges if _vattr(e, "role", "") == role]
+            if len(parts) != 1:
+                return "来源未知"
+            part = self.graph.vs[parts[0]]
+            kind = _vattr(part, "type", "")
+            if _vattr(part, "label", "") == "const" and kind == "literal":
+                return "固定值"
+            name = str(_vattr(part, "name", "") or "")
+            if kind == "variable" and re.fullmatch(r"\$\w{1,20}", name):
+                return name
+            if kind == "property" and re.fullmatch(r"\w{1,20}", name):
+                members = self._edge_in(parts[0], "member")
+                if len(members) == 1 and _vattr(members[0], "access_type", "") == "array_offset":
+                    owner = self.graph.vs[members[0].source]
+                    base = str(_vattr(owner, "name", "") or "")
+                    if (_vattr(owner, "type", "") == "variable" and re.fullmatch(r"\$\w+", base)
+                            and len(base) + len(name) <= 21):
+                        return f"{base} 的 {name} 项"
+            return "来源未知"
+
+        yes = "条件值本身" if _vattr(branch, "shorthand_ternary", "") == "yes" else describe("iftrue")
+
+        def display(value):
+            return "来源未知" if value == "来源未知" else f"显示 {value}"
+
+        return f"选择条件为 {describe('condition')}，真分支{display(yes)}，假分支{display(describe('iffalse'))}"
+
     def _php_format_origin(self, vid: int):
         """仅校正既有输出记录的来源。缺少字符串位的边时保留记录，不能借用整数位。"""
         if self.language != "php" or _vattr(self.graph.vs[vid], "raw_type", "") not in ("Echo", "Print"):

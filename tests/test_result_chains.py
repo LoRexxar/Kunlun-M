@@ -53,6 +53,14 @@ class ResultChainTests(TestCase):
             self.assertEqual(single[0]['lineno'], 4 if list_view else '4')
             self.assertEqual(empty, [])
 
+    def test_branch_summary_keeps_original_node(self):
+        from web.result_chains import ChainWriter, chain_map, chain_summary
+
+        ChainWriter(1, context).append(7, [('operator', 'echo', 'a', 1), ('branch', '$qty', 'a', 1)])
+        nodes = chain_map([row(1, 7)], list_view=True)[1, 7]
+        self.assertIn('分支（$qty）', chain_summary(nodes))
+        self.assertEqual((nodes[0]['type'], nodes[0]['content']), ('branch', '$qty'))
+
     def test_legacy_conflict(self):
         from web.index.models import TaintChain
         from web.result_chains import chain_map, chain_summary

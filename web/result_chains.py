@@ -81,6 +81,8 @@ def chain_summary(nodes):
         labels = []
         for n in items[:8]:
             name = n['content'] or n['type']
+            if n['type'] == 'branch':
+                name = f'分支（{name}）'
             file = n['path'].split('/')[-1]
             labels.append(f'{file}:{n["lineno"]} {name}' if file else name)
         if len(items) > 8:
