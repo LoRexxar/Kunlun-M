@@ -10,6 +10,7 @@ import re
 import os
 import json
 import zipfile
+from types import SimpleNamespace
 
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse, HttpResponseNotFound
@@ -26,7 +27,8 @@ from web.index.controller import login_or_token_required
 from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, VendorVulns, Rules, FrameworkTamper, NewEvilFunc, Project, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult, get_and_check_evil_func, check_and_new_project_id
+from web.index.models import get_and_check_scantask_project_id, get_and_check_evil_func, check_and_new_project_id
+from web.task_results import SCOPE_NOTE, task_rows
 
 
 class TaskListView(TemplateView):
@@ -317,7 +319,7 @@ class TaskDetailView(View):
         project_id = get_and_check_scantask_project_id(task.id)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = get_and_check_scanresult(task.id).objects.filter(scan_project_id=project_id, is_active=1).all()
+        taskresults = [SimpleNamespace(**row) for row in task_rows(task)]
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据
@@ -343,6 +345,8 @@ class TaskDetailView(View):
 
         # 确定 source_root 用于路径截断
         source_root = task.source_dir or task.target_path or ''
+        rules = {r.svid: r for r in Rules.objects.filter(
+            svid__in={item.cvi_id for item in taskresults}).only('svid', 'level', 'rule_name')}
 
         for taskresult in taskresults:
             taskresult.level = 0
@@ -373,8 +377,8 @@ class TaskDetailView(View):
                     taskresult.source_code = references
 
             else:
-                r = Rules.objects.filter(svid=taskresult.cvi_id).first()
-                taskresult.level = VUL_LEVEL[r.level]
+                r = rules.get(taskresult.cvi_id)
+                taskresult.level = VUL_LEVEL[r.level] if r else ''
                 taskresult.rule_name = r.rule_name if r else taskresult.cvi_id
 
         # AI 分诊统计（任务维度，来自 ai_pipeline 落库数据）
@@ -404,6 +408,7 @@ class TaskDetailView(View):
             data = {
                 'task': task,
                 'taskresults': taskresults,
+                'scope_note': SCOPE_NOTE,
                 'newevilfuncs': newevilfuncs,
                 'visit_token': visit_token,
                 'project': project,

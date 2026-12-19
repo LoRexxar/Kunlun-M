@@ -36,7 +36,7 @@
                     <th class="km-col-name">名称</th>
                     <th class="km-col-time">时间</th>
                     <th class="km-col-status">状态</th>
-                    <th class="km-col-results">结果数</th>
+                    <th class="km-col-results" title="仅统计当前归属，历史说明见任务详情">当前确认数/归属数</th>
                     <th class="km-col-config">参数</th>
                     <th class="km-col-actions">操作</th>
                   </tr>
@@ -74,14 +74,14 @@
                         {% endif %}
                       </td>
                       <td class="km-td-nowrap">
-                        <span>{{ task.verified_count }}/{{ task.result_count }}</span>
+                        {% if task.result_count %}{{ task.verified_count }}/{{ task.result_count }}{% else %}—{% endif %}
                       </td>
                       <td>
                         <div class="km-cell-config" title="{{ task.parameter_config|escape }}">{{ task.parameter_config }}</div>
                       </td>
                       <td class="km-td-actions">
                         <div class="km-actions">
-                          <a class="btn btn-primary btn-sm" href="{% url 'dashboard:task_detail' task.id %}">日志</a>
+                          <a class="btn btn-primary btn-sm" href="{% url 'dashboard:task_detail' task.id %}">详情与日志</a>
                         </div>
                       </td>
                     </tr>

@@ -1,0 +1,189 @@
+"""合成回执的入库、跨任务展示和增量迁移。"""
+import csv
+import io
+import json
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
+
+from Kunlun_M.const import VulnerabilityResult
+from utils.export import _export_csv
+from web.api.views import TaskResultApiView, TaskTaintChainApiView
+from web.backend.views import exportresult
+from web.dashboard.controller.tasks import TaskDetailView
+from web.index.models import (Project, ResultAnalysis, ScanResultTask, ScanTask,
+                              TaintChain, check_update_or_new_scanresult)
+from web.task_results import task_rows
+
+
+def record(task, text, code='第一句。第二句。', pending=False):
+    row = VulnerabilityResult()
+    row.id, row.language = '12', 'text'
+    row.file_path, row.line_number = '普通.txt', 7
+    row.code_content, row.analysis, row.is_unconfirm = code, text, pending
+    return check_update_or_new_scanresult(task.pk, **row.to_db_params())
+
+
+class TaskAnalysisTests(TestCase):
+    def setUp(self):
+        project = Project.objects.create(project_name='合成')
+        self.a, self.b, self.c = [
+            ScanTask.objects.create(project_id=project.pk, task_name=name, is_finished=1)
+            for name in '甲乙丙']
+        self.factory = RequestFactory()
+
+    def request(self, fmt='json'):
+        request = self.factory.get('/', {'format': fmt, 'apitoken': 'local-test'})
+        request.user = SimpleNamespace(is_authenticated=True)
+        return request
+
+    def api(self, task, view=TaskResultApiView):
+        with patch('web.index.controller.API_TOKEN', 'local-test'):
+            data = json.loads(view.get(self.request(), task.pk).content)
+        self.assertEqual(data['code'], 200)
+        return data['message']
+
+    @override_settings(TEMPLATES=[{
+        'BACKEND': 'django.template.backends.django.DjangoTemplates',
+        'DIRS': [Path(__file__).resolve().parents[1] / 'templates'],
+        'OPTIONS': {'loaders': [
+            ('django.template.loaders.locmem.Loader',
+             {'dashboard/base.html': '{% block body %}{% endblock %}'}),
+            'django.template.loaders.filesystem.Loader',
+        ]},
+    }])
+    def page(self, task):
+        with patch('django.urls.reverse', return_value='/'):
+            return TaskDetailView.get(self.request(), task.pk).content.decode()
+
+    def download(self, task):
+        response = exportresult(self.request('csv'), task.pk)
+        return list(csv.DictReader(io.StringIO(response.content.decode())))
+
+    def test_order_raw_receipts_and_task_reuse(self):
+        for task, sequence in [(self.a, ['甲句', '甲句', '乙句']), (self.b, ['乙句', '甲句', '甲句'])]:
+            for text in sequence:
+                result = record(task, text, pending=text == '乙句')
+            self.assertEqual(result.result_type, '多条说明（并列）')
+            self.assertEqual(list(ResultAnalysis.objects.filter(task_id=task.pk).order_by('id')
+                                  .values_list('analysis', flat=True)), sequence)
+        record(self.c, '丙句')
+        for task in (self.a, self.b):
+            row, = self.api(task)
+            self.assertEqual(row['scan_task_id'], task.pk)
+            self.assertTrue(row['is_unconfirm'])
+            self.assertEqual(row['analyses'], sorted(['甲句', '乙句']))
+            exported, = self.download(task)
+            self.assertEqual(json.loads(exported['analyses']), row['analyses'])
+            page = self.page(task)
+            self.assertIn('甲句', page)
+            self.assertIn('乙句', page)
+            self.assertNotIn('丙句', page)
+        current, = self.api(self.c)
+        self.assertFalse(current['is_unconfirm'])
+        self.assertEqual(current['result_type'], '丙句')
+        self.assertNotIn('analyses', current)
+        self.assertEqual(record(self.a, '甲句').result_type, '多条说明（并列）')
+        self.assertEqual(self.download(self.c)[0]['result_type'], '丙句')
+
+    def test_single_value_labels_and_original_identity(self):
+        code = '文' * 50
+        first = record(self.a, '原说明', code + '甲')
+        self.assertFalse(ResultAnalysis.objects.exists())
+        self.assertEqual(first.source_code, code)
+        ScanResultTask.objects.filter(pk=first.pk).update(
+            verification_status='fp', verification_notes='人工备注', is_unconfirm=True)
+        current = record(self.b, '另一说明', code + '乙')
+        self.assertEqual((current.pk, current.vul_hash), (first.pk, first.vul_hash))
+        record(self.b, '另一说明', code + '乙')
+        record(self.b, '独立说明', '同一行另一句')
+        for task, text in [(self.a, '原说明'), (self.b, '另一说明')]:
+            row = next(r for r in self.api(task) if r['id'] == first.pk)
+            self.assertEqual(row['result_type'], text)
+            self.assertTrue(row['is_unconfirm'])
+            self.assertEqual((row['verification_status'], row['verification_notes']), ('fp', '人工备注'))
+        self.assertEqual(len(self.download(self.a)), 1)
+        self.assertEqual(len(self.download(self.b)), 2)
+        self.assertIn('原说明', self.page(self.a))
+        for fmt in ('html', 'md', 'json'):
+            content = exportresult(self.request(fmt), self.a.pk).content.decode()
+            if fmt == 'json':
+                content = json.loads(content)['message'][0]['result_type']
+            self.assertIn('原说明', content)
+            self.assertNotIn('另一说明', content)
+
+    def test_chain_only_and_missing_evidence(self):
+        row = record(self.b, '只属于乙')
+        TaintChain.objects.create(scan_task=self.a.pk, vul_result=row.pk, node_name='步骤')
+        self.assertEqual(self.api(self.a)[0]['result_type'], '历史说明缺失')
+        self.assertNotIn('只属于乙', self.page(self.a))
+        self.assertEqual(self.api(self.a, TaskTaintChainApiView)[0]['node_content'], '步骤')
+        self.assertEqual(self.api(self.c), [])
+        self.assertIn('空列表不能证明', self.page(self.c))
+        self.assertEqual(self.download(self.c), [])
+
+    def test_bounded_summary_and_bulk_reads(self):
+        long_text = '长说明' * 60
+        for code in ('一', '二', '三'):
+            row = record(self.a, long_text, code)
+            self.assertLessEqual(len(row.result_type), 100)
+        with self.assertNumQueries(3):
+            rows = task_rows(self.a)
+        self.assertEqual([r['result_type'] for r in rows], [long_text] * 3)
+
+    def test_raw_csv_keeps_all_receipts_in_order(self):
+        for sequence in ('甲甲乙', '乙甲甲'):
+            rows = [dict(analysis=text, code_content='同一行', line_number=7) for text in sequence]
+            output = io.StringIO()
+            output.name = '临时.csv'
+            with patch('utils.export.NamedTemporaryFile', return_value=nullcontext(output)), \
+                    patch('utils.export.os.replace'):
+                _export_csv({'code': 1001, 'result': {'vulnerabilities': rows}}, '普通', '报告.csv')
+            output.seek(0)
+            self.assertEqual([r['analysis'] for r in csv.DictReader(output)], list(sequence))
+
+    def test_reappearance_and_mixed_csv(self):
+        result = record(self.a, '旧说明')
+        ScanResultTask.objects.filter(pk=result.pk).update(verification_status='stale', is_active=False)
+        current = record(self.b, '新说明', pending=True)
+        current.refresh_from_db()
+        self.assertEqual((current.pk, current.verification_status, current.is_active,
+                          current.is_unconfirm), (result.pk, '', True, True))
+        record(self.b, '另一个', '不同内容')
+        record(self.b, '又一个', '不同内容')
+        rows = {row['source_code']: row for row in self.download(self.b)}
+        self.assertEqual(rows['第一句。第二句。']['analyses'], '')
+        self.assertEqual(set(json.loads(rows['不同内容']['analyses'])), {'另一个', '又一个'})
+
+
+class AnalysisMigrationTests(TransactionTestCase):
+    def test_upgrade_preserves_legacy_row_without_backfill(self):
+        old = [('index', '0022_scanresulttask_linked_cve')]
+        executor = MigrationExecutor(connection)
+        latest = executor.loader.graph.leaf_nodes()
+        executor.migrate(old)
+        try:
+            apps = executor.loader.project_state(old).apps
+            task = apps.get_model('index', 'ScanTask').objects.create(project_id=9, task_name='旧')
+            row = apps.get_model('index', 'ScanResultTask').objects.create(
+                scan_task_id=task.pk, scan_project_id=9, cvi_id='12', language='text',
+                vulfile_path='普通.txt:7', source_code='第一句。第二句。', result_type='早期说明',
+                verification_status='tp', verification_notes='旧备注')
+            from web.index.models import md5
+            row.vul_hash = md5('9,12,text,普通.txt:7,第一句。第二句。')
+            row.save()
+        finally:
+            MigrationExecutor(connection).migrate(latest)
+        self.assertFalse(ResultAnalysis.objects.exists())
+        self.assertEqual(task_rows(task)[0]['result_type'], '早期说明')
+        new = ScanTask.objects.create(project_id=Project.objects.create(pk=9).pk)
+        moved = record(new, '新说明', pending=True)
+        self.assertEqual(moved.pk, row.pk)
+        self.assertEqual(task_rows(task)[0]['result_type'], '早期说明')
+        self.assertEqual((moved.verification_status, moved.verification_notes, moved.is_unconfirm),
+                         ('tp', '旧备注', False))

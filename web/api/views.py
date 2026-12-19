@@ -20,7 +20,8 @@ from django.db.models import Count
 from django.utils import timezone
 
 from web.index.models import ScanTask, VendorVulns, Rules, Project, ProjectVendors, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult
+from web.index.models import get_and_check_scantask_project_id
+from web.task_results import SCOPE_NOTE, task_queryset, task_rows
 from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
 from Kunlun_M.settings import LOGS_PATH
@@ -93,11 +94,8 @@ class TaskResultApiView(View):
         if not scantask.is_finished:
             return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
 
-        project_id = get_and_check_scantask_project_id(task_id)
-        scantaskresults = list(get_and_check_scanresult(task_id).objects.filter(scan_project_id=project_id, is_active=1).values())
-
-        return JsonResponse(
-            {"code": 200, "status": True, "message": scantaskresults})
+        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask),
+                             "scope_note": SCOPE_NOTE})
 
 
 class TaskResultDetailApiView(View):
@@ -146,11 +144,7 @@ class TaskTaintChainApiView(View):
             return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
 
         # 获取该 task 下所有活跃的 ScanResultTask id
-        srt_ids = list(
-            get_and_check_scanresult(task_id).objects.filter(
-                scan_task_id=task_id, is_active=1
-            ).values_list("id", flat=True)
-        )
+        srt_ids = task_queryset(scantask).values('id')
 
         chains = TaintChain.objects.filter(scan_task=task_id, vul_result__in=srt_ids).order_by("vul_result", "chain_index", "step_order")
         result_list = []
