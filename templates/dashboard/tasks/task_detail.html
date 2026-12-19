@@ -105,6 +105,22 @@
 </div>
 <div class="card-body">
   <p class="mb-2">扫描结果已合并到项目结果中统一展示与管理（去重聚合，确认状态跨扫描保留）。</p>
+  <p>{{ scope_note }}</p>
+  {% if taskresults %}
+  <details>
+    <summary>本任务说明（{{ taskresults|length }} 条结果）</summary>
+    <table class="table table-sm">
+      <thead><tr><th>规则</th><th>位置</th><th>本任务说明</th><th>项目确认状态</th></tr></thead>
+      <tbody>
+      {% for item in taskresults %}
+        <tr><td>{{ item.rule_name }}</td><td>{{ item.vulfile_path }}</td>
+          <td>{{ item.result_type }}{% for text in item.analyses %}<div>{{ text|default:"（空说明）" }}</div>{% endfor %}</td>
+          <td>{{ item.verification_status|default:"未确认" }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
   {% if ai_stats.total %}
   <div style="display:flex;align-items:center;gap:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:6px 12px;margin-bottom:10px;font-size:13px;">
     <span style="font-weight:600;color:#334155;"><i class="fa fa-magic"></i> AI 分诊</span>

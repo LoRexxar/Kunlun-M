@@ -285,8 +285,8 @@ class ScanResultTask(models.Model):
     cvi_id = models.CharField(max_length=20)
     language = models.CharField(max_length=20)
     vulfile_path = models.CharField(max_length=200)
-    source_code = models.TextField()
-    result_type = models.TextField()
+    source_code = models.CharField(max_length=200)
+    result_type = models.CharField(max_length=100)
     vul_hash = models.CharField(max_length=32, default='')
     is_unconfirm = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
@@ -332,13 +332,14 @@ class ScanResultTask(models.Model):
 
 
 class ResultAnalysis(models.Model):
-    """按写入顺序保留每次回执，结果迁移任务后仍可核对原说明。"""
+    """仅在主表无法完整表示回执时增量记录，按主键保留顺序。"""
     result = models.ForeignKey(ScanResultTask, on_delete=models.CASCADE)
     task_id = models.IntegerField()
     analysis = models.TextField(blank=True)
+    is_unconfirm = models.BooleanField(default=False)
 
     class Meta:
-        indexes = [models.Index(fields=['result', 'task_id'], name='result_analysis_task_idx')]
+        indexes = [models.Index(fields=['task_id', 'result'], name='result_analysis_task_idx')]
 
 
 class TaintChain(models.Model):
@@ -385,6 +386,9 @@ def get_and_check_scanresult(scan_task_id):
     return ScanResultTask
 
 
+MULTIPLE_ANALYSES = "多条说明（并列）"
+
+
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
                                    is_unconfirm=None, is_active=True):
@@ -396,34 +400,54 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     scan_project_id = get_and_check_scantask_project_id(scan_task_id)
     vul_hash = md5("{},{},{},{},{}".format(scan_project_id, cvi_id, language, vulfile_path, source_code))
 
-    sr = ScanResultTask.objects.select_for_update().filter(vul_hash=vul_hash).first()
+    # 与身份查询一起检查是否有增量记录。普通单值及首次任务转移无需再查历史。
+    receipts = ResultAnalysis.objects.filter(result_id=models.OuterRef('pk'))
+    sr = ScanResultTask.objects.select_for_update().filter(vul_hash=vul_hash).annotate(
+        old_saved=models.Exists(receipts.filter(task_id=models.OuterRef('scan_task_id'))),
+        task_saved=models.Exists(receipts.filter(task_id=scan_task_id)),
+    ).first()
+    limit = ScanResultTask._meta.get_field('result_type').max_length
+    summary = result_type if len(result_type) <= limit else result_type[:limit - 1] + '…'
+    pending = bool(is_unconfirm)
     if sr:
-        history = ResultAnalysis.objects.filter(result=sr)
-        analyses = set(history.filter(task_id=scan_task_id).values_list('analysis', flat=True))
-        # 旧库和导入记录仅有一条可见说明，首次追加或转移前保留原值。
         same_task = sr.scan_task_id == int(scan_task_id)
-        has_history = bool(analyses) if same_task else history.filter(task_id=sr.scan_task_id).exists()
-        if not has_history:
-            ResultAnalysis.objects.create(result=sr, task_id=sr.scan_task_id, analysis=sr.result_type)
+        history = ResultAnalysis.objects.filter(result=sr, task_id=scan_task_id)
+        # 只需区分无记录、单值和多值，避免每次加载所有回执。
+        prior = list(history.values_list('analysis', flat=True).distinct()[:2]) if sr.task_saved else []
+        if not sr.old_saved:
+            ResultAnalysis.objects.create(result=sr, task_id=sr.scan_task_id,
+                                          analysis=sr.result_type, is_unconfirm=sr.is_unconfirm)
             if same_task:
-                analyses.add(sr.result_type)
-        analyses.add(result_type)
-        sr.result_type = (result_type if len(analyses) == 1 else
-                          '多条说明（并列）' + json.dumps(sorted(analyses), ensure_ascii=False))
+                prior.append(sr.result_type)
+        if any(value != result_type for value in prior):
+            summary = MULTIPLE_ANALYSES
+        if same_task:
+            pending |= sr.is_unconfirm
+        elif prior:
+            pending |= history.filter(is_unconfirm=True).exists()
+
+        sr.result_type = summary
         sr.scan_task_id = scan_task_id
         sr.is_active = is_active
         if sr.verification_status == 'stale':
             sr.verification_status = ''
-        # 身份未变，直接更新任务归属和说明，避免回写其他标记。
+        if not sr.verification_status:
+            sr.is_unconfirm = pending
+        # 保留项目人工标记，原子更新归属和摘要。
         ScanResultTask.objects.filter(pk=sr.pk).update(
-            scan_task_id=sr.scan_task_id, result_type=sr.result_type,
+            scan_task_id=sr.scan_task_id, result_type=summary, is_unconfirm=sr.is_unconfirm,
             is_active=sr.is_active, verification_status=sr.verification_status)
     else:
-        sr = ScanResultTask(scan_project_id=scan_project_id, scan_task_id=scan_task_id, cvi_id=cvi_id, language=language, vulfile_path=vulfile_path, source_code=source_code, result_type=result_type,
-                            is_active=is_active, verification_status='', is_unconfirm=False)
-        sr.save()
+        sr = ScanResultTask.objects.create(
+            scan_project_id=scan_project_id, scan_task_id=scan_task_id, cvi_id=cvi_id,
+            language=language, vulfile_path=vulfile_path, source_code=source_code,
+            result_type=summary, is_active=is_active, is_unconfirm=pending)
+        prior = []
 
-    ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type)
+    if prior or len(result_type) > limit:
+        ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type,
+                                      is_unconfirm=bool(is_unconfirm))
+
     return sr
 
 
