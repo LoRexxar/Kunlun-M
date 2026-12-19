@@ -14207,6 +14207,21 @@ class GraphAnalyzer:
         if _vattr(a0, "label", "") == NodeLabel.CONST.value:
             return _lit_pinned(_vattr(a0, "name", "") or "")
         if _vattr(a0, "type", "") == "binary_op":
+            if allow_relative and self.language == "php":
+                # 多段拼接和插值会嵌套成左结合的点运算。只看最左字符串，
+                # 完整站内路径和问号必须同在该字面量中。
+                prefix = a0
+                while (_vattr(prefix, "type", "") == "binary_op"
+                       and _vattr(prefix, "name", "") == "."):
+                    lefts = [e.target for e in self._edge_out(prefix.index, "ast")
+                             if _vattr(e, "role", "") == "left"]
+                    if len(lefts) != 1:
+                        break
+                    prefix = self.graph.vs[lefts[0]]
+                if (_vattr(prefix, "label", "") == NodeLabel.CONST.value
+                        and _vattr(prefix, "type", "") == "string"
+                        and self._relative_location_query_prefix(_vattr(prefix, "name", "") or "")):
+                    return True
             subs = sorted(((e.index, e.target) for e in
                            self.graph.es.select(
                                _source=args[0], label="ast")))
@@ -14214,11 +14229,6 @@ class GraphAnalyzer:
                 left = self.graph.vs[subs[0][1]]
                 if _vattr(left, "label", "") == NodeLabel.CONST.value:
                     literal = _vattr(left, "name", "") or ""
-                    if (allow_relative and self.language == "php" and _vattr(a0, "name", "") == "."
-                            and _vattr(left, "type", "") == "string"
-                            and _vattr(self.graph.es[subs[0][0]], "role", "") == "left"
-                            and self._relative_location_query_prefix(literal)):
-                        return True
                     return _lit_pinned(literal)
         if _vattr(a0, "label", "") == NodeLabel.IDENTIFIER.value:
             url_name = _vattr(a0, "name", "")
