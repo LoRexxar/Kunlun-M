@@ -118,6 +118,7 @@ def compare_project(snapshot, tasks, issues=None):
         by_key[identity(row)].add(rid)
 
     states, totals = {}, Counter()
+    ambiguous_keys, ambiguous_ids = set(), set()
     hits, seen, coverage = defaultdict(set), defaultdict(set), defaultdict(set)
     for task in tasks:
         tid, status = task["id"], task["status"]
@@ -125,6 +126,8 @@ def compare_project(snapshot, tasks, issues=None):
                 "success", "timeout", "failed", "incomplete"):
             raise ValueError("任务 ID 重复或任务信息无效")
         export = export_state(task)
+        if issues is not None and export == "核验一致" and "task_id" not in task["export"]:
+            export = "归属缺证"
         states[tid] = {"状态": status, "导出": export, "有效覆盖条目": 0}
         if issues is not None:
             states[tid]["分片"] = task["unit"]
@@ -139,16 +142,28 @@ def compare_project(snapshot, tasks, issues=None):
             states[tid]["导出"] = "明细缺证"
             continue
         keys = [(r.get("id"), identity(r)) for r in rows]
+        unique = task["export"]["unique"]
         if (any(not valid_id(i) or not k for i, k in keys)
-                or len(keys) != task["export"]["raw_rows"]
-                or len({k for i, k in keys}) != task["export"]["unique"]):
+                or len(keys) not in (unique, task["export"]["raw_rows"])
+                or len({k for i, k in keys}) != unique):
             states[tid]["明细"] = "缺证或数量不符"
             states[tid]["导出"] = "明细不一致"
+            continue
+        # 原始重复行可复用同一库行，但库行 ID 与完整身份必须一一对应。
+        pairs = set(keys)
+        if len(pairs) != unique or len({i for i, _ in pairs}) != unique:
+            ids = Counter(i for i, _ in pairs)
+            identities = Counter(k for _, k in pairs)
+            for i, key in pairs:
+                if ids[i] > 1 or identities[key] > 1:
+                    ambiguous_ids.add(i)
+                    ambiguous_keys.add(key)
+            states[tid]["明细"] = states[tid]["导出"] = "身份冲突"
             continue
         states[tid]["明细"] = "已提供"
         for field in ("raw_rows", "unique"):
             totals[field] += task["export"][field]
-        for i, key in keys:
+        for i, key in pairs:
             hits[key].add((tid, i))
             seen[i].add(key)
         entries = task.get("coverage")
@@ -170,7 +185,8 @@ def compare_project(snapshot, tasks, issues=None):
         covered = coverage[key, version] if key and digest(version) else set()
         if not key:
             state = "旧身份缺证"
-        elif (len(by_key[key]) > 1 or len(matches) > 1 or seen[rid] - {key}
+        elif (key in ambiguous_keys or rid in ambiguous_ids
+              or len(by_key[key]) > 1 or len(matches) > 1 or seen[rid] - {key}
               or any(len(seen[i]) > 1 or (i in old and i not in by_key[key])
                      for _, i in matches)):
             state = "身份冲突"
@@ -185,6 +201,8 @@ def compare_project(snapshot, tasks, issues=None):
     extra = {}
     incomplete = any(t.get("明细") != "已提供" for t in states.values())
     if issues is not None:
+        if any(t["导出"] == "归属缺证" for t in states.values()):
+            issues.append("导出归属缺证")
         if incomplete:
             issues.append("分片未成功或缺有效导出明细")
         if not results or any(not r["覆盖任务"] for r in results):

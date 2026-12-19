@@ -38,6 +38,26 @@ class CompareTests(unittest.TestCase):
         sha = hashlib.sha256(OLD["source_code"].encode()).hexdigest()
         self.assertEqual(self.result(task(dict(new, source_code=None, sha256=sha))), "仍见")
 
+    def test_raw_and_deduplicated_details(self):
+        other = dict(OLD, id=8, vulfile_path="other:1")
+        for rows in ([OLD, other], [OLD, OLD, other]):
+            item = task(OLD, OLD, other)
+            item["rows"] = rows
+            report = compare([OLD], [item])
+            self.assertEqual(report["核验行数"], {"raw_rows": 3, "unique": 2})
+            self.assertEqual(report["身份统计"], {"仍见": 1})
+            self.assertEqual(report["逐项"][0]["匹配任务及ID"], [(10, 7)])
+        partial = task(OLD, OLD, OLD, other)
+        partial["rows"] = [OLD, OLD, other]
+        self.assertFalse(compare([OLD], [partial])["核验行数"])
+
+    def test_ambiguous_details(self):
+        for row in (dict(OLD, id=8), dict(OLD, vulfile_path="other:1")):
+            report = compare([OLD], [task(OLD, row)])
+            self.assertFalse(report["核验行数"])
+            self.assertEqual(report["身份统计"], {"身份冲突": 1})
+            self.assertFalse(report["逐项"][0]["覆盖任务"])
+
     def test_coverage(self):
         self.assertEqual(self.result(task()), "覆盖内未见")
         bad = task()
@@ -66,8 +86,10 @@ class CompareTests(unittest.TestCase):
 
 
 def shard(i, *rows, batch="甲", project="2", unit="左", expected=("左", "右"), **kwargs):
-    return task(*rows, id=i, batch=batch, project=project, unit=unit,
+    item = task(*rows, id=i, batch=batch, project=project, unit=unit,
                 expected_units=list(expected), **kwargs)
+    item["export"]["task_id"] = i
+    return item
 
 
 class BatchTests(unittest.TestCase):
@@ -113,15 +135,31 @@ class BatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.project(dict(shard(10), expected_units=expected))
 
+    def test_ownership_and_isolated_coverage(self):
+        unknown = shard(10, expected=["左"])
+        del unknown["export"]["task_id"]
+        valid = shard(11, batch="乙", expected=["左"])
+        missing = shard(12, batch="丙", expected=["左"], coverage=[])
+        batches = compare([OLD], [unknown, valid, missing])["批次"]
+        self.assertTrue(batches["乙"]["完整"])
+        self.assertEqual(batches["甲"]["项目"]["2"]["任务"][10]["导出"], "归属缺证")
+        for name in ("甲", "丙"):
+            report = batches[name]["项目"]["2"]
+            self.assertFalse(report["完整"])
+            self.assertFalse(report["逐项"][0]["覆盖任务"])
+            self.assertEqual(report["身份统计"], {"缺覆盖证据": 1})
+        self.assertEqual(compare([OLD], [task()])["身份统计"], {"覆盖内未见": 1})
+
     def test_invalid_details_never_count(self):
         stale = shard(10, OLD)
         stale["export"]["task_id"] = 9
         summary = shard(10, OLD)
         del summary["rows"]
-        short = shard(10, OLD)
-        short["export"]["raw_rows"] = 2
+        short = shard(10, OLD, OLD, dict(OLD, id=8, vulfile_path="other:1"))
+        short["rows"] = [OLD, OLD]
         self.assertEqual(self.project(short)["任务"][10]["导出"], "明细不一致")
-        for bad in (stale, summary, short, shard(10, dict(OLD, source_code="")),
+        for bad in (stale, summary, short, shard(10, dict(OLD, id=True)),
+                    shard(10, dict(OLD, source_code="")),
                     dict(shard(10, OLD), rows=[{}]), dict(shard(10), rows=None)):
             self.assertFalse(self.project(bad)["核验行数"])
             project = self.project(bad, shard(11, unit="右", coverage=[]))
