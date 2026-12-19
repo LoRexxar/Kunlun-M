@@ -980,6 +980,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
     # 尝试加载缓存或构建 AST 图
     graph = None
+    graph_source = 'build'
+    cache_source = None
+    budget_tripped = False
+    analysis_warnings = set()
 
     # no_cache 扫描：标记同 target 旧 task 的结果为过期（排除 tp）
     if no_cache and a_sid:
@@ -1009,6 +1013,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         try:
             cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
             graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
+            if graph is not None:
+                graph_source = 'cache'
+                cache_source = cache_info['scan_id']
         except Exception as e:
             logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
         if graph is not None and a_sid:
@@ -1032,7 +1039,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         except Exception as e:
             logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
 
-    if graph is None or graph.vcount() == 0:
+    # 只读实际采用的图，未记录的语言和目录覆盖均不能由此推断。
+    php_incomplete = None
+    if graph is not None and 'php_incomplete_files' in graph.attributes():
+        count = graph['php_incomplete_files']
+        if type(count) is int and count >= 0:
+            php_incomplete = count
+    graph_state = 'unavailable' if graph is None else ('empty' if graph.vcount() == 0 else 'nonempty')
+    if graph_state != 'nonempty':
         logger.warning('[SCAN] [GRAPH] Empty or no graph — sink-based rules skipped')
 
     # ── 非 sink-compatible 规则过滤 ──
@@ -1239,6 +1253,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         summary_stats.get("unknown", 0),
                     )
             except Exception as e:
+                analysis_warnings.add('function_summary')
                 logger.warning('[SCAN] [GRAPH] Function summary building failed: %s', e)
 
             # ── 清理 safe 函数的 DFG passthrough 边 + same 边 ──
@@ -1416,8 +1431,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         graph.delete_edges(edges_to_delete)
                         logger.info('[SCAN] [GRAPH] Removed %d DFG edges from safe function calls', len(edges_to_delete))
             except Exception as e:
+                analysis_warnings.add('dfg_cleanup')
                 logger.warning('[SCAN] [GRAPH] Safe function DFG cleanup failed: %s', e)
         except Exception as e:
+            analysis_warnings.add('taint_enrichment')
             logger.warning('[SCAN] [GRAPH] Taint enrichment failed: %s', e)
 
 
@@ -1656,6 +1673,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 # see GraphAnalyzer._PB_WORK_BUDGET.  The probe analyzer
                 # (sentinel/CVI probes) gets the same reset when present.
                 _pb_prev = getattr(analyzer, "_pb_work_count", 0)
+                # 重置前保留上一轮触发事实，最后一轮在释放前读取。
+                budget_tripped |= getattr(analyzer, '_pb_budget_tripped', False) is True
                 analyzer._pb_work_count = 0
                 analyzer._pb_budget_tripped = False
                 if _sink_seen % 250 == 1:
@@ -3751,10 +3770,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         cvi=matched_rule.svid, sink=sink_name))
 
                 except Exception as e:
+                    analysis_warnings.add('sink_analysis')
                     logger.debug('[SCAN] [GRAPH] Sink analysis error: %s\n%s', e, traceback.format_exc())
                     continue
 
             # Release analyzer indexes (~148MB) before next language iteration
+            budget_tripped |= getattr(analyzer, '_pb_budget_tripped', False) is True
             del analyzer
 
             # ══ Fix 70k: sprintf-SQL sentinel sub-pass (fully isolated) ══
@@ -3797,10 +3818,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 find_vulnerabilities.append(vuln)
                                 logger.debug('[CVI-1006] [GRAPH] sprintf-SQL sentinel found: %s:%s', file_path, lineno)
                             except Exception as e:
+                                analysis_warnings.add('sentinel_analysis')
                                 logger.debug('[SCAN] sentinel sink error: %s', e)
                                 continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] sentinel sub-pass error: %s', e)
+            budget_tripped |= getattr(_probe_an, '_pb_budget_tripped', False) is True
 
             # ══ Fix 114b: URL-attribute escape sentinel sub-pass (isolated) ══
             # CVE-2026-126451: escaped output inside a URL-loading attribute
@@ -3809,6 +3833,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # the sprintf sentinel analyzer (separate GraphAnalyzer, separate
             # decision cache — Fix 70k doctrine).
             if lang == 'php' and _url_attr_probe:
+                _url_an = None
                 try:
                     _url_an = GraphAnalyzer(graph, language=lang,
                                             source_registry=_make_source_registry(lang),
@@ -3851,10 +3876,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] url-attr escape sentinel found: %s:%s', _xss_rule.svid, file_path, lineno)
                                 except Exception as e:
+                                    analysis_warnings.add('sentinel_analysis')
                                     logger.debug('[SCAN] url-attr sentinel sink error: %s', e)
                                     continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] url-attr sentinel sub-pass error: %s', e)
+                budget_tripped |= getattr(_url_an, '_pb_budget_tripped', False) is True
 
             # ══ Fix 159: quoted-attribute no-quotes-escaper sentinel ══
             # CVE-2026-103935: text() (htmlspecialchars ENT_NOQUOTES) inside
@@ -3865,6 +3893,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # template line (the HTML around the PHP island is not in the
             # graph).
             if lang == 'php' and _url_attr_probe:
+                _nq_an = None
                 try:
                     _nq_an = GraphAnalyzer(graph, language=lang,
                                            source_registry=_make_source_registry(lang),
@@ -3933,10 +3962,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] attr-noquotes escape sentinel found: %s:%s', _xss_rule2.svid, file_path, lineno)
                                 except Exception as e:
+                                    analysis_warnings.add('sentinel_analysis')
                                     logger.debug('[SCAN] attr-noquotes sentinel sink error: %s', e)
                                     continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] attr-noquotes sentinel sub-pass error: %s', e)
+                budget_tripped |= getattr(_nq_an, '_pb_budget_tripped', False) is True
 
     # ── Framework-dependency rules (independent of graph) ──
     if _fw_dep_rules:
@@ -4078,6 +4110,15 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         data.append(row)
         data2.append(row2)
 
+    coverage = {
+        'graph': graph_state,
+        'graph_source': graph_source,
+        'cache_scan_id': cache_source if type(cache_source) is int and cache_source > 0 else None,
+        'php_incomplete_files': php_incomplete,
+        'pb_budget_tripped': budget_tripped,
+        'analysis_warnings': sorted(analysis_warnings),
+    }
+    logger.info('[SCAN] [COVERAGE] %s', json.dumps(coverage, separators=(',', ':')))
     if s_sid is not None:
         Running(s_sid).data({
             'code': 1001,
@@ -4090,6 +4131,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 'file': file_count,
                 'push_rules': len(rules),
                 'trigger_rules': len(trigger_rules),
+                'coverage': coverage,
                 'target_directory': target_directory
             }
         })
