@@ -13,12 +13,14 @@ from django.test import RequestFactory, TestCase, TransactionTestCase, override_
 
 from Kunlun_M.const import VulnerabilityResult
 from utils.export import _export_csv
-from web.api.views import TaskResultApiView, TaskTaintChainApiView
+from web.api.views import TaskResultApiView, TaskResultDetailApiView, TaskTaintChainApiView
 from web.backend.views import exportresult
+from web.dashboard.controller.project import ProjectDetailView
 from web.dashboard.controller.tasks import TaskDetailView
-from web.index.models import (Project, ResultAnalysis, ScanResultTask, ScanTask,
+from web.dashboard.controller.vuls import VulListView
+from web.index.models import (Project, ResultAnalysis, Rules, ScanResultTask, ScanTask,
                               TaintChain, check_update_or_new_scanresult)
-from web.task_results import task_rows
+from web.task_results import current_analyses, task_rows
 
 
 def record(task, text, code='第一句。第二句。', pending=False):
@@ -48,7 +50,7 @@ class TaskAnalysisTests(TestCase):
         self.assertEqual(data['code'], 200)
         return data['message']
 
-    @override_settings(TEMPLATES=[{
+    @override_settings(STATIC_URL='/static/', TEMPLATES=[{
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
         'DIRS': [Path(__file__).resolve().parents[1] / 'templates'],
         'OPTIONS': {'loaders': [
@@ -57,9 +59,16 @@ class TaskAnalysisTests(TestCase):
             'django.template.loaders.filesystem.Loader',
         ]},
     }])
-    def page(self, task):
+    def page(self, item, view=TaskDetailView):
         with patch('django.urls.reverse', return_value='/'):
-            return TaskDetailView.get(self.request(), task.pk).content.decode()
+            if view is VulListView:
+                request = self.factory.get('/', {'project_id': item.pk})
+                return view.as_view()(request).render().content.decode()
+            return view.get(self.request(), item.pk).content.decode()
+
+    def search(self, text):
+        request = self.factory.get('/', {'type': text, 'project_id': self.a.project_id})
+        return VulListView.as_view()(request).context_data
 
     def download(self, task):
         response = exportresult(self.request('csv'), task.pk)
@@ -127,14 +136,61 @@ class TaskAnalysisTests(TestCase):
         self.assertIn('空列表不能证明', self.page(self.c))
         self.assertEqual(self.download(self.c), [])
 
-    def test_bounded_summary_and_bulk_reads(self):
-        long_text = '长说明' * 60
+    def test_long_single_value_and_bulk_reads(self):
+        long_text = '文' * 311 + '末尾全文'
         for code in ('一', '二', '三'):
             row = record(self.a, long_text, code)
-            self.assertLessEqual(len(row.result_type), 100)
+        if connection.vendor == 'sqlite':
+            self.assertFalse(ResultAnalysis.objects.exists())
+            row.refresh_from_db()
+            self.assertEqual(row.result_type, long_text)
+        self.assertEqual(self.search('末尾全文')['total'], 3)
+        self.assertEqual(self.api(row, TaskResultDetailApiView)[0]['result_type'], long_text)
         with self.assertNumQueries(3):
             rows = task_rows(self.a)
         self.assertEqual([r['result_type'] for r in rows], [long_text] * 3)
+
+    def test_limited_column_keeps_original(self):
+        text = '文' * 150 + '保留后缀'
+        with patch('web.index.models.connection', SimpleNamespace(vendor='postgresql')):
+            row = record(self.a, text)
+        self.assertEqual(len(row.result_type), 100)
+        self.assertEqual(ResultAnalysis.objects.get().analysis, text)
+        self.assertEqual(self.search('保留后缀')['results'][0]['result_type'], text)
+        self.assertEqual(self.api(row, TaskResultDetailApiView)[0]['result_type'], text)
+
+    def test_current_search_and_detail_ignore_old_tasks(self):
+        Rules.objects.create(svid='12', rule_name='合成规则')
+        project = Project.objects.get(pk=self.a.project_id)
+        long_text = '文' * 311 + '当前后缀'
+        record(self.a, '旧任务原句')
+        row = record(self.b, long_text)
+        self.assertIn(long_text, self.page(project, ProjectDetailView))
+        record(self.b, '当前短句')
+        record(self.b, '当前短句')
+        expected = sorted([long_text, '当前短句'])
+        for word in ('当前后缀', '当前短句'):
+            context = self.search(word)
+            self.assertEqual(context['total'], 1)
+            self.assertEqual(context['results'][0]['analyses'], expected)
+        self.assertEqual(self.search('旧任务原句')['total'], 0)
+        self.assertEqual(self.api(row, TaskResultDetailApiView)[0]['analyses'], expected)
+        html = self.page(project, ProjectDetailView)
+        self.assertIn(long_text, html)
+        self.assertEqual(html.count('当前短句'), 1)
+        self.assertNotIn('旧任务原句', html)
+        listing = self.page(project, VulListView)
+        self.assertIn(long_text, listing)
+        self.assertIn('当前短句', listing)
+        self.assertNotIn('旧任务原句', listing)
+        other = record(self.a, '另一行', '其他正文')
+        record(self.a, '其他说明', '其他正文')
+        with self.assertNumQueries(1):
+            groups = current_analyses([row.pk, other.pk])
+        self.assertEqual(set(groups), {(self.b.pk, row.pk), (self.a.pk, other.pk)})
+        record(self.c, '换任务单值')
+        self.assertEqual(self.search('当前短句')['total'], 0)
+        self.assertNotIn('analyses', self.api(row, TaskResultDetailApiView)[0])
 
     def test_raw_csv_keeps_all_receipts_in_order(self):
         for sequence in ('甲甲乙', '乙甲甲'):

@@ -116,7 +116,7 @@
                       <span class="km-pill km-pill-gray">{{ taskresult.level }}</span>
                       {% endif %}
                     </td>
-                    <td><span class="km-pill km-pill-gray km-pill-mono" title="{{ taskresult.result_type|escape }}">{{ taskresult.rule_name|default:taskresult.cvi_id }}</span></td>
+                    <td><span class="km-pill km-pill-gray km-pill-mono" title="{% for text in taskresult.explanations %}{{ text|default:'（空说明）' }}{% if not forloop.last %}&#10;{% endif %}{% empty %}{{ taskresult.result_type|escape }}{% endfor %}">{{ taskresult.rule_name|default:taskresult.cvi_id }}</span></td>
 
                     <td class="km-td-nowrap">
                       {% if taskresult.verification_status == 'tp' %}确认

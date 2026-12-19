@@ -26,6 +26,7 @@ from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
 from web.index.controller import login_or_token_required
 from web.result_chains import chain_map
+from web.task_results import current_analyses
 from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, ScanResultTask, Rules, NewEvilFunc, Project, ProjectVendors, VendorVulns
@@ -128,6 +129,7 @@ class ProjectDetailView(View):
 
         # AI 分诊统计（深度接入：结论来自 ai_pipeline 落库数据）
         _all_vuls = list(taskresults)
+        explanations = current_analyses(taskresults.values('id'))
         ai_stats = {
             'total': len(_all_vuls),
             'analyzed': sum(1 for v in _all_vuls if v.ai_verdict),
@@ -173,6 +175,7 @@ class ProjectDetailView(View):
             logging.getLogger('django').warning('[chain] load chain data failed: %s', e)
 
         for taskresult in taskresults:
+            taskresult.explanations = explanations.get((taskresult.scan_task_id, taskresult.id), [])
             taskresult.level = 0
             taskresult.vid = 0
             taskresult.chain_nodes = by_result.get((taskresult.scan_task_id, taskresult.id), [])
