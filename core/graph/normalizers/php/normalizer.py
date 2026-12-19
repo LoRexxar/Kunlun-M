@@ -112,6 +112,84 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
+def _local_property_labels(nodes):
+    """只证明无参函数中两个独立普通对象的直接文案输出。顶层变量可能已有引用。"""
+    if len(nodes) < 3 or not any(isinstance(n, phpast.Function) for n in nodes):
+        return set()
+    classes = {}
+    functions = []
+    for node in nodes:
+        if isinstance(node, phpast.Class):
+            if (node.type or node.extends or node.implements or node.traits
+                    or len(node.nodes) != 1 or node.name in classes):
+                return set()
+            field = node.nodes[0]
+            if (not isinstance(field, phpast.ClassVariables) or field.modifiers != ['public']
+                    or field.property_type or field.hooks or len(field.nodes) != 1
+                    or field.nodes[0].initial is not None):
+                return set()
+            classes[node.name] = field.nodes[0].name
+        elif isinstance(node, phpast.Function):
+            functions.append(node)
+        elif not (isinstance(node, phpast.FunctionCall) and not node.params
+                  and any(node.name == f.name for f in functions)):
+            return set()
+    if len(classes) != 2 or len(functions) != 1:
+        return set()
+    fn = functions[0]
+    if fn.params or fn.is_ref or len(fn.nodes) < 5:
+        return set()
+
+    # 整个函数只允许两次无参创建、各一次直接写入和单值输出。
+    fields = {}
+    globals_ = {'$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
+                '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
+    for stmt in fn.nodes[:2]:
+        if (not isinstance(stmt, phpast.Assignment) or stmt.is_ref
+                or not isinstance(stmt.node, phpast.Variable) or not isinstance(stmt.node.name, str)
+                or stmt.node.name == '$this' or stmt.node.name in globals_
+                or not isinstance(stmt.expr, phpast.New) or stmt.expr.params
+                or not isinstance(stmt.expr.name, str) or stmt.expr.name not in classes):
+            return set()
+        fields[stmt.node.name] = classes.pop(stmt.expr.name)
+    if len(fields) != 2 or len(set(fields.values())) != 1:
+        return set()
+
+    def receiver(prop):
+        if (isinstance(prop, phpast.ObjectProperty) and isinstance(prop.node, phpast.Variable)
+                and isinstance(prop.node.name, str) and isinstance(prop.name, str)
+                and fields.get(prop.node.name) == '$' + prop.name):
+            return prop.node.name
+
+    written = {}
+    for stmt in fn.nodes[2:4]:
+        if not isinstance(stmt, phpast.Assignment) or stmt.is_ref:
+            return set()
+        name = receiver(stmt.node)
+        value = stmt.expr
+        if not name or name in written:
+            return set()
+        if not isinstance(value, str) and not (
+                isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str)
+                and isinstance(value.node, phpast.Variable) and isinstance(value.node.name, str)
+                and value.node.name in globals_ and value.node.name != '$GLOBALS'):
+            return set()
+        written[name] = isinstance(value, str)
+    labels = set()
+    for stmt in fn.nodes[4:]:
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            name = receiver(stmt.nodes[0])
+        elif isinstance(stmt, phpast.Print):
+            name = receiver(stmt.node)
+        else:
+            return set()
+        if not name:
+            return set()
+        if written[name]:
+            labels.add(id(stmt))
+    return labels
+
+
 def _choice_output_kind(expr):
     """检查所有可显示的分支。条件只负责选择，简写条件本身也会显示。"""
     def integer(value):
@@ -235,6 +313,7 @@ class Normalizer:
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
         self._output_literals = dict(_literal_predecessors(ast_nodes))
+        self._local_labels = _local_property_labels(ast_nodes)
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -1077,6 +1156,8 @@ class Normalizer:
                 output_attrs["integer_choice_output"] = "yes"
             elif kind:
                 output_attrs["label_choice_output"] = kind
+            elif id(node) in self._local_labels:
+                output_attrs["label_choice_output"] = "text"
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
