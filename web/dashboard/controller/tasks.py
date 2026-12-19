@@ -317,7 +317,8 @@ class TaskDetailView(View):
         project_id = get_and_check_scantask_project_id(task.id)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = get_and_check_scanresult(task.id).objects.filter(scan_project_id=project_id, is_active=1).all()
+        taskresults = get_and_check_scanresult(task.id).objects.filter(
+            scan_project_id=project_id, scan_task_id=task.id, is_active=1)
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据

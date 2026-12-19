@@ -6,7 +6,7 @@ from django.db.utils import IntegrityError
 from datetime import datetime
 
 from django.db import models
-from django.db import connection
+from django.db import connection, transaction
 from django.db.utils import OperationalError
 import django.utils.timezone as timezone
 from django import db
@@ -285,8 +285,8 @@ class ScanResultTask(models.Model):
     cvi_id = models.CharField(max_length=20)
     language = models.CharField(max_length=20)
     vulfile_path = models.CharField(max_length=200)
-    source_code = models.CharField(max_length=200)
-    result_type = models.CharField(max_length=100)
+    source_code = models.TextField()
+    result_type = models.TextField()
     vul_hash = models.CharField(max_length=32, default='')
     is_unconfirm = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
@@ -329,6 +329,16 @@ class ScanResultTask(models.Model):
             return self.save(*args, **kwargs)
 
         super().save(*args, **kwargs)
+
+
+class ResultAnalysis(models.Model):
+    """按写入顺序保留每次回执，结果迁移任务后仍可核对原说明。"""
+    result = models.ForeignKey(ScanResultTask, on_delete=models.CASCADE)
+    task_id = models.IntegerField()
+    analysis = models.TextField(blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=['result', 'task_id'], name='result_analysis_task_idx')]
 
 
 class TaintChain(models.Model):
@@ -375,6 +385,7 @@ def get_and_check_scanresult(scan_task_id):
     return ScanResultTask
 
 
+@transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
                                    is_unconfirm=None, is_active=True):
     # 优化基础扫描结果
@@ -385,45 +396,34 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     scan_project_id = get_and_check_scantask_project_id(scan_task_id)
     vul_hash = md5("{},{},{},{},{}".format(scan_project_id, cvi_id, language, vulfile_path, source_code))
 
-    sr = ScanResultTask.objects.filter(vul_hash=vul_hash).first()
+    sr = ScanResultTask.objects.select_for_update().filter(vul_hash=vul_hash).first()
     if sr:
-        _orig_task = sr.scan_task_id
-        logger.debug("[Database] Scan Result id {} exist. update.".format(sr.id))
-
+        history = ResultAnalysis.objects.filter(result=sr)
+        analyses = set(history.filter(task_id=scan_task_id).values_list('analysis', flat=True))
+        # 旧库和导入记录仅有一条可见说明，首次追加或转移前保留原值。
+        same_task = sr.scan_task_id == int(scan_task_id)
+        has_history = bool(analyses) if same_task else history.filter(task_id=sr.scan_task_id).exists()
+        if not has_history:
+            ResultAnalysis.objects.create(result=sr, task_id=sr.scan_task_id, analysis=sr.result_type)
+            if same_task:
+                analyses.add(sr.result_type)
+        analyses.add(result_type)
+        sr.result_type = (result_type if len(analyses) == 1 else
+                          '多条说明（并列）' + json.dumps(sorted(analyses), ensure_ascii=False))
         sr.scan_task_id = scan_task_id
-        sr.cvi_id = cvi_id
-        sr.language = language
-        sr.vulfile_path = vulfile_path
-        sr.source_code = source_code
-        sr.result_type = result_type
         sr.is_active = is_active
-        # 过期状态重置为未确认（新扫描重新发现了这个漏洞）
-        _was_stale = sr.verification_status == 'stale'
-        if _was_stale:
+        if sr.verification_status == 'stale':
             sr.verification_status = ''
-
-        try:
-            sr.save()
-        except IntegrityError:
-            logger.warn("[Model Save] Model param not changed")
-        # Fix 71i: the re-discovery MOVE (task reassignment + stale reset)
-        # MUST persist even when save() hit an IntegrityError or the model
-        # save dedup path skipped the write.  CVE-gate runs scan the same
-        # repros repeatedly; a silently dropped move left the row on a dead
-        # task with status=stale and the gate read 0 findings.
-        if sr.scan_task_id != _orig_task or _was_stale:
-            ScanResultTask.objects.filter(id=sr.id).update(
-                scan_task_id=sr.scan_task_id,
-                verification_status=sr.verification_status,
-                is_active=sr.is_active)
-
-        return sr
-
+        # 身份未变，直接更新任务归属和说明，避免回写其他标记。
+        ScanResultTask.objects.filter(pk=sr.pk).update(
+            scan_task_id=sr.scan_task_id, result_type=sr.result_type,
+            is_active=sr.is_active, verification_status=sr.verification_status)
     else:
         sr = ScanResultTask(scan_project_id=scan_project_id, scan_task_id=scan_task_id, cvi_id=cvi_id, language=language, vulfile_path=vulfile_path, source_code=source_code, result_type=result_type,
                             is_active=is_active, verification_status='', is_unconfirm=False)
         sr.save()
 
+    ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type)
     return sr
 
 

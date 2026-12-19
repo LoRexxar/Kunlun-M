@@ -243,16 +243,16 @@ class VulnerabilityResult:
             dict: 包含 cvi_id, language, vulfile_path, source_code, result_type, is_unconfirm
         """
         try:
-            code = self.code_content[:50].strip() if self.code_content else ''
+            code = self.code_content.strip() if self.code_content else ''
         except AttributeError:
-            code = str(self.code_content)[:50].strip() if self.code_content else ''
+            code = str(self.code_content).strip() if self.code_content else ''
 
         # 处理 bytes
         if isinstance(code, bytes):
             try:
-                code = code.decode('utf-8')[:100].strip()
+                code = code.decode('utf-8').strip()
             except (UnicodeDecodeError, AttributeError):
-                code = str(code)[:100].strip()
+                code = str(code).strip()
 
         trigger = '{}:{}'.format(
             self.file_path.replace(target_directory, '') if target_directory and self.file_path else (self.file_path or ''),

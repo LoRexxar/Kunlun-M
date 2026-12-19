@@ -97,7 +97,8 @@ def exportresult(req, task_id):
 
     fmt = (req.GET.get("format", "json") or "json").lower()
     project_id = get_and_check_scantask_project_id(task_id)
-    rows = list(get_and_check_scanresult(task_id).objects.filter(scan_project_id=project_id, is_active=1).values())
+    rows = list(get_and_check_scanresult(task_id).objects.filter(
+        scan_project_id=project_id, scan_task_id=task_id, is_active=1).values())
 
     if fmt == "csv":
         resp = HttpResponse(content_type="text/csv; charset=utf-8")
