@@ -51,6 +51,10 @@ class CompareTests(unittest.TestCase):
 
 
     def test_partial_export_and_path(self):
+        self.assertEqual(self.result(task(), task(id=11, status="timeout")), "缺覆盖证据")
+        summary = task(OLD)
+        del summary["rows"]
+        self.assertFalse(compare([OLD], [summary])["核验行数"])
         result = compare([OLD], [task(OLD, status="timeout"), task(OLD, id=20, status="failed")])
         self.assertFalse(result["核验行数"])
         self.assertEqual(result["身份统计"], {"缺覆盖证据": 1})
@@ -59,6 +63,84 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(compare([row], [task(row)])["身份统计"], {"旧身份缺证": 1})
         row = dict(OLD, vulfile_path=r"C:\dir:a\b:21")
         self.assertEqual(compare([row], [task(row)])["身份统计"], {"仍见": 1})
+
+
+def shard(i, *rows, batch="甲", project="2", unit="左", expected=("左", "右"), **kwargs):
+    return task(*rows, id=i, batch=batch, project=project, unit=unit,
+                expected_units=list(expected), **kwargs)
+
+
+class BatchTests(unittest.TestCase):
+    def project(self, *tasks, snapshot=(OLD,)):
+        return compare(snapshot, tasks)["批次"]["甲"]["项目"]["2"]
+
+    def test_repeated_runs_and_missing_units(self):
+        first = shard(10)
+        second = shard(11, batch="乙", unit="右")
+        report = compare([OLD], [first, second])["批次"]
+        for batch, missing in (("甲", "右"), ("乙", "左")):
+            self.assertFalse(report[batch]["完整"])
+            project = report[batch]["项目"]["2"]
+            self.assertIn("缺分片：" + missing, project["问题"])
+            self.assertEqual(project["身份统计"], {"缺覆盖证据": 1})
+        full = compare([OLD], [first, second, shard(12, unit="右"), shard(13, batch="乙")])
+        for batch in full["批次"].values():
+            self.assertTrue(batch["完整"])
+            self.assertEqual(batch["项目"]["2"]["身份统计"], {"覆盖内未见": 1})
+            self.assertEqual(batch["项目"]["2"]["核验行数"], {"raw_rows": 0, "unique": 0})
+
+    def test_partial_positive_and_naive_absence(self):
+        other = dict(OLD, id=8, scan_project_id=3, project="乙项目")
+        good = shard(12, project="乙项目", expected=["左"], coverage=[dict(other, processed=True)])
+        timeout = shard(11, OLD, unit="右", status="timeout")
+        for left, state in [(shard(10), "缺覆盖证据"), (shard(10, OLD), "仍见")]:
+            batch = compare([OLD, other], [left, timeout, good])["批次"]["甲"]
+            self.assertFalse(batch["完整"])
+            self.assertTrue(batch["项目"]["乙项目"]["完整"])
+            project = batch["项目"]["2"]
+            self.assertFalse(project["完整"])
+            self.assertEqual(project["身份统计"], {state: 1})
+            self.assertEqual(project["核验行数"]["raw_rows"], len(left["rows"]))
+
+    def test_retry_and_plan_conflict(self):
+        report = self.project(shard(10, OLD), shard(11, status="failed"),
+                              shard(12, unit="右", expected=["右"]))
+        self.assertIn("重复分片：左", report["问题"])
+        self.assertIn("预期清单不一致", report["问题"])
+        self.assertEqual(report["身份统计"], {"仍见": 1})
+        self.assertFalse(report["完整"])
+        for expected in ([], ["左", "左"], [" "], [1], "左"):
+            with self.assertRaises(ValueError):
+                self.project(dict(shard(10), expected_units=expected))
+
+    def test_invalid_details_never_count(self):
+        stale = shard(10, OLD)
+        stale["export"]["task_id"] = 9
+        summary = shard(10, OLD)
+        del summary["rows"]
+        short = shard(10, OLD)
+        short["export"]["raw_rows"] = 2
+        self.assertEqual(self.project(short)["任务"][10]["导出"], "明细不一致")
+        for bad in (stale, summary, short, shard(10, dict(OLD, source_code="")),
+                    dict(shard(10, OLD), rows=[{}]), dict(shard(10), rows=None)):
+            self.assertFalse(self.project(bad)["核验行数"])
+            project = self.project(bad, shard(11, unit="右", coverage=[]))
+            self.assertFalse(project["完整"])
+            self.assertEqual(project["核验行数"]["raw_rows"], 0)
+            self.assertFalse(project["任务"][10]["有效覆盖条目"])
+            self.assertEqual(project["身份统计"], {"缺覆盖证据": 1})
+        self.assertEqual(self.project(stale)["任务"][10]["导出"], "归属不符")
+        stale["export"]["task_id"] = 10
+        self.assertTrue(self.project(stale, shard(11, unit="右"))["完整"])
+
+    def test_incomplete_processing_and_conflict(self):
+        second = dict(OLD, id=8, vulfile_path="other:1")
+        partial = self.project(shard(10), shard(11, unit="右"), snapshot=[OLD, second])
+        self.assertIn("缺完整逐条处理证明", partial["问题"])
+        self.assertEqual(partial["身份统计"], {"缺覆盖证据": 2})
+        conflict = self.project(shard(10, OLD), shard(11, OLD, unit="右"))
+        self.assertFalse(conflict["完整"])
+        self.assertEqual(conflict["身份统计"], {"身份冲突": 1})
 
 
 class MigrationTests(unittest.TestCase):
