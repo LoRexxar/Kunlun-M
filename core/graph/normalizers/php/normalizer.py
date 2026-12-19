@@ -112,7 +112,7 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
-def _choice_output_kind(expr):
+def _choice_output_kind(expr, *, formatted=False):
     """检查所有可显示的分支。条件只负责选择，简写条件本身也会显示。"""
     def integer(value):
         return (type(value) is int
@@ -127,30 +127,38 @@ def _choice_output_kind(expr):
             and integer(value.left) and integer(value.right))
 
     pending = [(expr, False)]
-    text = number = False
+    text = number = boolean = shorthand = False
     while pending:
         part, in_choice = pending.pop()
         if isinstance(part, str):
             text |= in_choice
+        elif ((isinstance(part, phpast.UnaryOp) and part.op == '!')
+              or (isinstance(part, phpast.BinaryOp) and part.op == '===')
+              or (isinstance(part, phpast.Cast) and part.type == 'bool')):
+            # 布尔值转为字符串时只可能显示空串或 1。
+            boolean = True
         elif isinstance(part, phpast.BinaryOp) and part.op == '.':
             # 拼接结果是文字。数值证明只用于三元分支本身，不能借给任意拼接项。
             text |= in_choice
             pending.extend(((part.left, False), (part.right, False)))
         elif isinstance(part, phpast.TernaryOp):
-            # 空字符串和零都是有效的显式分支，只有 None 表示省略。
             if part.iftrue is None:
                 return None
+            # 部分解析器复用条件节点表示简写，保留原有数值和文案判断。
+            shorthand |= isinstance(part.expr, phpast.Node) and part.iftrue is part.expr
             pending.extend(((part.iftrue, True), (part.iffalse, True)))
         elif in_choice and numeric_branch(part):
             number = True
         else:
             return None
-    if text:
+    if shorthand and (boolean or formatted):
+        return None
+    if text or boolean:
         return 'mixed' if number else 'text'
     return 'numeric' if number else None
 
 
-def _sprintf_slots(node, literal=None):
+def _sprintf_slots(node, literal=None, *, complete_output=False):
     """完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
     if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
             or not node.params or any(not isinstance(p, phpast.Parameter) or p.is_ref
@@ -190,6 +198,12 @@ def _sprintf_slots(node, literal=None):
                     and isinstance(val.iffalse, str)):
                 unresolved.add(index + 1)
     if len(used) != len(values) or implicit not in (0, len(values)):
+        return None
+    # 只对整个输出复用分支证明。混合输出保留原来的全部待核位置。
+    if complete_output:
+        if (unresolved and '\\' not in fmt
+                and all(_choice_output_kind(values[i - 1], formatted=True) for i in unresolved)):
+            return ()
         return None
     if unresolved and not has_integer:
         return None
@@ -1072,7 +1086,11 @@ class Normalizer:
         if node_type_name == "Echo":
             output_attrs["output_count"] = len(node.nodes)
         if node_type_name == "Print" or (node_type_name == "Echo" and len(node.nodes) == 1):
-            kind = _choice_output_kind(node.node if node_type_name == "Print" else node.nodes[0])
+            value = node.node if node_type_name == "Print" else node.nodes[0]
+            kind = _choice_output_kind(value)
+            if (self._global_functions and isinstance(value, phpast.FunctionCall)
+                    and _sprintf_slots(value, complete_output=True) == ()):
+                kind = "text"
             if kind == "numeric":
                 output_attrs["integer_choice_output"] = "yes"
             elif kind:

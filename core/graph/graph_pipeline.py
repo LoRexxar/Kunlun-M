@@ -30,8 +30,8 @@ if TYPE_CHECKING:
 
 __all__ = ["build_ast_graph", "load_cached_graph"]
 
-# 第三版区分固定文案、数值及混合分支，独立于输入文件摘要。
-_PHP_OUTPUT_VERSION = 3
+# 第四版记录布尔显示和完整格式化输出的分支证明。
+_PHP_OUTPUT_VERSION = 4
 
 
 # ---------------------------------------------------------------------------

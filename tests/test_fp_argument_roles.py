@@ -455,6 +455,100 @@ echo 'Item ' . ($_GET['qty'] ? $_GET['unconfirmed'] : 'empty');
     assert "unconfirmed" in detail[41] and by_call[41, "echo"]["is_unconfirm"] is False
 
 
+def test_php_boolean_and_formatted_display(tmp_path, monkeypatch):
+    """按整条语句验证商品文案、布尔显示及混合输出的最终回执。"""
+    from core import scanner
+    from core.graph import graph_pipeline
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "items.php"
+    sample.write_text(r"""<?php
+echo 'Item ' . ($_GET['qty'] ? ($_GET['gift'] ? 'gift' : 'box') : 'none') . '.';
+echo (bool)$_GET['gift'];
+print 'Gift ' . (boolean)$_GET['gift'] . '.';
+echo !$_GET['gift'];
+echo 'Open ' . (!$_GET['gift']) . '.';
+echo $_GET['qty'] ? (bool)$_GET['gift'] : 'empty';
+echo sprintf('%s', $_GET['qty'] ? ($_GET['gift'] ? 'gift' : 'box') : 'none');
+echo sprintf('%d %s', $_GET['qty'], 'unit ' . ($_GET['gift'] ? 'kg' : 'lb') . '.');
+echo sprintf('%s', (bool)$_GET['gift']);
+echo sprintf('%d %s', $_GET['qty'], !$_GET['gift']);
+echo sprintf('%s', $_GET['gift'] ? 2 : 1);
+echo sprintf('%s', $_GET['gift'] ?: 'box');
+echo sprintf('%s', $_GET['qty'] ? ($_GET['gift'] ? $_GET['name'] : 'box') : 'none');
+echo 'Gift ' . (bool)$_GET['gift'] . $_GET['name'];
+echo (bool)$_GET['gift'], $_GET['name'];
+echo !$_GET['gift']; print $_GET['name'];
+echo sprintf('%s', "Item {$_GET['name']}" . ($_GET['gift'] ? 'kg' : 'lb'));
+echo sprintf('%s', caption($_GET['gift']));
+echo sprintf('%d %s %s', $_GET['qty'], !$_GET['gift'], $_GET['name']);
+echo sprintf($_GET['fmt'], !$_GET['gift']);
+echo sprintf('%s', 'Bob\'s ' . ($_GET['gift'] ? "kg" : "lb"));
+echo sprintf('%s', ($_GET['gift'] ? 'kg' : 'lb') . $_GET['name']);
+echo sprintf('%s', $_GET['gift'] ? 'kg' : caption('lb'));
+echo sprintf('%s', $_GET['gift'] ? 'kg' : 'lb');
+echo $_GET['gift'] === 'yes';
+echo 'Gift ' . ($_GET['gift'] === 'yes');
+echo sprintf('%d %s', $_GET['qty'], $_GET['gift'] === 'yes');
+echo sprintf('%d %s', $_GET['qty'], $_GET['gift'] ? ($_GET['qty'] ? 'kg' : 'lb') : 'none');
+echo sprintf('%d %s', $_GET['qty'], !$_GET['gift']) . $_GET['name'];
+echo !$_GET['gift'] . $_GET['name'];
+echo !$_GET['gift'], $_GET['name'];
+echo $_GET['gift'] === 'yes' ? $_GET['name'] : 'none';
+echo 'Item ' . ($_GET['gift'] ?: 'none');
+echo "Gift \"yes\" " . (!$_GET['gift']) . " {$_GET['name']}";
+echo $catalog->sprintf('%d %s', $_GET['qty'], !$_GET['gift']);
+echo sprintf('%s', !$_GET['gift']);
+echo $_GET['qty'] ? !$_GET['gift'] : 'none';
+echo sprintf('%d %s', $_GET['qty'], 'Bob\'s ' . ($_GET['gift'] ? 'kg' : 'lb'));
+echo sprintf('%d %s', $_GET['qty'], (bool)$_GET['gift']);
+""", encoding="utf-8")
+    files = [(".php", {"list": [str(sample)], "count": 1})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [(v["lineno"], v["name"]) for v in calls if analyzer._php_proven_output(v.index)] == [
+        (line, "print" if line == 4 else "echo")
+        for line in [*range(2, 13), 17, 22, *range(25, 30), *range(37, 41)]
+    ]
+
+    receipts = []
+    monkeypatch.setattr(graph_pipeline, "build_ast_graph", lambda **kwargs: graph)
+    monkeypatch.setattr(scanner, "check_update_or_new_scanresult", lambda **kwargs: None)
+    monkeypatch.setattr(scanner.Running, "data", lambda self, data: receipts.append(data))
+    assert scanner.scan(str(tmp_path), s_sid="items", language=["php"], files=files,
+                        special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
+    assert receipts[-1]["code"] == 1001
+    rows = receipts[-1]["result"]["vulnerabilities"]
+    assert sorted((int(r["line_number"]), r["code_content"]) for r in rows) == [
+        (line, "print" if line == 17 else "echo")
+        for line in [13, 14, 17, 18, 19, 20, 21, 24, *range(30, 37)]
+    ]
+
+
+def test_php_display_keeps_short_choices_and_custom_calls(tmp_path):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.graph_pipeline import build_ast_graph
+
+    sample = tmp_path / "options.php"
+    sample.write_text(r"""<?php
+echo (!$gift) ?: 'none';
+echo sprintf('%s', (!$gift) ?: 'none');
+echo sprintf('%s', $gift ? "unit $name" : 'none');
+echo sprintf('%s', $gift ? 'kg' : 'lb') . $name;
+echo sprintf('%s', !$gift, $name);
+echo Catalog::sprintf('%s', !$gift);
+echo sprintf('%s', $gift ? 'kg' : render($name));
+""", encoding="utf-8")
+    custom = tmp_path / "custom.php"
+    custom.write_text("<?php namespace Catalog; echo sprintf('%s', !$gift);", encoding="utf-8")
+    graph = build_ast_graph(files=[(".php", {"list": [str(sample), str(custom)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert len(calls) == 8
+    assert not any(analyzer._php_proven_output(v.index) for v in calls)
+
+
 def test_php_format_requires_complete_integer_conversions(tmp_path):
     from core.graph.graph_analyzer import GraphAnalyzer
     from core.graph.graph_pipeline import build_ast_graph
