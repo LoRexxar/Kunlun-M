@@ -53,3 +53,68 @@ def test_local_property_receipt(tmp_path, monkeypatch, old, new, lines):
     assert receipts[-1]["code"] == 1001
     rows = receipts[-1]["result"]["vulnerabilities"]
     assert sorted(int(row["line_number"]) for row in rows) == lines
+
+
+@pytest.mark.parametrize("declarations,body,expected", [
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge;", [True]),
+    ("class Shelf { function count() { return 1; } } function unrelated() {}",
+     "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge;", [True]),
+    ("", "$copy = new Volume(); $copy->badge = $title; echo $copy->badge;", [False]),
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->$title;", [False]),
+    ("", "$copy = new Volume(); $copy->$title = 'Blue'; echo $copy->badge;", [False]),
+    ("", "$copy = new Unknown(); $copy->badge = 'Blue'; echo $copy->badge;", [False]),
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; $other =& $copy; echo $copy->badge;", [False]),
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; $copy->badge = $title; echo $copy->badge;", [False]),
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge; display($copy);", [False]),
+    ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge; "
+     "$next = new Volume(); $next->badge = $title; echo $next->badge;", [True, False]),
+    ("class Card { public $title; }", "$card = new Card(); $card->title = $title; "
+     "$copy = new Volume(); $copy->badge = 'Blue'; echo $card->title; print $copy->badge;", [False, True]),
+])
+def test_local_property_proof(tmp_path, declarations, body, expected):
+    """即使没有同名对象及相应回执，也直接核对每次输出的证明。"""
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "book.php"
+    sample.write_text("<?php class Volume { public $badge; public $number; }\n"
+                      + declarations + "\nfunction shelves($title) { " + body + " }", encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [analyzer._php_proven_output(call.index) for call in calls] == expected
+
+
+def test_property_receipt_cache(tmp_path, monkeypatch):
+    """旧图只读，新图冷建和热载仅允许缓存来源信息不同。"""
+    from core.graph import workspace
+
+    monkeypatch.setattr(workspace, "WORKSPACE_ROOT", str(tmp_path / "graphs"))
+    target = str(tmp_path)
+    sample = tmp_path / "catalog.php"
+    code = _CATALOG.replace("    $item = new Product();\n", "").replace(
+        "    $item->label =", "    $item = new Product();\n    $item->label =")
+    sample.write_text(code + "function unrelated() {}\n", encoding="utf8")
+    files = [(".php", {"list": [str(sample)], "count": 1})]
+    digest = graph_pipeline.scan_input_digest(target, files)
+    cold = graph_pipeline.build_ast_graph(files=files, language=["php"], target_directory=target)
+    assert cold["php_output_version"] > 4
+    old = cold.copy()
+    old["php_output_version"] = 4
+    graph_pipeline.save_scan_graph(old, 1, target, ["php"], digest, 1)
+    graph, info = graph_pipeline.load_cached_graph(target, ["php"], digest)
+    assert graph is None and info["reason"] == "php_output_version_changed"
+    graph_pipeline.save_scan_graph(cold, 2, target, ["php"], digest, 1)
+
+    receipts = []
+    monkeypatch.setattr(scanner, "check_update_or_new_scanresult", lambda **kwargs: None)
+    monkeypatch.setattr(scanner.Running, "data", lambda self, data: receipts.append(data))
+    monkeypatch.setattr(graph_pipeline, "build_ast_graph", lambda **kwargs: cold)
+    for rebuild in (True, False):
+        assert scanner.scan(target, s_sid="shelves", language=["php"], files=files, input_digest=digest,
+                            special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=rebuild, auto_yes=True)
+    before, after = receipts
+    assert [int(row["line_number"]) for row in before["result"]["vulnerabilities"]] == [10]
+    coverage = after["result"]["coverage"]
+    assert (coverage["graph_source"], coverage["cache_scan_id"]) == ("cache", 2)
+    coverage.update(graph_source="build", cache_scan_id=None)
+    assert before == after

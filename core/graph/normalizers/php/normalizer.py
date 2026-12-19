@@ -112,81 +112,83 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
-def _local_property_labels(nodes):
-    """只证明无参函数中两个独立普通对象的直接文案输出。顶层变量可能已有引用。"""
-    if len(nodes) < 3 or not any(isinstance(n, phpast.Function) for n in nodes):
+def _plain_properties(cls):
+    """只接受无继承、无行为且仅声明普通公开属性的本地类型。"""
+    if cls.type or cls.extends or cls.implements or cls.traits:
         return set()
-    classes = {}
-    functions = []
-    for node in nodes:
-        if isinstance(node, phpast.Class):
-            if (node.type or node.extends or node.implements or node.traits
-                    or len(node.nodes) != 1 or node.name in classes):
-                return set()
-            field = node.nodes[0]
-            if (not isinstance(field, phpast.ClassVariables) or field.modifiers != ['public']
-                    or field.property_type or field.hooks or len(field.nodes) != 1
-                    or field.nodes[0].initial is not None):
-                return set()
-            classes[node.name] = field.nodes[0].name
-        elif isinstance(node, phpast.Function):
-            functions.append(node)
-        elif not (isinstance(node, phpast.FunctionCall) and not node.params
-                  and any(node.name == f.name for f in functions)):
+    fields = set()
+    for group in cls.nodes:
+        if (not isinstance(group, phpast.ClassVariables) or group.modifiers != ['public']
+                or group.property_type or group.hooks):
             return set()
-    if len(classes) != 2 or len(functions) != 1:
-        return set()
-    fn = functions[0]
-    if fn.params or fn.is_ref or len(fn.nodes) < 5:
-        return set()
+        for field in group.nodes:
+            if field.initial is not None or field.name in fields:
+                return set()
+            fields.add(field.name)
+    return fields
 
-    # 整个函数只允许两次无参创建、各一次直接写入和单值输出。
-    fields = {}
-    globals_ = {'$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
+
+def _function_property_labels(fn, classes):
+    """只核验当前函数内新建对象的直接字面量写入。任何无法解释的操作使证明作废。"""
+    if fn.is_ref or any(p.is_ref for p in fn.params):
+        return set()
+    reserved = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
                 '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
-    for stmt in fn.nodes[:2]:
-        if (not isinstance(stmt, phpast.Assignment) or stmt.is_ref
-                or not isinstance(stmt.node, phpast.Variable) or not isinstance(stmt.node.name, str)
-                or stmt.node.name == '$this' or stmt.node.name in globals_
-                or not isinstance(stmt.expr, phpast.New) or stmt.expr.params
-                or not isinstance(stmt.expr.name, str) or stmt.expr.name not in classes):
-            return set()
-        fields[stmt.node.name] = classes.pop(stmt.expr.name)
-    if len(fields) != 2 or len(set(fields.values())) != 1:
-        return set()
+    reserved.update(p.name for p in fn.params)
+    objects = {}
+    writes = {}
+    labels = set()
 
-    def receiver(prop):
+    def member(prop):
         if (isinstance(prop, phpast.ObjectProperty) and isinstance(prop.node, phpast.Variable)
                 and isinstance(prop.node.name, str) and isinstance(prop.name, str)
-                and fields.get(prop.node.name) == '$' + prop.name):
-            return prop.node.name
+                and '$' + prop.name in objects.get(prop.node.name, ())):
+            return prop.node.name, prop.name
 
-    written = {}
-    for stmt in fn.nodes[2:4]:
-        if not isinstance(stmt, phpast.Assignment) or stmt.is_ref:
-            return set()
-        name = receiver(stmt.node)
-        value = stmt.expr
-        if not name or name in written:
-            return set()
-        if not isinstance(value, str) and not (
-                isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str)
-                and isinstance(value.node, phpast.Variable) and isinstance(value.node.name, str)
-                and value.node.name in globals_ and value.node.name != '$GLOBALS'):
-            return set()
-        written[name] = isinstance(value, str)
-    labels = set()
-    for stmt in fn.nodes[4:]:
+    for stmt in fn.nodes:
+        if isinstance(stmt, phpast.Assignment) and not stmt.is_ref:
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable) and isinstance(value, phpast.New):
+                if (not isinstance(target.name, str) or target.name in reserved or target.name in objects
+                        or value.params or not isinstance(value.name, str) or not classes.get(value.name)):
+                    return set()
+                objects[target.name] = classes[value.name]
+                continue
+            key = member(target)
+            if not key or key in writes:
+                return set()
+            # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
+            if not isinstance(value, str):
+                source = value.node if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str) else value
+                if (not isinstance(source, phpast.Variable) or not isinstance(source.name, str)
+                        or source.name in objects):
+                    return set()
+            writes[key] = isinstance(value, str)
+            continue
         if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
-            name = receiver(stmt.nodes[0])
+            key = member(stmt.nodes[0])
         elif isinstance(stmt, phpast.Print):
-            name = receiver(stmt.node)
+            key = member(stmt.node)
         else:
             return set()
-        if not name:
+        if key not in writes:
             return set()
-        if written[name]:
+        if writes[key]:
             labels.add(id(stmt))
+    return labels
+
+
+def _local_property_labels(nodes):
+    """仅检查独立函数，顶层变量可能已有引用。无关声明不参与函数内证明。"""
+    classes = {}
+    for node in nodes:
+        if isinstance(node, phpast.Class):
+            classes[node.name] = set() if node.name in classes else _plain_properties(node)
+    labels = set()
+    if classes:
+        for node in nodes:
+            if isinstance(node, phpast.Function):
+                labels.update(_function_property_labels(node, classes))
     return labels
 
 
@@ -327,7 +329,7 @@ class Normalizer:
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
         self._output_literals = dict(_literal_predecessors(ast_nodes))
-        self._local_labels = _local_property_labels(ast_nodes)
+        self._local_labels = _local_property_labels(ast_nodes) if self._global_functions else set()
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
