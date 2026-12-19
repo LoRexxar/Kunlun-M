@@ -333,6 +333,7 @@ class ScanResultTask(models.Model):
 
 class ResultAnalysis(models.Model):
     """仅在主表无法完整表示回执时增量记录，按主键保留顺序。"""
+    id = models.AutoField(primary_key=True)
     result = models.ForeignKey(ScanResultTask, on_delete=models.CASCADE)
     task_id = models.IntegerField()
     analysis = models.TextField(blank=True)
@@ -407,7 +408,9 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
         task_saved=models.Exists(receipts.filter(task_id=scan_task_id)),
     ).first()
     limit = ScanResultTask._meta.get_field('result_type').max_length
-    summary = result_type if len(result_type) <= limit else result_type[:limit - 1] + '…'
+    # SQLite 的原主表允许保存全文，保留既有单值检索和展示。
+    overflow = connection.vendor != 'sqlite' and len(result_type) > limit
+    summary = result_type[:limit - 1] + '…' if overflow else result_type
     pending = bool(is_unconfirm)
     if sr:
         same_task = sr.scan_task_id == int(scan_task_id)
@@ -444,7 +447,7 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
             result_type=summary, is_active=is_active, is_unconfirm=pending)
         prior = []
 
-    if prior or len(result_type) > limit:
+    if prior or overflow:
         ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type,
                                       is_unconfirm=bool(is_unconfirm))
 

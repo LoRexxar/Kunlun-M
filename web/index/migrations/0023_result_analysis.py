@@ -12,7 +12,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='ResultAnalysis',
             fields=[
-                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('id', models.AutoField(primary_key=True, serialize=False)),
                 ('task_id', models.IntegerField()),
                 ('analysis', models.TextField(blank=True)),
                 ('is_unconfirm', models.BooleanField(default=False)),

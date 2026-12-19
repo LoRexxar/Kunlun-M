@@ -6,9 +6,10 @@ import json
 from django.contrib.auth.decorators import login_required
 from django.http import JsonResponse
 from django.views.generic import TemplateView, View
-from django.db.models import Count, F, Q
+from django.db.models import Count, Exists, F, OuterRef, Q
 
-from web.index.models import ScanResultTask, ScanTask, Rules, Project
+from web.index.models import ResultAnalysis, ScanResultTask, ScanTask, Rules, Project
+from web.task_results import analysis_fields, current_analyses
 from web.result_chains import chain_map, chain_summary
 from web.index.models import get_and_check_scantask_project_id
 from Kunlun_M.const import VUL_LEVEL
@@ -80,7 +81,9 @@ class VulListView(TemplateView):
                            verification_status__in=('tp', 'fp')
                            ).exclude(ai_verdict=F('verification_status'))
         if result_type:
-            qs = qs.filter(result_type__icontains=result_type)
+            matches = ResultAnalysis.objects.filter(result_id=OuterRef('pk'),
+                task_id=OuterRef('scan_task_id'), analysis__icontains=result_type)
+            qs = qs.filter(Q(result_type__icontains=result_type) | Exists(matches))
         if project_id:
             qs = qs.filter(scan_project_id=int(project_id))
         if search:
@@ -125,6 +128,7 @@ class VulListView(TemplateView):
         all_ids.sort(key=lambda x: (_cred.get(x[1], (1, None, 0))[0], -x[0]))
         page_ids = [i for i, _ in all_ids[(page - 1) * self.per_page: page * self.per_page]]
         rows = list(ScanResultTask.objects.filter(id__in=page_ids))
+        explanations = current_analyses(page_ids)
         rows.sort(key=lambda r: page_ids.index(r.id))
 
         # 批量获取规则信息
@@ -177,7 +181,7 @@ class VulListView(TemplateView):
                 'language': r.language,
                 'vulfile_path': r.vulfile_path,
                 'source_code': r.source_code,
-                'result_type': r.result_type,
+                **analysis_fields(r.result_type, explanations.get((r.scan_task_id, r.id), [])),
                 'rule_name': rule_name,
                 'level': level_str,
                 'level_lower': level_str.lower(),

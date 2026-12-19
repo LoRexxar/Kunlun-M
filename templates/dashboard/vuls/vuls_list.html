@@ -448,7 +448,7 @@
             {% elif r.level_lower == 'low' %}<span class="km-pill km-pill-blue">低危</span>
             {% else %}<span class="km-pill km-pill-gray">{{ r.level }}</span>{% endif %}
           </td>
-          <td title="{{ r.result_type|escape }} · 规则: {{ r.rule_name|escape }}">
+          <td title="{{ r.result_type|escape }}{% for text in r.analyses %}&#10;{{ text|default:'（空说明）' }}{% endfor %} · 规则: {{ r.rule_name|escape }}">
             {{ r.rule_name|truncatechars:16 }}
             {% if r.cred and r.cred.0 == 2 %}<span class="km-pill km-pill-gray" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 条判定记录 {{ r.cred.1|floatformat:0 }}% 为FP——历史结论回馈，优先级已沉底">FP热</span>
             {% elif r.cred and r.cred.0 == 0 %}<span class="km-pill km-pill-red" style="font-size:.65em" title="该规则历史 {{ r.cred.2 }} 条判定记录 ≥90% 为TP——高价值规则，优先级置顶">TP热</span>{% endif %}
@@ -495,7 +495,7 @@
                 <div class="meta-row"><span class="meta-label">文件路径</span><span class="meta-value" title="{{ r.vulfile_path|escape }}">{{ r.vulfile_path }}</span></div>
                 <div class="meta-row"><span class="meta-label">触发代码</span><code title="{{ r.source_code|escape }}">{{ r.source_code|escape }}</code></div>
                 <div class="meta-row"><span class="meta-label">项目</span><span class="meta-value">{{ r.project_name }}</span></div>
-                <div class="meta-row"><span class="meta-label">分析</span><span class="meta-value" title="{{ r.result_type|escape }}">{{ r.result_type }}</span></div>
+                <div class="meta-row"><span class="meta-label">分析</span><span class="meta-value" title="{{ r.result_type|escape }}">{{ r.result_type }}{% for text in r.analyses %}<br>{{ text|default:'（空说明）' }}{% endfor %}</span></div>
                 <div class="meta-row"><span class="meta-label">CVE 关联</span>
                   <span class="meta-value">
                     <code id="cveBadge_{{ r.id }}" class="{% if r.linked_cve %}km-cve-badge-inline{% else %}vp-muted{% endif %}">{{ r.linked_cve|default:'未关联' }}</code>
