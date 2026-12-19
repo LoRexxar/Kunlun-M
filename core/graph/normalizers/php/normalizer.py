@@ -112,6 +112,86 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
+def _plain_properties(cls):
+    """只接受无继承、无行为且仅声明普通公开属性的本地类型。"""
+    if cls.type or cls.extends or cls.implements or cls.traits:
+        return set()
+    fields = set()
+    for group in cls.nodes:
+        if (not isinstance(group, phpast.ClassVariables) or group.modifiers != ['public']
+                or group.property_type or group.hooks):
+            return set()
+        for field in group.nodes:
+            if field.initial is not None or field.name in fields:
+                return set()
+            fields.add(field.name)
+    return fields
+
+
+def _function_property_labels(fn, classes):
+    """只核验当前函数内新建对象的直接字面量写入。任何无法解释的操作使证明作废。"""
+    if fn.is_ref or any(p.is_ref for p in fn.params):
+        return set()
+    reserved = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
+                '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
+    reserved.update(p.name for p in fn.params)
+    objects = {}
+    writes = {}
+    labels = set()
+
+    def member(prop):
+        if (isinstance(prop, phpast.ObjectProperty) and isinstance(prop.node, phpast.Variable)
+                and isinstance(prop.node.name, str) and isinstance(prop.name, str)
+                and '$' + prop.name in objects.get(prop.node.name, ())):
+            return prop.node.name, prop.name
+
+    for stmt in fn.nodes:
+        if isinstance(stmt, phpast.Assignment) and not stmt.is_ref:
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable) and isinstance(value, phpast.New):
+                if (not isinstance(target.name, str) or target.name in reserved or target.name in objects
+                        or value.params or not isinstance(value.name, str) or not classes.get(value.name)):
+                    return set()
+                objects[target.name] = classes[value.name]
+                continue
+            key = member(target)
+            if not key or key in writes:
+                return set()
+            # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
+            if not isinstance(value, str):
+                source = value.node if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str) else value
+                if (not isinstance(source, phpast.Variable) or not isinstance(source.name, str)
+                        or source.name in objects):
+                    return set()
+            writes[key] = isinstance(value, str)
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            key = member(stmt.nodes[0])
+        elif isinstance(stmt, phpast.Print):
+            key = member(stmt.node)
+        else:
+            return set()
+        if key not in writes:
+            return set()
+        if writes[key]:
+            labels.add(id(stmt))
+    return labels
+
+
+def _local_property_labels(nodes):
+    """仅检查独立函数，顶层变量可能已有引用。无关声明不参与函数内证明。"""
+    classes = {}
+    for node in nodes:
+        if isinstance(node, phpast.Class):
+            classes[node.name] = set() if node.name in classes else _plain_properties(node)
+    labels = set()
+    if classes:
+        for node in nodes:
+            if isinstance(node, phpast.Function):
+                labels.update(_function_property_labels(node, classes))
+    return labels
+
+
 def _choice_output_kind(expr, *, formatted=False):
     """检查所有可显示的分支。条件只负责选择，简写条件本身也会显示。"""
     def integer(value):
@@ -249,6 +329,7 @@ class Normalizer:
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
         self._output_literals = dict(_literal_predecessors(ast_nodes))
+        self._local_labels = _local_property_labels(ast_nodes) if self._global_functions else set()
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -1095,6 +1176,8 @@ class Normalizer:
                 output_attrs["integer_choice_output"] = "yes"
             elif kind:
                 output_attrs["label_choice_output"] = kind
+            elif id(node) in self._local_labels:
+                output_attrs["label_choice_output"] = "text"
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
