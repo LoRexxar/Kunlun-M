@@ -112,9 +112,9 @@ def test_property_receipt_cache(tmp_path, monkeypatch):
     files = [(".php", {"list": [str(sample)], "count": 1})]
     digest = graph_pipeline.scan_input_digest(target, files)
     cold = graph_pipeline.build_ast_graph(files=files, language=["php"], target_directory=target)
-    assert cold["php_output_version"] > 5
+    assert cold["php_output_version"] > 6
     old = cold.copy()
-    old["php_output_version"] = 5
+    old["php_output_version"] = 6
     graph_pipeline.save_scan_graph(old, 1, target, ["php"], digest, 1)
     graph, info = graph_pipeline.load_cached_graph(target, ["php"], digest)
     assert graph is None and info["reason"] == "php_output_version_changed"
@@ -153,17 +153,26 @@ def test_formatted_display(tmp_path, value, expected):
     assert notes == [note if expected else None, None]
 
 
-@pytest.mark.parametrize("first", [True, False])
-def test_top_level_may_share_references(tmp_path, first):
+@pytest.mark.parametrize("body,expected", [
+    ("$a->badge = 'Blue'; $b->badge = $_GET['text']; echo $a->badge; echo $b->badge;", [False, False]),
+    ("$b->badge = $_GET['text']; $a->badge = 'Blue'; echo $a->badge; echo $b->badge;", [True, False]),
+    ("$b->badge = $_GET['text']; $a->badge = 'Blue'; print $a->badge; echo $b->badge;", [True, False]),
+    ("$a->badge = 'Blue'; echo $b->badge;", [False]),
+    ("$a->badge = 'Blue'; echo $a->badge, $b->badge;", [False]),
+    ("$a->badge = 'Blue'; refresh(); echo $a->badge;", [False]),
+    ("$b =& $a; $a->badge = 'Blue'; echo $a->badge;", [False]),
+    ("$b = new Unknown(); $a->badge = 'Blue'; echo $a->badge;", [False]),
+    ("$b = new Card(); $a->badge = 'Blue'; echo $a->badge;", [False]),
+    ("$a->badge = $_GET['text']; echo $a->badge;", [False]),
+])
+def test_top_level_may_share_references(tmp_path, body, expected):
     from core.graph.graph_analyzer import GraphAnalyzer
 
-    writes = ["$a->badge = 'Blue';", "$b->badge = $_GET['text'];"]
     sample = tmp_path / "volume.php"
-    sample.write_text("<?php class Volume { public $badge; } $a = new Volume(); $b = new Volume(); "
-                      + " ".join(writes if first else reversed(writes))
-                      + "echo $a->badge; echo $b->badge;", encoding="utf8")
+    sample.write_text("<?php class Volume { public $badge; } class Card { public $title; } "
+                      "$a = new Volume(); $b = new Volume(); " + body, encoding="utf8")
     files = [(".php", {"list": [str(sample)], "count": 1})]
     graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
     analyzer = GraphAnalyzer(graph, language="php")
-    calls = graph.vs.select(type_eq="call", name_eq="echo")
-    assert [analyzer._php_proven_output(v.index) for v in calls] == [False, False]
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [analyzer._php_proven_output(v.index) for v in calls] == expected

@@ -140,12 +140,15 @@ def _plain_properties(cls, classes):
     return None
 
 
+_RESERVED_VARIABLES = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
+                       '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
+
+
 def _function_property_labels(fn, classes):
     """只核验函数内新建对象的公开属性，初值为字符串或隐式空值。任何无法解释的操作使证明作废。"""
     if fn.is_ref or any(p.is_ref for p in fn.params):
         return set()
-    reserved = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
-                '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
+    reserved = set(_RESERVED_VARIABLES)
     reserved.update(p.name for p in fn.params)
     objects = {}
     unused = set()
@@ -215,8 +218,59 @@ def _function_property_labels(fn, classes):
     return labels
 
 
+def _top_level_property_labels(nodes, classes):
+    """顶层变量可能共享引用。只认普通属性写入字面量后紧接的同一属性读取。"""
+    objects = set()
+    common = None
+    last = None
+    labels = set()
+
+    def member(expr):
+        if (isinstance(expr, phpast.ObjectProperty) and isinstance(expr.node, phpast.Variable)
+                and isinstance(expr.node.name, str) and expr.node.name in objects
+                and isinstance(expr.name, str) and '$' + expr.name in common):
+            return expr.node.name, expr.name
+
+    for stmt in nodes:
+        previous, last = last, None
+        if isinstance(stmt, (phpast.Class, phpast.Function)):
+            continue
+        if isinstance(stmt, phpast.Assignment) and not stmt.is_ref:
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable) and isinstance(value, phpast.New):
+                if (not isinstance(target.name, str) or target.name in _RESERVED_VARIABLES
+                        or value.params or not isinstance(value.name, str) or not classes.get(value.name)):
+                    break
+                objects.add(target.name)
+                # 任一新建赋值都可能替换先前变量，只接受所有候选类共有的公开属性。
+                fields = classes[value.name]
+                common = fields if common is None else common & fields
+                continue
+            key = member(target)
+            if not key:
+                break
+            if isinstance(value, str):
+                last = key
+            elif not (isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str)
+                      and isinstance(value.node, phpast.Variable) and value.node.name in ('$_GET', '$_POST')):
+                break
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            key = member(stmt.nodes[0])
+        elif isinstance(stmt, phpast.Print):
+            key = member(stmt.node)
+        else:
+            break
+        if key and key == previous:
+            labels.add(id(stmt))
+        # 其他输出可能触发对象转换，不再假设接下来的变量状态。
+        else:
+            break
+    return labels
+
+
 def _local_property_labels(nodes):
-    """仅检查独立函数，顶层变量可能已有引用。无关声明不参与函数内证明。"""
+    """顶层共享引用与函数内新建变量分别核验。"""
     classes = {}
     for node in nodes:
         if isinstance(node, phpast.Class):
@@ -224,6 +278,7 @@ def _local_property_labels(nodes):
     classes = {name: _plain_properties(cls, classes) for name, cls in classes.items()}
     labels = set()
     if classes:
+        labels.update(_top_level_property_labels(nodes, classes))
         for node in nodes:
             if isinstance(node, phpast.Function):
                 labels.update(_function_property_labels(node, classes))
