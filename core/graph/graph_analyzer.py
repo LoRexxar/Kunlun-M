@@ -10839,7 +10839,10 @@ class GraphAnalyzer:
         return idx.get((label, vid), ())
 
     def _php_choice_explanation(self, vid, path):
-        """只解释回执末端的三元节点。分支名称记录条件，不能当作显示值来源。"""
+        """优先说明已核实的格式输出。三元分支名称只记录条件。"""
+        display_note = _vattr(self.graph.vs[vid], "formatted_display", "")
+        if display_note:
+            return display_note
         if not path:
             return None
         branch = self.graph.vs[path[-1]]

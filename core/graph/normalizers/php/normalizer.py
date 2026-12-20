@@ -112,30 +112,43 @@ def _literal_predecessors(statements):
             yield id(stmt.node), prev.node.name
 
 
-def _plain_properties(cls):
-    """只接受无继承、无行为且仅声明普通公开属性的本地类型。"""
-    if cls.type or cls.extends or cls.implements or cls.traits:
-        return set()
+def _plain_properties(cls, classes):
+    """沿本文件的父类声明核对普通公开属性。缺失父类和生命周期方法均不作证明。"""
     fields = set()
-    for group in cls.nodes:
-        if (not isinstance(group, phpast.ClassVariables) or group.modifiers != ['public']
-                or group.property_type or group.hooks):
-            return set()
-        for field in group.nodes:
-            if field.initial is not None or field.name in fields:
-                return set()
-            fields.add(field.name)
-    return fields
+    seen = set()
+    while cls:
+        if cls.name in seen or cls.type or cls.implements or cls.traits:
+            return None
+        seen.add(cls.name)
+        for group in cls.nodes:
+            if isinstance(group, phpast.Method):
+                # 未调用的普通方法和公开属性读取时不会触发的 __get 不影响值。
+                name = group.name.lower()
+                if name == cls.name.lower() or (name.startswith('__') and name != '__get'):
+                    return None
+                continue
+            if (not isinstance(group, phpast.ClassVariables) or group.modifiers != ['public']
+                    or group.property_type or group.hooks):
+                return None
+            for field in group.nodes:
+                if field.initial is not None and not isinstance(field.initial, str):
+                    return None
+                fields.add(field.name)
+        if not cls.extends:
+            return fields
+        cls = classes.get(cls.extends)
+    return None
 
 
 def _function_property_labels(fn, classes):
-    """只核验当前函数内新建对象的直接字面量写入。任何无法解释的操作使证明作废。"""
+    """只核验函数内新建对象的公开属性，初值为字符串或隐式空值。任何无法解释的操作使证明作废。"""
     if fn.is_ref or any(p.is_ref for p in fn.params):
         return set()
     reserved = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
                 '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
     reserved.update(p.name for p in fn.params)
     objects = {}
+    unused = set()
     writes = {}
     labels = set()
 
@@ -145,24 +158,48 @@ def _function_property_labels(fn, classes):
                 and '$' + prop.name in objects.get(prop.node.name, ())):
             return prop.node.name, prop.name
 
+    def simple_input(value):
+        if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str):
+            value = value.node
+        return (isinstance(value, phpast.Variable) and isinstance(value.name, str)
+                and value.name not in objects and value.name not in unused)
+
     for stmt in fn.nodes:
-        if isinstance(stmt, phpast.Assignment) and not stmt.is_ref:
-            target, value = stmt.node, stmt.expr
-            if isinstance(target, phpast.Variable) and isinstance(value, phpast.New):
-                if (not isinstance(target.name, str) or target.name in reserved or target.name in objects
-                        or value.params or not isinstance(value.name, str) or not classes.get(value.name)):
+        if isinstance(stmt, phpast.If) and simple_input(stmt.expr) and not stmt.elseifs and not stmt.else_:
+            # 仅允许把已固定的属性切换为字面量，两个出口仍为固定文案。
+            body = stmt.node.nodes if isinstance(stmt.node, phpast.Block) else [stmt.node]
+            for write in body:
+                if (not isinstance(write, phpast.Assignment) or write.is_ref
+                        or not isinstance(write.expr, str) or not member(write.node)
+                        or not writes.get(member(write.node), True)):
                     return set()
-                objects[target.name] = classes[value.name]
+            continue
+        if isinstance(stmt, phpast.Assignment):
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable):
+                if (not isinstance(target.name, str) or target.name in reserved
+                        or target.name in objects or target.name in unused):
+                    return set()
+                if isinstance(value, phpast.New) and not stmt.is_ref:
+                    if value.params or not isinstance(value.name, str) or not classes.get(value.name):
+                        return set()
+                    objects[target.name] = classes[value.name]
+                elif (member(value) if stmt.is_ref else
+                      isinstance(value, phpast.Variable) and isinstance(value.name, str)
+                      and value.name in objects):
+                    # 只接受新局部名接收后不再使用，拒绝后续写入、传参和再绑定。
+                    unused.add(target.name)
+                else:
+                    return set()
                 continue
+            if stmt.is_ref:
+                return set()
             key = member(target)
             if not key or key in writes:
                 return set()
             # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
-            if not isinstance(value, str):
-                source = value.node if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str) else value
-                if (not isinstance(source, phpast.Variable) or not isinstance(source.name, str)
-                        or source.name in objects):
-                    return set()
+            if not isinstance(value, str) and not simple_input(value):
+                return set()
             writes[key] = isinstance(value, str)
             continue
         if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
@@ -171,9 +208,9 @@ def _function_property_labels(fn, classes):
             key = member(stmt.node)
         else:
             return set()
-        if key not in writes:
+        if not key:
             return set()
-        if writes[key]:
+        if writes.get(key, True):
             labels.add(id(stmt))
     return labels
 
@@ -183,7 +220,8 @@ def _local_property_labels(nodes):
     classes = {}
     for node in nodes:
         if isinstance(node, phpast.Class):
-            classes[node.name] = set() if node.name in classes else _plain_properties(node)
+            classes[node.name] = None if node.name in classes else node
+    classes = {name: _plain_properties(cls, classes) for name, cls in classes.items()}
     labels = set()
     if classes:
         for node in nodes:
@@ -288,6 +326,38 @@ def _sprintf_slots(node, literal=None, *, complete_output=False):
     if unresolved and not has_integer:
         return None
     return tuple(sorted(unresolved))
+
+
+def _formatted_display(expr):
+    """仅为混合格式输出补充直接可见的文字和布尔转换，不改原始回执链。"""
+    parts = [expr]
+    text, flags = [], []
+    formatted = False
+    while parts:
+        part = parts.pop()
+        if isinstance(part, phpast.BinaryOp) and part.op == '.':
+            parts.extend((part.right, part.left))
+            continue
+        if isinstance(part, phpast.FunctionCall):
+            slots = _sprintf_slots(part)
+            if slots is None or '\\' in part.params[0].node:
+                return None
+            formatted = True
+            parts.extend(part.params[i].node for i in reversed(slots))
+            continue
+        if isinstance(part, str):
+            continue
+        negate = isinstance(part, phpast.UnaryOp) and part.op == '!'
+        value = part.expr if negate else part
+        if (not isinstance(value, phpast.ArrayOffset) or not isinstance(value.node, phpast.Variable)
+                or value.node.name not in ('$_GET', '$_POST') or not isinstance(value.expr, str)
+                or not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', value.expr)):
+            return None
+        (flags if negate else text).append(f'{value.node.name}[{value.expr}]')
+    if formatted and flags and text:
+        note = f"直接显示文字来自 {'、'.join(text)}，{'、'.join(flags)} 取反后作为布尔值显示"
+        if len(note) <= 100:
+            return note
 
 
 class Normalizer:
@@ -1168,6 +1238,10 @@ class Normalizer:
             output_attrs["output_count"] = len(node.nodes)
         if node_type_name == "Print" or (node_type_name == "Echo" and len(node.nodes) == 1):
             value = node.node if node_type_name == "Print" else node.nodes[0]
+            if self._global_functions:
+                note = _formatted_display(value)
+                if note:
+                    output_attrs["formatted_display"] = note
             kind = _choice_output_kind(value)
             if (self._global_functions and isinstance(value, phpast.FunctionCall)
                     and _sprintf_slots(value, complete_output=True) == ()):

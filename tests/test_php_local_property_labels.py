@@ -30,12 +30,22 @@ catalog();
     ("echo", "echo", [10]),
     ("echo", "print", [10]),
     ("'Bookmark'", "$_GET['book']", [9, 10]),
-    ("echo $book", "$copy = $book; echo $book", [9, 10]),
+    ("$book->label = 'Bookmark';", "", [10]),
+    ("Book {", "Book { function __set($key, $value) { refresh(); }", [9, 10]),
+    ("class Book {", "class Base {} class Book extends Base {", [10]),
+    ("class Product {", "class Product extends Book {", [10]),
+    ("Book {", "Book { function show() {}", [10]),
+    ("echo $book", "$copy = $book; echo $book", [10]),
+    ("echo $book", "$copy = $book; $copy->label = $_GET['next']; echo $book", [9, 10]),
+    ("echo $book", "$copy =& $book->label; echo $book", [10]),
+    ("echo $book", "$copy =& $book->label; $copy = $_GET['next']; echo $book", [9, 10]),
+    ("echo $book", "if ($_GET['edit']) { $book->label = $_GET['next']; } echo $book", [9, 10]),
+    ("Book {", "Book { function __construct() { refresh(); }", [9, 10]),
     ("echo $book", "display($book); echo $book", [9, 10]),
     ("echo $book", "refresh(); echo $book", [9, 10]),
-    ("echo $book", "if ($_GET['edit']) { $book->label = 'New'; } echo $book", [9, 10]),
+    ("echo $book", "if ($_GET['edit']) { $book->label = 'New'; } echo $book", [10]),
     ("Book {", "Book extends Edition {", [9, 10]),
-    ("Book {", "Book { function __get($key) { return 'Note'; }", [9, 10]),
+    ("Book {", "Book { function __get($key) { return 'Note'; }", [10]),
     ("echo $book->label;", "echo $book->label, $item->label;", [9, 10]),
     ("echo $book->label;", "echo $book->label . $item->label;", [9, 10]),
 ])
@@ -56,6 +66,11 @@ def test_local_property_receipt(tmp_path, monkeypatch, old, new, lines):
 
 
 @pytest.mark.parametrize("declarations,body,expected", [
+    ("class Card { public $title = 'Cover'; }",
+     "$card = new Card(); echo $card->title; $card->title = $title; echo $card->title;", [True, False]),
+    ("class Base { function __construct() { refresh(); } } class Card extends Base { public $title; }",
+     "$card = new Card(); $card->title = 'Cover'; echo $card->title;", [False]),
+    ("", "$copy = new Volume(); echo $copy->badge; $copy->badge = $title; echo $copy->badge;", [True, False]),
     ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge;", [True]),
     ("class Shelf { function count() { return 1; } } function unrelated() {}",
      "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->badge;", [True]),
@@ -97,9 +112,9 @@ def test_property_receipt_cache(tmp_path, monkeypatch):
     files = [(".php", {"list": [str(sample)], "count": 1})]
     digest = graph_pipeline.scan_input_digest(target, files)
     cold = graph_pipeline.build_ast_graph(files=files, language=["php"], target_directory=target)
-    assert cold["php_output_version"] > 4
+    assert cold["php_output_version"] > 5
     old = cold.copy()
-    old["php_output_version"] = 4
+    old["php_output_version"] = 5
     graph_pipeline.save_scan_graph(old, 1, target, ["php"], digest, 1)
     graph, info = graph_pipeline.load_cached_graph(target, ["php"], digest)
     assert graph is None and info["reason"] == "php_output_version_changed"
@@ -118,3 +133,37 @@ def test_property_receipt_cache(tmp_path, monkeypatch):
     assert (coverage["graph_source"], coverage["cache_scan_id"]) == ("cache", 2)
     coverage.update(graph_source="build", cache_scan_id=None)
     assert before == after
+
+
+@pytest.mark.parametrize("value,expected", [
+    ("sprintf('%d %s %s', 2, !$_POST['wrap'], $_GET['caption'])", True),
+    ("sprintf('%d %s', 2, !$_POST['wrap']) . $_GET['caption']", True),
+    ("sprintf($_GET['fmt'], !$_POST['wrap'], $_GET['caption'])", False),
+    ("sprintf('%s %d', !$_POST['wrap'], $_GET['caption'])", False),
+    ("sprintf('%d %s', 2, !$_POST['wrap']) . caption($_GET['caption'])", False),
+])
+def test_formatted_display(tmp_path, value, expected):
+    sample = tmp_path / "items.php"
+    sample.write_text(f"<?php echo {value}; echo $_GET['other'];", encoding="utf8")
+    files = [(".php", {"list": [str(sample)], "count": 1})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    notes = [v.attributes().get("formatted_display") or None
+             for v in graph.vs.select(type_eq="call", name_eq="echo")]
+    note = "直接显示文字来自 $_GET[caption]，$_POST[wrap] 取反后作为布尔值显示"
+    assert notes == [note if expected else None, None]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_top_level_may_share_references(tmp_path, first):
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    writes = ["$a->badge = 'Blue';", "$b->badge = $_GET['text'];"]
+    sample = tmp_path / "volume.php"
+    sample.write_text("<?php class Volume { public $badge; } $a = new Volume(); $b = new Volume(); "
+                      + " ".join(writes if first else reversed(writes))
+                      + "echo $a->badge; echo $b->badge;", encoding="utf8")
+    files = [(".php", {"list": [str(sample)], "count": 1})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert [analyzer._php_proven_output(v.index) for v in calls] == [False, False]
