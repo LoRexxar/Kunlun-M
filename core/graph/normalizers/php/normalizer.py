@@ -144,6 +144,82 @@ _RESERVED_VARIABLES = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_C
                        '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
 
 
+def _fixed_display(expr, selector, fixed_member=None):
+    """只允许无改写的选择及固定文字组合。检查每个显示位置，选择条件不充当文字。"""
+    pending = [expr]
+    seen_member = False
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            continue
+        if fixed_member and fixed_member(part):
+            seen_member = True
+            continue
+        if isinstance(part, phpast.BinaryOp) and part.op == '.':
+            pending.extend((part.left, part.right))
+        elif (isinstance(part, phpast.TernaryOp) and part.iftrue is not None
+              and part.iftrue is not part.expr and selector(part.expr)):
+            pending.extend((part.iftrue, part.iffalse))
+        elif (isinstance(part, phpast.FunctionCall) and _sprintf_slots(part, check_format=True)
+              and '\\' not in part.params[0].node):
+            pending.extend(p.node for p in part.params[1:])
+        else:
+            return False
+    return fixed_member is None or seen_member
+
+
+def _simple_selector(expr):
+    return ((isinstance(expr, phpast.Variable) and isinstance(expr.name, str))
+            or (isinstance(expr, phpast.ArrayOffset) and isinstance(expr.expr, str)
+                and isinstance(expr.node, phpast.Variable) and expr.node.name in ('$_GET', '$_POST')))
+
+
+def _local_caption_calls(nodes):
+    """仅核对全局直接声明、单一返回的小函数。全图重名由读取证明时排除。"""
+    captions = {}
+    for fn in nodes:
+        if (not isinstance(fn, phpast.Function) or fn.is_ref or not fn.name.isascii()
+                or len(fn.nodes) != 1 or not isinstance(fn.nodes[0], phpast.Return)
+                or any(p.is_ref for p in fn.params)):
+            continue
+        names = {p.name for p in fn.params}
+
+        def parameter(v):
+            return isinstance(v, phpast.Variable) and isinstance(v.name, str) and v.name in names
+
+        if _fixed_display(fn.nodes[0].node, parameter):
+            captions[fn.name.lower()] = len(fn.params)
+
+    def caption(call):
+        if not isinstance(call, phpast.FunctionCall) or not isinstance(call.name, str):
+            return None
+        name = call.name.removeprefix('\\').lower()
+        if (call.name.isascii() and captions.get(name) == len(call.params)
+                and all(isinstance(p, phpast.Parameter) and not p.is_ref for p in call.params)):
+            return name
+
+    outputs = {}
+    if captions:
+        for block in [nodes] + [fn.nodes for fn in nodes if isinstance(fn, phpast.Function)]:
+            for i, stmt in enumerate(block):
+                if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+                    value = stmt.nodes[0]
+                elif isinstance(stmt, phpast.Print):
+                    value = stmt.node
+                else:
+                    continue
+                if i and isinstance(value, phpast.Variable) and isinstance(value.name, str):
+                    prev = block[i - 1]
+                    if (isinstance(prev, phpast.Assignment) and not prev.is_ref
+                            and isinstance(prev.node, phpast.Variable) and prev.node.name == value.name
+                            and value.name not in _RESERVED_VARIABLES):
+                        value = prev.expr
+                name = caption(value)
+                if name:
+                    outputs[id(stmt)] = name
+    return outputs
+
+
 def _function_property_labels(fn, classes):
     """只核验函数内新建对象的公开属性，初值为字符串或隐式空值。任何无法解释的操作使证明作废。"""
     if fn.is_ref or any(p.is_ref for p in fn.params):
@@ -160,6 +236,10 @@ def _function_property_labels(fn, classes):
                 and isinstance(prop.node.name, str) and isinstance(prop.name, str)
                 and '$' + prop.name in objects.get(prop.node.name, ())):
             return prop.node.name, prop.name
+
+    def fixed_member(part):
+        key = member(part)
+        return key and writes.get(key, True)
 
     def simple_input(value):
         if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str):
@@ -206,15 +286,15 @@ def _function_property_labels(fn, classes):
             writes[key] = isinstance(value, str)
             continue
         if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
-            key = member(stmt.nodes[0])
+            value = stmt.nodes[0]
         elif isinstance(stmt, phpast.Print):
-            key = member(stmt.node)
+            value = stmt.node
         else:
             return set()
-        if not key:
-            return set()
-        if writes.get(key, True):
+        if _fixed_display(value, _simple_selector, fixed_member):
             labels.add(id(stmt))
+        elif not member(value):
+            return set()
     return labels
 
 
@@ -256,12 +336,12 @@ def _top_level_property_labels(nodes, classes):
                 break
             continue
         if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
-            key = member(stmt.nodes[0])
+            value = stmt.nodes[0]
         elif isinstance(stmt, phpast.Print):
-            key = member(stmt.node)
+            value = stmt.node
         else:
             break
-        if key and key == previous:
+        if previous and _fixed_display(value, _simple_selector, lambda part: member(part) == previous):
             labels.add(id(stmt))
         # 其他输出可能触发对象转换，不再假设接下来的变量状态。
         else:
@@ -331,8 +411,8 @@ def _choice_output_kind(expr, *, formatted=False):
     return 'numeric' if number else None
 
 
-def _sprintf_slots(node, literal=None, *, complete_output=False):
-    """完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
+def _sprintf_slots(node, literal=None, *, complete_output=False, check_format=False):
+    """仅核格式时返回全部实参，供调用方逐个验证。其余情况完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
     if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
             or not node.params or any(not isinstance(p, phpast.Parameter) or p.is_ref
                                       for p in node.params)):
@@ -372,6 +452,8 @@ def _sprintf_slots(node, literal=None, *, complete_output=False):
                 unresolved.add(index + 1)
     if len(used) != len(values) or implicit not in (0, len(values)):
         return None
+    if check_format:
+        return tuple(values)
     # 只对整个输出复用分支证明。混合输出保留原来的全部待核位置。
     if complete_output:
         if (unresolved and '\\' not in fmt
@@ -454,6 +536,7 @@ class Normalizer:
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
         self._output_literals = dict(_literal_predecessors(ast_nodes))
+        self._caption_calls = _local_caption_calls(ast_nodes) if self._global_functions else {}
         self._local_labels = _local_property_labels(ast_nodes) if self._global_functions else set()
         content_hash = ""
         if source_content:
@@ -1305,6 +1388,8 @@ class Normalizer:
                 output_attrs["integer_choice_output"] = "yes"
             elif kind:
                 output_attrs["label_choice_output"] = kind
+            elif id(node) in self._caption_calls:
+                output_attrs["local_caption"] = self._caption_calls[id(node)]
             elif id(node) in self._local_labels:
                 output_attrs["label_choice_output"] = "text"
 

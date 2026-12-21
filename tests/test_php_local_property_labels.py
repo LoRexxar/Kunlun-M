@@ -28,6 +28,10 @@ catalog();
 
 @pytest.mark.parametrize("old,new,lines", [
     ("echo", "echo", [10]),
+    ("echo $book->label;", "echo '[' . $book->label . ']';", [10]),
+    ("echo $book->label;", "print sprintf('Book %s', $book->label);", [10]),
+    ("echo $book->label;", "echo $_GET['show'] ? $book->label : 'Sale';", [10]),
+    ("echo $book->label;", "echo sprintf('%s %s', $book->label, $item->label);", [9, 10]),
     ("echo", "print", [10]),
     ("'Bookmark'", "$_GET['book']", [9, 10]),
     ("$book->label = 'Bookmark';", "", [10]),
@@ -112,9 +116,9 @@ def test_property_receipt_cache(tmp_path, monkeypatch):
     files = [(".php", {"list": [str(sample)], "count": 1})]
     digest = graph_pipeline.scan_input_digest(target, files)
     cold = graph_pipeline.build_ast_graph(files=files, language=["php"], target_directory=target)
-    assert cold["php_output_version"] > 6
+    assert cold["php_output_version"] > 7
     old = cold.copy()
-    old["php_output_version"] = 6
+    old["php_output_version"] = 7
     graph_pipeline.save_scan_graph(old, 1, target, ["php"], digest, 1)
     graph, info = graph_pipeline.load_cached_graph(target, ["php"], digest)
     assert graph is None and info["reason"] == "php_output_version_changed"
@@ -164,6 +168,11 @@ def test_formatted_display(tmp_path, value, expected):
     ("$b = new Unknown(); $a->badge = 'Blue'; echo $a->badge;", [False]),
     ("$b = new Card(); $a->badge = 'Blue'; echo $a->badge;", [False]),
     ("$a->badge = $_GET['text']; echo $a->badge;", [False]),
+    ("$a->badge = 'Blue'; echo $_GET['show'] ? $a->badge : 'Gray';", [True]),
+    ("$a->badge = 'Blue'; print sprintf('[%s]', $a->badge);", [True]),
+    ("$a->badge = 'Blue'; echo ($a->badge = $text) ? $a->badge : 'Gray';", [False]),
+    ("$a->badge = 'Blue'; echo $text ?: $a->badge;", [False]),
+    ("$a->badge = 'Blue'; echo $a->badge . $b->badge;", [False]),
 ])
 def test_top_level_may_share_references(tmp_path, body, expected):
     from core.graph.graph_analyzer import GraphAnalyzer
@@ -176,3 +185,41 @@ def test_top_level_may_share_references(tmp_path, body, expected):
     analyzer = GraphAnalyzer(graph, language="php")
     calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
     assert [analyzer._php_proven_output(v.index) for v in calls] == expected
+
+
+@pytest.mark.parametrize("result,display,duplicate,expected", [
+    ("'New'", "echo Badge($word);", False, True),
+    ("$x ? 'New' : 'Sale'", r"print \badge($word);", False, True),
+    ("sprintf('[%s]', $x ? 'New' : 'Sale')", "$t = Badge($word); echo $t;", False, True),
+    ("$x ? $x : 'Sale'", "echo Badge($word);", False, False),
+    ("$x ?: 'Sale'", "echo Badge($word);", False, False),
+    ("'Book' . $x", "echo Badge($word);", False, False),
+    ("'New'", "echo Missing($word);", False, False),
+    ("'New'", "echo Badge($word);", True, False),
+])
+def test_caption_receipt(tmp_path, monkeypatch, result, display, duplicate, expected):
+    """同行第二次显示必须保留，重名时不借用本文件的文案证明。"""
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "tags.php"
+    sample.write_text(f"<?php function badge($x) {{ return {result}; }}\n"
+                      "$word = $_GET['title'];\n" + display + " echo $word;", encoding="utf8")
+    paths = [str(sample)]
+    if duplicate:
+        other = tmp_path / "other.php"
+        other.write_text("<?php function BADGE($x) { return $x; }", encoding="utf8")
+        paths.append(str(other))
+    files = [(".php", {"list": paths, "count": len(paths)})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    assert [analyzer._php_proven_output(v.index) for v in calls] == [expected, False]
+    receipts = []
+    monkeypatch.setattr(graph_pipeline, "build_ast_graph", lambda **kwargs: graph)
+    monkeypatch.setattr(scanner, "check_update_or_new_scanresult", lambda **kwargs: None)
+    monkeypatch.setattr(scanner.Running, "data", lambda self, data: receipts.append(data))
+    assert scanner.scan(str(tmp_path), s_sid="tags", language=["php"], files=files,
+                        special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True)
+    rows = receipts[-1]["result"]["vulnerabilities"]
+    assert len(rows) == (1 if expected else 2)
+    assert rows[-1]["code_content"] == "echo"

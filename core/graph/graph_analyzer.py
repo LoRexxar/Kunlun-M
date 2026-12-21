@@ -10982,6 +10982,13 @@ class GraphAnalyzer:
             return True
         if include_labels and _vattr(call, "label_choice_output", "") in ("text", "mixed"):
             return True
+        caption = _vattr(call, "local_caption", "")
+        if include_labels and caption:
+            if not hasattr(self, "_php_caption_counts"):
+                from collections import Counter
+                self._php_caption_counts = Counter(
+                    v["name"].lower() for v in self.graph.vs.select(raw_type_eq="Function"))
+            return self._php_caption_counts[caption] == 1
         root = self.graph.vs[args[0]]
         if (_vattr(root, "raw_type", "") == "FunctionCall"
                 and _vattr(root, "fixed_output_slots", "") == "fixed"):
