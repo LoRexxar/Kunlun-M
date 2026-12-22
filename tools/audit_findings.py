@@ -161,6 +161,14 @@ def cmd_apply(args):
                 ).fetchone()
                 if not old:
                     continue
+                already = c.execute(
+                    """select 1 from verdict_event
+                       where vul_id=? and source='audit' and actor=? and new_status=? and notes=?
+                       limit 1""",
+                    (vid, ACTOR, status, notes),
+                ).fetchone()
+                if already and old[0] == status:
+                    continue
                 c.execute(
                     """update index_scanresulttask
                        set verification_status=?, verified_by=?, verified_at=?, verification_notes=?

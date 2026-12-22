@@ -89,15 +89,19 @@ def plan(c, tasks, sources, snapshot, target_like):
     ids = sorted(tasks | sources)
     params = ",".join("?" for _ in ids)
     columns = {column[1].lower() for column in c.execute("PRAGMA table_info(index_scanresulttask)")}
+    event_columns = {column[1].lower() for column in c.execute("PRAGMA table_info(verdict_event)")}
     # 只允许两列都不存在的历史库沿用旧规则。残缺结构或空值不降级。
     modern = bool(columns & {"language", "vul_hash"})
     extra = ", r.language, r.vul_hash" if {"language", "vul_hash"} <= columns else ""
+    event_origin = (", e.origin_key event_origin_key"
+                    if "origin_key" in event_columns else ", '' event_origin_key")
     rows = c.execute(f"""
         SELECT r.id, r.scan_task_id, r.scan_project_id, r.cvi_id, r.vulfile_path,
                r.source_code, r.verification_status, r.is_active, t.target_path,
                t.project_id, t.is_finished, t.exit_code, t.finished_at, t.created_at task_created,
                e.id event_id, e.new_status, e.actor, e.notes, e.created_at, e.source event_source,
-               e.scan_project_id event_project, e.cvi_id event_rule, e.pattern_hash{extra}
+               e.scan_project_id event_project, e.cvi_id event_rule,
+               e.pattern_hash{event_origin}{extra}
         FROM index_scanresulttask r JOIN index_scantask t ON t.id=r.scan_task_id
         LEFT JOIN verdict_event e ON e.id=(
             SELECT MAX(id) FROM verdict_event WHERE vul_id=r.id)
@@ -172,11 +176,20 @@ def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
                 row["cvi_id"], row["scan_project_id"], src["pattern_hash"], now,
             ]
             if has_origin:
+                source_origin = (src.get("event_origin_key") or "").strip()
+                if source_origin:
+                    origin_key = source_origin[:64]
+                else:
+                    seed = "{}:{}:{}:{}:{}".format(
+                        src.get("id"), src.get("event_id"), status,
+                        src.get("pattern_hash") or "", src.get("created_at") or "")
+                    origin_key = "m:" + hashlib.sha256(
+                        seed.encode("utf-8")).hexdigest()[:62]
                 c.execute("""INSERT INTO verdict_event
                              (vul_id, old_status, new_status, source, actor, notes, cvi_id,
                               scan_project_id, pattern_hash, created_at, origin_key)
                              VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                          values + [uuid.uuid4().hex])
+                          values + [origin_key])
             else:
                 c.execute("""INSERT INTO verdict_event
                              (vul_id, old_status, new_status, source, actor, notes, cvi_id,

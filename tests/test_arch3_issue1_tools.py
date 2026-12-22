@@ -43,7 +43,8 @@ class ToolSchemaCompatTests(SimpleTestCase):
                 row = dict(id=2, scan_task_id=1, scan_project_id=1, cvi_id='9000',
                            verification_status='', scan_task_id_dummy=1)
                 src = dict(id=2, scan_task_id=1, event_id=1, new_status='fp', notes='',
-                           actor='test', created_at='2026-01-01 00:00:00', pattern_hash='p')
+                           actor='test', created_at='2026-01-01 00:00:00', pattern_hash='p',
+                           event_origin_key='source-origin')
                 with patch.object(vm, 'plan', return_value=[(row, src)]):
                     out = vm.migrate(c, [1], [2], dry_run=False)
                 self.assertEqual(dict(out), {'fp': 1})
@@ -55,6 +56,7 @@ class ToolSchemaCompatTests(SimpleTestCase):
                     origin_key = c.execute(
                         'SELECT origin_key FROM verdict_event ORDER BY id DESC LIMIT 1').fetchone()[0]
                     self.assertTrue(origin_key)
+                    self.assertEqual(origin_key, 'source-origin')
                 c.close()
 
     def test_audit_apply_preview_apply_repeat_and_rollback(self):
@@ -82,7 +84,7 @@ class ToolSchemaCompatTests(SimpleTestCase):
                     'SELECT verification_status FROM index_scanresulttask WHERE id=2').fetchone()[0], 'tp')
                 events = c.execute(
                     'SELECT source, new_status, pattern_hash, origin_key FROM verdict_event ORDER BY id').fetchall()
-                self.assertEqual(len(events), 2)
+                self.assertEqual(len(events), 1)
                 self.assertEqual(events[0][:2], ('audit', 'tp'))
                 self.assertEqual(events[0][2], vm.pattern('title'))
                 self.assertTrue(events[0][3])
