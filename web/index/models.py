@@ -822,14 +822,18 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
 @transaction.atomic
 def publish_task_results(scan_task_id):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
-    if not _stage_table_ready():
-        return 0
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
     if not task or task.is_finished != 1:
         return 0
-    stages = list(TaskResultStage.objects.select_for_update()
-                  .filter(task_id=int(scan_task_id), published=False)
-                  .order_by('sequence', 'id'))
+    try:
+        stages = list(TaskResultStage.objects.select_for_update()
+                      .filter(task_id=int(scan_task_id), published=False)
+                      .order_by('sequence', 'id'))
+    except OperationalError as exc:
+        # 仅兼容确实未建立暂存表的极简无任务历史库；其余真实读写错误必须传播回滚。
+        if 'no such table' in str(exc).lower() and TaskResultStage._meta.db_table in str(exc):
+            return 0
+        raise
     if not stages:
         return 0
     existing = (TaintChain.objects.filter(scan_task=int(scan_task_id)).order_by()
@@ -877,13 +881,12 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     if task is not None and task.is_finished in (0, -1):
         # 失败/取消后的迟到回执不得改写已发布结果或再把任务写回成功路径。
         return None
-    if _stage_table_ready():
-        if task is not None and task.is_finished == 2:
-            # 运行中任务只能写入任务暂存，不改动项目已发布结果。
-            return _stage_scan_result(scan_task_id, dict(
-                cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,
-                source_code=source_code, result_type=result_type,
-                is_unconfirm=is_unconfirm, is_active=is_active, occurrence=occurrence))
+    if task is not None and task.is_finished == 2:
+        # 运行中任务只能写入任务暂存，不改动项目已发布结果；结构异常必须上抛回滚。
+        return _stage_scan_result(scan_task_id, dict(
+            cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,
+            source_code=source_code, result_type=result_type,
+            is_unconfirm=is_unconfirm, is_active=is_active, occurrence=occurrence))
     # 优化基础扫描结果
     if str(cvi_id).startswith('5'):
         base, sep, line = vulfile_path.rpartition(':')
