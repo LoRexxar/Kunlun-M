@@ -55,6 +55,9 @@ except NameError as e:
 
 
 def main():
+    claimed_start = None
+    scan_mode = False
+    active = None
     try:
         # arg parse
         t1 = time.time()
@@ -163,6 +166,7 @@ def main():
         parser_group_scan.add_argument('-uc', '--unconfirm', dest='unconfirm', action='store_true', default=False, help='show unconfirmed vuls')
         parser_group_scan.add_argument('-upc', '--unprecom', dest='unprecom', action='store_true', default=False, help='without Precompiled')
         parser_group_scan.add_argument('--no-cache', dest='no_cache', action='store_true', default=False, help='force rebuild graph without loading cache')
+        parser_group_scan.add_argument('--php-entry-file', help='明确指定仅独立执行、无外部预置引用且不会被包含的 PHP 入口文件路径')
 
         # for vendor vuln scan
         parser_group_scan.add_argument('--without-vendor', dest='without_vendor', action='store_true', default=False, help='without scan vendor vuln (default open)')
@@ -560,6 +564,7 @@ def main():
             parser.print_help()
             exit()
 
+        scan_mode = True
         # 静默同步规则和 tamper（scan 模式也需要）
         logger.debug("[INIT] Syncing rules and tampers...")
         try:
@@ -585,7 +590,15 @@ def main():
             s = ScanTask.objects.filter(id=int(args.task_id)).first()
             if not s:
                 logger.warning("[INIT] ScanTask {} not found.".format(args.task_id))
-                exit()
+                return 1
+            from web.index.scan_dispatcher import owns_claim
+            if owns_claim(s):
+                if s.pid is not None and s.pid != os.getpid():
+                    return 1
+                claimed_start = s.started_at
+            if s.is_finished in (-1, 0, 4):
+                logger.warning("[INIT] Task already failed or cancelled.")
+                return 1
 
             if int(s.is_finished) == 1:
                 logger.info("[INIT] Finished Task.")
@@ -596,9 +609,10 @@ def main():
             s.last_scan_time = timezone.now()
             if not s.task_name:
                 s.task_name = get_mainstr_from_filename(args.target)
-            s.save()
+            s.save(update_fields=["target_path", "parameter_config", "last_scan_time", "task_name"])
 
-            check_and_new_project_id(s.id, s.task_name, origin, project_des=args.description)
+            if claimed_start is None:
+                check_and_new_project_id(s.id, s.task_name, origin, project_des=args.description)
         else:
             if args.newpro:
                 logger.info('[INIT] Use new project for scan task.')
@@ -610,6 +624,10 @@ def main():
             if int(s.is_finished) == 1:
                 logger.info("[INIT] Finished Task.")
                 exit()
+
+        # 已选定任务后，初始化失败也应结算。状态和启动时间必须仍属于本次调用。
+        task = ScanTask.objects.filter(pk=s.pk)
+        active = task.filter(is_finished=s.is_finished, started_at=s.started_at)
 
         # 标识任务id
         sid = str(s.id)
@@ -639,33 +657,23 @@ def main():
             settings.WITH_VENDOR = False if args.without_vendor else settings.WITH_VENDOR
             logger.info("[INIT] Vendor Vuls Scan Status: {}".format(settings.WITH_VENDOR))
 
-        data = {
-            'status': 'running',
-            'report': ''
-        }
-        Running(sid).status(data)
+        started = claimed_start or timezone.now()
+        if not active.update(is_finished=2, started_at=started, finished_at=None,
+                             exit_code=None, error_message=None):
+            logger.warning("[INIT] Task state changed before start.")
+            return 1
+        active = task.filter(is_finished=2, started_at=started)
+        if claimed_start is not None:
+            from django.db.models import Q
+            active = active.filter(Q(pid=None) | Q(pid=os.getpid()), options_json=s.options_json)
+        Running(sid).status({'status': 'running', 'report': ''})
+        cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file)
 
-        s.is_finished = 2
-        s.started_at = timezone.now()
-        s.finished_at = None
-        s.exit_code = None
-        s.error_message = None
-        s.save()
+        if not active.update(is_finished=1, pid=None, finished_at=timezone.now(), exit_code=0):
+            logger.warning("[INIT] Task state changed during execution.")
+            return 1
 
-        try:
-            cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes)
-        except Exception as e:
-            s.is_finished = 0
-            s.finished_at = timezone.now()
-            s.exit_code = 1
-            s.error_message = str(e)[:2000]
-            s.save()
-            raise
-
-        s.is_finished = 1
-        s.finished_at = timezone.now()
-        s.exit_code = 0
-        s.save()
+        active = None
 
         # AI 自动分诊入队（web 界面深度接入；任何异常不得影响扫描结果）
         # Fix 132 (CVE-2026-111217 战役): CLI 扫描结束后的自动 triage 在
@@ -692,13 +700,37 @@ def main():
 
         logger.info('[INIT] Done! Consume Time:{ct}s'.format(ct=t2 - t1))
 
-    except KeyboardInterrupt:
-        logger.warning("[KunLun-M] Stop KunLun-M.")
-        sys.exit(0)
+    except SystemExit as e:
+        # 帮助和其他子命令保留原退出语义。任务内提前 exit() 未完成正常返回。
+        if active is None:
+            raise
+        code = e.code if isinstance(e.code, int) and e.code else 1
+        message = f"任务提前退出（SystemExit: {e.code}）"
+        active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=code,
+                      error_message=message[:2000])
+        logger.warning("[INIT] %s", message)
+        raise SystemExit(code) from e
 
-    except Exception as e:
-        exc_msg = traceback.format_exc()
-        logger.warning(exc_msg)
+    except (KeyboardInterrupt, Exception) as e:
+        interrupted = isinstance(e, KeyboardInterrupt)
+        if active is not None:
+            active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=130 if interrupted else 1,
+                          error_message=(str(e) or type(e).__name__)[:2000])
+        if interrupted:
+            logger.warning("[KunLun-M] Stop KunLun-M.")
+            sys.exit(130 if scan_mode else 0)
+        logger.warning(traceback.format_exc())
+        if scan_mode:
+            return 1
+    finally:
+        if claimed_start is not None:
+            try:
+                from web.index.scan_dispatcher import try_dispatch
+                if ScanTask.objects.filter(pk=s.pk, started_at=claimed_start, is_finished__in=(0, 1)).exclude(
+                        error_message="Cancelled by user.").exists():
+                    try_dispatch()
+            except Exception as exc:
+                logger.warning("[INIT] 后续任务调度失败 %s", exc)
 
 
 if __name__ == '__main__':

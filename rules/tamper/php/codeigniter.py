@@ -17,8 +17,8 @@ FILTER_FUNCTIONS = {
     # no longer marks bare xss_clean svid-blind safe (it never sanitised SQL), so the
     # XSS-family verdict must come from this registry binding.
     'xss_clean': {'safe_for': [1000, 1010]},
-    '$this->db->escape': {'safe_for': [1004]},
-    '$this->db->escape_str': {'safe_for': [1004]},
+    '$this->db->escape': {'safe_for': [1006]},
+    '$this->db->escape_str': {'safe_for': [1006]},
 }
 
 # Fix 169f (CVE-2024-44065): bound-parameter positions of the sinks this
@@ -40,8 +40,8 @@ BIND_ARGS = {
 }
 
 EXTRA_SINKS = [
-    ("$this->db->query(", [1004]),
-    ("->query(", [1004]),
+    ("$this->db->query(", [1006]),
+    ("->query(", [1006]),
     # View / Response — XSS
     ("view(", [1000]),
     ("->render(", [1000]),

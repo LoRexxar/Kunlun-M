@@ -55,6 +55,13 @@ _MAX_TRACE_DEPTH = 15
 # without a summary keep the analyzer's own scan-time trace as their
 # channel — the summary is an optimization, not the only verdict path.
 _TRACE_CALL_BUDGET = 500_000  # _trace_return_value invocations per function
+
+# Fix 219: 内容摧毁型 PHP 类型转换（镜像 graph_analyzer._TYPE_CAST_SAFE，
+# 独立常量以避免循环导入）。这些转换的返回值不再携带字符串污点。
+_TYPE_CAST_SAFE_RETURN: frozenset[str] = frozenset({
+    "int", "integer", "float", "double", "real",
+    "bool", "boolean", "array", "object",
+})
 _trace_budget_state = {"n": 0, "cut": False, "active": False}
 
 
@@ -432,6 +439,7 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
             # favour detection).
             _safe_classes158a = None
             _safe_src_langs_166b: set[str] = set()
+            _safe_py_class_vids_199a: set[int] | None = None
             if best == "safe":
                 _safe_classes158a = {
                     _cls158a(fn_full)
@@ -531,7 +539,93 @@ def _propagate_same_name_summaries(graph: "ig.Graph") -> None:
                             and _lang166b
                             and _lang166b not in _safe_src_langs_166b):
                         continue
+                    # Fix 199a (CVE-2026-7873 / GT CVE-2026-10561): the 158a
+                    # identity gate is BLIND on python — a python def's
+                    # fullname is the bare name ('run', no class part) — so
+                    # by the calibrated propagation ONE own-safe method
+                    # stamped 'safe' onto EVERY same-named real python def.
+                    # Langflow 1.9.3 full tree: GleanAPIWrapper.run /
+                    # NeedleComponent.run / WikidataAPIWrapper.run are
+                    # own-safe (their return is an outbound httpx response);
+                    # the stamp turned LangflowRunnerExperimental.run and
+                    # Component.run (own passthrough) plus three own-unknown
+                    # `run` defs into vetoes, and the analyzer's ANY-safe
+                    # pre-check then killed
+                    # ``python_repl.run(self.python_code)`` (langchain
+                    # PythonREPL.run -> exec, the 10561 GT) on every
+                    # full-tree scan while the mini (no same-name safe def)
+                    # still detected it.  A 'safe' stamp is a VETO and needs
+                    # identity proof (Fix 101/102a/158a doctrine): a python
+                    # real METHOD only receives 'safe' from a def of the
+                    # SAME class node (142h uses the same owner-class
+                    # identity).  Module-level functions (no owning class)
+                    # keep the calibrated propagation, like PHP globals;
+                    # source/passthrough keep propagating on name.
+                    if best == "safe" and not ext and _lang166b == "python":
+                        _tgt_cls199a = _py_owner_class_vid(graph, vid)
+                        if _tgt_cls199a is not None:
+                            if _safe_py_class_vids_199a is None:
+                                _safe_py_class_vids_199a = {
+                                    _cv199a
+                                    for _v2, _fst2, _, _ext2, _lang2 in entries
+                                    if _fst2 == "safe" and _lang2 == "python"
+                                    and not _ext2
+                                    for _cv199a in (_py_owner_class_vid(graph, _v2),)
+                                    if _cv199a is not None
+                                }
+                            if _tgt_cls199a not in _safe_py_class_vids_199a:
+                                continue
                     graph.vs[vid]["func_summary_type"] = best
+
+
+_py_cls_vid_cache: dict[int, tuple[int, dict[int, int]]] = {}  # id(graph) -> (vcount, {fvid: class vid})
+
+_UNSET_199A = -1
+
+
+def _py_owner_class_vid(graph: "ig.Graph", fvid: int) -> int | None:
+    """Fix 199a: vid of the class node owning python function *fvid* (a
+    method, or a function nested one level inside a method); ``None`` for a
+    module-level function.  Walks own (fallback ast) parents, memoized per
+    graph."""
+    from utils.igraph_compat import _vattr
+
+    key = id(graph)
+    entry = _py_cls_vid_cache.get(key)
+    if entry is None or entry[0] != graph.vcount():
+        if len(_py_cls_vid_cache) > 8:
+            for k in [k for k, v in _py_cls_vid_cache.items()
+                      if v[0] != graph.vcount()][:4]:
+                _py_cls_vid_cache.pop(k, None)
+        entry = _py_cls_vid_cache[key] = (graph.vcount(), {})
+    memo = entry[1]
+    if fvid in memo:
+        return None if memo[fvid] == _UNSET_199A else memo[fvid]
+    found: int | None = None
+    try:
+        for lbl in ("own", "ast"):
+            parents = [e.source for e in graph.es[graph.incident(fvid, mode="in")]
+                       if e["label"] == lbl]
+            for p in parents:
+                pl = _vattr(graph.vs[p], "label", "")
+                if pl == "class":
+                    found = p
+                    break
+                if pl == "function" and lbl == "own":
+                    for e2 in graph.es[graph.incident(p, mode="in")]:
+                        if (e2["label"] == "own"
+                                and _vattr(graph.vs[e2.source], "label", "")
+                                == "class"):
+                            found = e2.source
+                            break
+                if found is not None:
+                    break
+            if found is not None or parents:
+                break
+    except Exception:
+        found = None
+    memo[fvid] = _UNSET_199A if found is None else found
+    return found
 
 
 _PROP_INDEX_CACHE: list = [None, None]  # [weakref(graph), {name: [vid, ...]}]
@@ -1160,8 +1254,27 @@ def _trace_return_value(
                 # 的部分（124c 返回值绑定等），按 117g 容器同型聚合，
                 # source/param 证据压过 safe/literal 摘要。
                 if result.get("origin_type") in ("safe", "literal", "param"):
+                    # Fix 224（pfSense config_get_path $_REQUEST['if'] 下标链
+                    # 408 行 FP 根因）：聚合只看「属于本函数」且「不是实参」
+                    # 的 dfg 入边。
+                    #   ① 实参边（arg→call）已被 callee 摘要的 pt 位置模型
+                    #      精确覆盖——把全部实参重新并入会把 callee 明确排除
+                    #      的 key 位参数（array_get_path 的 $path）灌回返回
+                    #      值（config_get_path pt=[0,1] 泄漏成 [0,1]，正确
+                    #      应为 [1]：返回值是 key 处的容器数据，不是 key）。
+                    #   ② Fix 124c 返回值绑定边来自 callee 体内节点——用
+                    #      caller 的 param_idx 追踪它们会把 callee 的
+                    #      $path/$default 同名形参经 Rule 1b 误绑到 caller
+                    #      形参（跨函数同名碰撞 = 跨调用点合并，Fix 127/84b
+                    #      判例：param 反向回走不健全）。
+                    #   store→load 桥（Fix 123）等本函数入边保留；跨函数
+                    #   source 证据由 _bridge_source_bfs（store_mode 纪律）
+                    #   单独覆盖。
+                    _arg_kids = {t for t, _r, _ in eidx["ast_ch"].get(start_vid, [])
+                                 if (_r or "").startswith("arg")}
                     _dyn_in = [s for s in (eidx["in"].get("dfg", {}).get(start_vid) or [])
-                               if s not in visited]
+                               if s not in visited and s not in _arg_kids
+                               and s in own_vids]
                     if _dyn_in:
                         _flows, _unres = [], False
                         for _s in _dyn_in:
@@ -1214,10 +1327,18 @@ def _trace_return_value(
         if callee == "array":
             return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
 
-        # 3d. type_cast → 追踪内部表达式（passthrough）
-        #     (int)$x, (string)$x, (bool)$x — 类型转换不消除污点，
-        #     结果取决于内部表达式。递归追踪 ast 子节点。
+        # 3d. type_cast → 分流：
+        #     Fix 219: (int)/(float)/(bool)/(array)/(object) 类型转换摧毁
+        #     字符串内容——与 graph_analyzer Fix 14/_TYPE_CAST_SAFE 同语义。
+        #     该表此前只在参数回溯（_parameters_back_entry/中程 walk）生效，
+        #     函数摘要的 return 聚合却把 type_cast 当 passthrough 穿透：
+        #     Quipux `function limpiar_numero($v) { return (int)$v; }` 的
+        #     调用点因此仍报（276 条 numeric-coercion FP 的根因）。
+        #     安全转换的返回值即 safe；(string) 等保内容转换继续穿透追踪。
         if vtype == "type_cast":
+            cast_name = (_vattr(v, "name", "") or "").lower()
+            if cast_name in _TYPE_CAST_SAFE_RETURN:
+                return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
             for inner in [t for t, r, _ in eidx["ast_ch"].get(start_vid, [])]:
                 sub = _trace_return_value(graph, inner, own_vids, param_idx, visited, eidx, depth + 1)
                 if sub["origin_type"] in ("source", "param", "safe"):

@@ -71,7 +71,7 @@ FILTER_FUNCTIONS = {
     'sanitize_email': {'safe_for': [1000]},
     'sanitize_file_name': {'safe_for': [1006]},
     'sanitize_title': {'safe_for': [1000]},
-    'absint': {'safe_for': [1004]},
+    'absint': {'safe_for': [1006]},
     'wp_nonce_url': {'safe_for': [1009]},
 }
 
@@ -87,31 +87,32 @@ EXTRA_SINKS = [
     # is the canonical WP blind-SQLi pattern (CVE-2026-114189).  Presence of a
     # tainted esc_like arg inside string concatenation = injection site.
     ('->esc_like(', [1006]),
-    ('$wpdb->query', [1004]),
-    ('$wpdb->get_results', [1004]),
-    ('$wpdb->get_var', [1004]),
-    ('$wpdb->get_row', [1004]),
+    ('$wpdb->query', [1006]),
+    ('$wpdb->get_results', [1006]),
+    ('$wpdb->get_var', [1006]),
+    ('$wpdb->get_row', [1006]),
     ('$wpdb->prepare', []),
     ('wp_remote_get(', [1005]),
     ('wp_remote_post(', [1005]),
     ('wp_redirect(', [1013]),
     ('include(', [1003]),
     ('require(', [1003]),
-    ('$wpdb->insert(', [1004]),
-    ('$wpdb->update(', [1004]),
-    ('$wpdb->delete(', [1004]),
-    ('$wpdb->replace(', [1004]),
+    ('$wpdb->insert(', [1006]),
+    ('$wpdb->update(', [1006]),
+    ('$wpdb->delete(', [1006]),
+    ('$wpdb->replace(', [1006]),
     # Fix 42: WP 插件把 wpdb 存进对象属性（global $wpdb; $this->db = &$wpdb;）
     # 后经 $this->db->... 执行 SQL —— 同一 sink 的属性别名形态
-    ('$this->db->query', [1004]),
-    ('$this->db->get_results', [1004]),
-    ('$this->db->get_var', [1004]),
-    ('$this->db->get_row', [1004]),
-    # Fix 42b: 查询构造器入口 —— 污点直接流入 ORDER BY 拼接
-    # （order_by() 内部做 escape_key 字符级清洗，不防语义注入，见 CVE-2026-110895）
-    ('->order_by(', [1004]),
-    ('->SetDBOrder(', [1004]),
-    ('->like(', [1004]),
+    ('$this->db->query', [1006]),
+    ('$this->db->get_results', [1006]),
+    ('$this->db->get_var', [1006]),
+    ('$this->db->get_row', [1006]),
+    # Fix 220 (rule-1004 语义核查): 42b/42c 的业务通用名 sink 已删除——
+    # order_by/SetDBOrder/like/SelectAllGridData/SelectAllWithIdentity/FetchAll
+    # 不是 WordPress API（Support Genix 查询构造器的业务方法名），以裸方法名
+    # 全局匹配任何同名业务方法（sink 匹配禁短名），平台史 13/13 全 FP
+    # （sgx api/v1/ApbdWpsAPI_Ticket.php:299 动态分派家族），实测源码重下
+    # 不可复现；CVE-2026-110895 的检出缺口记录在案，待限定名建模。
     # Fix 52x: WP_Filesystem 方法 —— get_contents 等价
     # file_get_contents（任意文件读取原语, CVE-2026-110185 bit-pi
     # ImageHelperTool fileToBase64: $wp_filesystem->get_contents($filePath)）
@@ -121,9 +122,5 @@ EXTRA_SINKS = [
     ('->move(', [1017]),
     ('->chmod(', [1017]),
     ('->copy(', [1017]),
-    # Fix 42c: Model 查询入口（跨文件调用边缺失，参数即污点终点——
-    # $orderBy 直通 ORDER BY 拼接，$likefld/$likeValue 直通 LIKE 拼接）
-    ('->SelectAllGridData(', [1004]),
-    ('->SelectAllWithIdentity(', [1004]),
-    ('->FetchAll(', [1004]),
+
 ]

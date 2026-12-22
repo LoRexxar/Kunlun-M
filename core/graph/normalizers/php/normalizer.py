@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from typing import Any
 
 from phply.phpparse import make_parser
@@ -85,6 +86,501 @@ _OPERATOR_NODES = {
 # Normalizer
 # ---------------------------------------------------------------------------
 
+_OUTPUT_SLOT = re.compile(r'%%|%(?:([1-9]\d{0,2})\$)?([ds])', re.ASCII)
+
+
+def _trim_literal(value, literal):
+    """只认单参直接调用。变量值须由紧邻的同块赋值提供。"""
+    if (not isinstance(value, phpast.FunctionCall) or value.name != 'trim'
+            or len(value.params) != 1 or not isinstance(value.params[0], phpast.Parameter)
+            or value.params[0].is_ref):
+        return False
+    arg = value.params[0].node
+    return isinstance(arg, str) or (literal is not None and isinstance(arg, phpast.Variable)
+                                    and arg.name == literal)
+
+
+def _literal_predecessors(statements):
+    for prev, stmt in zip(statements, statements[1:]):
+        if (not isinstance(prev, phpast.Assignment) or prev.is_ref
+                or not isinstance(prev.expr, str) or not isinstance(prev.node, phpast.Variable)
+                or not isinstance(prev.node.name, str)):
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            yield id(stmt.nodes[0]), prev.node.name
+        elif isinstance(stmt, phpast.Print):
+            yield id(stmt.node), prev.node.name
+
+
+def _plain_properties(cls, classes):
+    """沿本文件的父类声明核对普通公开属性。缺失父类和生命周期方法均不作证明。"""
+    fields = set()
+    seen = set()
+    while cls:
+        if cls.name in seen or cls.type or cls.implements or cls.traits:
+            return None
+        seen.add(cls.name)
+        for group in cls.nodes:
+            if isinstance(group, phpast.Method):
+                # 未调用的普通方法和公开属性读取时不会触发的 __get 不影响值。
+                name = group.name.lower()
+                if name == cls.name.lower() or (name.startswith('__') and name != '__get'):
+                    return None
+                continue
+            if (not isinstance(group, phpast.ClassVariables) or group.modifiers != ['public']
+                    or group.property_type or group.hooks):
+                return None
+            for field in group.nodes:
+                if field.initial is not None and not isinstance(field.initial, str):
+                    return None
+                fields.add(field.name)
+        if not cls.extends:
+            return fields
+        cls = classes.get(cls.extends)
+    return None
+
+
+_RESERVED_VARIABLES = {'$this', '$GLOBALS', '$_GET', '$_POST', '$_REQUEST', '$_COOKIE',
+                       '$_FILES', '$_SERVER', '$_ENV', '$_SESSION'}
+
+
+def _fixed_display(expr, selector, fixed_member=None):
+    """只允许无改写的选择及固定文字组合。检查每个显示位置，选择条件不充当文字。"""
+    pending = [expr]
+    seen_member = False
+    while pending:
+        part = pending.pop()
+        if isinstance(part, str):
+            continue
+        if fixed_member and fixed_member(part):
+            seen_member = True
+            continue
+        if isinstance(part, phpast.BinaryOp) and part.op == '.':
+            pending.extend((part.left, part.right))
+        elif (isinstance(part, phpast.TernaryOp) and part.iftrue is not None
+              and part.iftrue is not part.expr and selector(part.expr)):
+            pending.extend((part.iftrue, part.iffalse))
+        elif (isinstance(part, phpast.FunctionCall) and _sprintf_slots(part, check_format=True)
+              and '\\' not in part.params[0].node):
+            pending.extend(p.node for p in part.params[1:])
+        else:
+            return False
+    return fixed_member is None or seen_member
+
+
+def _simple_selector(expr):
+    return ((isinstance(expr, phpast.Variable) and isinstance(expr.name, str))
+            or (isinstance(expr, phpast.ArrayOffset) and isinstance(expr.expr, str)
+                and isinstance(expr.node, phpast.Variable) and expr.node.name in ('$_GET', '$_POST')))
+
+
+def _local_caption_calls(nodes):
+    """仅核对全局直接声明、单一返回的小函数。全图重名由读取证明时排除。"""
+    captions = {}
+    for fn in nodes:
+        if (not isinstance(fn, phpast.Function) or fn.is_ref or not fn.name.isascii()
+                or len(fn.nodes) not in (1, 2) or not isinstance(fn.nodes[-1], phpast.Return)
+                or any(p.is_ref for p in fn.params)):
+            continue
+        names = {p.name for p in fn.params}
+
+        def parameter(v):
+            return isinstance(v, phpast.Variable) and isinstance(v.name, str) and v.name in names
+
+        value = fn.nodes[-1].node
+        if len(fn.nodes) == 2:
+            # 只接受先存新局部量再原样返回；不跨语句推演调用、引用或改写。
+            prev = fn.nodes[0]
+            if not (isinstance(prev, phpast.Assignment) and not prev.is_ref
+                    and isinstance(value, phpast.Variable) and isinstance(value.name, str)
+                    and value.name not in names and value.name not in _RESERVED_VARIABLES
+                    and isinstance(prev.node, phpast.Variable) and prev.node.name == value.name):
+                continue
+            value = prev.expr
+        if _fixed_display(value, parameter):
+            captions[fn.name.lower()] = len(fn.params)
+
+    def caption(call):
+        if not isinstance(call, phpast.FunctionCall) or not isinstance(call.name, str):
+            return None
+        name = call.name.removeprefix('\\').lower()
+        if (call.name.isascii() and captions.get(name) == len(call.params)
+                and all(isinstance(p, phpast.Parameter) and not p.is_ref for p in call.params)):
+            return name
+
+    outputs = {}
+    if captions:
+        for block in [nodes] + [fn.nodes for fn in nodes if isinstance(fn, phpast.Function)]:
+            for i, stmt in enumerate(block):
+                if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+                    value = stmt.nodes[0]
+                elif isinstance(stmt, phpast.Print):
+                    value = stmt.node
+                else:
+                    continue
+                assigned = None
+                if i:
+                    prev = block[i - 1]
+                    if (isinstance(prev, phpast.Assignment) and not prev.is_ref
+                            and isinstance(prev.node, phpast.Variable) and isinstance(prev.node.name, str)
+                            and prev.node.name not in _RESERVED_VARIABLES):
+                        if isinstance(value, phpast.Variable) and value.name == prev.node.name:
+                            value = prev.expr
+                        elif caption(prev.expr):
+                            # 整体显示仍须逐槽核对，其他变量不能借用这个返回值。
+                            assigned = prev.node.name
+                names = set()
+
+                def fixed_call(part):
+                    stored = assigned and isinstance(part, phpast.Variable) and part.name == assigned
+                    name = caption(prev.expr if stored else part)
+                    if name:
+                        # 另一次调用的实参可能改写暂存变量，不能组合两种证明。
+                        names.add((name, bool(stored)))
+                        return True
+
+                # 整个显示表达式只依赖一种可在图上核对唯一性的本地函数。
+                if _fixed_display(value, _simple_selector, fixed_call) and len(names) == 1:
+                    outputs[id(stmt)] = names.pop()[0]
+    return outputs
+
+
+def _isolated_property_labels(statements, classes, empty_functions, params=()):
+    """仅适用于独立入口或无引用参数的局部作用域。"""
+    reserved = set(_RESERVED_VARIABLES)
+    reserved.update(p.name for p in params)
+    objects = {}
+    strings = {}
+    unused = set()
+    writes = {}
+    labels = set()
+
+    def member(prop):
+        if (isinstance(prop, phpast.ObjectProperty) and isinstance(prop.node, phpast.Variable)
+                and isinstance(prop.node.name, str)):
+            name = prop.name
+            if isinstance(name, phpast.Variable) and isinstance(name.name, str):
+                name = strings.get(name.name)
+            instance = objects.get(prop.node.name)
+            if instance and isinstance(name, str) and '$' + name in instance[1]:
+                return instance[0], name
+
+    def fixed_member(part):
+        key = member(part)
+        return key and writes.get(key, True)
+
+    def simple_input(value):
+        if isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str):
+            value = value.node
+        return (isinstance(value, phpast.Variable) and isinstance(value.name, str)
+                and value.name not in objects and value.name not in unused)
+
+    for stmt in statements:
+        if (isinstance(stmt, phpast.FunctionCall) and isinstance(stmt.name, str)
+                and stmt.name.isascii() and empty_functions.get(stmt.name.lower()) == len(stmt.params)
+                and all(isinstance(p, phpast.Parameter) and not p.is_ref
+                        and isinstance(p.node, phpast.Variable) and isinstance(p.node.name, str)
+                        and p.node.name in objects for p in stmt.params)):
+            continue
+        if isinstance(stmt, phpast.If) and simple_input(stmt.expr) and not stmt.elseifs and not stmt.else_:
+            # 仅允许把已固定的属性切换为字面量，两个出口仍为固定文案。
+            body = stmt.node.nodes if isinstance(stmt.node, phpast.Block) else [stmt.node]
+            for write in body:
+                if (not isinstance(write, phpast.Assignment) or write.is_ref
+                        or not isinstance(write.expr, str) or not member(write.node)
+                        or not writes.get(member(write.node), True)):
+                    return set()
+            continue
+        if isinstance(stmt, phpast.Assignment):
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable):
+                if (not isinstance(target.name, str) or target.name in reserved
+                        or target.name in unused or target.name in strings):
+                    return set()
+                if isinstance(value, phpast.New) and not stmt.is_ref:
+                    if value.params or not isinstance(value.name, str) or not classes.get(value.name):
+                        return set()
+                    # 普通对象赋值共享实例；再次 new 只替换当前变量所指的实例。
+                    objects[target.name] = (id(value), classes[value.name])
+                elif (not stmt.is_ref and isinstance(value, phpast.Variable)
+                      and isinstance(value.name, str) and value.name in objects):
+                    objects[target.name] = objects[value.name]
+                elif target.name in objects:
+                    return set()
+                elif isinstance(value, str) and not stmt.is_ref:
+                    strings[target.name] = value
+                elif (member(value) if stmt.is_ref else _simple_selector(value)):
+                    # 无关输入或属性引用只能赋给未使用的新局部名，后续改写仍退出。
+                    unused.add(target.name)
+                else:
+                    return set()
+                continue
+            if stmt.is_ref:
+                return set()
+            key = member(target)
+            # 未绑定的局部字段名只写入字面量。无论命中哪个公开属性，
+            # 已知固定的值仍固定，原先的动态值则不能据此改判。
+            if (not key and isinstance(value, str) and isinstance(target, phpast.ObjectProperty)
+                    and isinstance(target.node, phpast.Variable) and isinstance(target.node.name, str)
+                    and target.node.name in objects and isinstance(target.name, phpast.Variable)
+                    and isinstance(target.name.name, str) and target.name.name not in reserved
+                    and target.name.name not in objects and target.name.name not in unused
+                    and target.name.name not in strings):
+                continue
+            if not key:
+                return set()
+            # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
+            if not isinstance(value, str) and not simple_input(value):
+                return set()
+            writes[key] = isinstance(value, str)
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            value = stmt.nodes[0]
+        elif isinstance(stmt, phpast.Print):
+            value = stmt.node
+        else:
+            return set()
+        if _fixed_display(value, _simple_selector, fixed_member):
+            labels.add(id(stmt))
+        elif not isinstance(value, str) and not member(value):
+            return set()
+    return labels
+
+
+def _top_level_property_labels(nodes, classes):
+    """顶层变量可能共享引用。只认普通属性写入字面量后紧接的同一属性读取。"""
+    objects = set()
+    common = None
+    last = None
+    labels = set()
+
+    def member(expr):
+        if (isinstance(expr, phpast.ObjectProperty) and isinstance(expr.node, phpast.Variable)
+                and isinstance(expr.node.name, str) and expr.node.name in objects
+                and isinstance(expr.name, str) and '$' + expr.name in common):
+            return expr.node.name, expr.name
+
+    for stmt in nodes:
+        previous, last = last, None
+        if isinstance(stmt, (phpast.Class, phpast.Function)):
+            continue
+        if isinstance(stmt, phpast.Assignment) and not stmt.is_ref:
+            target, value = stmt.node, stmt.expr
+            if isinstance(target, phpast.Variable) and isinstance(value, phpast.New):
+                if (not isinstance(target.name, str) or target.name in _RESERVED_VARIABLES
+                        or value.params or not isinstance(value.name, str) or not classes.get(value.name)):
+                    break
+                objects.add(target.name)
+                # 任一新建赋值都可能替换先前变量，只接受所有候选类共有的公开属性。
+                fields = classes[value.name]
+                common = fields if common is None else common & fields
+                continue
+            key = member(target)
+            if not key:
+                break
+            if isinstance(value, str):
+                last = key
+            elif not (isinstance(value, phpast.ArrayOffset) and isinstance(value.expr, str)
+                      and isinstance(value.node, phpast.Variable) and value.node.name in ('$_GET', '$_POST')):
+                break
+            continue
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            value = stmt.nodes[0]
+        elif isinstance(stmt, phpast.Print):
+            value = stmt.node
+        else:
+            break
+        if previous and _fixed_display(value, _simple_selector, lambda part: member(part) == previous):
+            labels.add(id(stmt))
+        # 其他输出可能触发对象转换，不再假设接下来的变量状态。
+        else:
+            break
+    return labels
+
+
+def _literal_method_labels(block, classes):
+    """只认新建普通对象后紧接的单次调用，方法本身必须直接返回字面量。"""
+    for previous, stmt in zip(block, block[1:]):
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            call = stmt.nodes[0]
+        elif isinstance(stmt, phpast.Print):
+            call = stmt.node
+        else:
+            continue
+        if not (isinstance(call, phpast.MethodCall) and isinstance(call.name, str)
+                and isinstance(call.node, phpast.Variable) and isinstance(call.node.name, str)
+                and call.node.name not in _RESERVED_VARIABLES
+                and isinstance(previous, phpast.Assignment) and not previous.is_ref
+                and isinstance(previous.node, phpast.Variable) and previous.node.name == call.node.name
+                and isinstance(previous.expr, phpast.New) and not previous.expr.params
+                and isinstance(previous.expr.name, str)):
+            continue
+        cls = classes.get(previous.expr.name)
+        if not cls or cls.extends or _plain_properties(cls, classes) is None:
+            continue
+        for method in cls.nodes:
+            if (isinstance(method, phpast.Method) and method.name == call.name
+                    and method.modifiers in ([], ['public']) and not method.is_ref
+                    and len(method.params) == len(call.params) and not any(p.is_ref for p in method.params)
+                    and method.nodes and len(method.nodes) == 1 and isinstance(method.nodes[0], phpast.Return)
+                    and isinstance(method.nodes[0].node, str)):
+                yield id(stmt)
+
+
+def _local_property_labels(nodes):
+    """顶层共享引用与函数内新建变量分别核验。"""
+    classes = {}
+    for node in nodes:
+        if isinstance(node, phpast.Class):
+            classes[node.name] = None if node.name in classes else node
+    labels, entry_labels = set(), set()
+    if classes:
+        labels.update(_literal_method_labels(nodes, classes))
+        classes = {name: _plain_properties(cls, classes) for name, cls in classes.items()}
+        empty_functions = {fn.name.lower(): len(fn.params) for fn in nodes
+                           if isinstance(fn, phpast.Function) and fn.name.isascii() and not fn.nodes
+                           and not fn.is_ref and not any(p.is_ref for p in fn.params)}
+        labels.update(_top_level_property_labels(nodes, classes))
+        executable = (n for n in nodes if not isinstance(n, (phpast.Class, phpast.Function)))
+        entry_labels = _isolated_property_labels(executable, classes, empty_functions)
+        for node in nodes:
+            if isinstance(node, phpast.Function) and not node.is_ref and not any(p.is_ref for p in node.params):
+                labels.update(_isolated_property_labels(node.nodes, classes, empty_functions, node.params))
+    return labels, entry_labels
+
+
+def _choice_output_kind(expr, *, formatted=False):
+    """检查所有可显示的分支。条件只负责选择，简写条件本身也会显示。"""
+    def integer(value):
+        return (type(value) is int
+                or (isinstance(value, phpast.UnaryOp) and value.op in ('+', '-')
+                    and type(value.expr) is int)
+                or (isinstance(value, phpast.Cast) and value.type in ('int', 'integer')))
+
+    def numeric_branch(value):
+        # 只证明一层双整数运算。溢出时结果可为浮点数，仍然是数值。
+        return integer(value) or (
+            isinstance(value, phpast.BinaryOp) and value.op in ('+', '-', '*')
+            and integer(value.left) and integer(value.right))
+
+    pending = [(expr, False)]
+    text = number = boolean = shorthand = False
+    while pending:
+        part, in_choice = pending.pop()
+        if isinstance(part, str):
+            text |= in_choice
+        elif ((isinstance(part, phpast.UnaryOp) and part.op == '!')
+              or (isinstance(part, phpast.BinaryOp) and part.op == '===')
+              or (isinstance(part, phpast.Cast) and part.type == 'bool')):
+            # 布尔值转为字符串时只可能显示空串或 1。
+            boolean = True
+        elif isinstance(part, phpast.BinaryOp) and part.op == '.':
+            # 拼接结果是文字。数值证明只用于三元分支本身，不能借给任意拼接项。
+            text |= in_choice
+            pending.extend(((part.left, False), (part.right, False)))
+        elif isinstance(part, phpast.TernaryOp):
+            if part.iftrue is None:
+                return None
+            # 部分解析器复用条件节点表示简写，保留原有数值和文案判断。
+            shorthand |= isinstance(part.expr, phpast.Node) and part.iftrue is part.expr
+            pending.extend(((part.iftrue, True), (part.iffalse, True)))
+        elif in_choice and numeric_branch(part):
+            number = True
+        else:
+            return None
+    if shorthand and (boolean or formatted):
+        return None
+    if text or boolean:
+        return 'mixed' if number else 'text'
+    return 'numeric' if number else None
+
+
+def _sprintf_slots(node, literal=None, *, complete_output=False, check_format=False):
+    """仅核格式时返回全部实参，供调用方逐个验证。其余情况完整解析转换位。未知格式不下结论，空元组表示没有待追溯的字符串位。"""
+    if (not isinstance(node, phpast.FunctionCall) or node.name != 'sprintf'
+            or not node.params or any(not isinstance(p, phpast.Parameter) or p.is_ref
+                                      for p in node.params)):
+        return None
+    fmt, *values = [p.node for p in node.params]
+    if not isinstance(fmt, str) or not values:
+        return None
+    # 其他实参求值可能改写先前赋值，包括引用和有副作用的嵌套调用。
+    if literal and not all(isinstance(v, (str, int, float))
+                           or (isinstance(v, phpast.Variable) and isinstance(v.name, str))
+                           or _trim_literal(v, literal) for v in values):
+        literal = None
+    used = set()
+    unresolved = set()
+    has_integer = False
+    offset = implicit = 0
+    while (offset := fmt.find('%', offset)) >= 0:
+        match = _OUTPUT_SLOT.match(fmt, offset)
+        if not match:
+            return None
+        offset = match.end()
+        if match[0] == '%%':
+            continue
+        if match[1]:
+            index = int(match[1]) - 1
+        else:
+            index = implicit
+            implicit += 1
+        if index >= len(values):
+            return None
+        used.add(index)
+        has_integer |= match[2] == 'd'
+        val = values[index]
+        if match[2] == 's' and not isinstance(val, str) and not _trim_literal(val, literal):
+            if not (isinstance(val, phpast.TernaryOp) and isinstance(val.iftrue, str)
+                    and isinstance(val.iffalse, str)):
+                unresolved.add(index + 1)
+    if len(used) != len(values) or implicit not in (0, len(values)):
+        return None
+    if check_format:
+        return tuple(values)
+    # 只对整个输出复用分支证明。混合输出保留原来的全部待核位置。
+    if complete_output:
+        if (unresolved and '\\' not in fmt
+                and all(_choice_output_kind(values[i - 1], formatted=True) for i in unresolved)):
+            return ()
+        return None
+    if unresolved and not has_integer:
+        return None
+    return tuple(sorted(unresolved))
+
+
+def _formatted_display(expr):
+    """仅为混合格式输出补充直接可见的文字和布尔转换，不改原始回执链。"""
+    parts = [expr]
+    text, flags = [], []
+    formatted = False
+    while parts:
+        part = parts.pop()
+        if isinstance(part, phpast.BinaryOp) and part.op == '.':
+            parts.extend((part.right, part.left))
+            continue
+        if isinstance(part, phpast.FunctionCall):
+            slots = _sprintf_slots(part)
+            if slots is None or '\\' in part.params[0].node:
+                return None
+            formatted = True
+            parts.extend(part.params[i].node for i in reversed(slots))
+            continue
+        if isinstance(part, str):
+            continue
+        negate = isinstance(part, phpast.UnaryOp) and part.op == '!'
+        value = part.expr if negate else part
+        if (not isinstance(value, phpast.ArrayOffset) or not isinstance(value.node, phpast.Variable)
+                or value.node.name not in ('$_GET', '$_POST') or not isinstance(value.expr, str)
+                or not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', value.expr)):
+            return None
+        (flags if negate else text).append(f'{value.node.name}[{value.expr}]')
+    if formatted and flags and text:
+        note = f"直接显示文字来自 {'、'.join(text)}，{'、'.join(flags)} 取反后作为布尔值显示"
+        if len(note) <= 100:
+            return note
+
+
 class Normalizer:
     """Converts phply AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -120,6 +616,13 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         # File node
+        self._global_functions = not any(
+            type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
+            for n in ast_nodes)
+        self._output_literals = dict(_literal_predecessors(ast_nodes))
+        self._caption_calls = _local_caption_calls(ast_nodes) if self._global_functions else {}
+        self._local_labels, self._entry_labels = (
+            _local_property_labels(ast_nodes) if self._global_functions else (set(), set()))
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -356,6 +859,7 @@ class Normalizer:
         # Body statements — own index 从参数数量之后开始，避免与 parameter index 冲突
         body_offset = len(params)
         if stmt_nodes:
+            self._output_literals.update(_literal_predecessors(stmt_nodes))
             for child_idx, child in enumerate(stmt_nodes):
                 self._walk_node(child, add_node, add_edge, ctx_stack, file_path, body_offset + child_idx)
 
@@ -587,6 +1091,8 @@ class Normalizer:
                 "type": btype.value,
                 "condition": condition,
                 "raw_type": node_type_name,
+                **({"shorthand_ternary": "yes"} if node_type_name == "TernaryOp"
+                   and node.iftrue is None else {}),
             },
         })
 
@@ -802,6 +1308,13 @@ class Normalizer:
                     elif isinstance(cn, phpast.Variable):
                         call_class_name = cn.name
 
+        slot_attrs = {}
+        if self._global_functions and callee_name == 'sprintf':
+            slots = _sprintf_slots(node, self._output_literals.get(id(node)))
+            if slots == ():
+                slot_attrs['fixed_output_slots'] = 'fixed'
+            elif slots:
+                slot_attrs['string_output_slots'] = ','.join(map(str, slots))
         # Determine operator type based on call kind
         if node_type_name == "FunctionCall":
             op_type = OperatorType.CALL
@@ -823,6 +1336,7 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": node_type_name,
                 "fullname": f"{call_class_name}.{callee_name}" if call_class_name else callee_name,
+                **slot_attrs,
             },
         })
 
@@ -942,6 +1456,30 @@ class Normalizer:
         elif node_type_name == "ListAssignment":
             op_type = OperatorType.ASSIGN
 
+        output_attrs = {}
+        if node_type_name == "Echo":
+            output_attrs["output_count"] = len(node.nodes)
+        if node_type_name == "Print" or (node_type_name == "Echo" and len(node.nodes) == 1):
+            value = node.node if node_type_name == "Print" else node.nodes[0]
+            if self._global_functions:
+                note = _formatted_display(value)
+                if note:
+                    output_attrs["formatted_display"] = note
+            kind = _choice_output_kind(value)
+            if (self._global_functions and isinstance(value, phpast.FunctionCall)
+                    and _sprintf_slots(value, complete_output=True) == ()):
+                kind = "text"
+            if kind == "numeric":
+                output_attrs["integer_choice_output"] = "yes"
+            elif kind:
+                output_attrs["label_choice_output"] = kind
+            elif id(node) in self._caption_calls:
+                output_attrs["local_caption"] = self._caption_calls[id(node)]
+            elif id(node) in self._local_labels:
+                output_attrs["label_choice_output"] = "text"
+            elif id(node) in self._entry_labels:
+                output_attrs["entry_label_output"] = "yes"
+
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": op_name,
@@ -952,6 +1490,7 @@ class Normalizer:
                 "type": op_type.value,
                 "operator": op_symbol,
                 "raw_type": node_type_name,
+                **output_attrs,
             },
         })
 

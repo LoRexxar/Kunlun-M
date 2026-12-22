@@ -27,19 +27,19 @@ FILTER_FUNCTIONS = {
 
 EXTRA_SINKS = [
     # DB facade — raw SQL methods
-    ("DB::raw", [1004]),
-    ("DB::select", [1004]),
-    ("DB::statement", [1004]),
-    ("DB::unprepared", [1004]),
-    ("DB::insert", [1004]),
-    ("DB::update", [1004]),
-    ("DB::delete", [1004]),
+    ("DB::raw", [1006]),
+    ("DB::select", [1006]),
+    ("DB::statement", [1006]),
+    ("DB::unprepared", [1006]),
+    ("DB::insert", [1006]),
+    ("DB::update", [1006]),
+    ("DB::delete", [1006]),
     # Query Builder / Eloquent — raw SQL injection vectors
-    ("->selectRaw(", [1004]),
-    ("->whereRaw(", [1004]),
-    ("->havingRaw(", [1004]),
-    ("->orderByRaw(", [1004]),
-    ("->groupByRaw(", [1004]),
+    ("->selectRaw(", [1006]),
+    ("->whereRaw(", [1006]),
+    ("->havingRaw(", [1006]),
+    ("->orderByRaw(", [1006]),
+    ("->groupByRaw(", [1006]),
     # NOTE: view() removed as EXTRA_SINK — Blade {{ }} auto-escapes
     # by default, so view('tpl', $data) is NOT a direct XSS sink.
     # Raw output in templates ({!! !!} or <?php echo ?>) is detected

@@ -28,9 +28,26 @@ class CVI_9702(SingleRuleMixin):
 
         # 部分配置
         self.match_mode = "function-param-regex"
-        self.match = r"(?:child_process\.)?(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\("
+        self.match = r"(?:child_process\.)?(?:exec|execSync|spawn|spawnSync|execFile|execFileSync)\s*\(|\bnew\s+StdioClientTransport\s*\("
 
-        self.vul_function = ["exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync"]
+        self.vul_function = ["exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync",
+                             # CVE-2026-40933（Flowise GHSA-c9gw-hvqq-f33r）：MCP stdio
+                             # transport 构造调用即进程 spawn（@modelcontextprotocol/sdk
+                             # 内部以 serverParams.command/args 起子进程）。攻击者可控的
+                             # mcpServerConfig（nodeData.inputs）经 JSON.parse 后整个对象
+                             # 成为 spawn argv；validator 只查 shell 元字符与本地文件模式，
+                             # 不查 command 专属危险 flag（npx -c 绕过）。构造算子在图里
+                             # type='new'，admission 门与 find_sinks 早已支持。
+                             "StdioClientTransport"]
+
+        # CVE-2026-40933 presence 语义只给构造 sink：spawn 发生在 SDK 内部
+        # （@modelcontextprotocol/sdk client/stdio.js，不在扫描语料内），TS 侧
+        # 没有 entry-parameter 通道（nodeData 是组件配置参数非 req.*，PB 终点
+        # code=3 Inconclusive，10239 图逐跳实测）。按 Fix 53b method_sinks 门：
+        # presence 只对 method_sinks 里的裸名生效（StdioClientTransport），
+        # exec/spawn 族经典 sink 保持全 taint 语义不受影响。
+        self.require_taint = False
+        self.method_sinks = ["StdioClientTransport"]
 
     def main(self, regex_string, sink_args=None):
         """
@@ -108,6 +125,8 @@ class CVI_9702(SingleRuleMixin):
             r"(?:child_process\.)?spawnSync\s*\(",
             r"(?:child_process\.)?execFile\s*\(",
             r"(?:child_process\.)?execFileSync\s*\(",
+            # CVE-2026-40933：MCP stdio transport 构造 = spawn
+            r"new\s+StdioClientTransport\s*\(",
         ]
         for pat in dangerous_patterns:
             if re.search(pat, regex_string):

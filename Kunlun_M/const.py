@@ -12,6 +12,9 @@
     :copyright: Copyright (c) 2017 Feei. All rights reserved
 """
 
+import os
+from dataclasses import dataclass
+
 # Match-Mode
 mm_function_param_controllable = 'function-param-regex'  # 函数正则匹配（主路径）
 mm_java_function_param_controllable = 'java-function-param-regex'  # LEGACY: all rules migrated to function-param-regex
@@ -151,6 +154,22 @@ VENDOR_CVIID = 9999
 # base result class
 
 
+@dataclass(frozen=True)
+class ReceiptDecision:
+    """记录入选时的结构化判定，显示用的来源、说明和翻译不参与判定。"""
+    code: int | str
+    basis: str
+    pending: bool
+
+    @classmethod
+    def from_analysis(cls, result, *, selected_pending=False):
+        if result.code == 3:
+            return cls(result.code, 'inconclusive', True)
+        if selected_pending:
+            return cls(result.code, 'downgraded', True)
+        return cls(result.code, 'analysis', False)
+
+
 class VulnerabilityResult:
     """扫描结果数据模型
 
@@ -167,7 +186,7 @@ class VulnerabilityResult:
         chain: 污点传播链，list[tuple] 格式 [(node_type, node_content, node_path, node_lineno), ...]
                空结果时为空列表 []
         commit_author: 规则作者
-        is_unconfirm: 是否未确认（默认从 analysis 自动推断，也可手动设置）
+        is_unconfirm: 是否待核，允许手动设置
     """
 
     def __init__(self):
@@ -180,17 +199,17 @@ class VulnerabilityResult:
         self.line_number = None
         self.code_content = None
         self.commit_author = 'Unknown'
-        self.is_unconfirm = None  # None 表示未手动设置（延迟推断）
+        self.is_unconfirm = None  # 兼容未提供状态的旧记录
         self.indirect_map = {}    # 间接调用：变量名 -> 实际 sink 函数名
 
     @property
     def is_unconfirmed(self):
-        """推断是否未确认漏洞。优先使用手动设置的值，否则从 analysis 文本判断。"""
-        if self.is_unconfirm is not None:
-            return self.is_unconfirm
-        if self.analysis:
-            return "unconfirmed" in str(self.analysis).lower()
-        return False
+        """缺失时沿用普通记录默认值，不从说明文字猜测。"""
+        return bool(self.is_unconfirm)
+
+    def apply_decision(self, decision):
+        if self.is_unconfirm is None:
+            self.is_unconfirm = decision.pending
 
     @classmethod
     def from_match(cls, single_match, svid, language, rule_name='', author='Unknown'):
@@ -242,28 +261,27 @@ class VulnerabilityResult:
         Returns:
             dict: 包含 cvi_id, language, vulfile_path, source_code, result_type, is_unconfirm
         """
-        try:
-            code = self.code_content[:50].strip() if self.code_content else ''
-        except AttributeError:
-            code = str(self.code_content)[:50].strip() if self.code_content else ''
-
-        # 处理 bytes
+        code = self.code_content or ''
         if isinstance(code, bytes):
             try:
-                code = code.decode('utf-8')[:100].strip()
-            except (UnicodeDecodeError, AttributeError):
-                code = str(code)[:100].strip()
-
-        trigger = '{}:{}'.format(
-            self.file_path.replace(target_directory, '') if target_directory and self.file_path else (self.file_path or ''),
-            self.line_number if self.line_number and not isinstance(self.line_number, str) else int(float(self.line_number or 0))
-        )
+                code = code.decode('utf-8')
+            except UnicodeDecodeError:
+                code = str(code)
+        path = self.file_path or ''
+        if target_directory and path:
+            root = os.path.normpath(target_directory)
+            if os.path.normcase(os.path.normpath(path)) == os.path.normcase(root):
+                path = os.path.basename(root)
+            elif (path.startswith(target_directory) and
+                  (target_directory.endswith(('/', '\\')) or path[len(target_directory):].startswith(('/', '\\')))):
+                path = path[len(target_directory):]
+        trigger = '{}:{}'.format(path, int(float(self.line_number or 0)))
 
         return {
             'cvi_id': str(self.id),
             'language': self.language,
             'vulfile_path': trigger,
-            'source_code': code.replace('\r\n', ' ').replace('\n', ' '),
+            'source_code': str(code),
             'result_type': self.analysis,
             'is_unconfirm': self.is_unconfirmed,
         }

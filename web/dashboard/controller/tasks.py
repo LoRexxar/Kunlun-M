@@ -10,8 +10,10 @@ import re
 import os
 import json
 import zipfile
+from types import SimpleNamespace
 
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.http import JsonResponse, HttpResponseNotFound
 from django.views.generic import TemplateView
 from django.views import View
@@ -26,7 +28,8 @@ from web.index.controller import login_or_token_required
 from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, VendorVulns, Rules, FrameworkTamper, NewEvilFunc, Project, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult, get_and_check_evil_func, check_and_new_project_id
+from web.index.models import get_and_check_scantask_project_id, get_and_check_evil_func, check_and_new_project_id
+from web.task_results import SCOPE_NOTE, task_rows
 
 
 class TaskListView(TemplateView):
@@ -34,11 +37,6 @@ class TaskListView(TemplateView):
     template_name = "dashboard/tasks/tasks_list.html"
 
     def get_context_data(self, **kwargs):
-        try:
-            from web.index.scan_dispatcher import try_dispatch
-            try_dispatch()
-        except Exception:
-            pass
         context = super(TaskListView, self).get_context_data(**kwargs)
         task_count = ScanTask.objects.all().count()
 
@@ -142,7 +140,7 @@ class TaskNewView(View):
             task_name=task_name,
             target_path="",
             parameter_config=repr(["web", "upload", filename]),
-            is_finished=3,
+            is_finished=4,
             source_type="upload",
             options_json=json.dumps({}, ensure_ascii=False),
             created_at=timezone.now(),
@@ -240,6 +238,7 @@ class TaskConfigView(View):
             "black_path": (opts.get("black_path", "") or "").strip(),
             "unconfirm": int(opts.get("unconfirm", 0) or 0),
             "unprecom": int(opts.get("unprecom", 0) or 0),
+            "no_cache": int(opts.get("no_cache", 0) or 0),
             "without_vendor": int(opts.get("without_vendor", 0) or 0),
         }
 
@@ -268,7 +267,7 @@ class TaskConfigView(View):
         if not task:
             return HttpResponseNotFound("Task Not Found.")
 
-        if int(task.is_finished) in [0, 1, 2]:
+        if not task.target_path or not (task.is_finished == 4 or (task.is_finished == 3 and task.options_json == "{}")):
             return redirect("dashboard:task_detail", task_id=task.id)
 
         task_name = (request.POST.get("task_name", "") or "").strip()
@@ -283,18 +282,21 @@ class TaskConfigView(View):
             "tamper_name": (request.POST.get("tamper_name", "") or "").strip(),
             "black_path": (request.POST.get("black_path", "") or "").strip(),
             "unconfirm": 1 if (request.POST.get("unconfirm", "") or "").strip() else 0,
+            "no_cache": 1 if request.POST.get("no_cache") == "1" else 0,
             "unprecom": 1 if (request.POST.get("unprecom", "") or "").strip() else 0,
             "without_vendor": 1 if (request.POST.get("without_vendor", "") or "").strip() else 0,
         }
 
-        task.task_name = task_name
-        task.options_json = json.dumps(options, ensure_ascii=False)
-        task.last_scan_time = timezone.now()
-        task.is_finished = 3
-        task.save()
-
-        origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")
-        check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des)
+        with transaction.atomic():
+            updated = ScanTask.objects.filter(
+                pk=task.pk, is_finished=task.is_finished, options_json=task.options_json,
+                started_at=None, pid=None, target_path=task.target_path,
+            ).update(task_name=task_name, options_json=json.dumps(options, ensure_ascii=False),
+                     last_scan_time=timezone.now(), is_finished=3)
+            if not updated:
+                return redirect("dashboard:task_detail", task_id=task.pk)
+            origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")
+            check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des)
 
         from web.index.scan_dispatcher import try_dispatch
         try_dispatch()
@@ -317,7 +319,7 @@ class TaskDetailView(View):
         project_id = get_and_check_scantask_project_id(task.id)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = get_and_check_scanresult(task.id).objects.filter(scan_project_id=project_id, is_active=1).all()
+        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 else []
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据
@@ -343,6 +345,8 @@ class TaskDetailView(View):
 
         # 确定 source_root 用于路径截断
         source_root = task.source_dir or task.target_path or ''
+        rules = {r.svid: r for r in Rules.objects.filter(
+            svid__in={item.cvi_id for item in taskresults}).only('svid', 'level', 'rule_name')}
 
         for taskresult in taskresults:
             taskresult.level = 0
@@ -373,8 +377,8 @@ class TaskDetailView(View):
                     taskresult.source_code = references
 
             else:
-                r = Rules.objects.filter(svid=taskresult.cvi_id).first()
-                taskresult.level = VUL_LEVEL[r.level]
+                r = rules.get(taskresult.cvi_id)
+                taskresult.level = VUL_LEVEL[r.level] if r else ''
                 taskresult.rule_name = r.rule_name if r else taskresult.cvi_id
 
         # AI 分诊统计（任务维度，来自 ai_pipeline 落库数据）
@@ -404,6 +408,7 @@ class TaskDetailView(View):
             data = {
                 'task': task,
                 'taskresults': taskresults,
+                'scope_note': SCOPE_NOTE,
                 'newevilfuncs': newevilfuncs,
                 'visit_token': visit_token,
                 'project': project,
@@ -473,7 +478,7 @@ class TaskPathView(View):
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["web", "path", target_path]),
-            is_finished=3,
+            is_finished=4,
             source_type="path",
             options_json=json.dumps({}, ensure_ascii=False),
             created_at=timezone.now(),

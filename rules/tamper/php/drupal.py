@@ -28,11 +28,11 @@ CONTROLLED_SOURCES = [
 ]
 
 EXTRA_SINKS = [
-    ('\\Drupal::database()->query', [1004]),
-    ('\\Drupal::database()->select', [1004]),
-    ('->insert(', [1004]),
-    ('->update(', [1004]),
-    ('->delete(', [1004]),
+    ('\\Drupal::database()->query', [1006]),
+    ('\\Drupal::database()->select', [1006]),
+    ('->insert(', [1006]),
+    ('->update(', [1006]),
+    ('->delete(', [1006]),
     ('file_save_data(', [1002]),
     ('\\Drupal::httpClient(', [1005]),
     ('->redirect(', [1013]),

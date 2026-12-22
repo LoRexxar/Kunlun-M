@@ -706,6 +706,26 @@ FRAMEWORK_CONFIGS = {
             'getSchemeAndHttpHost',
         },
     },
+    'magento': {
+        # Fix 212 (CVE-2026-48356): Magento / Adobe Commerce request sources.
+        # app/code controllers and models read request data through the
+        # injected Magento\Framework\App\RequestInterface:
+        #   $this->request->getParam('x') / getParams() / getContent()
+        # (lib/internal/Magento/Framework/App/Request/*.php).  The webapi
+        # REST stack adds Magento\Framework\Webapi\Rest\Request:
+        # getBodyParams() (php://input JSON), getQueryParams(), getHeader(),
+        # getFiles().  Magento additionally carries webapi.xml-declared
+        # service endpoints — those are registered at scan time by
+        # discover_sources/_discover_magento_webapi_services as RPC entry
+        # classes (Fix 149b entry-param machinery), because the service
+        # method's parameters ARE the deserialized request payload (DTOs).
+        'request_object_names': {'request', '$request'},
+        'request_methods': {
+            'getParam', 'getParams', 'getContent', 'getBodyParams',
+            'getQueryParams', 'getHeader', 'getHeaders', 'getFiles',
+        },
+        'global_source_functions': set(),
+    },
 }
 
 
@@ -733,6 +753,19 @@ def detect_framework(project_dir: str) -> Optional[str]:
             # must precede the dependency loop (symfony/* tooling deps).
             if data.get('name') == 'suitecrm/suitecrm':
                 return 'suitecrm'
+
+            # Fix 212 (CVE-2026-48356): Magento / Adobe Commerce — project-type
+            # composer.json.  The public GitHub repo names itself
+            # magento/magento2ce; composer-based installs carry the
+            # magento/product-community-edition (or -enterprise-edition)
+            # metapackage.  MUST precede the dependency loop: the root
+            # composer.json requires symfony/* components (console, process,
+            # event-dispatcher), which would otherwise claim it as symfony
+            # (same ordering rationale as OpenEMR / SuiteCRM above).
+            if data.get('name') in ('magento/magento2', 'magento/magento2ce'):
+                return 'magento'
+            if any(dep.startswith('magento/product-') for dep in deps):
+                return 'magento'
 
             # Fix 119a (CVE-2026-44381): CakePHP — before symfony/*: cake
             # apps commonly pull symfony/console etc. as build tooling.
@@ -806,6 +839,14 @@ def detect_framework(project_dir: str) -> Optional[str]:
         return 'thinkphp'
     if os.path.isdir(os.path.join(project_dir, 'application', 'controllers')):
         return 'codeigniter'
+
+    # Fix 212 (CVE-2026-48356): Magento — the double app tree
+    # (app/code/Magento modules + lib/internal/Magento framework) is
+    # Magento-only; module-only sparse corpora ship no vendor composer
+    # lock, so the directory fingerprint must stand alone.
+    if (os.path.isdir(os.path.join(project_dir, 'app', 'code', 'Magento'))
+            and os.path.isdir(os.path.join(project_dir, 'lib', 'internal', 'Magento'))):
+        return 'magento'
 
     # Fix 164 (CVE-2026-48939): Joomla CMS or extension tree.  Every Joomla
     # PHP file opens with the _JEXEC execution guard
@@ -1067,6 +1108,49 @@ def _walk_for_functions(nodes: Any, filepath: str, registry: SourceRegistry):
 
 # ── Main Entry Point ──
 
+def _discover_magento_webapi_services(project_dir: str) -> Set[str]:
+    """Fix 212 (CVE-2026-48356): collect service classes declared in
+    etc/**/webapi.xml — Magento's webapi REST/SOAP route declarations:
+        <route url="/V1/guest-carts/:cartId/items" method="POST">
+            <service class="Magento.Quote.Api.GuestCartItemRepositoryInterface"
+                     method="save"/>
+        ...
+    Every declared service method is an HTTP endpoint whose parameters the
+    webapi layer deserializes from the request (DTO mappers), so the
+    service classes' public methods carry network input.  Returns lowercase
+    bare class names for SourceRegistry.rpc_entry_classes (Fix 149b
+    entry-param machinery).  The Interface suffix is also registered in its
+    bare-stem form because Magento di preferences resolve the interface to
+    a concrete class whose basename drops the suffix (GuestCartItemRepository).
+    """
+    import xml.etree.ElementTree as ET
+
+    classes: Set[str] = set()
+    if not project_dir or not os.path.isdir(project_dir):
+        return classes
+    for root, dirs, files in os.walk(project_dir):
+        # webapi.xml lives under each module's etc/; prune noise subtrees
+        dirs[:] = [d for d in dirs
+                   if d not in ('Test', 'tests', 'vendor', 'node_modules')]
+        if 'webapi.xml' not in files:
+            continue
+        path = os.path.join(root, 'webapi.xml')
+        try:
+            tree = ET.parse(path)
+            for svc in tree.getroot().iter('service'):
+                cls = (svc.get('class') or '').strip()
+                if not cls:
+                    continue
+                bare = cls.lstrip('\\').split('\\')[-1]
+                classes.add(bare.lower())
+                # Interface -> concrete stem (Magento di naming convention)
+                if bare.endswith('Interface') and len(bare) > len('Interface'):
+                    classes.add(bare[:-len('Interface')].lower())
+        except (ET.ParseError, OSError):
+            continue
+    return classes
+
+
 def discover_sources(project_dir: str, ast_object, controlled_list=None) -> SourceRegistry:
     """Run source discovery for a PHP project.
 
@@ -1087,6 +1171,16 @@ def discover_sources(project_dir: str, ast_object, controlled_list=None) -> Sour
         logger.info('[SourceDiscovery] Detected framework: {}'.format(framework))
     else:
         logger.info('[SourceDiscovery] No PHP framework detected')
+
+    # Step 1.5 (Fix 212, CVE-2026-48356): Magento webapi.xml route discovery —
+    # the declared service classes become RPC entry classes so their public
+    # methods' parameters are entry-param sources (deserialized request DTOs).
+    if framework == 'magento':
+        _svc = _discover_magento_webapi_services(project_dir)
+        if _svc:
+            registry.rpc_entry_classes |= _svc
+            logger.info('[SourceDiscovery] Magento webapi routes: {0} service endpoint classes'.format(
+                len(_svc)))
 
     # Step 2: Custom source function discovery
     # Walk all PHP file ASTs to find functions that directly access known sources

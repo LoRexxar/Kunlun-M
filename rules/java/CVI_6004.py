@@ -27,7 +27,7 @@ class CVI_6004(SingleRuleMixin):
 
         # 部分配置
         self.match_mode = "function-param-regex"
-        self.match = r"new\s+File\(|new\s+FileInputStream\(|new\s+FileOutputStream\(|new\s+FileReader\(|new\s+FileWriter\(|Files\.readAllBytes\(|Files\.readAllLines\(|Files\.lines\(|Files\.write\(|Files\.copy\(|Files\.move\(|new\s+RandomAccessFile\("
+        self.match = r"new\s+File\(|new\s+FileInputStream\(|new\s+FileOutputStream\(|new\s+FileReader\(|new\s+FileWriter\(|Files\.readAllBytes\(|Files\.readAllLines\(|Files\.lines\(|Files\.write\(|Files\.copy\(|Files\.move\(|new\s+RandomAccessFile\(|FlexibleLocation\.resolveLocation\s*\(|ScreenFactory\.getScreenFromLocation\s*\("
 
         # for regex
         self.unmatch = [r"normalize\(\)", r"getCanonicalPath"]
@@ -48,6 +48,21 @@ class CVI_6004(SingleRuleMixin):
             "Files.move",
             "RandomAccessFile",
             "File.delete",
+            # Fix 201b (CVE-2026-133677 Apache OFBiz 24.09): screen-definition
+            # resource resolution.  An attacker-controlled LOCATION string is
+            # resolved by FlexibleLocation.resolveLocation (honors file: URLs)
+            # and parsed as an XML screen whose embedded Groovy/script
+            # expressions execute at render time (CWE-73 → RCE).  Both are
+            # static QUALIFIED calls at the vulnerable sites (verbatim op
+            # names in the task-10243 graph):
+            #   ScreenFactory.getScreensFromLocation:123
+            #     FlexibleLocation.resolveLocation(resourceName)
+            #   ScreenRenderer.render:122
+            #     ScreenFactory.getScreenFromLocation(resourceName, screenName)
+            # Bare self-calls (ScreenFactory:106 `.getScreensFromLocation`)
+            # are propagation hops, not registered sinks.
+            "FlexibleLocation.resolveLocation",
+            "ScreenFactory.getScreenFromLocation",
         ]
 
     def main(self, regex_string, sink_args=None):

@@ -15,7 +15,7 @@ FILTER_FUNCTIONS = {
     'Html::encode': {'safe_for': [1000, 10001, 10002]},
     'HtmlPurifier::process': {'safe_for': [1000, 10001, 10002]},
     'Html::tag': {'safe_for': [1000, 1010]},
-    'Yii::$app->db->quoteValue': {'safe_for': [1004]},
+    'Yii::$app->db->quoteValue': {'safe_for': [1006]},
     'Yii::$app->security->hashData': {'safe_for': [1008]},
 }
 
@@ -32,8 +32,8 @@ CONTROLLED_SOURCES = [
 ]
 
 EXTRA_SINKS = [
-    ("->createCommand(", [1004]),
-    ("Yii::\$app->db->createCommand(", [1004]),
+    ("->createCommand(", [1006]),
+    ("Yii::\$app->db->createCommand(", [1006]),
     ("->render(", [1000]),
     ("->renderPartial(", [1000]),
     ("->renderAjax(", [1000]),

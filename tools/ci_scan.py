@@ -85,6 +85,13 @@ def _ensure_rules_present():
     raise RuntimeError('no rules found under rules/**/CVI_*.py')
 
 
+def _task_results(task, include_unconfirm):
+    """使用与任务页面一致的归属、说明和确认状态。"""
+    from web.task_results import task_rows
+    return [row for row in task_rows(task)
+            if include_unconfirm or row['is_unconfirm'] is False]
+
+
 def main(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument('--target', default='.', help='scan target path')
@@ -136,7 +143,7 @@ def main(argv):
         settings.WITH_VENDOR = bool(args.with_vendor) and (not args.without_vendor)
 
         from django.utils import timezone
-        from web.index.models import ScanTask, Rules, VendorVulns, get_and_check_scantask_project_id, get_and_check_scanresult
+        from web.index.models import ScanTask, Rules, VendorVulns, get_and_check_scantask_project_id
         from core import cli as core_cli
         from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
@@ -197,10 +204,7 @@ def main(argv):
         s.save()
 
         project_id = get_and_check_scantask_project_id(s.id)
-        qs = get_and_check_scanresult(s.id).objects.filter(scan_project_id=project_id, is_active=True)
-        if not args.include_unconfirm:
-            qs = qs.filter(is_unconfirm=False)
-        results = list(qs)
+        results = _task_results(s, args.include_unconfirm)
 
         vul_list = []
         counts = {'critical': 0, 'high': 0, 'medium': 0, 'low': 0}
@@ -211,9 +215,9 @@ def main(argv):
             sev = 'low'
             rule_name = 'Unknown Rule'
 
-            if str(sr.cvi_id) == '9999':
+            if str(sr['cvi_id']) == '9999':
                 try:
-                    vendor_vuls_id = int(str(sr.vulfile_path).split(':')[-1])
+                    vendor_vuls_id = int(str(sr['vulfile_path']).split(':')[-1])
                 except Exception:
                     vendor_vuls_id = None
                 if vendor_vuls_id:
@@ -227,12 +231,12 @@ def main(argv):
                     rule_name = 'SCA Scan'
                     sev = VENDOR_VUL_LEVEL[1]
             else:
-                rm = rule_meta.get(str(sr.cvi_id))
+                rm = rule_meta.get(str(sr['cvi_id']))
                 if rm:
                     rule_name = rm.get('rule_name') or rule_name
                     sev = VUL_LEVEL[int(rm.get('level', 1))]
                 else:
-                    rule = Rules.objects.filter(svid=sr.cvi_id).first()
+                    rule = Rules.objects.filter(svid=sr['cvi_id']).first()
                     if rule:
                         rule_name = rule.rule_name
                         sev = VUL_LEVEL[int(rule.level)]
@@ -247,15 +251,16 @@ def main(argv):
                 counts[sev] += 1
 
             vul_list.append({
-                'id': sr.id,
-                'cvi_id': sr.cvi_id,
+                'id': sr['id'],
+                'cvi_id': sr['cvi_id'],
                 'rule_name': rule_name,
                 'severity': sev,
-                'language': sr.language,
-                'file': sr.vulfile_path,
-                'is_unconfirm': bool(sr.is_unconfirm),
-                'result_type': sr.result_type,
-                'source_code': sr.source_code,
+                'language': sr['language'],
+                'file': sr['vulfile_path'],
+                'is_unconfirm': sr['is_unconfirm'],
+                **{field: sr[field] for field in ('analyses', 'occurrence') if field in sr},
+                'result_type': sr['result_type'],
+                'source_code': sr['source_code'],
             })
 
         # 检查 target 下是否存在 expected.json，优先使用对比逻辑

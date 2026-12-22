@@ -13,6 +13,8 @@
 """
 
 import os
+from uuid import uuid4
+from core.scan_receipts import aggregate_receipts
 import codecs
 import logging
 import pprint
@@ -36,7 +38,8 @@ from Kunlun_M.settings import RULES_PATH
 from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
 from web.index.models import ScanTask, ScanResultTask, Rules, FrameworkTamper, Project, ProjectVendors, VendorVulns
-from web.index.models import get_and_check_scantask_project_id, check_and_new_project_id, get_and_check_scanresult
+from web.index.models import get_and_check_scantask_project_id, check_and_new_project_id
+from web.task_results import SCOPE_NOTE, task_rows
 
 import importlib
 
@@ -127,27 +130,26 @@ def display_result(scan_id, is_ask=False):
     if is_ask:
         logger.warning("[INIT] whether Show Unconfirm Result?(Y/N) (Default Y)")
 
-    project_id = get_and_check_scantask_project_id(scan_id)
-
-    if is_ask:
-        if input().lower() != 'n':
-            srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True)
-        else:
-            srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True,
-                                                                   is_unconfirm=False)
-    else:
-        srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True,
-                                                               is_unconfirm=False)
-    logger.info("[INIT] Project ID is {}".format(project_id))
+    include_pending = is_ask and input().lower() != 'n'
+    task = ScanTask.objects.get(pk=scan_id)
+    srs = task_rows(task)
+    if not include_pending:
+        srs = [row for row in srs if row["is_unconfirm"] is False]
+    logger.info("[INIT] Project ID is {}".format(task.project_id))
+    logger.info(SCOPE_NOTE)
 
     if srs:
         logger.info("[MainThread] Scan id {} Result: ".format(scan_id))
 
+        rules = {}
+        rule_ids = {sr["cvi_id"] for sr in srs if sr["cvi_id"] != '9999'}
+        for rule in Rules.objects.filter(svid__in=rule_ids).order_by('pk'):
+            rules.setdefault(rule.svid, rule)
         for sr in srs:
 
             # for vendor scan
-            if sr.cvi_id == '9999':
-                vendor_vuls_id = int(sr.vulfile_path.split(':')[-1])
+            if sr["cvi_id"] == '9999':
+                vendor_vuls_id = int(sr["vulfile_path"].split(':')[-1])
                 vv = VendorVulns.objects.filter(id=vendor_vuls_id).first()
 
                 if vv:
@@ -161,14 +163,14 @@ def display_result(scan_id, is_ask=False):
                     level = VENDOR_VUL_LEVEL[1]
 
             else:
-                rule = Rules.objects.filter(svid=sr.cvi_id).first()
+                rule = rules.get(sr["cvi_id"])
                 if rule:
                     rule_name = rule.rule_name
                     author = rule.author
                     level = VUL_LEVEL[rule.level]
                 else:
                     # 规则表缺失或未初始化时，从规则文件直接读取
-                    rm = _get_rule_meta().get(str(sr.cvi_id))
+                    rm = _get_rule_meta().get(str(sr["cvi_id"]))
                     if rm:
                         rule_name = rm.get('rule_name', 'Unknown')
                         author = rm.get('author', 'Unknown')
@@ -177,10 +179,10 @@ def display_result(scan_id, is_ask=False):
                         rule_name = "Unknown Rule"
                         author = "Unknown"
                         level = VUL_LEVEL[1]
-                        logger.warning("[SCAN] Rule CVI_{} not found in database or rule files.".format(sr.cvi_id))
+                        logger.warning("[SCAN] Rule CVI_{} not found in database or rule files.".format(sr["cvi_id"]))
 
-            row = [sr.id, sr.cvi_id, rule_name, sr.language, level, sr.vulfile_path,
-                   author, sr.source_code, sr.result_type]
+            row = [sr["id"], sr["cvi_id"], rule_name, sr["language"], level, sr["vulfile_path"],
+                   author, sr["source_code"], sr["result_type"]]
 
             table.add_row(row)
 
@@ -196,9 +198,9 @@ def display_result(scan_id, is_ask=False):
             if not _show_chain:
                 continue
             from web.index.models import TaintChain
-            chains = TaintChain.objects.filter(vul_result=sr.id).order_by('chain_index', 'step_order')
+            chains = TaintChain.objects.filter(scan_task=task.pk, vul_result=sr["id"]).order_by('chain_index', 'step_order')
 
-            logger.info("[Chain] Vul {}".format(sr.id))
+            logger.info("[Chain] Vul {}".format(sr["id"]))
             for tc in chains:
                 # Per-node chain lines are the dominant log-volume source (osticket anchor:
                 # ~2.3M lines / 300MB per task log). Keep them at DEBUG; set
@@ -224,7 +226,7 @@ def display_result(scan_id, is_ask=False):
         logger.info("[MainThread] Scan id {} has no Result.".format(scan_id))
 
 
-def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False):
+def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False, php_entry_file=None):
     """
     Start CLI
     :param black_path: 
@@ -261,6 +263,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
     output_mode = pa.output_mode
     black_path_list = pa.black_path_list
 
+    receipt = None
     # target directory
     try:
         logger.info('[CLI] Target Mode: {}'.format(target_mode))
@@ -349,31 +352,46 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         _scan_langs = [l for l in _scan_langs if l] or main_language
         from core.graph.graph_pipeline import scan_input_digest
         input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
+        shards = []
         for _si, _sl in enumerate(_scan_langs, 1):
             if len(_scan_langs) > 1:
                 logger.info('[CLI] [ALL-MODE] %d/%d scanning language %s',
                             _si, len(_scan_langs), _sl)
-            scan(target_directory=target_directory, a_sid=a_sid, s_sid=s_sid, special_rules=pa.special_rules,
-                 language=[_sl], framework=main_framework, file_count=file_count, extension_count=len(files),
-                 files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
-                 auto_yes=auto_yes, input_digest=input_digest)
+            shard_sid = uuid4().hex
+            error = None
+            try:
+                ok = scan(target_directory=target_directory, a_sid=a_sid, s_sid=shard_sid,
+                          special_rules=pa.special_rules, language=[_sl], framework=main_framework,
+                          file_count=file_count, extension_count=len(files), files=files,
+                          tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
+                          auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file)
+                if ok is False:
+                    error = '扫描返回失败'
+            except Exception as exc:
+                logger.exception('[CLI] %s 分片异常', _sl)
+                error = str(exc) or type(exc).__name__
+            try:
+                payload = Running(shard_sid).data()
+            except (ValueError, OSError):
+                payload = None
+            shards.append((_sl, payload, error))
 
-        # show result
+        receipt = aggregate_receipts(shards, file_count, len(files), target_directory)
+        Running(s_sid).data(receipt)
+        if receipt['code'] != 1001:
+            raise RuntimeError(receipt['msg'])
         display_result(task_id)
 
-    except KeyboardInterrupt as e:
-        logger.error("[!] KeyboardInterrupt, exit...")
-        exit()
     except Exception:
-        result = {
-            'code': 1002,
-            'msg': 'Exception'
-        }
-        Running(s_sid).data(result)
+        if receipt is None:
+            Running(s_sid).data({'code': 1002, 'msg': 'Exception'})
         raise
 
     # 输出写入文件
-    write_to_file(target=target, sid=s_sid, output_format=formatter, filename=output, template_path=template_path)
+    exported = write_to_file(target=target, sid=s_sid, output_format=formatter,
+                             filename=output, template_path=template_path)
+    if formatter in ('csv', 'CSV') and not exported:
+        raise RuntimeError('CSV 导出失败，请检查任务回执及输出路径')
 
 
 def show_info(type, key):

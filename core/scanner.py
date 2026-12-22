@@ -92,7 +92,9 @@ def _report_dead_code_skips() -> None:
 from utils.status import get_scan_id
 
 from Kunlun_M.settings import RUNNING_PATH
-from web.index.models import ScanResultTask, NewEvilFunc, TaintChain
+from web.index.models import ScanResultTask, NewEvilFunc
+from web.result_chains import ChainWriter
+from web.result_occurrences import persist_results
 from web.index.models import check_update_or_new_scanresult
 
 
@@ -270,6 +272,13 @@ _PATH_SINK_INDEX = {
     # $_FILES members are non-sources; no path-only context ever activated
     # the client-filename source).  arg0 is the server tmp path.
     "move_uploaded_file": 1,
+    # Fix 218: PHP 流句柄写入 fwrite($handle, $data) / fputs 同构。arg0 是
+    # 句柄（fopen/popen 的产物），arg1 是内容——"写什么"不改变"写到哪"。
+    # pfSense auth.inc 的 fwrite(popen($cmd,'w'), $_POST 派生内容) 是 483 条
+    # 1017 FP 的根因（内容污点被当成路径污点）；句柄本身来自带污点 fopen 路径
+    # 时污点在 arg0，照报（库内 20 条 TP 的形态，实测保真）。
+    "fwrite": 0,
+    "fputs": 0,
 }
 
 # Fix 167e (CVE-2026-32871 FastMCP): SSRF URL-position sinks.  The
@@ -352,6 +361,182 @@ _SQL_QUERY_TEXT_SINK_INDEX = {
 # registered as sinks).  Reporting the wrapper body too is the same
 # structural FP family as Fix 71c (osticket mysqli.php db_query).
 _SQL_WRAPPER_FUNC_NAMES = frozenset(_SQL_QUERY_TEXT_SINK_INDEX)
+
+
+def _pathlib_binding(graph, node):
+    """只接受文件内唯一的直接导入。遇到参数、重绑定或无法解释的引用时保留。"""
+    from core.graph.knowledge_bridge import _graph_indexes
+    from utils.igraph_compat import _vattr
+
+    path = _vattr(node, 'file_path', '')
+    if not path:
+        return False
+    indexes = _graph_indexes(graph)
+    if 'pathlib_imports' not in indexes:
+        imports, ambiguous = {}, set()
+        for v in graph.vs:
+            fp = _vattr(v, 'file_path', '')
+            kind, name = _vattr(v, 'type', ''), _vattr(v, 'name', '') or ''
+            if kind in ('from_import', 'import'):
+                if name == 'from pathlib import Path' and fp not in imports:
+                    imports[fp] = _vattr(v, 'lineno', 0)
+                elif 'Path' in name or '*' in name:
+                    ambiguous.add(fp)
+            elif name == 'Path' and kind != 'call' and _vattr(v, 'lineno', 0):
+                if kind == 'variable' and any(
+                        _vattr(graph.vs[e.source], 'type', '') in ('call', 'from_import')
+                        and _vattr(e, 'role', '') != 'arg'
+                        for e in graph.es.select(_target=v.index, label='ast')):
+                    continue
+                ambiguous.add(fp)
+        indexes['pathlib_imports'] = {f: n for f, n in imports.items() if f not in ambiguous}
+    return 0 < indexes['pathlib_imports'].get(path, 0) < _vattr(node, 'lineno', 0)
+
+
+def _adjacent_python_rhs(graph, call_vid, node, *, allow_loop=False):
+    """只接受函数体的直接赋值，循环内还须排除迭代间重绑定。"""
+    from utils.igraph_compat import _vattr
+
+    def incoming(vid, label, role=None):
+        return [e.source for e in graph.es[graph.incident(vid, mode='in')]
+                if e['label'] == label and (role is None or _vattr(e, 'role', '') == role)]
+
+    def children(vid):
+        return [e.target for e in graph.es[graph.incident(vid, mode='out')]
+                if e['label'] in ('ast', 'own')]
+
+    defs = incoming(node.index, 'dfg')
+    if len(defs) != 1:
+        return None
+    lhs = graph.vs[defs[0]]
+    assigns = incoming(lhs.index, 'ast', 'lhs')
+    if (len(assigns) != 1 or _vattr(lhs, 'name', '') != _vattr(node, 'name', '')
+            or _vattr(lhs, 'type', '') != 'variable'):
+        return None
+    assign = graph.vs[assigns[0]]
+    owner = incoming(assign.index, 'own')
+    if (len(owner) != 1
+            or _vattr(graph.vs[owner[0]], 'label', '') != 'function'
+            or _vattr(assign, 'type', '') != 'assign'):
+        return None
+    call_owner = incoming(call_vid, 'own')
+    if call_owner == owner:
+        if _vattr(assign, 'lineno', 0) + 1 != _vattr(node, 'lineno', 0):
+            return None
+    elif (allow_loop and len(call_owner) == 1
+          and _vattr(graph.vs[call_owner[0]], 'type', '') == 'for'
+          and incoming(call_owner[0], 'own') == owner):
+        # 直接相邻的 for 体内只能有当前一次同名引用，包括循环头和后续语句。
+        start = _vattr(assign, 'lineno', 0)
+        stop = _vattr(graph.vs[call_owner[0]], 'lineno', 0)
+        if not 0 < start < stop or any(
+                start < _vattr(graph.vs[v], 'lineno', 0) < stop for v in children(owner[0])):
+            return None
+        todo, seen = list(call_owner), set()
+        while todo:
+            vid = todo.pop()
+            if vid in seen:
+                continue
+            seen.add(vid)
+            if vid != node.index and _vattr(graph.vs[vid], 'name', '') == node['name']:
+                return None
+            todo.extend(children(vid))
+        if node.index not in seen:
+            return None
+    else:
+        return None
+    rhs = [e.target for e in graph.es.select(_source=assign.index, label='ast')
+           if _vattr(e, 'role', '') == 'rhs']
+    if len(rhs) != 1 or incoming(lhs.index, 'dfg') != rhs:
+        return None
+    return graph.vs[rhs[0]]
+
+
+def _fixed_path_receiver(graph, call_vid):
+    """从写入接收者逐段验证 pathlib.Path，拒绝动态根目录和动态路径段。"""
+    from utils.igraph_compat import _vattr
+
+    def children(vid, role):
+        return [graph.vs[e.target] for e in graph.es[graph.incident(vid, mode='out')]
+                if e['label'] == 'ast' and _vattr(e, 'role', '') == role]
+
+    def literal(v):
+        # 插值字符串也可能带 const/string 标签。
+        return (_vattr(v, 'label', '') == 'const' and _vattr(v, 'type', '') == 'string'
+                and str(_vattr(v, 'name', '')).startswith(("'", '"')))
+
+    receivers = children(call_vid, 'receiver')
+    if len(receivers) != 1:
+        return False
+    node = receivers[0]
+    statement = call_vid
+    seen = set()
+    while node.index not in seen:
+        seen.add(node.index)
+        if _vattr(node, 'type', '') == 'variable':
+            node = _adjacent_python_rhs(graph, statement, node)
+            if node is None:
+                return False
+            # 继续解析赋值右侧时，下一层定义必须与该赋值相邻。
+            parents = [e.source for e in graph.es[graph.incident(node.index, mode='in')]
+                       if e['label'] == 'ast' and _vattr(e, 'role', '') == 'rhs']
+            if len(parents) != 1:
+                return False
+            statement = parents[0]
+            continue
+        if _vattr(node, 'type', '') == 'binary_op' and _vattr(node, 'name', '') == '/':
+            left, right = children(node.index, 'left'), children(node.index, 'right')
+            if len(left) != 1 or len(right) != 1 or not literal(right[0]):
+                return False
+            node = left[0]
+            continue
+        if _vattr(node, 'path_arg_kind', '') != 'literal_strings':
+            return False
+        if _vattr(node, 'type', '') == 'method_call' and _vattr(node, 'name', '') == 'joinpath':
+            parents = children(node.index, 'receiver')
+            if len(parents) != 1:
+                return False
+            node = parents[0]
+            continue
+        if _vattr(node, 'type', '') != 'call' or _vattr(node, 'name', '') != 'Path':
+            return False
+        args = children(node.index, 'arg')
+        return bool(args) and _pathlib_binding(graph, node) and all(map(literal, args))
+    return False
+
+
+def _curl_payload_option(graph, vid, args, svid):
+    """仅在直接调用、实参顺序和选项常量均明确时区分数据与目标地址。"""
+    from utils.igraph_compat import _vattr
+
+    if str(svid) != '1001' or len(args) != 3:
+        return False
+    call = graph.vs[vid]
+    if _vattr(call, 'type', '') != 'call' or _vattr(call, 'name', '') != 'curl_setopt':
+        return False
+    edges = [e for e in graph.es[graph.incident(vid, mode='out')]
+             if e['label'] == 'ast' and _vattr(e, 'role', '') == 'arg']
+    if len(edges) != 3 or any(
+            e.target != args[i] or str(_vattr(e, 'arg_index', '')) != str(i)
+            or _vattr(e, 'keyword', '') for i, e in enumerate(edges)):
+        return False
+    opt = graph.vs[args[1]]
+    return (_vattr(opt, 'type', '') in ('constant', 'const')
+            and _vattr(opt, 'name', '') in (
+                'CURLOPT_POSTFIELDS', 'CURLOPT_USERPWD', 'CURLOPT_PROXYUSERPWD', 'CURLOPT_COOKIE'))
+
+
+def _template_arg_index(lang, svid, name, argc):
+    """仅对有明确限定名、规则和参数个数的模板接口选择求值参数。"""
+    if lang != 'java' or str(svid) != '6073':
+        return None
+    if name == 'macroscreenrenderer.executemacro' and argc in (2, 3):
+        return 1  # 输出流、宏文本或宏名、可选数据模型
+    if name == 'freemarkerworker.rendertemplate' and argc == 3:
+        return 0  # 模板、上下文、输出流
+    if name in ('flexiblestringexpander.expandstring', 'groovyutil.eval') and argc == 2:
+        return 0  # 模板或表达式、求值上下文
+    return None
 
 
 def _match_sink_arg_index(table, sink_name_lower):
@@ -472,6 +657,82 @@ def _mybatis_dollar_arg_positions(graph, sink_vid, info, nargs, target_directory
     return positions or None
 
 
+def _get_rule_sink_names(rule) -> list[str]:
+    """Extract cleaned sink names from a rule object.
+
+    Handles the fact that DB vul_function is stored as a *string*
+    representation of a list (e.g. "['exec', 'query']") rather than
+    an actual list.  Falls back to the rule's ``match`` field and runs
+    it through ``parse_sink_names`` to strip regex noise.
+    """
+    from core.utils import parse_sink_names
+    raw = getattr(rule, 'vul_function', None)
+    if not raw:
+        raw = getattr(rule, 'match', None)
+    if not raw:
+        return []
+    # DB stores list as string — parse it back
+    if isinstance(raw, str):
+        raw_stripped = raw.strip()
+        if raw_stripped.startswith('['):
+            try:
+                import ast as _ast
+                parsed = _ast.literal_eval(raw_stripped)
+                if isinstance(parsed, list):
+                    raw = parsed
+                else:
+                    raw = raw_stripped
+            except Exception:
+                raw = raw_stripped
+        else:
+            raw = raw_stripped
+    if isinstance(raw, list):
+        join_str = '|'.join(str(x) for x in raw if x)
+    else:
+        join_str = str(raw)
+    if not join_str:
+        return []
+    result: list[str] = []
+    for sn in parse_sink_names(join_str):
+        if sn.class_:
+            # 前缀标志 (a:, r:) 保持冒号分隔，非前缀用点分隔
+            if sn.class_.endswith(':'):
+                name_str = f"{sn.class_}{sn.method}"
+            else:
+                name_str = f"{sn.class_}.{sn.method}"
+        else:
+            name_str = sn.method
+        # 清理但保留 a: 和 r: 前缀中的冒号
+        if name_str.startswith(('a:', 'r:')):
+            cleaned = re.sub(r'[^a-zA-Z0-9_.:]', '', name_str)
+        else:
+            cleaned = re.sub(r'[^a-zA-Z0-9_.]', '', name_str)
+        if cleaned:
+            result.append(cleaned)
+    return result
+
+
+def _presence_allowed(rule, sink_name):
+    """仅判断已匹配规则能否凭调用出现报告，调用方另核实净化与来源。"""
+    if getattr(rule, 'require_taint', True) is not False:
+        return False
+    full = str(sink_name or '').lower().replace('::', '.')
+    bare = full.rsplit('.', 1)[-1]
+    # Fix 213：显式白名单优先，防止单个库接口放宽整个规则。
+    allowed = getattr(rule, 'presence_sinks', None)
+    if allowed:
+        names = {str(name).lower() for name in allowed}
+        if full not in names and bare not in names:
+            return False
+    # Fix 53b/60：短名须由方法表提名，完整限定名允许规则直接提名。
+    methods = getattr(rule, 'method_sinks', None)
+    if not methods:
+        return True
+    methods = {str(name).lower() for name in methods}
+    nominated = {str(name).lower().replace('::', '.') for name in _get_rule_sink_names(rule)}
+    return bare in methods or ('.' in full and (full in nominated or full in methods))
+
+
 def _match_rules_for_sink(sink_name, lang_rule_list, _get_rule_sink_names):
     """Collect every rule matching this sink.
 
@@ -537,12 +798,43 @@ def scan_single(target_directory, single_rule, files=None, language=None, tamper
         raise
 
 
+def _select_cached_graph(graph, info, auto_yes):
+    """候选图通过校验且实际采用后才记录来源。"""
+    if graph is None or info.get('reason'):
+        detail = (f"，PHP 未完成文件数={info['php_incomplete_files']}"
+                  if info.get('reason') == 'php_incomplete' else '')
+        logger.info('[SCAN] [GRAPH] 重建图，原因=%s%s',
+                    info.get('reason') or 'cache_unavailable', detail)
+        return None
+    if not auto_yes:
+        print(
+            f"\n[Cache] 发现已扫描过的图缓存 (scan #{info['scan_id']}, "
+            f"{info['node_count']} nodes, {info['edge_count']} edges, "
+            f"{info['created_at']})"
+        )
+        try:
+            choice = input("       加载缓存? [Y/n] ").strip().lower()
+        except EOFError:
+            choice = ''
+        if choice in ('n', 'no'):
+            logger.info('[SCAN] [GRAPH] 重建图，原因=user_declined')
+            return None
+    logger.info('[SCAN] [GRAPH] 已采用图缓存，来源任务=%s，语言=%s',
+                info['scan_id'], info['language'])
+    return graph
+
+
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
-         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None):
+         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
+         php_entry_file=None):
     """Graph-based scan — AST 图扫描引擎入口"""
     r = Rule(language)
     rules = r.rules(special_rules)
     find_vulnerabilities = []
+    occurrence_vertices = {}
+    from Kunlun_M.const import ReceiptDecision
+    decisions = {}
+    source_files = files
 
     if len(rules) == 0:
         logger.critical('no rules!')
@@ -694,62 +986,32 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
     # 尝试加载缓存或构建 AST 图
     graph = None
+    graph_source = 'build'
+    cache_source = None
+    budget_tripped = False
+    analysis_warnings = set()
 
-    # no_cache 扫描：标记同 target 旧 task 的结果为过期（排除 tp）
-    if no_cache and a_sid:
-        try:
-            from web.index.models import ScanResultTask, ScanTask
-            task = ScanTask.objects.get(id=a_sid)
-            target = task.target_path.rstrip('/')
-            old_tasks = ScanTask.objects.filter(target_path__startswith=target).exclude(id=a_sid)
-            old_task_ids = list(old_tasks.values_list('id', flat=True))
-            if old_task_ids:
-                updated = ScanResultTask.objects.filter(
-                    scan_task_id__in=old_task_ids
-                ).exclude(
-                    verification_status__in=['tp', 'stale']
-                ).update(verification_status='stale')
-                logger.info('[SCAN] Marked %d old results as stale (excluded tp)', updated)
-        except Exception as e:
-            logger.warning('[SCAN] Failed to mark stale results: %s', e)
-
-    from core.graph.graph_pipeline import load_cached_graph, scan_input_digest, save_scan_graph
+    from core.graph.graph_pipeline import graph_build_issue, load_cached_graph, scan_input_digest, save_scan_graph
     if input_digest is None and (a_sid or not no_cache):
         input_digest = scan_input_digest(target_directory, files)
 
-    if not no_cache:
+    if no_cache:
+        logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
+    else:
         try:
             cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
-            if cached_graph is not None and cache_info.get("reason") is None:
-                # 有有效缓存
-                if not auto_yes:
-                    print(
-                        f"\n[Cache] 发现已扫描过的图缓存 (scan #{cache_info['scan_id']}, "
-                        f"{cache_info['node_count']} nodes, {cache_info['edge_count']} edges, "
-                        f"{cache_info['created_at']})"
-                    )
-                    try:
-                        choice = input("       加载缓存? [Y/n] ").strip().lower()
-                    except EOFError:
-                        # 非交互模式（管道/重定向 stdin），默认加载缓存
-                        choice = ''
-                    if choice in ('n', 'no'):
-                        graph = None
-                        logger.info('[SCAN] [GRAPH] User chose to rebuild graph')
-                    else:
-                        graph = cached_graph
-                else:
-                    # --yes 模式：静默加载缓存
-                    graph = cached_graph
-            # 缓存命中且有 scan_id 时，确保图保存到当前 scan 的 workspace
-            if graph is not None and a_sid:
-                try:
-                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
-                                    cache_info["file_count"])
-                except Exception as e:
-                    logger.warning('[SCAN] [GRAPH] Failed to save cached graph to workspace/%s: %s', a_sid, e)
+            graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
+            if graph is not None:
+                graph_source = 'cache'
+                cache_source = cache_info['scan_id']
         except Exception as e:
-            logger.warning('[SCAN] [GRAPH] Cache check failed, will rebuild: %s', e)
+            logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
+        if graph is not None and a_sid:
+            try:
+                save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                cache_info["file_count"])
+            except Exception as e:
+                logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
 
     if graph is None:
         try:
@@ -765,7 +1027,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         except Exception as e:
             logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
 
-    if graph is None or graph.vcount() == 0:
+    # 只读实际采用的图，未记录的语言和目录覆盖均不能由此推断。
+    php_incomplete = None
+    if graph is not None and 'php_incomplete_files' in graph.attributes():
+        count = graph['php_incomplete_files']
+        if type(count) is int and count >= 0:
+            php_incomplete = count
+    graph_state = 'unavailable' if graph is None else ('empty' if graph.vcount() == 0 else 'nonempty')
+    if graph_state != 'nonempty':
         logger.warning('[SCAN] [GRAPH] Empty or no graph — sink-based rules skipped')
 
     # ── 非 sink-compatible 规则过滤 ──
@@ -972,6 +1241,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         summary_stats.get("unknown", 0),
                     )
             except Exception as e:
+                analysis_warnings.add('function_summary')
                 logger.warning('[SCAN] [GRAPH] Function summary building failed: %s', e)
 
             # ── 清理 safe 函数的 DFG passthrough 边 + same 边 ──
@@ -1149,8 +1419,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         graph.delete_edges(edges_to_delete)
                         logger.info('[SCAN] [GRAPH] Removed %d DFG edges from safe function calls', len(edges_to_delete))
             except Exception as e:
+                analysis_warnings.add('dfg_cleanup')
                 logger.warning('[SCAN] [GRAPH] Safe function DFG cleanup failed: %s', e)
         except Exception as e:
+            analysis_warnings.add('taint_enrichment')
             logger.warning('[SCAN] [GRAPH] Taint enrichment failed: %s', e)
 
 
@@ -1160,59 +1432,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         from core.utils import parse_sink_names
         from Kunlun_M.const import VulnerabilityResult
         from utils.igraph_compat import _vattr
-
-        def _get_rule_sink_names(rule) -> list[str]:
-            """Extract cleaned sink names from a rule object.
-
-            Handles the fact that DB vul_function is stored as a *string*
-            representation of a list (e.g. "['exec', 'query']") rather than
-            an actual list.  Falls back to the rule's ``match`` field and runs
-            it through ``parse_sink_names`` to strip regex noise.
-            """
-            raw = getattr(rule, 'vul_function', None)
-            if not raw:
-                raw = getattr(rule, 'match', None)
-            if not raw:
-                return []
-            # DB stores list as string — parse it back
-            if isinstance(raw, str):
-                raw_stripped = raw.strip()
-                if raw_stripped.startswith('['):
-                    try:
-                        import ast as _ast
-                        parsed = _ast.literal_eval(raw_stripped)
-                        if isinstance(parsed, list):
-                            raw = parsed
-                        else:
-                            raw = raw_stripped
-                    except Exception:
-                        raw = raw_stripped
-                else:
-                    raw = raw_stripped
-            if isinstance(raw, list):
-                join_str = '|'.join(str(x) for x in raw if x)
-            else:
-                join_str = str(raw)
-            if not join_str:
-                return []
-            result: list[str] = []
-            for sn in parse_sink_names(join_str):
-                if sn.class_:
-                    # 前缀标志 (a:, r:) 保持冒号分隔，非前缀用点分隔
-                    if sn.class_.endswith(':'):
-                        name_str = f"{sn.class_}{sn.method}"
-                    else:
-                        name_str = f"{sn.class_}.{sn.method}"
-                else:
-                    name_str = sn.method
-                # 清理但保留 a: 和 r: 前缀中的冒号
-                if name_str.startswith(('a:', 'r:')):
-                    cleaned = re.sub(r'[^a-zA-Z0-9_.:]', '', name_str)
-                else:
-                    cleaned = re.sub(r'[^a-zA-Z0-9_.]', '', name_str)
-                if cleaned:
-                    result.append(cleaned)
-            return result
 
         def _get_rule_sink_names_list(rule):
             """Return raw SinkName list from a rule (for LEGACY oldscan path)."""
@@ -1311,10 +1530,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _db_probe_methods = ({'query', 'exec'}
                                  | set(_framework_db_probe_methods.get(lang, set()))
                                  ) if (lang == 'php' and _sqli_rules_present) else set()
-            analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
-                                     framework_method_sinks=_framework_method_sinks,
-                                     db_probe_methods=_db_probe_methods,
-                                     framework_static_sinks=_framework_static_sinks)
+            try:
+                analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
+                                         php_entry_file=php_entry_file,
+                                         framework_method_sinks=_framework_method_sinks,
+                                         db_probe_methods=_db_probe_methods,
+                                         framework_static_sinks=_framework_static_sinks)
+            except Exception:
+                analysis_warnings.add('analyzer_init')
+                logger.exception('[SCAN] %s 分析阶段异常（analyzer_init）', lang)
+                continue
 
             # Fix 172 (CVE-2024-57521 RuoYi): MyBatis mapper ${} statements
             # nominate the mapper INTERFACE method as a CVI 6071 sink.  The
@@ -1393,7 +1618,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _sprintf_sql_probe = locals().get('_sprintf_sql_probe', False)
             _url_attr_probe = locals().get('_url_attr_probe', False)
             logger.info('[SCAN] [GRAPH] Looking for %d sink patterns in %s', len(all_sink_names), lang)
-            sinks = analyzer.find_sinks(sink_names=all_sink_names)
+            try:
+                sinks = analyzer.find_sinks(sink_names=all_sink_names)
+            except Exception:
+                analysis_warnings.add('analysis_start')
+                logger.exception('[SCAN] %s 分析阶段异常（analysis_start）', lang)
+                continue
             # Fix 70i: sprintf-SQL sentinel pass, isolated analyzer (no
             # shared decision cache with the main loop; ordering can never
             # influence other sinks).  Fires only when SQLi rules exist.
@@ -1442,6 +1672,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 # see GraphAnalyzer._PB_WORK_BUDGET.  The probe analyzer
                 # (sentinel/CVI probes) gets the same reset when present.
                 _pb_prev = getattr(analyzer, "_pb_work_count", 0)
+                # 重置前保留上一轮触发事实，最后一轮在释放前读取。
+                budget_tripped |= getattr(analyzer, '_pb_budget_tripped', False) is True
                 analyzer._pb_work_count = 0
                 analyzer._pb_budget_tripped = False
                 if _sink_seen % 250 == 1:
@@ -1814,6 +2046,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     found_unconfirmed = False
                     result = None
                     unconfirmed_result = None
+                    selected_pending = False
                     # ════════ sink-loop segment 3/6: ARG BACKTRACE ════════
                     # (repair context · receiver resolution · per-arg
                     #  parameters_back — the 500-line hot semantic core;
@@ -1883,6 +2116,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # arg0 is the file HANDLE, not a path; its PB passthrough
                     # through the fopen() path is a heuristic that must not
                     # pre-empt the content-arg check (see the deferral below).
+                    # Fix 221: Fix 218 后 fwrite/fputs 在 _PATH_SINK_INDEX 有了
+                    # arg0 条目（path_only_idx == 0），原 `path_only_idx < 0`
+                    # 守卫把 187b 绑定整条分支变成死码——6087 句柄形态检出被
+                    # 意外杀死。绑定判据只依赖句柄目标，与 path_only_idx 无关，
+                    # 守卫删除。
                     _cfg_handle_form = False
                     if (lang == 'php' and len(arg_vids) >= 2
                             and sink_name_lower == 'file_put_contents'
@@ -1891,11 +2129,24 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         _cfg_content_idx = 1
                     elif (lang == 'php' and len(arg_vids) >= 2
                             and sink_name_lower in ('fwrite', 'fputs')
-                            and path_only_idx < 0
                             and analyzer._php_write_handle_daemon_config(arg_vids[0])):
                         _cfg_content_idx = 1
                         _cfg_handle_form = True
+                    # 模板上下文和输出流不参与模板文本的污点判断。
+                    template_idx = _template_arg_index(
+                        lang, _active_svid, sink_name_lower, len(arg_vids))
+                    if template_idx is not None:
+                        # 无参数节点时引擎会补入数据流前驱，前驱序号不代表实参位置。
+                        ast_args = [e.target for e in analyzer._edge_out(sink['vid'], 'ast')
+                                    if _vattr(e, 'role', '') == 'arg']
+                        if ast_args != arg_vids:
+                            template_idx = None
                     for i, arg_vid in enumerate(arg_vids):
+                        if template_idx is not None and i != template_idx:
+                            continue
+                        if (i == 2 and lang == 'php' and sink_name_lower == 'curl_setopt'
+                                and _curl_payload_option(graph, sink['vid'], arg_vids, _active_svid)):
+                            continue
                         # Fix 23: curl_setopt(CURLOPT_URL, $url) — when the
                         # owning call is identified and the URL's defining
                         # concat has a literal scheme://host leftmost leaf,
@@ -1937,7 +2188,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # content arg must be traced in that case.
                         if (path_only_idx >= 0 and i != path_only_idx
                                 and not (lang == 'php'
-                                         and sink_name_lower == 'file_put_contents'
+                                         and sink_name_lower in ('file_put_contents',
+                                                                 # Fix 221: 句柄形态
+                                                                 # （fwrite/fputs）内容参
+                                                 # 同样要放行给 _cfg_content_idx
+                                                 # 绑定（Fix 187b），否则 6087
+                                                 # 提名链死在本闸。
+                                                                 'fwrite', 'fputs')
                                          and i == 1
                                          and path_only_idx < len(arg_vids)
                                          and (analyzer._php_exec_target_in_subtree(
@@ -2320,6 +2577,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     sub_arg_vids = [
                                         e.source for e in graph.es.select(_target=op_vid, label="dfg")
                                         if _vattr(graph.vs[e.source], "label") != "function"
+                                        # Fix 198b (CVE-2026-45744 Termix): the INDEX of a
+                                        # TypeScript `obj[key]` only selects a value of
+                                        # obj; it is not a value source of the lookup
+                                        # result (`exec(table[id])` with `id` from
+                                        # req.params is a constant table row).
+                                        and e.source not in analyzer._ts_subscript_index_vids(op_vid)
                                     ]
                                 checked_any = False
                                 u = None
@@ -2403,6 +2666,63 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 return None, None
 
                             r, u = _deep_trace_args(arg_vid)
+                            # Fix 203b (CVE-2026-129841 OFBiz portal-page
+                            # EL injection): a java receiver-call operator
+                            # arg (``portalPage.getString(...)``) carries
+                            # its taint on the RECEIVER, not on its
+                            # sub-args.  _deep_trace_args descends only
+                            # into sub-args (string constants here) and
+                            # concludes code=2 "all sub-args safe", which
+                            # skips the authoritative parameters_back
+                            # below — the whole ctor-wrapped entity-record
+                            # flow (Fix 203a ctor arg binding → Fix 202
+                            # entity-record source) was invisible to the
+                            # sink loop (mini probe OB202P=0, 0 rows).
+                            # Run PB on the operator vid itself: PB pops
+                            # the op, walks the receiver dfg in-edge (the
+                            # Fix 193a channel) and resolves the Fix 202
+                            # entity-record source.  Narrow gates: java
+                            # only (php/python/js concat and binary
+                            # chains keep the deep-trace semantics),
+                            # receiver-call operator types only, and the
+                            # verdict is consumed only when controllable
+                            # — a non-controllable PB falls through to
+                            # the pre-existing deep-trace verdict, so
+                            # this branch can only ADD findings.
+                            if (lang == 'java'
+                                    and (
+                                        _vattr(graph.vs[arg_vid], 'type', '') in (
+                                            'method_call', 'static_call')
+                                        # Fix 203b GT#2: the entity-read
+                                        # idiom wraps the accessor in a
+                                        # ``(String)`` reference cast — the
+                                        # java normalizer emits it as a
+                                        # type_cast operator (lineno 0)
+                                        # whose dfg source is the wrapped
+                                        # call.  Reference casts preserve
+                                        # taint; primitive casts
+                                        # ((int)/(long)/...) destroy the
+                                        # payload and stay excluded.
+                                        or (_vattr(graph.vs[arg_vid], 'type', '') == 'type_cast'
+                                            and str(_vattr(graph.vs[arg_vid], 'name', '')).strip('()').lower() == 'string'))
+                                    and not (r is not None and r.is_controllable)):
+                                _r203b = analyzer.parameters_back(arg_vid)
+                                if (_r203b is not None
+                                        and _r203b.is_controllable):
+                                    if _import_gate(_r203b):
+                                        if not found_unconfirmed:
+                                            found_unconfirmed = True
+                                            unconfirmed_result = _r203b
+                                        continue
+                                    found_controllable = True
+                                    result = _r203b
+                                    if i == _cfg_content_idx:
+                                        _cfg_content_hit = True
+                                    elif _cfg_handle_form and i == 0:
+                                        # Fix 187b parity: keep looping so
+                                        # the content arg is still evaluated.
+                                        continue
+                                    break
                             if r is not None:
                                 if r.is_controllable:
                                     if _import_gate(r):
@@ -2576,6 +2896,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # unconfirm 模式：记录疑似漏洞
                         if found_unconfirmed and is_unconfirm:
                             result = unconfirmed_result
+                            selected_pending = True
                             found_controllable = True
                         elif not arg_vids:
                             # 无参数的 sink（如 rand::thread_rng()）— 跳过 taint 回溯，
@@ -2730,7 +3051,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             # tracing. The path arg was already checked and found
                             # not controllable. Receiver tracing would re-discover
                             # the content arg flow, which is NOT a path traversal.
-                            if path_only_idx >= 0:
+                            if path_only_idx >= 0 or template_idx is not None:
                                 continue
                             # Fix 178b (CVE-2026-133637): same rule-declared
                             # arg-only skip on the args-present fallback — this
@@ -2964,9 +3285,15 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     # program name was vetoed as a hardcoded command (the
                     # ``["git", "checkout", self._commit_sha]`` GT lines
                     # never became rows although PB returned code=1).
+                    fixed_receiver = (
+                        lang == 'python' and sink_name.rsplit('.', 1)[-1] in (
+                            'write_text', 'write_bytes', 'read_text', 'read_bytes', 'open', 'mkdir')
+                        and _fixed_path_receiver(graph, sink['vid']))
+                    _arg_keywords = {}
                     _arg_idx_194e = {}
                     for _ae in graph.es.select(_source=sink.get('vid'), label='ast'):
                         if _vattr(_ae, 'role', '') == 'arg':
+                            _arg_keywords[_ae.target] = _vattr(_ae, 'keyword', '')
                             _arg_idx_194e[_ae.target] = str(_vattr(_ae, 'arg_index', ''))
 
                     for _av in arg_vids:
@@ -3081,11 +3408,27 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                             if _is_func_return:
                                 break
                             _frontier = list(set(_next))
+                        fixed_query = (lang == 'python' and _arg_idx_194e.get(_av) == '0'
+                                       and _vattr(graph.vs[sink['vid']], 'bound_text_literal', '') == 'fixed')
+                        if (not fixed_query and lang == 'python' and sink_name.rsplit('.', 1)[-1] == 'execute'
+                                and _avt == 'variable' and _arg_idx_194e.get(_av) == '0'):
+                            rhs = _adjacent_python_rhs(graph, sink['vid'], graph.vs[_av], allow_loop=True)
+                            fixed_query = (rhs is not None and _vattr(rhs, 'label', '') == 'const'
+                                           and _vattr(rhs, 'type', '') == 'string'
+                                           and str(_vattr(rhs, 'name', '')).startswith(("'", '"')))
                         sink_args.append({
                             'name': _avn, 'type': _avt, 'label': _avl,
                             'vid': _av, 'resolved_value': _resolved,
                             'is_func_return': _is_func_return,
                             'return_callee': _return_callee,
+                            'fixed_path_receiver': fixed_receiver,
+                            'fixed_query_literal': fixed_query,
+                            'fixed_module_import': _vattr(graph.vs[sink['vid']], 'fixed_module_import', ''),
+                            'ambiguous_execute': _vattr(graph.vs[sink['vid']], 'query_shape', '') == 'ambiguous',
+                            'key_parser_type': _vattr(graph.vs[sink['vid']], 'key_parser_type', ''),
+                            'keyword': _arg_keywords.get(_av, ''),
+                            'template_index': template_idx,
+                            'sink_name': sink_name, 'sink_type': _stype,
                             'arg_index': _arg_idx_194e.get(_av, ''),
                         })
 
@@ -3204,6 +3547,17 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     matched_rules.sort(
                         key=lambda _r: 0 if getattr(_r, 'require_taint', True) is False else 1)
                     for candidate_rule in matched_rules:
+                        # 回溯的其他分支可能再次命中操作数，按实际输出根节点复核。
+                        if (lang == 'php' and sink_name_lower in ('echo', 'print')
+                                and str(getattr(candidate_rule, 'svid', '')) in ('1000', '10002')
+                                and analyzer._php_proven_output(sink['vid'])):
+                            continue
+                        # 多规则共用 header 节点时，固定相对地址只排除重定向规则。
+                        if (lang == 'php' and sink_name_lower == 'header'
+                                and str(getattr(candidate_rule, 'svid', '')) == '1013'
+                                and analyzer._fixed_host_location_guard(
+                                    sink['vid'], allow_relative=True)):
+                            continue
                         # Fix 191e: CVI 1016 nomination requires $_FILES
                         # origin evidence on a path-only upload sink (see
                         # _files_origin_191 above); fall through to any
@@ -3275,48 +3629,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if any_arg_repaired:
                             matched_rule = None
                             continue
-                        # Fix 53b: presence mode only for the sink names the
-                        # rule explicitly nominated.  require_taint=False used
-                        # to apply to EVERY sink of the rule — for CVI_1011
-                        # (RCE) that turned classic exec/shell_exec/proc_open
-                        # calls in build-tooling (osticket cli modules running
-                        # `git describe` with literal strings) into 9 presence
-                        # FPs.  When the rule declares method_sinks, presence
-                        # reporting is limited to those bare names (library-
-                        # boundary statics); classic global sinks keep full
-                        # taint semantics.
-                        # Fix 60: the 53b gate was killing EXACT qualified
-                        # matches too.  Its job is to stop bare-suffix
-                        # (Path C) noise — receiver-agnostic 'get' matching
-                        # any obj.get().  A sink whose FULL qualified name
-                        # ('requests.get') is an explicit rule nomination
-                        # (vul_function entry or exact match of the parsed
-                        # sink-name list) is not suffix noise and must keep
-                        # presence rights.  Regression this fixed: yeti 2.5.0
-                        # passive_total.py requests.get (CVI-7004, ground
-                        # truth task 4811) went dark from task 4813 onward —
-                        # 53b (CVE-2026-118755 campaign) silently broke the
-                        # CVE-2026-63489 campaign's rule.
-                        _ms_gate = getattr(matched_rule, 'method_sinks', None)
-                        if _ms_gate:
-                            _sn_norm_p = sink_name.lower().replace('::', '.')
-                            _sn_bare_p = _sn_norm_p.rsplit('.', 1)[-1]
-                            _ms_lower = {str(_m).lower() for _m in _ms_gate}
-                            # Fix 60 (refined): only QUALIFIED nominations
-                            # ('requests.get', a receiver-qualified API the
-                            # rule author named explicitly) keep presence
-                            # rights.  A bare GLOBAL name ('exec') in the
-                            # parsed list is a wildcard signature, not a
-                            # nomination — classic globals keep full taint
-                            # semantics (53b's osticket FPs stay dead).
-                            _rule_nominated = {str(_n).lower().replace('::', '.')
-                                               for _n in _get_rule_sink_names(matched_rule)}
-                            _qualified_nomination = (
-                                '.' in _sn_norm_p
-                                and (_sn_norm_p in _rule_nominated or _sn_norm_p in _ms_lower))
-                            if not _qualified_nomination and _sn_bare_p not in _ms_lower:
-                                matched_rule = None
-                                continue
+                        if not _presence_allowed(matched_rule, sink_name):
+                            matched_rule = None
+                            continue
                         # Fix 53c: optional per-rule presence_filter regex on
                         # the sink source line.  CVI_7002 nominates bare
                         # 'execute' (Path C) to reach library-attribute chains
@@ -3415,6 +3730,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         continue
 
                     # 构建污点传播链
+                    decision = ReceiptDecision.from_analysis(result, selected_pending=selected_pending)
+                    explanation = None
+                    if (lang == 'php' and sink_name_lower in ('echo', 'print')
+                            and str(matched_rule.svid) in ('1000', '10002')):
+                        origin = analyzer._php_format_origin(sink['vid'])
+                        if origin is not None:
+                            result = origin
+                        explanation = analyzer._php_choice_explanation(sink['vid'], result.path)
                     chain = []
                     for vid in result.path:
                         v = graph.vs[vid]
@@ -3436,17 +3759,21 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         rule_name=matched_rule.vulnerability,
                         author=matched_rule.author
                     )
-                    vuln.analysis = result.reason
+                    decisions[vuln] = decision
+                    vuln.analysis = explanation or result.reason
                     vuln.chain = chain
+                    occurrence_vertices[vuln] = sink_vid
                     find_vulnerabilities.append(vuln)
                     logger.debug('[CVI-{cvi}] [GRAPH] Found: {sink}'.format(
                         cvi=matched_rule.svid, sink=sink_name))
 
                 except Exception as e:
+                    analysis_warnings.add('sink_analysis')
                     logger.debug('[SCAN] [GRAPH] Sink analysis error: %s\n%s', e, traceback.format_exc())
                     continue
 
             # Release analyzer indexes (~148MB) before next language iteration
+            budget_tripped |= getattr(analyzer, '_pb_budget_tripped', False) is True
             del analyzer
 
             # ══ Fix 70k: sprintf-SQL sentinel sub-pass (fully isolated) ══
@@ -3486,13 +3813,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 )
                                 vuln.analysis = r.reason
                                 vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                decisions[vuln] = ReceiptDecision.from_analysis(r)
+                                occurrence_vertices[vuln] = sink_vid
                                 find_vulnerabilities.append(vuln)
                                 logger.debug('[CVI-1006] [GRAPH] sprintf-SQL sentinel found: %s:%s', file_path, lineno)
                             except Exception as e:
+                                analysis_warnings.add('sentinel_analysis')
                                 logger.debug('[SCAN] sentinel sink error: %s', e)
                                 continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] sentinel sub-pass error: %s', e)
+            budget_tripped |= getattr(_probe_an, '_pb_budget_tripped', False) is True
 
             # ══ Fix 114b: URL-attribute escape sentinel sub-pass (isolated) ══
             # CVE-2026-126451: escaped output inside a URL-loading attribute
@@ -3501,6 +3833,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # the sprintf sentinel analyzer (separate GraphAnalyzer, separate
             # decision cache — Fix 70k doctrine).
             if lang == 'php' and _url_attr_probe:
+                _url_an = None
                 try:
                     _url_an = GraphAnalyzer(graph, language=lang,
                                             source_registry=_make_source_registry(lang),
@@ -3540,13 +3873,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('HTML-entity escape does not neutralize URI schemes in URL-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    decisions[vuln] = ReceiptDecision.from_analysis(r)
+                                    occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] url-attr escape sentinel found: %s:%s', _xss_rule.svid, file_path, lineno)
                                 except Exception as e:
+                                    analysis_warnings.add('sentinel_analysis')
                                     logger.debug('[SCAN] url-attr sentinel sink error: %s', e)
                                     continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] url-attr sentinel sub-pass error: %s', e)
+                budget_tripped |= getattr(_url_an, '_pb_budget_tripped', False) is True
 
             # ══ Fix 159: quoted-attribute no-quotes-escaper sentinel ══
             # CVE-2026-103935: text() (htmlspecialchars ENT_NOQUOTES) inside
@@ -3557,6 +3895,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             # template line (the HTML around the PHP island is not in the
             # graph).
             if lang == 'php' and _url_attr_probe:
+                _nq_an = None
                 try:
                     _nq_an = GraphAnalyzer(graph, language=lang,
                                            source_registry=_make_source_registry(lang),
@@ -3622,13 +3961,18 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('ENT_NOQUOTES escape does not neutralize quote breakout in quoted-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    decisions[vuln] = ReceiptDecision.from_analysis(r)
+                                    occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] attr-noquotes escape sentinel found: %s:%s', _xss_rule2.svid, file_path, lineno)
                                 except Exception as e:
+                                    analysis_warnings.add('sentinel_analysis')
                                     logger.debug('[SCAN] attr-noquotes sentinel sink error: %s', e)
                                     continue
                 except Exception as e:
+                    analysis_warnings.add('sentinel_analysis')
                     logger.debug('[SCAN] attr-noquotes sentinel sub-pass error: %s', e)
+                budget_tripped |= getattr(_nq_an, '_pb_budget_tripped', False) is True
 
     # ── Framework-dependency rules (independent of graph) ──
     if _fw_dep_rules:
@@ -3750,65 +4094,68 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             logger.info('[SCAN] [FILE-PATTERN] Found %d file pattern matches', _fp_scan_count)
 
     # 写入数据库（复用旧逻辑）
-    data = []
-    data2 = []
-    trigger_rules = []
-    for idx, x in enumerate(find_vulnerabilities):
-        db_params = x.to_db_params(target_directory=target_directory)
-        trigger = db_params['vulfile_path']
-        code_content = db_params['source_code']
-        commit = u'@{author}'.format(author=x.commit_author)
-        row = [idx + 1, x.id, x.rule_name, x.language, trigger, commit,
-               code_content, x.analysis]
-        row2 = [idx + 1, x.chain]
+    trigger_rules = {str(x.id) for x in find_vulnerabilities if x.id}
+    decision_log = []
+    for item in find_vulnerabilities:
+        decision = decisions.get(item) or ReceiptDecision('rule', 'rule_match', False)
+        item.apply_decision(decision)
+        detail = dict(code=decision.code, basis=decision.basis, pending=item.is_unconfirmed)
+        if item.language == 'php':
+            detail['entry'] = ('default' if not php_entry_file else
+                               'explicit' if item.file_path and os.path.realpath(item.file_path)
+                               == os.path.realpath(php_entry_file) else 'other')
+        decision_log.append(detail)
+    persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
+                    vertices=occurrence_vertices, source_files=source_files,
+                    save_result=check_update_or_new_scanresult)
 
-        sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
-        if sr:
-            step = 0
-            for chain in x.chain:
-                if type(chain) == tuple:
-                    # Fix 43m-2: restore per-node source context for the web
-                    # dataflow panel. Fix 43m blanked it for scan speed; the
-                    # real cost was per-line console logging + uncached file
-                    # reads. quiet_context is silent + per-file cached, so
-                    # persistence keeps its speed while chains regain context.
-                    node_source = quiet_context(chain[2], chain[3])
-                    node_vid = chain[4] if len(chain) >= 5 else None
-                    tc = TaintChain(
-                        scan_task=int(a_sid),
-                        vul_result=sr.id,
-                        chain_index=0,
-                        step_order=step,
-                        node_label=chain[0],
-                        node_name=chain[1],
-                        file_path=chain[2],
-                        lineno=int(float(chain[3])) if chain[3] else 0,
-                        vid=node_vid,
-                        source_code=node_source,
-                    )
-                    tc.save()
-                    step += 1
-
-        data.append(row)
-        data2.append(row2)
-
+    graph_required = any(lang_rules.values())
+    graph_issue = graph_build_issue(graph)
+    attrs = graph.attributes() if graph is not None else ()
+    analysis_limited = bool(analysis_warnings or budget_tripped)
+    complete = not graph_required or not (graph_issue or analysis_limited)
+    coverage = {
+        'complete': complete,
+        'graph_required': graph_required,
+        'analysis_state': ('not_required' if not graph_required else
+                           'failed' if analysis_warnings else
+                           'limited' if budget_tripped else
+                           'skipped' if graph_state != 'nonempty' else 'finished'),
+        'graph_issue': graph_issue,
+        'applicable_files': graph['applicable_files'] if 'applicable_files' in attrs else None,
+        'incomplete_files': graph['incomplete_files'] if 'incomplete_files' in attrs else None,
+        'edges_complete': graph['edges_complete'] if 'edges_complete' in attrs else None,
+        'graph': graph_state,
+        'graph_source': graph_source,
+        'cache_scan_id': cache_source if type(cache_source) is int and cache_source > 0 else None,
+        'php_incomplete_files': php_incomplete,
+        'pb_budget_tripped': budget_tripped,
+        'analysis_warnings': sorted(analysis_warnings),
+    }
+    if decision_log:
+        coverage['pending_count'] = sum(d['pending'] for d in decision_log)
+    if php_entry_file:
+        coverage['php_entry_explicit'] = True
+    logger.info('[SCAN] [COVERAGE] %s', json.dumps(coverage, separators=(',', ':')))
     if s_sid is not None:
         Running(s_sid).data({
-            'code': 1001,
-            'msg': 'scan finished',
+            'code': 1001 if complete else 1002,
+            'msg': 'scan finished' if complete else (graph_issue or 'analysis_incomplete'),
             'result': {
                 'vulnerabilities': [x.__dict__ for x in find_vulnerabilities],
+                'decisions': decision_log,
                 'language': ",".join(languages),
                 'framework': framework,
                 'extension': extension_count,
                 'file': file_count,
                 'push_rules': len(rules),
                 'trigger_rules': len(trigger_rules),
+                'coverage': coverage,
                 'target_directory': target_directory
             }
         })
     _report_dead_code_skips()  # Fix 58b: scan() end-of-scan summary
-    return True
+    return complete
 
 
 def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
@@ -3920,6 +4267,7 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
     data = []
     data2 = []
     trigger_rules = []
+    chain_writer = ChainWriter(a_sid, quiet_context)
     for idx, x in enumerate(find_vulnerabilities):
 
         db_params = x.to_db_params(target_directory=target_directory)
@@ -3934,30 +4282,7 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
         sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
 
         if sr:
-            step = 0
-            for chain in x.chain:
-                if type(chain) == tuple:
-                    # Fix 43m-2: restore per-node source context for the web
-                    # dataflow panel. Fix 43m blanked it for scan speed; the
-                    # real cost was per-line console logging + uncached file
-                    # reads. quiet_context is silent + per-file cached, so
-                    # persistence keeps its speed while chains regain context.
-                    node_source = quiet_context(chain[2], chain[3])
-                    node_vid = chain[4] if len(chain) >= 5 else None
-                    tc = TaintChain(
-                        scan_task=int(a_sid),
-                        vul_result=sr.id,
-                        chain_index=0,
-                        step_order=step,
-                        node_label=chain[0],
-                        node_name=chain[1],
-                        file_path=chain[2],
-                        lineno=int(float(chain[3])) if chain[3] else 0,
-                        vid=node_vid,
-                        source_code=node_source,
-                    )
-                    tc.save()
-                    step += 1
+            chain_writer.append(sr.id, x.chain)
 
         data.append(row)
         data2.append(row2)

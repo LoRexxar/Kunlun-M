@@ -60,19 +60,19 @@ def detect(project_dir, language='php'):
 
 FILTER_FUNCTIONS = {
     'think\\facade\\Validate': {'safe_for': [1000, 1001, 1004]},
-    'Db::where': {'safe_for': [1004]},  # param binding
+    'Db::where': {'safe_for': [1006]},  # param binding
     'request': {'safe': True},  # ThinkPHP request() facade — input is filtered by default
 }
 
 EXTRA_SINKS = [
-    ("Db::query(", [1004]),
-    ("Db::execute(", [1004]),
-    ("Db::name(", [1004]),
-    ("Cache::", [1004]),
+    ("Db::query(", [1006]),
+    ("Db::execute(", [1006]),
+    ("Db::name(", [1006]),
+    ("Cache::", [1006]),
     # Query Builder — raw SQL injection vectors
-    ("->query(", [1004]),
-    ("->execute(", [1004]),
-    ("->fetchSql(", [1004]),
+    ("->query(", [1006]),
+    ("->execute(", [1006]),
+    ("->fetchSql(", [1006]),
     # Template engine — XSS
     ("->fetch(", [1000]),
     ("->display(", [1000]),

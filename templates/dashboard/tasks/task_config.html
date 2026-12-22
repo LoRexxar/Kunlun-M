@@ -56,6 +56,9 @@
               <div class="form-group">
                 <label>语言（可选）</label>
                 <select class="form-control" name="language">
+                  {% if options.language and options.language != "php" and options.language != "java" and options.language != "javascript" and options.language != "python" and options.language != "golang" %}
+                  <option value="{{ options.language }}" selected>{{ options.language }}</option>
+                  {% endif %}
                   <option value="" {% if options.language == "" %}selected{% endif %}>不指定（自动识别）</option>
                   <option value="php" {% if options.language == "php" %}selected{% endif %}>PHP</option>
                   <option value="java" {% if options.language == "java" %}selected{% endif %}>Java</option>
@@ -98,6 +101,15 @@
                   跳过预编译
                 </label>
 
+                <label class="km-check">
+                  <input type="checkbox" name="no_cache" value="1" {% if options.no_cache == 1 %}checked{% endif %}>
+                  <span class="km-checkmark"></span>
+                  不使用缓存
+                </label>
+
+                {% if vendor_globally_off and options.without_vendor == 1 %}
+                <input type="hidden" name="without_vendor" value="1">
+                {% endif %}
                 <label class="km-check {% if vendor_globally_off %}is-disabled{% endif %}">
                   <input type="checkbox" name="without_vendor" value="1" {% if options.without_vendor == 1 %}checked{% endif %} {% if vendor_globally_off %}disabled{% endif %}>
                   <span class="km-checkmark"></span>

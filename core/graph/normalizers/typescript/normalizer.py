@@ -1147,12 +1147,45 @@ class Normalizer:
     def _walk_declarator(self, node, add_node, add_edge,
                          ctx_stack, file_path, depth, kind="let") -> int:
         lineno = self._lineno(node)
-        name = ""
-
+        name_node = None
+        pattern_node = None
+        init_node = None
+        seen_eq = False
         for child in node.children:
-            if child.type == "identifier":
-                name = self._text(child)
-                break
+            ctype = child.type
+            if ctype in _SKIP_TYPES:
+                if ctype in ("=", "of", "in"):
+                    # `=` separates name and initializer; `of` / `in` do the
+                    # same in a for-of / for-in head (`for (const x of
+                    # items)`): the loop variable takes the iterable's
+                    # values.
+                    seen_eq = True
+                continue
+            if not seen_eq:
+                # Fix 198d (CVE-2026-45744 Termix): the DECLARED name is the
+                # first significant child only.  The old walk took the first
+                # `identifier` as the name and then skipped EVERY identifier
+                # while looking for the initializer — `let expandPath =
+                # rawPath;` emitted the declarator with no `=` operator and
+                # no rhs, so an alias declaration was a taint dead end (the
+                # GT chain `rawPath → expandPath → replace → exec` died on
+                # this hop).  A pattern child declares a destructuring.
+                if name_node is None and pattern_node is None:
+                    if ctype == "identifier":
+                        name_node = child
+                    elif ctype in ("object_pattern", "array_pattern"):
+                        pattern_node = child
+                continue
+            if init_node is None:
+                init_node = child
+
+        name = ""
+        if name_node is not None:
+            name = self._text(name_node)
+        elif pattern_node is not None:
+            name = self._text(pattern_node)
+            if len(name) > 40:
+                name = name[:37] + "..."
 
         pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
@@ -1168,30 +1201,83 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # Walk initializer — create assignment operator node for DFG builder
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type == "identifier":
-                continue
-            init_pos = self._walk_node(child, add_node, add_edge,
+        init_pos = None
+        if init_node is not None:
+            init_pos = self._walk_node(init_node, add_node, add_edge,
                                        ctx_stack, file_path, 0)
-            if init_pos is not None:
-                eq_pos = add_node({
-                    "label": NodeLabel.OPERATOR.value,
-                    "name": "=",
-                    "lineno": lineno,
-                    "language": self.language,
-                    "attrs": {
-                        "type": OperatorType.ASSIGN.value,
-                        "raw_type": "variable_declarator",
-                    },
-                })
-                self._own_edge(add_edge, ctx_stack, eq_pos, depth + 1)
-                self._ast_edge(add_edge, eq_pos, pos, AstRole.LHS.value)
-                self._ast_edge(add_edge, eq_pos, init_pos, AstRole.RHS.value)
-            break
+
+        def _emit_assign(lhs_pos: int, op_depth: int, rhs_pos: int) -> None:
+            eq_pos = add_node({
+                "label": NodeLabel.OPERATOR.value,
+                "name": "=",
+                "lineno": lineno,
+                "language": self.language,
+                "attrs": {
+                    "type": OperatorType.ASSIGN.value,
+                    "raw_type": "variable_declarator",
+                },
+            })
+            self._own_edge(add_edge, ctx_stack, eq_pos, op_depth)
+            self._ast_edge(add_edge, eq_pos, lhs_pos, AstRole.LHS.value)
+            self._ast_edge(add_edge, eq_pos, rhs_pos, AstRole.RHS.value)
+
+        if init_pos is not None:
+            if pattern_node is not None:
+                # Fix 198d: destructuring declaration — every binding is an
+                # assignment target of the initializer object (`const { path }
+                # = req.body` → path ← req.body).  The binding identifiers of
+                # a pattern were never emitted as nodes before (the pattern
+                # node types are not in _IDENTIFIER_TYPES), so each stayed an
+                # orphan and `exec(path)` traced nothing.  One `=` operator
+                # per binding: the DFG builder links lhs[0]/rhs[0] only.
+                for b_idx, (b_node, b_default) in enumerate(
+                        self._pattern_bindings(pattern_node)):
+                    b_pos = self._emit_identifier(
+                        add_node, self._text(b_node), self._lineno(b_node),
+                        IdentifierType.VARIABLE)
+                    self._own_edge(add_edge, ctx_stack, b_pos, depth)
+                    _emit_assign(b_pos, depth + 1 + 3 * b_idx, init_pos)
+                    if b_default is not None:
+                        # `const { a = <expr> } = src` — the default value is
+                        # the binding's value when the property is undefined.
+                        d_pos = self._walk_node(b_default, add_node, add_edge,
+                                                ctx_stack, file_path, 0)
+                        if d_pos is not None:
+                            _emit_assign(b_pos, depth + 2 + 3 * b_idx, d_pos)
+            else:
+                _emit_assign(pos, depth + 1, init_pos)
 
         return pos
+
+    def _pattern_bindings(self, node):
+        """Yield ``(binding identifier node, default-value node | None)`` for
+        every variable a destructuring pattern declares (Fix 198d).
+
+        Object patterns: ``shorthand_property_identifier_pattern`` binds,
+        ``pair_pattern`` binds its VALUE only (the key is a property name),
+        ``rest_pattern`` binds its child.  Array patterns: element
+        identifiers / nested patterns.  ``assignment_pattern`` is
+        ``binding = default`` — only the left side binds.
+        """
+        t = node.type
+        if t == "shorthand_property_identifier_pattern":
+            yield node, None
+        elif t == "identifier":
+            yield node, None
+        elif t == "pair_pattern":
+            kids = [c for c in node.children if c.type not in _SKIP_TYPES]
+            for c in kids[1:]:
+                yield from self._pattern_bindings(c)
+        elif t == "assignment_pattern":
+            kids = [c for c in node.children if c.type not in _SKIP_TYPES]
+            if len(kids) >= 2:
+                for b, _d in self._pattern_bindings(kids[0]):
+                    yield b, kids[1]
+        elif t in ("object_pattern", "array_pattern", "rest_pattern"):
+            for c in node.children:
+                if c.type in _SKIP_TYPES:
+                    continue
+                yield from self._pattern_bindings(c)
 
     # ===================================================================
     # Expression statement

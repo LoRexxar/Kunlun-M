@@ -26,4 +26,12 @@ class CVI_7001(SingleRuleMixin):
         ]
 
     def main(self, regex_string, sink_args=None):
-        pass
+        # 只接受直接导入且未被遮蔽的标准库调用，不采信跨文件同名函数的参数。
+        if sink_args and len(sink_args) == 1:
+            arg = sink_args[0]
+            if (arg.get('fixed_module_import') == 'importlib.import_module'
+                    and arg.get('sink_name') == 'import_module' and arg.get('sink_type') == 'call'
+                    and arg.get('arg_index') == '0' and arg.get('label') == 'const'
+                    and arg.get('type') == 'string'):
+                return False
+        return None

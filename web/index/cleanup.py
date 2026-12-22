@@ -2,10 +2,22 @@ import os
 import shutil
 from datetime import timedelta
 
+from django.db import transaction
 from django.utils import timezone
 
 from Kunlun_M import settings
 from web.index.models import ScanTask
+
+
+def package_owner(path):
+    """从上传路径识别原始目录，重试多次仍锁同一行。"""
+    if not path:
+        return None
+    try:
+        first = os.path.relpath(path, settings.PACKAGE_PATH).split(os.sep)[0]
+    except ValueError:
+        return None
+    return int(first) if first.isdigit() else None
 
 
 def cleanup_packages():
@@ -34,9 +46,17 @@ def cleanup_packages():
             continue
 
         p = os.path.join(base, name)
-        if os.path.isdir(p):
-            shutil.rmtree(p, ignore_errors=True)
-            removed += 1
+        with transaction.atomic():
+            owner = ScanTask.objects.select_for_update().filter(pk=t.pk, is_finished__in=(0, 1)).first()
+            if not owner:
+                continue
+            active = ScanTask.objects.exclude(is_finished__in=(0, 1)).values_list(
+                'target_path', 'source_dir', 'source_archive')
+            if any(package_owner(path) == task_id for paths in active for path in paths):
+                continue
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+                removed += 1
 
     return removed
 

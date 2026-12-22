@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
 from typing import Any
 
 from core.graph.node_edge_schema import (
@@ -80,6 +81,247 @@ _COMPARE_SYMBOLS = {
 # ---------------------------------------------------------------------------
 # Normalizer
 # ---------------------------------------------------------------------------
+
+def _python_bindings(node):
+    """列出可能遮蔽导入或局部变量的名称。"""
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name.split('.')[0],)
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return (node.id,)
+    if isinstance(node, ast.arg):
+        return (node.arg,)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return (node.name,)
+    if isinstance(node, ast.MatchMapping):
+        return (node.rest,)
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    return ()
+
+
+def _simple_fields(template, keywords):
+    fields = re.findall(r'\{(\w+)\}', template)
+    return (bool(fields) and len(fields) == template.count('{') == template.count('}')
+            and set(fields) == {k.arg for k in keywords})
+
+
+def _closed_query_calls(scope, literals):
+    """只接受没有逃逸的局部函数，且每个调用点都传入已证明的固定模板。"""
+    nodes = list(ast.walk(scope))
+    nested = [n for n in nodes if n is not scope and isinstance(n, (
+        ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    if len(nested) != 1 or not isinstance(nested[0], ast.FunctionDef):
+        return
+    bindings = {}
+    strings = set()
+    for node in nodes:
+        for name in _python_bindings(node):
+            bindings.setdefault(name, []).append(node)
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+            strings.add(node.targets[0])
+    fn = nested[0]
+    if (fn.decorator_list
+            or len(fn.body) != 2 or len(fn.args.args) != 1 or fn.args.posonlyargs
+            or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or fn.args.defaults
+            or bindings.get(fn.name) != [fn]):
+        return
+    assign, stmt = fn.body
+    if (not isinstance(assign, ast.Assign) or len(assign.targets) != 1
+            or not isinstance(assign.targets[0], ast.Name) or not isinstance(stmt, ast.Expr)):
+        return
+    param = fn.args.args[0].arg
+    fmt, call = assign.value, stmt.value
+    if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+            or call.func.attr != 'execute' or len(call.args) != 2 or call.keywords
+            or isinstance(call.args[1], ast.Starred)
+            or not isinstance(call.args[0], ast.Name) or call.args[0].id != assign.targets[0].id
+            or not isinstance(fmt, ast.Call) or not isinstance(fmt.func, ast.Attribute)
+            or fmt.func.attr != 'format' or not isinstance(fmt.func.value, ast.Name)
+            or fmt.func.value.id != param or fmt.args or not fmt.keywords):
+        return
+    # 分支可以选择不同常量，但任何非字面赋值、遮蔽或未知调用都中止证明。
+    if any(not isinstance(k.value, ast.Name) or not bindings.get(k.value.id)
+           or not set(bindings[k.value.id]) <= strings for k in fmt.keywords):
+        return
+    refs = {v for v in nodes if isinstance(v, ast.Name) and v.id == fn.name}
+    if any(refs.intersection(ast.walk(n)) for n in nodes
+           if isinstance(n, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp))):
+        return
+    uses = [v for v in nodes if isinstance(v, ast.Call) and v.func in refs]
+    if not uses or {v.func for v in uses} != refs:
+        return
+    if all(len(v.args) == 1 and not v.keywords and isinstance(v.args[0], ast.Name)
+           and v.args[0].id in literals and literals[v.args[0].id].lineno < v.lineno
+           and _simple_fields(literals[v.args[0].id].value.value, fmt.keywords)
+           for v in uses):
+        yield call
+
+
+def _fixed_format_calls(module):
+    """仅接受函数体直接赋值的固定模板和全部为字符串常量的格式化片段。"""
+    result = set()
+    scopes = [s for s in module.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for cls in module.body:
+        if isinstance(cls, ast.ClassDef):
+            scopes.extend(s for s in cls.body if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)))
+    for scope in scopes:
+        literals = {
+            stmt.targets[0].id: stmt for stmt in scope.body
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        }
+        if not literals:
+            continue
+        for node in ast.walk(scope):
+            for name in _python_bindings(node):
+                if name in literals and node is not literals[name].targets[0]:
+                    literals.pop(name)
+        if not literals:
+            continue
+        result.update(_closed_query_calls(scope, literals))
+        for stmt in scope.body:
+            if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                                  ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp,
+                                  ast.DictComp)) for n in ast.walk(stmt)):
+                continue
+            for call in ast.walk(stmt):
+                if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                        or call.func.attr != 'execute' or len(call.args) != 2 or call.keywords
+                        or not isinstance(call.args[1], (ast.List, ast.Tuple))):
+                    continue
+                fmt = call.args[0]
+                if (isinstance(fmt, ast.Call) and isinstance(fmt.func, ast.Attribute)
+                        and fmt.func.attr == 'format' and isinstance(fmt.func.value, ast.Name)
+                        and fmt.func.value.id in literals
+                        and literals[fmt.func.value.id].lineno < stmt.lineno
+                        and not fmt.args and fmt.keywords
+                        and all(k.arg and isinstance(k.value, ast.Constant)
+                                and isinstance(k.value.value, str) for k in fmt.keywords)):
+                    template = literals[fmt.func.value.id].value.value
+                    if _simple_fields(template, fmt.keywords):
+                        result.add(call)
+    return result
+
+
+def _direct_imports(module, names, method):
+    """文件顶层的直接导入。发现同名绑定、通配导入或方法覆盖就放弃。"""
+    imports = {}
+    for stmt in module.body:
+        if isinstance(stmt, ast.Import):
+            prefix = ''
+        elif isinstance(stmt, ast.ImportFrom) and not stmt.level and stmt.module:
+            prefix = stmt.module + '.'
+        else:
+            continue
+        for alias in stmt.names:
+            if prefix + alias.name in names:
+                if any(entry[2] == prefix + alias.name for entry in imports.values()):
+                    return {}
+                imports[alias.asname or alias.name] = (alias, stmt.lineno, prefix + alias.name)
+    if not imports:
+        return {}
+    receivers = ({n.value for n in ast.walk(module) if isinstance(n, ast.Attribute)}
+                 if method else {n.func for n in ast.walk(module) if isinstance(n, ast.Call)})
+    for node in ast.walk(module):
+        # 导入对象被转交给别名、动态改写函数等，无法再证明方法身份。
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node not in receivers:
+            imports.pop(node.id, None)
+        if not method and isinstance(node, ast.Attribute) and not isinstance(node.ctx, ast.Load):
+            if any(entry[2].rsplit('.', 1)[-1] == node.attr for entry in imports.values()):
+                return {}
+        for name in _python_bindings(node):
+            if name == '*':
+                return {}
+            if name in imports and imports[name][0] is not node:
+                imports.pop(name)
+        if (isinstance(node, ast.Attribute) and node.attr == method
+                and isinstance(node.value, ast.Name) and not isinstance(node.ctx, ast.Load)):
+            imports.pop(node.value.id, None)
+    return imports
+
+
+def _ambiguous_execute_calls(module):
+    """在参数展开前识别不符合双参数绑定契约的调用及本文件的自定义接收者。"""
+    nodes = list(ast.walk(module))
+    classes = {n.name for n in nodes if isinstance(n, ast.ClassDef)}
+    parents = {child: n for n in nodes for child in ast.iter_child_nodes(n)}
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Module)
+
+    def owner(node):
+        while not isinstance(node, scopes):
+            node = parents[node]
+        return node
+
+    bindings = {}
+    for node in nodes:
+        if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.arg,
+                                 ast.Global, ast.Nonlocal)):
+            continue
+        custom = bindings.setdefault(owner(node), set())
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id in classes):
+                custom.update(t.id for t in targets if isinstance(t, ast.Name))
+        annotation = getattr(node, 'annotation', None)
+        if ((isinstance(annotation, ast.Name) and annotation.id in classes)
+                or (isinstance(annotation, ast.Constant) and annotation.value in classes)):
+            if isinstance(node, ast.arg):
+                custom.add(node.arg)
+            elif isinstance(node.target, ast.Name):
+                custom.add(node.target.id)
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            custom.update(node.names)
+    for call in nodes:
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                or call.func.attr != 'execute'):
+            continue
+        receiver = call.func.value
+        scope = owner(call)
+        custom = set(bindings.get(scope, ()))
+        while scope is not module:
+            scope = owner(parents[scope])
+            custom.update(bindings.get(scope, ()))
+        if (not isinstance(receiver, ast.Name) or receiver.id in custom
+                or len(call.args) + len(call.keywords) != 2 or not call.args
+                or any(k.arg not in ('params', 'parameters') for k in call.keywords)
+                or any(isinstance(n, ast.Starred) or (isinstance(n, ast.Dict) and None in n.keys)
+                       for arg in [*call.args, *call.keywords] for n in ast.walk(arg))
+                or (isinstance(call.args[0], ast.Name) and call.args[0].id in custom)):
+            yield call
+
+
+def _bound_text_calls(module):
+    """识别 SQLAlchemy 固定文本和独立的命名绑定，保留遮蔽及动态语句。"""
+    imports = _direct_imports(module, {'sqlalchemy'}, 'text')
+    if not imports:
+        return set()
+
+    result = set()
+    for call in ast.walk(module):
+        if (not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute)
+                or call.func.attr != 'execute' or len(call.args) != 2 or call.keywords):
+            continue
+        query, values = call.args
+        if (not isinstance(query, ast.Call) or not isinstance(query.func, ast.Attribute)
+                or query.func.attr != 'text' or not isinstance(query.func.value, ast.Name)
+                or query.func.value.id not in imports
+                or imports[query.func.value.id][1] >= call.lineno
+                or len(query.args) != 1 or query.keywords
+                or not isinstance(query.args[0], ast.Constant)
+                or not isinstance(query.args[0].value, str)
+                or not isinstance(values, ast.Dict) or not values.keys):
+            continue
+        keys = {k.value for k in values.keys if isinstance(k, ast.Constant)
+                and isinstance(k.value, str) and k.value.isidentifier()}
+        if len(keys) == len(values.keys) and keys == set(re.findall(
+                r'(?<![:\w\\]):(\w+)\b', query.args[0].value)):
+            result.add(call)
+    return result
+
 
 class Normalizer:
     """Converts stdlib ``ast`` module output into UnifiedNode / UnifiedEdge lists.
@@ -150,6 +392,20 @@ class Normalizer:
         # Context stack: (node_position, node_label)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
+        # 列表和参数展开前核对完整调用，按文件隔离导入信息。
+        self._bound_text_calls = set()
+        self._ambiguous_execute = set()
+        self._key_types = {}
+        self._module_imports = {}
+        if isinstance(ast_nodes, ast.Module):
+            self._bound_text_calls = _bound_text_calls(ast_nodes)
+            self._key_types = _direct_imports(ast_nodes, {'opaque_keys.edx.keys.CourseKey'}, 'from_string')
+            self._module_imports = _direct_imports(ast_nodes, {'importlib.import_module'}, None)
+        if isinstance(ast_nodes, ast.Module) and (
+                not isinstance(source_content, str) or 'execute' in source_content):
+            self._bound_text_calls.update(_fixed_format_calls(ast_nodes))
+            self._ambiguous_execute.update(_ambiguous_execute_calls(ast_nodes))
+            self._bound_text_calls.difference_update(self._ambiguous_execute)
         # Extract .body as top-level statements
         top_stmts = ast_nodes.body if hasattr(ast_nodes, "body") else []
         top_idx = 0
@@ -1836,6 +2092,29 @@ class Normalizer:
             callee_name = self._expr_text(node.func) or "<call>"
             op_type = OperatorType.CALL.value
 
+        # 归一化会展开列表，部分表达式也可能没有对应的参数边。
+        # 在展开前保留路径构造实参是否全部为普通字符串字面量。
+        path_attrs = {}
+        if (isinstance(node.func, ast.Name) and callee_name in self._module_imports
+                and self._module_imports[callee_name][1] < lineno
+                and len(node.args) == 1 and not node.keywords
+                and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)
+                and re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', node.args[0].value, re.ASCII)):
+            path_attrs['fixed_module_import'] = 'importlib.import_module'
+        if node in self._ambiguous_execute:
+            path_attrs['query_shape'] = 'ambiguous'
+        elif node in self._bound_text_calls:
+            path_attrs['bound_text_literal'] = 'fixed'
+        if (callee_name == 'from_string' and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and len(node.args) == 1
+                and not isinstance(node.args[0], ast.Starred) and not node.keywords):
+            binding = self._key_types.get(node.func.value.id)
+            if binding and binding[1] < lineno:
+                path_attrs['key_parser_type'] = binding[2]
+        if (callee_name in ('Path', 'joinpath') and node.args and not node.keywords
+                and all(isinstance(a, ast.Constant) and isinstance(a.value, str)
+                        for a in node.args)):
+            path_attrs['path_arg_kind'] = 'literal_strings'
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": callee_name,
@@ -1846,6 +2125,7 @@ class Normalizer:
                 "type": op_type,
                 "callee": callee_name,
                 "raw_type": "Call",
+                **path_attrs,
             },
         })
 

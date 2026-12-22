@@ -52,6 +52,10 @@
         <span class="badge bg-warning">运行中</span>
         {% elif task.is_finished == 1 %}
         <span class="badge bg-success">成功</span>
+        {% elif task.is_finished == 3 %}
+        <span class="badge bg-secondary">排队中</span>
+        {% elif task.is_finished == 4 %}
+        <a href="{% url 'dashboard:task_config' task.id %}">待配置</a>
         {% else %}
         <span class="badge bg-success">{{ task.is_finished }}</span>
         {% endif %}
@@ -67,12 +71,14 @@
     {% if task.is_finished == 2 %}
     <button id="btnLogLive" type="button" class="btn btn-warning"><i class="fa fa-terminal"></i> 实时日志</button>
     {% endif %}
-    <a id="result" class="btn btn-primary" href="{% url 'backend:debuglog' task.id %}?token={{ visit_token }}"><i class="fa fa-file-text-o"></i> 查看完整日志</a>
+    <a id="result" class="btn btn-primary" href="{% url 'backend:debuglog' task.id %}?token={{ visit_token|urlencode }}"><i class="fa fa-file-text-o"></i> 查看完整日志</a>
+    {% if task.is_finished == 1 %}
     <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=csv"><i class="fa fa-download"></i> CSV</a>
     <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=json"><i class="fa fa-download"></i> JSON</a>
     <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=html"><i class="fa fa-file-code-o"></i> HTML</a>
     <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=md"><i class="fa fa-file-text-o"></i> Markdown</a>
-    {% if task.is_finished == 0 %}
+    {% endif %}
+    {% if task.is_finished == 0 or task.is_finished == 1 %}
     <button id="btnRetry" type="button" class="btn btn-warning"><i class="fa fa-redo"></i> 重试</button>
     {% endif %}
     {% if task.is_finished == 2 %}
@@ -105,6 +111,22 @@
 </div>
 <div class="card-body">
   <p class="mb-2">扫描结果已合并到项目结果中统一展示与管理（去重聚合，确认状态跨扫描保留）。</p>
+  <p>{{ scope_note }}</p>
+  {% if taskresults %}
+  <details>
+    <summary>本任务说明（{{ taskresults|length }} 条结果）</summary>
+    <table class="table table-sm">
+      <thead><tr><th>规则</th><th>位置</th><th>本任务说明</th><th>项目确认状态</th></tr></thead>
+      <tbody>
+      {% for item in taskresults %}
+        <tr><td>{{ item.rule_name }}</td><td>{{ item.vulfile_path }}</td>
+          <td>{{ item.result_type }}{% for text in item.analyses %}<div>{{ text|default:"（空说明）" }}</div>{% endfor %}</td>
+          <td>{{ item.verification_status|default:"未确认" }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
   {% if ai_stats.total %}
   <div style="display:flex;align-items:center;gap:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:6px 12px;margin-bottom:10px;font-size:13px;">
     <span style="font-weight:600;color:#334155;"><i class="fa fa-magic"></i> AI 分诊</span>
@@ -186,7 +208,7 @@ var logPollTimer = null;
   });
   function pollLog(){
     if(logPaused) { logPollTimer = setTimeout(pollLog, 2000); return; }
-    $.getJSON("{% url 'api:tasklogtail' task.id %}?token={{ visit_token }}", function(data){
+    $.getJSON("{% url 'api:tasklogtail' task.id %}?token={{ visit_token|urlencode }}", function(data){
       if(data.code==200){
         var txt = (data.data || []).join("\n");
         var $pre = $("#logContent");
@@ -207,7 +229,7 @@ var logPollTimer = null;
   // 取消任务
   $("button#btnCancel").click(function(){
     if(!confirm("确定取消此任务？")) return;
-    $.post("{% url 'api:taskcancel' task.id %}?token={{ visit_token }}", {
+    $.post("{% url 'api:taskcancel' task.id %}?token={{ visit_token|urlencode }}", {
       csrfmiddlewaretoken: $("input[name='csrfmiddlewaretoken']").val()
     }, function(data){
       if(data.code==200){ alert("任务已取消"); location.reload(); }
@@ -218,10 +240,13 @@ var logPollTimer = null;
   // 重试任务
   $("button#btnRetry").click(function(){
     if(!confirm("确定重试此任务？")) return;
-    $.post("{% url 'api:taskretry' task.id %}?token={{ visit_token }}", {
+    $.post("{% url 'api:taskretry' task.id %}?token={{ visit_token|urlencode }}", {
       csrfmiddlewaretoken: $("input[name='csrfmiddlewaretoken']").val()
     }, function(data){
-      if(data.code==200){ alert("任务已重新提交"); location.reload(); }
+      if(data.code==200 && data.task_id && data.detail_url){
+        const next = new URL(data.detail_url, location.origin);
+        if(next.origin === location.origin) location.assign(next.href);
+      }
       else alert(data.message || "操作失败");
     });
   });

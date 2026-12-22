@@ -10,24 +10,36 @@ from web.index.models import ScanTask
 from web.index.cleanup import cleanup_packages
 
 
+def owns_claim(task):
+    if task.is_finished != 2 or not task.started_at:
+        return False
+    try:
+        options = json.loads(task.options_json or '{}')
+    except ValueError:
+        return False
+    return isinstance(options, dict) and options.get('_dispatch_claim') == task.started_at.timestamp()
+
+
+def current_run(task):
+    return ScanTask.objects.filter(pk=task.pk, is_finished=2, started_at=task.started_at,
+                                   pid=task.pid, options_json=task.options_json)
+
+
 def _reap_dead_processes():
-    """回收已死进程：将 is_finished=2 但 PID 不存在的任务重置为 pending。"""
-    for task in ScanTask.objects.filter(is_finished=2).select_related(None).only('id', 'pid'):
-        pid = task.pid
-        if pid and os.path.exists(f'/proc/{pid}'):
+    """仅在能够确认进程不存在时回收本调度器认领的执行。"""
+    if not sys.platform.startswith('linux') or not os.path.isdir('/proc/self'):
+        return
+    for task in ScanTask.objects.filter(is_finished=2, pid__gt=0, started_at__isnull=False):
+        if not owns_claim(task):
             continue
-        # 进程不存在，尝试 wait 回收
-        if pid:
-            try:
-                os.waitpid(pid, os.WNOHANG)
-            except (ChildProcessError, OSError):
-                pass
-        task.is_finished = 0
-        task.finished_at = timezone.now()
-        task.exit_code = -1
-        task.error_message = "Scan process exited unexpectedly (no exit code captured)."
-        task.pid = None
-        task.save(update_fields=['is_finished', 'finished_at', 'exit_code', 'error_message', 'pid'])
+        try:
+            os.stat(f'/proc/{task.pid}')
+        except FileNotFoundError:
+            current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1,
+                                     error_message="Scan process exited unexpectedly (no exit code captured).",
+                                     pid=None)
+        except OSError:
+            continue
 
 
 def _check_target_too_large(target_path):
@@ -68,37 +80,36 @@ def try_dispatch():
     _reap_dead_processes()
 
     max_concurrency = int(getattr(settings, "WEB_SCAN_MAX_CONCURRENCY", 1) or 1)
-    running = ScanTask.objects.filter(is_finished=2).count()
+    running = sum(owns_claim(task) for task in ScanTask.objects.filter(
+        is_finished=2, started_at__isnull=False).only('started_at', 'options_json', 'is_finished'))
     slots = max_concurrency - running
     if slots <= 0:
         return 0
 
     started = 0
-    for _ in range(slots):
-        task = ScanTask.objects.filter(is_finished=3).order_by("id").first()
-        if not task:
+    queued = ScanTask.objects.filter(is_finished=3, started_at=None, pid=None).exclude(
+        options_json__in=["", "{}"]).exclude(options_json=None).order_by("id")
+    for task in queued.iterator():
+        if started >= slots:
             break
-        if not task.target_path:
-            task.is_finished = 0
-            task.finished_at = timezone.now()
-            task.exit_code = -1
-            task.error_message = "Empty target_path."
-            task.save()
+        try:
+            options = json.loads(task.options_json)
+        except ValueError:
             continue
-
-        # 跳过过大的项目，避免 OOM
-        skip_reason = _check_target_too_large(task.target_path)
+        if not isinstance(options, dict) or not options:
+            continue
+        candidate = queued.filter(pk=task.pk, options_json=task.options_json, target_path=task.target_path)
+        skip_reason = _check_target_too_large(task.target_path) if task.target_path else "Empty target_path."
         if skip_reason:
-            ScanTask.objects.filter(id=task.id).update(
-                is_finished=0, finished_at=timezone.now(), exit_code=-1,
-                error_message=skip_reason
-            )
+            candidate.update(is_finished=0, finished_at=timezone.now(), exit_code=-1, error_message=skip_reason)
             continue
 
-        claimed = ScanTask.objects.filter(id=task.id, is_finished=3).update(is_finished=2, started_at=timezone.now(), exit_code=None, error_message=None)
-        if not claimed:
+        task.started_at = timezone.now()
+        options['_dispatch_claim'] = task.started_at.timestamp()
+        task.options_json = json.dumps(options, ensure_ascii=False)
+        if not candidate.update(is_finished=2, started_at=task.started_at, options_json=task.options_json,
+                                exit_code=None, error_message=None):
             continue
-
         try:
             cmd = _build_scan_cmd(task)
             proc = subprocess.Popen(
@@ -107,10 +118,13 @@ def try_dispatch():
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            ScanTask.objects.filter(id=task.id).update(pid=proc.pid)
-            started += 1
+            if current_run(task).update(pid=proc.pid):
+                started += 1
+            elif ScanTask.objects.filter(pk=task.pk, started_at=task.started_at, is_finished=0,
+                                         error_message="Cancelled by user.").exists() and proc.poll() is None:
+                proc.terminate()
         except Exception as e:
-            ScanTask.objects.filter(id=task.id).update(is_finished=0, finished_at=timezone.now(), exit_code=-1, error_message=str(e)[:2000])
+            current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1, error_message=str(e)[:2000])
 
     return started
 

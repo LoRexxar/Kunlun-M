@@ -923,6 +923,29 @@ def _enrich_from_builtin(graph: ig.Graph, func_vid: int, short_name: str, full_n
     return False
 
 
+def _literal_string_transform(graph, func_vid, name):
+    """共享短名不能把普通字符串字面量的方法变成输入源，保留内置接收者传播。"""
+    node = graph.vs[func_vid]
+    if (_vattr(node, "language", "") != "python" or not name or "." in name
+            or _vattr(node, "type", "") != "method_call"):
+        return False
+    from core.core_engine.python.builtin_knowledge import lookup
+    entry = lookup("__method__." + name)
+    if not entry or entry.get("passthrough") != ["this"]:
+        return False
+    children = [e for e in graph.es[graph.incident(func_vid, mode="out")]
+                if e["label"] == "ast"]
+    if any(_vattr(e, "role", "") == "arg" for e in children):
+        return False
+    for e in children:
+        if _vattr(e, "role", "") == "receiver":
+            receiver = graph.vs[e.target]
+            return (_vattr(receiver, "label", "") == "const"
+                    and _vattr(receiver, "type", "") == "string"
+                    and str(_vattr(receiver, "name", "")).startswith(("'", '"')))
+    return False
+
+
 def _enrich_from_source_registry(
     graph: ig.Graph, func_vid: int, func_name: str, source_registry,
     _stub_hits=None,
@@ -934,7 +957,7 @@ def _enrich_from_source_registry(
     #    传完整 func_name（如 tree.getParameter）而不是 simple_name，
     #    这样 Java is_source_producer 可以检查调用者前缀。
     info = source_registry.is_source_producer(func_name)
-    if info:
+    if info and not _literal_string_transform(graph, func_vid, func_name):
         graph.vs[func_vid]["taint_type"] = "source"
         # Encode origin in existing attribute to avoid igraph dynamic attr issues.
         # Format: "source" for framework/builtin, "source:user" for user_defined.
@@ -1000,7 +1023,7 @@ def _enrich_from_source_registry(
         if _stub_hits is not None:
             for _sv in _stubs:
                 if _sv in _stub_hits:
-                    if _php_mcall and not _chains_hit:
+                    if (_php_mcall and not _chains_hit) or _literal_string_transform(graph, func_vid, func_name):
                         # Fix 164b: a bare-name stub hit proves SOME alias of
                         # the shared stub is a source member — not that THIS
                         # call site's receiver is one.  PHP method calls must
@@ -1019,7 +1042,7 @@ def _enrich_from_source_registry(
                     candidates.append(_vattr(graph.vs[alias_vid], "name", ""))
                 for cand in candidates:
                     if "." in cand and source_registry.is_source_member(cand):
-                        if _php_mcall and not _chains_hit:
+                        if (_php_mcall and not _chains_hit) or _literal_string_transform(graph, func_vid, func_name):
                             continue
                         graph.vs[func_vid]["taint_type"] = "source"
                         return True

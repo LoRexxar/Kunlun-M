@@ -32,8 +32,16 @@ class CVI_1017(SingleRuleMixin):
 
         # 部分配置
         self.match_mode = "function-param-regex"
-        self.match = r"copy\s*\(|rename\s*\(|unlink\s*\(|mkdir\s*\(|rmdir\s*\(|file_put_contents\s*\(|file_get_contents\s*\(|fopen\s*\(|fwrite\s*\(|fputs\s*\(|readfile\s*\(|file\s*\(|touch\s*\(|chmod\s*\(|chown\s*\(|link\s*\(|symlink\s*\(|BinaryFileResponse\s*\("
-        self.vul_function = ["mkdir", "rmdir", "unlink", "rename", "copy", "file_put_contents", "fopen", "fwrite", "fputs", "chmod", "chown", "chgrp", "get_contents", "BinaryFileResponse"]
+        # Fix 222 (CVE-2025-55343 Quipux 回归): move_uploaded_file 此前只列在
+        # 文档行（superset of CVI_1016）却没进 match/vul_function——Fix 191e 的
+        # 1016 否决闸（非 $_FILES 起源跳过 1016 提名）生效后，目标路径携带
+        # request 数据的任意写（Quipux adm_solicitud_grabar_anexo:128/156/189
+        # $codigoCiuAr=limpiar_sql($_GET[codigo])、grabar_usuario:284
+        # $_POST[extarch] 扩展名任意，均 CVE-2025-55343 ground truth tp）无规则
+        # 接盘→整体沉默。补上 move_uploaded_file：路径面走本规则（_PATH_SINK_INDEX
+        # arg1 目标路径），上传面（$_FILES 文件名/扩展名）仍由 CVI_1016 报出。
+        self.match = r"copy\s*\(|rename\s*\(|unlink\s*\(|mkdir\s*\(|rmdir\s*\(|file_put_contents\s*\(|file_get_contents\s*\(|fopen\s*\(|fwrite\s*\(|fputs\s*\(|readfile\s*\(|file\s*\(|touch\s*\(|chmod\s*\(|chown\s*\(|link\s*\(|symlink\s*\(|BinaryFileResponse\s*\(|move_uploaded_file\s*\("
+        self.vul_function = ["mkdir", "rmdir", "unlink", "rename", "copy", "file_put_contents", "fopen", "fwrite", "fputs", "chmod", "chown", "chgrp", "get_contents", "BinaryFileResponse", "move_uploaded_file"]
 
     def main(self, regex_string, sink_args=None):
         """

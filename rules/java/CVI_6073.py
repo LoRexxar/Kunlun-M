@@ -27,7 +27,7 @@ class CVI_6073(SingleRuleMixin):
 
         # 部分配置
         self.match_mode = "function-param-regex"
-        self.match = r'Velocity\.evaluate\s*\(|Velocity\.merge\s*\(|VelocityEngine\.evaluate\s*\(|\.process\s*\(\s*rootMap|new\s+Template\s*\(\s*["\x27][^"\x27]*["\x27],\s*new\s+StringReader|FlexibleStringExpander\.expandString\s*\(|executeMacro\s*\(|GroovyUtil\.eval\s*\(|FreeMarkerWorker\.renderTemplate(FromString)?\s*\('
+        self.match = r'Velocity\.evaluate\s*\(|Velocity\.merge\s*\(|VelocityEngine\.evaluate\s*\(|\.process\s*\(\s*rootMap|new\s+Template\s*\(\s*["\x27][^"\x27]*["\x27],\s*new\s+StringReader|FlexibleStringExpander\.expandString\s*\(|FlexibleStringExpander\.getInstance\s*\(|executeMacro\s*\(|GroovyUtil\.eval\s*\(|FreeMarkerWorker\.renderTemplate(FromString)?\s*\('
 
         # for regex
         self.unmatch = []
@@ -56,6 +56,15 @@ class CVI_6073(SingleRuleMixin):
             #    source (CVE-2026-82960).
             "FlexibleStringExpander.expandString",
 
+            # Fix 203c (CVE-2026-129841 OFBiz portal-page EL injection): the
+            # STATIC factory ``FlexibleStringExpander.getInstance(template)``
+            # compiles its arg0 into a live ${...} evaluator; entity-stored
+            # values (request-bound writable entity, Fix 202 source) passed
+            # as arg0 become attacker-controlled template code at the menu
+            # render boundary. Literal/const arg0 (widget XML attributes)
+            # stays rejected by the const gate below.
+            "FlexibleStringExpander.getInstance",
+
             "MacroScreenRenderer.executeMacro",
 
             "GroovyUtil.eval",
@@ -83,16 +92,22 @@ class CVI_6073(SingleRuleMixin):
             # static expandString).  Only the static form
             # ``FlexibleStringExpander.expandString(template, ctx, ...)``
             # evaluates a caller-supplied template string (arg0).
-            if ('.expandString(' in regex_string
+            sink = sink_args[0].get('sink_name', '').lower()
+            if (sink.rsplit('.', 1)[-1] == 'expandstring' and len(sink_args) == 1
+                    and '.expandString(' in regex_string
                     and 'FlexibleStringExpander.expandString(' not in regex_string):
                 return False
-            # Graph path: const arg is hardcoded → safe
-            if len(sink_args) >= 1:
-                arg0 = sink_args[0]
-                if arg0.get('label') == 'const' or arg0.get('type') in ('string', 'constant'):
-                    return False
-                if arg0.get('resolved_value', ''):
-                    return False
+            # 输出流即使为常量，也不能证明其后的宏文本是常量。
+            index = sink_args[0].get('template_index')
+            if index is None:
+                if sink.rsplit('.', 1)[-1] == 'executemacro':
+                    return None
+                index = 0
+            arg = sink_args[index]
+            if arg.get('label') == 'const' or arg.get('type') in ('string', 'constant'):
+                return False
+            if arg.get('resolved_value', ''):
+                return False
             return None
 
         if not isinstance(regex_string, str):

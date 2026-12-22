@@ -49,6 +49,17 @@ class CVI_6075(SingleRuleMixin):
         sink_args: list of {name, type, label, vid} from graph arg nodes.
         """
         if sink_args:
+            # 接收者的历史使用不能污染两个直接字符串。原行与图参数须逐一对应。
+            if len(sink_args) == 2 and isinstance(regex_string, str):
+                match = re.fullmatch(
+                    r'\s*[\w$]+\.(setHeader|addHeader)\s*\(\s*("[^"\\\r\n]*")'
+                    r'\s*,\s*("[^"\\\r\n]*")\s*\)\s*;\s*(?://[^\r\n]*)?', regex_string)
+                if match and all(
+                        a.get('sink_name') == 'HttpServletResponse.' + match[1]
+                        and a.get('arg_index') == str(i) and a.get('label') == 'const'
+                        and a.get('type') == 'string' and a.get('name') == match[i + 2]
+                        for i, a in enumerate(sink_args)):
+                    return False
             if len(sink_args) >= 1:
                 arg0 = sink_args[0]
                 # Try resolved_value first, then direct const

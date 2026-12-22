@@ -10,6 +10,7 @@ import ast
 import codecs
 import json
 import csv
+from html import escape
 from django.contrib.auth.decorators import login_required
 from django.shortcuts import render, redirect, HttpResponse
 from django.http import JsonResponse
@@ -17,7 +18,7 @@ from django.views.decorators.csrf import csrf_exempt
 
 from web.index.controller import login_or_token_required, api_token_required
 from web.index.models import ScanTask, ScanResultTask, Rules, VendorVulns
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult
+from web.task_results import SCOPE_NOTE, task_rows
 from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
 from Kunlun_M.settings import LOGS_PATH
@@ -95,17 +96,19 @@ def exportresult(req, task_id):
     if not task:
         return HttpResponse("Task not found.", status=404)
 
+    if task.is_finished != 1:
+        return HttpResponse("任务未成功完成，无法下载完整报告。", status=409)
     fmt = (req.GET.get("format", "json") or "json").lower()
-    project_id = get_and_check_scantask_project_id(task_id)
-    rows = list(get_and_check_scanresult(task_id).objects.filter(scan_project_id=project_id, is_active=1).values())
+    rows = task_rows(task)
+    if fmt in ('csv', 'html', 'md') and any('analyses' in r for r in rows):
+        for r in rows:
+            r['analyses'] = json.dumps(r['analyses'], ensure_ascii=False) if 'analyses' in r else ''
 
     if fmt == "csv":
         resp = HttpResponse(content_type="text/csv; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.csv".format(task_id)
-        if not rows:
-            return resp
-
-        fieldnames = list(rows[0].keys())
+        resp['X-Result-Scope'] = 'attributed-only'
+        fieldnames = list(rows[0]) if rows else [f.name for f in ScanResultTask._meta.fields]
         w = csv.DictWriter(resp, fieldnames=fieldnames)
         w.writeheader()
         for r in rows:
@@ -119,8 +122,9 @@ def exportresult(req, task_id):
             "<style>body{font-family:sans-serif;margin:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px;text-align:left}th{background:#f5f5f5}tr:nth-child(even){background:#fafafa}.meta{margin-bottom:20px;color:#666}</style>",
             "</head><body>",
             "<div class='meta'><h2>ScanTask #{} Report</h2>".format(task_id),
-            "<p>Task: {} | Target: {} | Total: {}</p>".format(
-                getattr(task, 'task_name', task_id), getattr(task, 'target_path', ''), len(rows)),
+            "<p>{}</p>".format(SCOPE_NOTE),
+            "<p>任务 {} | 目标 {} | 可核对记录 {}</p>".format(
+                escape(task.task_name), escape(task.target_path), len(rows)),
             "</div>",
             "<table><thead><tr>",
         ]
@@ -131,7 +135,7 @@ def exportresult(req, task_id):
         for r in rows:
             html_parts.append("<tr>")
             for v in r.values():
-                html_parts.append("<td>{}</td>".format(str(v) if v is not None else ''))
+                html_parts.append("<td>{}</td>".format(escape(str(v)) if v is not None else ''))
             html_parts.append("</tr>")
         html_parts.append("</tbody></table></body></html>")
 
@@ -145,7 +149,8 @@ def exportresult(req, task_id):
             "",
             "- **Task**: {}".format(getattr(task, 'task_name', task_id)),
             "- **Target**: {}".format(getattr(task, 'target_path', '')),
-            "- **Total**: {}".format(len(rows)),
+            SCOPE_NOTE,
+            "- 可核对记录 {}".format(len(rows)),
             "",
         ]
         if rows:
@@ -160,7 +165,7 @@ def exportresult(req, task_id):
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.md".format(task_id)
         return resp
 
-    resp = JsonResponse({"code": 200, "status": True, "message": rows})
+    resp = JsonResponse({"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE})
     resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.json".format(task_id)
     return resp
 

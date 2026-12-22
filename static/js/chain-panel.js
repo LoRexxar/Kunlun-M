@@ -114,6 +114,10 @@ function renderChain(vulId) {
     var html = '';
     for (var i = 0; i < nodes.length; i++) {
         var node = nodes[i];
+        if (node.position === 0 && (node.size !== nodes.length || node.conflict)) {
+            html += '<span style="white-space:nowrap">组 ' + node.chain_index +
+                (node.conflict ? ' · 步号冲突，顺序未知' : '') + '</span>';
+        }
         var style = getNodeStyle(node.type);
         var isLast = (i === nodes.length - 1);
         var shortName = node.content || node.type;
@@ -128,7 +132,7 @@ function renderChain(vulId) {
         html += '  <div class="km-flow-node-meta">' + escapeHtml(style.label) + (filename ? ' · ' + filename + ':' + node.lineno : '') + '</div>';
         html += '</div>';
 
-        if (i < nodes.length - 1) {
+        if (!node.conflict && i < nodes.length - 1 && nodes[i + 1].chain_index === node.chain_index) {
             html += '<div class="km-flow-arrow"><i class="fa fa-chevron-right"></i></div>';
         }
     }

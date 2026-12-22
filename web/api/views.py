@@ -16,11 +16,14 @@ from web.index.controller import login_or_token_required, api_token_required
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
+from django.db import transaction
 from django.db.models import Count
+from django.urls import reverse
 from django.utils import timezone
 
 from web.index.models import ScanTask, VendorVulns, Rules, Project, ProjectVendors, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult
+from web.index.models import get_and_check_scantask_project_id
+from web.task_results import SCOPE_NOTE, analysis_fields, current_analyses, task_queryset, task_rows
 from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
 from Kunlun_M.settings import LOGS_PATH
@@ -82,6 +85,16 @@ class TaskDetailApiView(View):
         return JsonResponse({"code": 200, "status": True, "message":  list(scantask)})
 
 
+TASK_STATES = {-1: "failed", 0: "failed", 1: "success", 2: "running", 3: "pending", 4: "draft"}
+
+
+def _unavailable(task):
+    if task is None:
+        return JsonResponse({"code": 404, "status": False, "message": "Task not found."})
+    return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task.pk),
+                         "task_status": TASK_STATES.get(task.is_finished, "unknown")})
+
+
 class TaskResultApiView(View):
     """展示当前任务所有结果细节"""
 
@@ -90,14 +103,11 @@ class TaskResultApiView(View):
     def get(request, task_id):
         scantask = ScanTask.objects.filter(id=task_id).first()
 
-        if not scantask.is_finished:
-            return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
+        if not scantask or scantask.is_finished != 1:
+            return _unavailable(scantask)
 
-        project_id = get_and_check_scantask_project_id(task_id)
-        scantaskresults = list(get_and_check_scanresult(task_id).objects.filter(scan_project_id=project_id, is_active=1).values())
-
-        return JsonResponse(
-            {"code": 200, "status": True, "message": scantaskresults})
+        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask),
+                             "scope_note": SCOPE_NOTE})
 
 
 class TaskResultDetailApiView(View):
@@ -106,12 +116,18 @@ class TaskResultDetailApiView(View):
     @staticmethod
     @api_token_required
     def get(request, result_id):
-        srt = ScanResultTask.objects.filter(id=result_id, is_active=1).values()
+        srt = ScanResultTask.objects.filter(id=result_id, is_active=1).values().first()
 
         if not srt:
             return JsonResponse({"code": 403, "status": False, "message": "TaskResult {} not exist.".format(result_id)})
 
-        return JsonResponse({"code": 200, "status": True, "message": list(srt)})
+        task = ScanTask.objects.filter(pk=srt['scan_task_id']).first()
+        if not task or task.is_finished != 1:
+            return _unavailable(task)
+
+        values = current_analyses([srt['id']]).get((srt['scan_task_id'], srt['id']), [])
+        srt.update(analysis_fields(srt['result_type'], values))
+        return JsonResponse({"code": 200, "status": True, "message": [srt]})
 
 
 class TaskResultDetailDelApiView(View):
@@ -142,15 +158,11 @@ class TaskTaintChainApiView(View):
         if not scantask:
             return JsonResponse({"code": 404, "status": False, "message": "Task {} not found.".format(task_id)})
 
-        if not scantask.is_finished:
-            return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
+        if not scantask or scantask.is_finished != 1:
+            return _unavailable(scantask)
 
         # 获取该 task 下所有活跃的 ScanResultTask id
-        srt_ids = list(
-            get_and_check_scanresult(task_id).objects.filter(
-                scan_task_id=task_id, is_active=1
-            ).values_list("id", flat=True)
-        )
+        srt_ids = task_queryset(scantask).values('id')
 
         chains = TaintChain.objects.filter(scan_task=task_id, vul_result__in=srt_ids).order_by("vul_result", "chain_index", "step_order")
         result_list = []
@@ -176,13 +188,15 @@ class TaskTaintChainDetailApiView(View):
     @api_token_required
     def get(request, result_id, vul_id):
         from web.index.models import TaintChain
-        scantask = ScanResultTask.objects.filter(id=result_id).first()
-        task_id = scantask.scan_task_id
+        result = ScanResultTask.objects.filter(pk=result_id, is_active=True).first()
+        if not result:
+            return _unavailable(None)
+        scantask = ScanTask.objects.filter(pk=result.scan_task_id).first()
+        if not scantask or scantask.is_finished != 1:
+            return _unavailable(scantask)
 
-        if not scantask.is_finished:
-            return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
-
-        chains = TaintChain.objects.filter(vul_result=vul_id).order_by("chain_index", "step_order")
+        chains = TaintChain.objects.filter(scan_task=scantask.pk, vul_result=vul_id,
+                                           vul_result__in=task_queryset(scantask).values('id')).order_by("chain_index", "step_order")
         result_list = []
         for tc in chains:
             result_list.append({
@@ -207,8 +221,8 @@ class TaskVendorsApiView(View):
     def get(request, task_id):
         scantask = ScanTask.objects.filter(id=task_id).first()
 
-        if not scantask.is_finished:
-            return JsonResponse({"code": 403, "status": False, "message": "Task {} not finished.".format(task_id)})
+        if not scantask or scantask.is_finished != 1:
+            return _unavailable(scantask)
 
         project_id = get_and_check_scantask_project_id(task_id)
         pvs = list(ProjectVendors.objects.filter(project_id=project_id).values())
@@ -359,7 +373,7 @@ class TaskLogTailApiView(View):
 
         log_path = os.path.join(LOGS_PATH, "ScanTask_{}.log".format(task_id))
         if not os.path.exists(log_path):
-            return JsonResponse({"code": 200, "data": [], "finished": task.is_finished != 2})
+            return JsonResponse({"code": 200, "data": [], "finished": task.is_finished in (-1, 0, 1)})
 
         lines = []
         try:
@@ -368,7 +382,7 @@ class TaskLogTailApiView(View):
         except Exception:
             pass
 
-        return JsonResponse({"code": 200, "data": [l.rstrip() for l in lines[-300:]], "finished": task.is_finished != 2})
+        return JsonResponse({"code": 200, "data": [l.rstrip() for l in lines[-300:]], "finished": task.is_finished in (-1, 0, 1)})
 
 
 class TaskCancelApiView(View):
@@ -384,17 +398,19 @@ class TaskCancelApiView(View):
         if task.is_finished != 2:
             return JsonResponse({"code": 400, "message": "Task is not running."})
 
-        # 尝试终止进程
-        if task.pid:
+        from web.index.scan_dispatcher import current_run, owns_claim
+        if not owns_claim(task) or not current_run(task).update(
+            is_finished=0, finished_at=timezone.now(), exit_code=-1,
+            error_message="Cancelled by user.", pid=None
+        ):
+            return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
+        if task.pid and task.pid > 0:
             try:
                 os.kill(task.pid, 9)
-            except (OSError, ProcessLookupError):
+            except OSError:
                 pass
-
-        ScanTask.objects.filter(id=task.id).update(
-            is_finished=0, finished_at=timezone.now(),
-            exit_code=-1, error_message="Cancelled by user.", pid=None
-        )
+            from web.index.scan_dispatcher import try_dispatch
+            transaction.on_commit(try_dispatch, robust=True)
         return JsonResponse({"code": 200, "message": "Task cancelled."})
 
 
@@ -411,11 +427,36 @@ class TaskRetryApiView(View):
         if task.is_finished not in (0, 1):
             return JsonResponse({"code": 400, "message": "Only failed/success tasks can be retried."})
 
-        ScanTask.objects.filter(id=task.id).update(
-            is_finished=3, started_at=None, finished_at=None,
-            exit_code=None, error_message=None, pid=None
-        )
-        return JsonResponse({"code": 200, "message": "Task queued for retry."})
+        try:
+            options = json.loads(task.options_json or '{}')
+            if not isinstance(options, dict):
+                raise ValueError
+        except ValueError:
+            return JsonResponse({"code": 400, "message": "任务配置无效。"})
+        options.pop('_dispatch_claim', None)
+        options['retry_of'] = task.pk
+        with transaction.atomic():
+            if task.source_type == 'upload':
+                from web.index.cleanup import package_owner
+                owner = package_owner(task.target_path)
+                if owner:
+                    ScanTask.objects.select_for_update().filter(pk=owner).first()
+                    if not os.path.isdir(task.target_path):
+                        return JsonResponse({"code": 410, "message": "上传文件已过期，请重新上传。"})
+                if not task.target_path:
+                    return JsonResponse({"code": 400, "message": "请先完成上传和配置。"})
+            child = ScanTask.objects.create(
+                project_id=task.project_id, task_name=task.task_name, target_path=task.target_path,
+                parameter_config=task.parameter_config, source_type=task.source_type,
+                source_archive=task.source_archive, source_dir=task.source_dir,
+                options_json=json.dumps(options, ensure_ascii=False), is_finished=3)
+            from web.index.scan_dispatcher import try_dispatch
+            transaction.on_commit(try_dispatch, robust=True)
+        url = reverse('dashboard:task_detail', kwargs={'task_id': child.pk})
+        if not request.user.is_authenticated:
+            url += '?token=' + str(child.visit_token)
+        return JsonResponse({"code": 200, "message": "Task queued for retry.",
+                             "task_id": child.pk, "detail_url": url})
 
 
 class TaskStatusApiView(View):
@@ -432,7 +473,7 @@ class TaskStatusApiView(View):
         if not task:
             return JsonResponse({"code": 404, "status": False, "message": "Task not found."})
 
-        status_map = {0: "failed", 1: "success", 2: "running", 3: "pending"}
+        status_map = TASK_STATES
         return JsonResponse({
             "code": 200, "status": True,
             "message": {
@@ -513,7 +554,7 @@ class TaskCreateApiView(View):
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["api", "path", target_path]),
-            is_finished=3,
+            is_finished=4,
             source_type="path",
             options_json=json.dumps(opts, ensure_ascii=False),
             created_at=timezone.now(),
