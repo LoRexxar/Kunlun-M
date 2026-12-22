@@ -824,7 +824,8 @@ def _select_cached_graph(graph, info, auto_yes):
 
 
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
-         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None):
+         extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
+         php_entry_file=None):
     """Graph-based scan — AST 图扫描引擎入口"""
     r = Rule(language)
     rules = r.rules(special_rules)
@@ -1543,6 +1544,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                  | set(_framework_db_probe_methods.get(lang, set()))
                                  ) if (lang == 'php' and _sqli_rules_present) else set()
             analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
+                                     php_entry_file=php_entry_file,
                                      framework_method_sinks=_framework_method_sinks,
                                      db_probe_methods=_db_probe_methods,
                                      framework_static_sinks=_framework_static_sinks)

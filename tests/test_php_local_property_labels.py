@@ -26,6 +26,27 @@ catalog();
 """
 
 
+def test_explicit_entry_labels(tmp_path, monkeypatch):
+    """同一张图切换独立入口和外部引用上下文，不共享入口判断。"""
+    sample = tmp_path / "catalog.php"
+    sample.write_text(_CATALOG.replace("function catalog() {\n", "").split("}\ncatalog();")[0], encoding="utf8")
+    wrapper = tmp_path / "wrapper.php"
+    wrapper.write_text("<?php $book =& $item; include 'catalog.php';", encoding="utf8")
+    files = [(".php", {"list": [str(sample), str(wrapper)], "count": 2})]
+    graph = graph_pipeline.build_ast_graph(files=files, language=["php"])
+    receipts = []
+    monkeypatch.setattr(graph_pipeline, "build_ast_graph", lambda **kwargs: graph)
+    monkeypatch.setattr(scanner, "check_update_or_new_scanresult", lambda **kwargs: None)
+    monkeypatch.setattr(scanner.Running, "data", lambda self, data: receipts.append(data))
+    monkeypatch.chdir(tmp_path)
+    for entry, expected in [(None, [8, 9]), (sample, [9]), (sample.name, [9]), (wrapper, [8, 9])]:
+        assert scanner.scan(str(tmp_path), s_sid="catalog", language=["php"], files=files,
+                            special_rules=["CVI_1000.py", "CVI_10002.py"], no_cache=True,
+                            php_entry_file=entry)
+        rows = receipts[-1]["result"]["vulnerabilities"]
+        assert sorted(int(row["line_number"]) for row in rows) == expected
+
+
 @pytest.mark.parametrize("old,new,lines", [
     ("echo", "echo", [10]),
     ("echo $book->label;", "echo '[' . $book->label . ']';", [10]),
@@ -47,6 +68,8 @@ catalog();
     ("Book {", "Book { function __construct() { refresh(); }", [9, 10]),
     ("echo $book", "display($book); echo $book", [9, 10]),
     ("echo $book", "refresh(); echo $book", [9, 10]),
+    ("$book->label = 'Bookmark';", "$book->$field = 'Bookmark';", [10]),
+    ("$book->label = 'Bookmark';", "$book->$field = $_GET['title'];", [9, 10]),
     ("echo $book", "if ($_GET['edit']) { $book->label = 'New'; } echo $book", [10]),
     ("Book {", "Book extends Edition {", [9, 10]),
     ("Book {", "Book { function __get($key) { return 'Note'; }", [10]),
@@ -81,6 +104,9 @@ def test_local_property_receipt(tmp_path, monkeypatch, old, new, lines):
     ("", "$copy = new Volume(); $copy->badge = $title; echo $copy->badge;", [False]),
     ("", "$copy = new Volume(); $copy->badge = 'Blue'; echo $copy->$title;", [False]),
     ("", "$copy = new Volume(); $copy->$title = 'Blue'; echo $copy->badge;", [False]),
+    ("", "$copy = new Volume(); $copy->$field = 'Blue'; echo $copy->$field;", [False]),
+    ("class Card { public $title; function __set($key, $value) { $this->title = $_GET['x']; } }",
+     "$card = new Card(); $card->$field = 'Blue'; echo $card->title;", [False]),
     ("", "$copy = new Unknown(); $copy->badge = 'Blue'; echo $copy->badge;", [False]),
     ("", "$copy = new Volume(); $copy->badge = 'Blue'; $other =& $copy; echo $copy->badge;", [False]),
     ("", "$copy = new Volume(); $copy->badge = 'Blue'; $copy->badge = $title; echo $copy->badge;", [False]),
@@ -189,6 +215,11 @@ def test_top_level_may_share_references(tmp_path, body, expected):
 
 @pytest.mark.parametrize("result,display,duplicate,expected", [
     ("'New'", "echo Badge($word);", False, True),
+    ("'New'", "echo sprintf('%s', Badge($word));", False, True),
+    ("$x", "echo sprintf('%s', Badge($word));", False, False),
+    ("'New'", "echo sprintf('%s', $word ? 'Sale' : Badge('Used'));", False, True),
+    ("'New'", "echo sprintf('%s', Badge($word)) . $word;", False, False),
+    ("'New'", "echo sprintf('%s', Badge($word));", True, False),
     ("$x ? 'New' : 'Sale'", r"print \badge($word);", False, True),
     ("sprintf('[%s]', $x ? 'New' : 'Sale')", "$t = Badge($word); echo $t;", False, True),
     ("$x ? $x : 'Sale'", "echo Badge($word);", False, False),
@@ -223,3 +254,59 @@ def test_caption_receipt(tmp_path, monkeypatch, result, display, duplicate, expe
     rows = receipts[-1]["result"]["vulnerabilities"]
     assert len(rows) == (1 if expected else 2)
     assert rows[-1]["code_content"] == "echo"
+
+
+@pytest.mark.parametrize("result,arg", [("$x", "$word"), ("$_GET['tag']", "'Used'")])
+def test_dynamic_caption_branch_is_not_fixed(tmp_path, result, arg):
+    """基线未产生第一行回执，直接断言这两种动态返回均无固定文案证明。"""
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "branch.php"
+    sample.write_text(f"<?php function badge($x) {{ return {result}; }}\n"
+                      "$word = $_GET['title'];\n"
+                      f"echo sprintf('%s', $word ? 'Sale' : Badge({arg}));\necho $word;", encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert [analyzer._php_proven_output(v.index) for v in calls] == [False, False]
+
+
+@pytest.mark.parametrize("definition,statement,expected", [
+    ("", "$field = 'label'; $book->$field = 'Bookmark';", True),
+    ("", "$field = 'label'; $book->$field = $_GET['title'];", False),
+    ("", "$book->$field = 'Bookmark';", True),
+    ("", "$book->label = $_GET['title']; $book->$field = 'Bookmark';", False),
+    ("function refresh() {}", "$book->label = 'Fixed'; refresh();", True),
+    ("function refresh() { return $_GET['x']; }", "$book->label = 'Fixed'; refresh();", False),
+    ("function display($x) {}", "$book->label = 'Fixed'; display($book);", True),
+    ("function display($x) { $x->label = $_GET['x']; }", "$book->label = 'Fixed'; display($book);", False),
+])
+def test_completed_definitions(tmp_path, definition, statement, expected):
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "catalog.php"
+    sample.write_text(_CATALOG.replace("function catalog", definition + "\nfunction catalog")
+                      .replace("$book->label = 'Bookmark';", statement), encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert [analyzer._php_proven_output(v.index) for v in calls] == [expected, False]
+
+
+@pytest.mark.parametrize("result,call,expected", [
+    ("'Fixed'", "sprintf", True), ("$qty", "sprintf", False), ("$_GET['tag']", "sprintf", False),
+    ("'Fixed'", "$method", False), ("'Fixed'", "different", False),
+])
+def test_custom_format_method(tmp_path, result, call, expected):
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "items.php"
+    sample.write_text("<?php class Other { public function sprintf($x, $y, $z) { return 'Other'; } }\n"
+                      "class Catalog { public function sprintf($fmt, $qty, $gift) { return "
+                      + result + "; } }\n$catalog = new Catalog();\n"
+                      f"echo $catalog->{call}('%d %s', $_GET['qty'], !$_GET['gift']);\n"
+                      "echo $_GET['qty'];", encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_eq="echo")
+    assert [analyzer._php_proven_output(v.index) for v in calls] == [expected, False]

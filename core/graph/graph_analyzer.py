@@ -751,8 +751,9 @@ class GraphAnalyzer:
     def __init__(self, graph: ig.Graph, language: str = "php",
                  source_registry=None, framework_method_sinks: set[str] | None = None,
                  db_probe_methods: set[str] | None = None,
-                 framework_static_sinks: set[str] | None = None) -> None:
+                 framework_static_sinks: set[str] | None = None, php_entry_file=None) -> None:
         self.graph = graph
+        self._php_entry_file = os.path.realpath(php_entry_file) if php_entry_file else None
         self.language = language
         # Fix 48a: per-svid repair context (None = svid-blind legacy mode)
         self._sink_svid = None
@@ -10982,6 +10983,9 @@ class GraphAnalyzer:
             return True
         if include_labels and _vattr(call, "label_choice_output", "") in ("text", "mixed"):
             return True
+        if include_labels and self._php_entry_file and _vattr(call, "entry_label_output", "") == "yes":
+            path = _vattr(call, "file_path", "")
+            return bool(path and os.path.realpath(path) == self._php_entry_file)
         caption = _vattr(call, "local_caption", "")
         if include_labels and caption:
             if not hasattr(self, "_php_caption_counts"):

@@ -165,6 +165,7 @@ def main():
         parser_group_scan.add_argument('-uc', '--unconfirm', dest='unconfirm', action='store_true', default=False, help='show unconfirmed vuls')
         parser_group_scan.add_argument('-upc', '--unprecom', dest='unprecom', action='store_true', default=False, help='without Precompiled')
         parser_group_scan.add_argument('--no-cache', dest='no_cache', action='store_true', default=False, help='force rebuild graph without loading cache')
+        parser_group_scan.add_argument('--php-entry-file', help='明确指定仅独立执行、无外部预置引用且不会被包含的 PHP 入口文件路径')
 
         # for vendor vuln scan
         parser_group_scan.add_argument('--without-vendor', dest='without_vendor', action='store_true', default=False, help='without scan vendor vuln (default open)')
@@ -656,7 +657,7 @@ def main():
             return 1
         active = task.filter(is_finished=2, started_at=started)
         Running(sid).status({'status': 'running', 'report': ''})
-        cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes)
+        cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file)
 
         if not active.update(is_finished=1, finished_at=timezone.now(), exit_code=0):
             logger.warning("[INIT] Task state changed during execution.")

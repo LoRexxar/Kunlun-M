@@ -214,28 +214,38 @@ def _local_caption_calls(nodes):
                             and isinstance(prev.node, phpast.Variable) and prev.node.name == value.name
                             and value.name not in _RESERVED_VARIABLES):
                         value = prev.expr
-                name = caption(value)
-                if name:
-                    outputs[id(stmt)] = name
+                names = set()
+
+                def fixed_call(part):
+                    name = caption(part)
+                    if name:
+                        names.add(name)
+                        return True
+
+                # 整个显示表达式只依赖一种可在图上核对唯一性的本地函数。
+                if _fixed_display(value, _simple_selector, fixed_call) and len(names) == 1:
+                    outputs[id(stmt)] = names.pop()
     return outputs
 
 
-def _function_property_labels(fn, classes):
-    """只核验函数内新建对象的公开属性，初值为字符串或隐式空值。任何无法解释的操作使证明作废。"""
-    if fn.is_ref or any(p.is_ref for p in fn.params):
-        return set()
+def _isolated_property_labels(statements, classes, empty_functions, params=()):
+    """仅适用于独立入口或无引用参数的局部作用域。"""
     reserved = set(_RESERVED_VARIABLES)
-    reserved.update(p.name for p in fn.params)
+    reserved.update(p.name for p in params)
     objects = {}
+    strings = {}
     unused = set()
     writes = {}
     labels = set()
 
     def member(prop):
         if (isinstance(prop, phpast.ObjectProperty) and isinstance(prop.node, phpast.Variable)
-                and isinstance(prop.node.name, str) and isinstance(prop.name, str)
-                and '$' + prop.name in objects.get(prop.node.name, ())):
-            return prop.node.name, prop.name
+                and isinstance(prop.node.name, str)):
+            name = prop.name
+            if isinstance(name, phpast.Variable) and isinstance(name.name, str):
+                name = strings.get(name.name)
+            if isinstance(name, str) and '$' + name in objects.get(prop.node.name, ()):
+                return prop.node.name, name
 
     def fixed_member(part):
         key = member(part)
@@ -247,7 +257,13 @@ def _function_property_labels(fn, classes):
         return (isinstance(value, phpast.Variable) and isinstance(value.name, str)
                 and value.name not in objects and value.name not in unused)
 
-    for stmt in fn.nodes:
+    for stmt in statements:
+        if (isinstance(stmt, phpast.FunctionCall) and isinstance(stmt.name, str)
+                and stmt.name.isascii() and empty_functions.get(stmt.name.lower()) == len(stmt.params)
+                and all(isinstance(p, phpast.Parameter) and not p.is_ref
+                        and isinstance(p.node, phpast.Variable) and isinstance(p.node.name, str)
+                        and p.node.name in objects for p in stmt.params)):
+            continue
         if isinstance(stmt, phpast.If) and simple_input(stmt.expr) and not stmt.elseifs and not stmt.else_:
             # 仅允许把已固定的属性切换为字面量，两个出口仍为固定文案。
             body = stmt.node.nodes if isinstance(stmt.node, phpast.Block) else [stmt.node]
@@ -261,12 +277,14 @@ def _function_property_labels(fn, classes):
             target, value = stmt.node, stmt.expr
             if isinstance(target, phpast.Variable):
                 if (not isinstance(target.name, str) or target.name in reserved
-                        or target.name in objects or target.name in unused):
+                        or target.name in objects or target.name in unused or target.name in strings):
                     return set()
                 if isinstance(value, phpast.New) and not stmt.is_ref:
                     if value.params or not isinstance(value.name, str) or not classes.get(value.name):
                         return set()
                     objects[target.name] = classes[value.name]
+                elif isinstance(value, str) and not stmt.is_ref:
+                    strings[target.name] = value
                 elif (member(value) if stmt.is_ref else
                       isinstance(value, phpast.Variable) and isinstance(value.name, str)
                       and value.name in objects):
@@ -278,6 +296,15 @@ def _function_property_labels(fn, classes):
             if stmt.is_ref:
                 return set()
             key = member(target)
+            # 未绑定的局部字段名只写入字面量。无论命中哪个公开属性，
+            # 已知固定的值仍固定，原先的动态值则不能据此改判。
+            if (not key and isinstance(value, str) and isinstance(target, phpast.ObjectProperty)
+                    and isinstance(target.node, phpast.Variable) and isinstance(target.node.name, str)
+                    and target.node.name in objects and isinstance(target.name, phpast.Variable)
+                    and isinstance(target.name.name, str) and target.name.name not in reserved
+                    and target.name.name not in objects and target.name.name not in unused
+                    and target.name.name not in strings):
+                continue
             if not key or key in writes:
                 return set()
             # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
@@ -349,20 +376,55 @@ def _top_level_property_labels(nodes, classes):
     return labels
 
 
+def _literal_method_labels(block, classes):
+    """只认新建普通对象后紧接的单次调用，方法本身必须直接返回字面量。"""
+    for previous, stmt in zip(block, block[1:]):
+        if isinstance(stmt, phpast.Echo) and len(stmt.nodes) == 1:
+            call = stmt.nodes[0]
+        elif isinstance(stmt, phpast.Print):
+            call = stmt.node
+        else:
+            continue
+        if not (isinstance(call, phpast.MethodCall) and isinstance(call.name, str)
+                and isinstance(call.node, phpast.Variable) and isinstance(call.node.name, str)
+                and call.node.name not in _RESERVED_VARIABLES
+                and isinstance(previous, phpast.Assignment) and not previous.is_ref
+                and isinstance(previous.node, phpast.Variable) and previous.node.name == call.node.name
+                and isinstance(previous.expr, phpast.New) and not previous.expr.params
+                and isinstance(previous.expr.name, str)):
+            continue
+        cls = classes.get(previous.expr.name)
+        if not cls or cls.extends or _plain_properties(cls, classes) is None:
+            continue
+        for method in cls.nodes:
+            if (isinstance(method, phpast.Method) and method.name == call.name
+                    and method.modifiers in ([], ['public']) and not method.is_ref
+                    and len(method.params) == len(call.params) and not any(p.is_ref for p in method.params)
+                    and method.nodes and len(method.nodes) == 1 and isinstance(method.nodes[0], phpast.Return)
+                    and isinstance(method.nodes[0].node, str)):
+                yield id(stmt)
+
+
 def _local_property_labels(nodes):
     """顶层共享引用与函数内新建变量分别核验。"""
     classes = {}
     for node in nodes:
         if isinstance(node, phpast.Class):
             classes[node.name] = None if node.name in classes else node
-    classes = {name: _plain_properties(cls, classes) for name, cls in classes.items()}
-    labels = set()
+    labels, entry_labels = set(), set()
     if classes:
+        labels.update(_literal_method_labels(nodes, classes))
+        classes = {name: _plain_properties(cls, classes) for name, cls in classes.items()}
+        empty_functions = {fn.name.lower(): len(fn.params) for fn in nodes
+                           if isinstance(fn, phpast.Function) and fn.name.isascii() and not fn.nodes
+                           and not fn.is_ref and not any(p.is_ref for p in fn.params)}
         labels.update(_top_level_property_labels(nodes, classes))
+        executable = (n for n in nodes if not isinstance(n, (phpast.Class, phpast.Function)))
+        entry_labels = _isolated_property_labels(executable, classes, empty_functions)
         for node in nodes:
-            if isinstance(node, phpast.Function):
-                labels.update(_function_property_labels(node, classes))
-    return labels
+            if isinstance(node, phpast.Function) and not node.is_ref and not any(p.is_ref for p in node.params):
+                labels.update(_isolated_property_labels(node.nodes, classes, empty_functions, node.params))
+    return labels, entry_labels
 
 
 def _choice_output_kind(expr, *, formatted=False):
@@ -537,7 +599,8 @@ class Normalizer:
             for n in ast_nodes)
         self._output_literals = dict(_literal_predecessors(ast_nodes))
         self._caption_calls = _local_caption_calls(ast_nodes) if self._global_functions else {}
-        self._local_labels = _local_property_labels(ast_nodes) if self._global_functions else set()
+        self._local_labels, self._entry_labels = (
+            _local_property_labels(ast_nodes) if self._global_functions else (set(), set()))
         content_hash = ""
         if source_content:
             content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
@@ -1392,6 +1455,8 @@ class Normalizer:
                 output_attrs["local_caption"] = self._caption_calls[id(node)]
             elif id(node) in self._local_labels:
                 output_attrs["label_choice_output"] = "text"
+            elif id(node) in self._entry_labels:
+                output_attrs["entry_label_output"] = "yes"
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,

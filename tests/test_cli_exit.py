@@ -49,6 +49,7 @@ def child(folder, case):
     cli.ast_object = Mock(decompiled_files=[])
 
     def simulate(**kwargs):
+        assert kwargs["php_entry_file"] == (str(folder / "entry.php") if case == "one" else None)
         task = ScanTask.objects.filter(pk=1)
         assert task.get().is_finished == 2
         if case == "cancel":
@@ -69,6 +70,8 @@ def child(folder, case):
         cli.write_to_file = Mock(return_value=False)
     target = folder / "absent" if case == "absent" else folder
     args = ["scan", "-t", str(target), "--task-id", "1", "-o", str(folder / "result.csv")]
+    if case == "one":
+        args.extend(["--php-entry-file", str(folder / "entry.php")])
     sys.argv = ["kunlun.py"] + {"help": ["--help"], "export": ["export"]}.get(case, args)
     runpy.run_path(str(ROOT / "kunlun.py"), run_name="__main__")
 
