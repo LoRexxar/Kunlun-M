@@ -904,12 +904,19 @@ def stage_task_export(target, sid, output_format, filename, template_path,
         except OSError:
             pass
         raise
-    ScanTask.objects.filter(
+    updated = ScanTask.objects.filter(
         pk=int(task_id), execution_attempt=attempt, is_finished=2
     ).update(export_status='pending', export_path=final_path,
              export_pending_path=pending, export_digest=digest,
              export_error='', export_attempt=attempt,
              export_delivered_at=None)
+    if not updated:
+        try:
+            if os.path.exists(pending):
+                os.remove(pending)
+        except OSError:
+            pass
+        raise RuntimeError('执行归属已失效，导出暂存未生效')
     return True
 
 

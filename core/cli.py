@@ -392,9 +392,12 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
 
     # 输出写入文件
     attempt = current_execution_attempt(task_id) if task_id else ''
-    staged = (bool(attempt) and ScanTask.objects.filter(
-        pk=int(task_id), is_finished=2, execution_attempt=attempt).exists())
-    if staged:
+    if attempt:
+        staged = ScanTask.objects.filter(
+            pk=int(task_id), is_finished=2, execution_attempt=attempt).exists()
+        if not staged:
+            # 已有执行编号却已失去归属（取消/终止/他人接管）：禁止回退直写。
+            raise RuntimeError('执行归属已失效，禁止直接导出结果文件')
         exported = stage_task_export(
             target, s_sid, formatter, output, template_path,
             task_id=int(task_id), attempt=attempt, writer=write_to_file)
