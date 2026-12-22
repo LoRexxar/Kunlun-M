@@ -85,7 +85,7 @@ class TaskDetailApiView(View):
         return JsonResponse({"code": 200, "status": True, "message":  list(scantask)})
 
 
-TASK_STATES = {-1: "failed", 0: "failed", 1: "success", 2: "running", 3: "pending", 4: "draft"}
+TASK_STATES = {-1: "failed", 0: "failed", 1: "success", 2: "running", 3: "queued", 4: "draft"}
 
 
 def _unavailable(task):
@@ -422,19 +422,28 @@ class TaskCancelApiView(View):
         if task.is_finished != 2:
             return JsonResponse({"code": 400, "message": "Task is not running."})
 
-        from web.index.scan_dispatcher import current_run, owns_claim
-        if not owns_claim(task) or not current_run(task).update(
+        from web.index.scan_dispatcher import current_run, owns_claim, release_slot
+        if not owns_claim(task):
+            return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
+        pid = task.pid
+        if pid and pid > 0:
+            try:
+                os.kill(pid, 9)
+            except OSError as exc:
+                # 信号未送达时保留进程号和运行状态作为核对线索，不提前补位。
+                return JsonResponse({
+                    "code": 409, "status": False,
+                    "message": "取消信号发送失败，任务保持运行。",
+                    "pid": pid, "error": str(exc),
+                })
+        if not current_run(task).update(
             is_finished=0, finished_at=timezone.now(), exit_code=-1,
             error_message="Cancelled by user.", pid=None
         ):
             return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
-        if task.pid and task.pid > 0:
-            try:
-                os.kill(task.pid, 9)
-            except OSError:
-                pass
-            from web.index.scan_dispatcher import try_dispatch
-            transaction.on_commit(try_dispatch, robust=True)
+        release_slot(task.pk)
+        from web.index.scan_dispatcher import try_dispatch
+        transaction.on_commit(try_dispatch, robust=True)
         return JsonResponse({"code": 200, "message": "Task cancelled."})
 
 
@@ -480,7 +489,8 @@ class TaskRetryApiView(View):
         if not request.user.is_authenticated:
             url += '?token=' + str(child.visit_token)
         return JsonResponse({"code": 200, "message": "Task queued for retry.",
-                             "task_id": child.pk, "detail_url": url})
+                             "task_id": child.pk, "status": TASK_STATES.get(child.is_finished, "unknown"),
+                             "detail_url": url})
 
 
 class TaskStatusApiView(View):
@@ -590,7 +600,9 @@ class TaskCreateApiView(View):
         )
         task.save()
 
-        return JsonResponse({"code": 200, "status": True, "message": {"task_id": task.id, "task_name": task.task_name}})
+        return JsonResponse({"code": 200, "status": True, "message": {
+            "task_id": task.id, "task_name": task.task_name,
+            "status": TASK_STATES.get(task.is_finished, "unknown")}})
 
 
 class TaskCreateWithConfigApiView(View):
@@ -665,7 +677,8 @@ class TaskCreateWithConfigApiView(View):
             "message": {
                 "task_id": task.id,
                 "task_name": task.task_name,
-                "status": "running" if task.is_finished == 2 else "queued",
+                "status": TASK_STATES.get(task.is_finished, "unknown"),
+                "error_message": task.error_message or "",
             }
         })
 

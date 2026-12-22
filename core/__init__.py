@@ -727,6 +727,12 @@ def main():
         if scan_mode:
             return 1
     finally:
+        try:
+            from web.index.scan_dispatcher import release_slot
+            if 's' in locals() and getattr(s, 'pk', None):
+                release_slot(s.pk)
+        except Exception:
+            pass
         if claimed_start is not None:
             try:
                 from web.index.scan_dispatcher import try_dispatch

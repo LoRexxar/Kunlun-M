@@ -258,6 +258,17 @@ class ScanTask(models.Model):
         super().save(*args, **kwargs)
 
 
+class ScanSlot(models.Model):
+    """固定并发槽位；每个槽位最多绑定一个有效任务。"""
+    slot = models.IntegerField(unique=True)
+    task_id = models.IntegerField(null=True, blank=True, db_index=True)
+    claim = models.CharField(max_length=64, default='')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ('slot',)
+
+
 def get_and_check_scantask_project_id(scantask_id):
     st = ScanTask.objects.filter(id=scantask_id).first()
     if st.project_id:
