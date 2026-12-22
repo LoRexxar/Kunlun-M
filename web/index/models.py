@@ -840,6 +840,17 @@ def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust
         return result
     current_task = int(current.scan_task_id)
     current_evidence = result_ai_evidence_version(current, task_id=current_task)
+    same_task = current_task == request_task
+    existing = ResultAiTriage.objects.filter(
+        result=result, task_id=request_task).first()
+    if same_task:
+        if current_evidence != evidence:
+            # 同任务旧请求发出后证据已变化：过期回复不覆盖已保存的新证据分诊/历史。
+            return result
+        if existing is not None and existing.evidence_version != evidence:
+            return result
+    elif existing is not None and existing.evidence_version != evidence:
+        return result
     ResultAiTriage.objects.update_or_create(
         result=result, task_id=request_task,
         defaults={
@@ -849,8 +860,8 @@ def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust
             'source_task_id': request_task, 'evidence_version': evidence,
             'inherited': False, 'needs_review': False,
         })
-    if current_task != request_task or current_evidence != evidence:
-        # 迟到回复或证据已变化：只留在原任务历史，不覆盖当前任务展示。
+    if not same_task:
+        # 跨任务迟到回复只写原任务历史，不覆盖当前任务展示。
         return result
     result.ai_verdict = verdict
     result.ai_confidence = confidence
@@ -879,6 +890,18 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
                .filter(pk=target.pk).first())
     if current is None:
         return target
+    current_task = int(current.scan_task_id)
+    current_evidence = result_ai_evidence_version(current, task_id=current_task)
+    same_task = current_task == request_task
+    existing = ResultAiTriage.objects.filter(
+        result=target, task_id=request_task).first()
+    if same_task:
+        if current_evidence != evidence:
+            return target
+        if existing is not None and existing.evidence_version != evidence:
+            return target
+    elif existing is not None and existing.evidence_version != evidence:
+        return target
     ResultAiTriage.objects.update_or_create(
         result=target, task_id=request_task,
         defaults={
@@ -893,9 +916,7 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
             'inherited': inherited,
             'needs_review': needs_review,
         })
-    current_task = int(current.scan_task_id)
-    current_evidence = result_ai_evidence_version(current, task_id=current_task)
-    if current_task == request_task and current_evidence == evidence:
+    if same_task:
         target.ai_verdict = source.ai_verdict
         target.ai_confidence = source.ai_confidence
         target.ai_reasoning = source.ai_reasoning

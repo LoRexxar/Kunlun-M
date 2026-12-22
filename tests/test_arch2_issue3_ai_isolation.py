@@ -136,3 +136,31 @@ class TaskAiIsolationTests(TestCase):
                 save_inherited_ai_verdict(target, result, inherited=True)
         after = ResultAiTriage.objects.filter(result=target, task_id=second.pk).values().get()
         self.assertEqual(after, before)
+
+    def test_same_task_old_reply_does_not_overwrite_new_evidence_verdict(self):
+        task = ScanTask.objects.create(
+            project_id=self.project.pk, task_name='同任务迟到', target_path='target',
+            is_finished=1)
+        result = check_update_or_new_scanresult(
+            task.pk, '12', 'text', '普通.txt:7', '普通文案', '说明')
+        TaintChain.objects.create(
+            scan_task=task.pk, vul_result=result.pk, chain_index=0, step_order=0,
+            node_label='note', node_name='旧内容', file_path='book.txt', lineno=1,
+            source_code='旧内容')
+
+        def late(*args, **kwargs):
+            TaintChain.objects.create(
+                scan_task=task.pk, vul_result=result.pk, chain_index=0, step_order=1,
+                node_label='note', node_name='新内容', file_path='book.txt', lineno=1,
+                source_code='新内容')
+            current = ScanResultTask.objects.get(pk=result.pk)
+            save_ai_verdict(current, 'tp', 'high', '新判定', '', 'keep')
+            return {'verdict': 'fp', 'reasoning': '过期结果'}
+
+        with patch('web.utils_ai.chat_json', side_effect=late):
+            analyze_vul_object(result, '旧内容', '')
+        result.refresh_from_db()
+        self.assertEqual(result.ai_verdict, 'tp')
+        history = list(ResultAiTriage.objects.filter(
+            result_id=result.pk, task_id=task.pk).values_list('ai_verdict', flat=True))
+        self.assertEqual(history, ['tp'])
