@@ -174,6 +174,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._func_fullname_idx: dict[str, int] = {}
         self._func_name_file_idx: dict[str, dict[str, int]] = defaultdict(dict)
         self._func_name_ext_idx: dict[str, list[int]] = defaultdict(list)
+        # PHP 全局函数名不区分大小写；仅索引有文件声明的全局函数（fullname 不含类前缀），
+        # 避免与类方法混淆。
+        self._php_func_lower_idx: dict[str, int] = {}
 
         for v in graph.vs:
             i = v.index
@@ -189,6 +192,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             is_ext = self._vis_external[i]
             if fp and not is_ext:
                 self._func_name_file_idx[name][fp] = i
+                if language == "php" and fn == name:
+                    self._php_func_lower_idx[name.lower()] = i
             if is_ext:
                 self._func_name_ext_idx[name].append(i)
         self._func_name_ext_idx = dict(self._func_name_ext_idx)
@@ -606,7 +611,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
             target_vid = self._find_or_create_function(
                 graph, func_name, fullname, lineno,
-                caller_file=caller_file, enclosing_class=enc_cls or ""
+                caller_file=caller_file, enclosing_class=enc_cls or "",
+                language=language
             )
 
             if target_vid is not None:
@@ -1567,7 +1573,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                                 func_name: str, fullname: str,
                                 lineno: int = 0,
                                 caller_file: str = "",
-                                enclosing_class: str = "") -> int | None:
+                                enclosing_class: str = "",
+                                language: str = "") -> int | None:
         """Find an existing function node or create an external one.
 
         Uses pre-built indexes instead of O(V) vs.select() scans.
@@ -1634,6 +1641,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         vid = self._func_fullname_idx.get(fullname)
         if vid is not None:
             return vid
+
+        # PHP 全局函数名不区分大小写：直接调用按小写名回退到已声明的全局函数，
+        # 避免大小写不同的同义调用被当作未解析外部函数而截断调用链。
+        if (language == "php" and "." not in fullname and "\\" not in fullname):
+            vid = self._php_func_lower_idx.get(fullname.lower())
+            if vid is not None:
+                return vid
 
         # Fix 106 (CVE-2026-126482): a qualified fullname may carry a
         # namespace the method node doesn't ('OpenEMR\Billing\SLEOB.x'

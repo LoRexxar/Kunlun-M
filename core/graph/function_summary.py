@@ -1864,7 +1864,9 @@ def _trace_return_value(
                             if _ppn158b == _pn:
                                 return {"origin": vname, "origin_type": "unknown",
                                         "dep_params": [], "has_unresolved_call": False}
-            return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
+            if (isinstance(container_name, str)
+                    and container_name in ("$this", "self")):
+                return {"origin": vname, "origin_type": "safe", "dep_params": [], "has_unresolved_call": False}
             if container_taint == "source":
                 return {"origin": vname, "origin_type": "source", "dep_params": [], "has_unresolved_call": False}
             # 容器直接是函数参数 → 返回值与该参数关联
