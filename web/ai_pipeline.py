@@ -391,7 +391,8 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
                 row.error = ""
             row.save(update_fields=["status", "processed", "error"])
     if resubmit:
-        _get_executor().submit(_run_triage_job, project_id, resubmit[0], resubmit[1])
+        pid, jid, key = project_id, resubmit[0], resubmit[1]
+        _get_executor().submit(lambda: _run_triage_job(pid, jid, key))
 
 
 def enqueue_project_triage(project_id):
@@ -423,7 +424,8 @@ def enqueue_project_triage(project_id):
             submit = True
         # 同版本（pending/running/done/error）都不重复提交，避免无限重试。
     if submit:
-        _get_executor().submit(_run_triage_job, project_id, row.id, key)
+        pid, jid, job_key = project_id, row.id, key
+        _get_executor().submit(lambda: _run_triage_job(pid, jid, job_key))
     return row
 
 
