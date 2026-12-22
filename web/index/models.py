@@ -1753,6 +1753,18 @@ class AiTriageQueue(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
 
+class ImportBatch(models.Model):
+    """已完成归档导入的来源摘要与报告，用于重复导入同一包时幂等复用。"""
+    archive_digest = models.CharField(max_length=64, db_index=True)
+    old_project_hash = models.CharField(max_length=64, default='', blank=True)
+    target_project_id = models.IntegerField(db_index=True)
+    report_json = models.TextField(default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (('archive_digest', 'target_project_id'),)
+
+
 class AiConfig(models.Model):
     """AI 分析配置（单行表）"""
     api_key = models.CharField(max_length=200, default='', blank=True)
