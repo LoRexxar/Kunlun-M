@@ -304,16 +304,32 @@ class ScanTask(models.Model):
                 return None
             # 状态置成功与暂存结果发布必须同事务生效；发布失败整体回滚可重试。
             with transaction.atomic():
-                current_state = (ScanTask.objects.select_for_update()
-                                 .filter(pk=self.pk)
-                                 .values_list('is_finished', flat=True).first())
+                current = (ScanTask.objects.select_for_update()
+                           .filter(pk=self.pk)
+                           .values_list('is_finished', 'execution_attempt').first())
+                current_state = current[0] if current else None
+                db_attempt = (current[1] or '') if current else ''
                 if current_state not in (2, 3):
                     logger.warning(
                         "[INIT] Task %s settlement ignored: state changed to %s.",
                         self.pk, current_state)
                     return None
+                context_attempt = current_execution_attempt(self.pk)
+                object_attempt = getattr(self, 'execution_attempt', '') or ''
+                effective_attempt = context_attempt or object_attempt
+                if db_attempt and effective_attempt != db_attempt:
+                    logger.warning(
+                        "[INIT] Task %s settlement ignored: stale execution attempt.",
+                        self.pk)
+                    return None
+                if not db_attempt and effective_attempt:
+                    logger.warning(
+                        "[INIT] Task %s settlement ignored: execution no longer owns task.",
+                        self.pk)
+                    return None
+                publish_attempt = db_attempt if db_attempt else ''
                 self._save_fields(*args, **kwargs)
-                publish_task_results(int(self.pk))
+                publish_task_results(int(self.pk), execution_attempt=publish_attempt)
             return None
         self._save_fields(*args, **kwargs)
 
@@ -646,7 +662,24 @@ def _normalize_stage_params(params):
     return params
 
 
+def _assert_stage_owner(scan_task_id):
+    if scan_task_id is None:
+        return
+    current = (ScanTask.objects.filter(pk=int(scan_task_id))
+               .values_list('execution_attempt', 'is_finished').first())
+    if current is None:
+        return
+    owner, _state = current
+    owner = owner or ''
+    context_attempt = current_execution_attempt(scan_task_id)
+    if owner and context_attempt != owner:
+        raise RuntimeError('stale execution attempt cannot stage results')
+    if not owner and context_attempt:
+        raise RuntimeError('execution no longer owns task')
+
+
 def _stage_scan_result(scan_task_id, params):
+    _assert_stage_owner(scan_task_id)
     params = _normalize_stage_params(params)
     attempt = current_execution_attempt(scan_task_id)
     next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
@@ -659,6 +692,7 @@ def _stage_scan_result(scan_task_id, params):
 
 def _stage_scan_results(scan_task_id, params_list):
     """按批次分配序号并一次写入暂存，保持成功结算与发布事务边界。"""
+    _assert_stage_owner(scan_task_id)
     objects = []
     attempt = current_execution_attempt(scan_task_id)
     with transaction.atomic():
@@ -1134,11 +1168,21 @@ def publish_task_results(scan_task_id, execution_attempt=None):
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
     if not task or task.is_finished != 1:
         return 0
+    explicit_attempt = execution_attempt is not None
     try:
+        if not explicit_attempt:
+            execution_attempt = task.execution_attempt or ''
+        else:
+            if task.execution_attempt and task.execution_attempt != execution_attempt:
+                return 0
+            if (task.is_finished == 1
+                    and TaskResultStage.objects.filter(
+                        task_id=int(scan_task_id), published=True)
+                    .exclude(execution_attempt=execution_attempt).exists()):
+                return 0
         stage_query = TaskResultStage.objects.select_for_update().filter(
-            task_id=int(scan_task_id), published=False)
-        if execution_attempt is not None:
-            stage_query = stage_query.filter(execution_attempt=execution_attempt)
+            task_id=int(scan_task_id), published=False,
+            execution_attempt=execution_attempt)
         stages = list(stage_query.order_by('sequence', 'id'))
     except OperationalError as exc:
         # 仅当 schema 确实未安装暂存表（极简旧库）时视为无暂存；已安装表的读取错误必须上抛。
@@ -1203,9 +1247,14 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
                                    is_unconfirm=None, is_active=True, occurrence=None,
                                    _ai_chain_rows=None):
     if scan_task_id is not None:
-        task = ScanTask.objects.filter(pk=int(scan_task_id)).only('is_finished').first()
+        task = ScanTask.objects.filter(pk=int(scan_task_id)).only(
+            'is_finished', 'execution_attempt').first()
     else:
         task = None
+    if task is not None and scan_task_id is not None:
+        context_attempt = current_execution_attempt(scan_task_id)
+        if context_attempt and (task.execution_attempt or '') != context_attempt:
+            return None
     if task is not None and task.is_finished in (0, -1):
         # 失败/取消后的迟到回执不得改写已发布结果或再把任务写回成功路径。
         return None

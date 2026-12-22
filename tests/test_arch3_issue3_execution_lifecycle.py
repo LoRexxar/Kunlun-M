@@ -15,7 +15,8 @@ from core import cli
 from web import ai_pipeline as ap
 from web.index import scan_dispatcher as sd
 from web.index.models import (ScanResultTask, ScanSlot, ScanTask,
-                              TaskResultStage)
+                              TaskResultStage, clear_execution_attempt,
+                              publish_task_results, set_execution_attempt)
 from web.result_chains import ChainWriter
 from web.result_occurrences import persist_results
 
@@ -104,3 +105,43 @@ class ExecutionLifecycleTests(TestCase):
         self.assertEqual(fake.call_count, 0)
         self.assertEqual(list(ScanSlot.objects.values_list('task_id', flat=True)), before)
         self.assertEqual(before, [task.pk])
+
+    def test_stale_attempt_cannot_settle_stage_or_publish_other_attempt(self):
+        task = self.task('旧执行')
+        self.addCleanup(clear_execution_attempt, task.pk)
+        ScanTask.objects.filter(pk=task.pk).update(
+            is_finished=2, execution_attempt='first', started_at=timezone.now())
+        task.refresh_from_db()
+        set_execution_attempt(task.pk, 'first')
+        self.write(task, 1, '甲的半成品')
+        ScanTask.objects.filter(pk=task.pk).update(
+            execution_attempt='second', started_at=timezone.now())
+        set_execution_attempt(task.pk, 'second')
+        self.write(task, 2, '乙的成品')
+        # 旧对象尝试以旧令牌结算被拒绝，不发布任何执行暂存。
+        set_execution_attempt(task.pk, 'first')
+        task.is_finished = 1
+        task.save(update_fields=['is_finished'])
+        task.refresh_from_db()
+        self.assertEqual(task.is_finished, 2)
+        self.assertEqual(list(ScanResultTask.objects.filter(
+            scan_task_id=task.pk).values_list('result_type', flat=True)), [])
+        self.assertEqual(list(TaskResultStage.objects.filter(
+            task_id=task.pk).values_list('published', flat=True)), [False, False])
+        # 旧持有人迟写被拒绝，不新增暂存。
+        with self.assertRaises(RuntimeError):
+            self.write(task, 3, '旧持有人迟到')
+        self.assertEqual(TaskResultStage.objects.filter(
+            task_id=task.pk).count(), 2)
+        # 新持有人合法结算后，无参重复发布不能发出旧执行半成品。
+        set_execution_attempt(task.pk, 'second')
+        ScanTask.objects.filter(pk=task.pk).update(
+            is_finished=1, execution_attempt='')
+        self.assertEqual(publish_task_results(task.pk, execution_attempt='second'), 1)
+        clear_execution_attempt(task.pk)
+        self.assertEqual(publish_task_results(task.pk), 0)
+        self.assertEqual(list(ScanResultTask.objects.filter(
+            scan_task_id=task.pk).values_list('result_type', flat=True)), ['乙的成品'])
+        self.assertEqual(list(TaskResultStage.objects.filter(
+            task_id=task.pk).order_by('sequence').values_list('published', flat=True)),
+            [False, True])
