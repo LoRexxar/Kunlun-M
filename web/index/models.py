@@ -237,6 +237,8 @@ class ScanTask(models.Model):
     visit_token = models.CharField(max_length=64, default=uuid.uuid4)
     is_finished = models.IntegerField(default=3)
     pid = models.IntegerField(null=True, default=None)
+    dispatch_attempt = models.CharField(max_length=64, default='', blank=True)
+    claim_expires_at = models.DateTimeField(null=True, blank=True)
 
     def _save_fields(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个
@@ -1312,6 +1314,10 @@ class AiTriageQueue(models.Model):
     status = models.CharField(max_length=10, default='pending')  # pending/running/done/error
     processed = models.IntegerField(default=0)
     error = models.TextField(default='', blank=True)
+    job_key = models.CharField(max_length=64, default='', blank=True, db_index=True)
+    task_id = models.IntegerField(null=True, blank=True, db_index=True)
+    evidence_version = models.CharField(max_length=64, default='', blank=True)
+    attempts = models.IntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 
 

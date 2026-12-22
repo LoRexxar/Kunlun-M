@@ -441,7 +441,8 @@ class TaskCancelApiView(View):
             error_message="Cancelled by user.", pid=None
         ):
             return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
-        release_slot(task.pk)
+        release_slot(task.pk, claim=str(task.started_at.timestamp())
+                     if task.started_at else None)
         from web.index.scan_dispatcher import try_dispatch
         transaction.on_commit(try_dispatch, robust=True)
         return JsonResponse({"code": 200, "message": "Task cancelled."})

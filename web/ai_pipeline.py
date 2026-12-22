@@ -299,32 +299,132 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
     return True, verdict
 
 
-def enqueue_project_triage(project_id):
-    """扫描完成后调用：把项目放入后台分诊队列（幂等、非阻塞）。"""
-    from web.index.models import AiTriageQueue
+def _pending_triage_rows(project_id):
+    from web.index.models import ScanResultTask
+    from django.db.models import Q
+    return ScanResultTask.objects.filter(
+        Q(ai_verdict='') | Q(ai_needs_review=True),
+        scan_project_id=project_id, is_active=1).order_by('pk')
 
-    _, created = AiTriageQueue.objects.get_or_create(
-        project_id=project_id, defaults={"status": "pending"})
 
-    def _run(pid=project_id):
-        from web.index.models import AiTriageQueue as Q
-        row = Q.objects.filter(project_id=pid, status__in=("pending", "running")).first()
+def _pending_triage_snapshot(project_id):
+    """按待办结果的任务与当前完整证据生成队列版本键。"""
+    import hashlib
+    from web.index.models import result_ai_evidence_version
+    pending = []
+    first_task = None
+    for row in _pending_triage_rows(project_id):
+        task_id = int(row.scan_task_id)
+        evidence = result_ai_evidence_version(row, task_id=task_id)
+        pending.append([int(row.id), task_id, evidence])
+        if first_task is None:
+            first_task = task_id
+    if not pending:
+        return None, 0, None
+    key = hashlib.sha256(json.dumps(
+        pending, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:64]
+    return key, len(pending), first_task
+
+
+def _run_triage_job(project_id, job_id=None, job_key=None):
+    from django.db import transaction
+    from web.index.models import AiTriageQueue as Q
+
+    if job_id is None:
+        row = Q.objects.filter(
+            project_id=project_id, status__in=("pending", "running")).order_by('id').first()
         if not row:
             return
+        job_id, job_key = row.id, row.job_key
+    with transaction.atomic():
+        row = Q.objects.select_for_update().filter(pk=job_id, project_id=project_id).first()
+        if not row:
+            return
+        if job_key and row.job_key != job_key:
+            return
+        if row.status not in ("pending", "running"):
+            return
         row.status = "running"
-        row.save(update_fields=["status"])
-        try:
-            n = _triage_project_inner(pid)
-            row.status = "done"
-            row.processed = n
-            row.error = ""
-        except Exception as e:
-            row.status = "error"
-            row.error = str(e)[:500]
-        row.save()
+        row.attempts = int(row.attempts or 0) + 1
+        row.error = ""
+        row.save(update_fields=["status", "attempts", "error"])
 
-    if created:
-        _get_executor().submit(_run)
+    total = 0
+    error = ""
+    try:
+        for _batch in range(20):
+            pending_before = _pending_triage_rows(project_id).count()
+            if pending_before == 0:
+                break
+            n = _triage_project_inner(project_id)
+            total += int(n or 0)
+            pending_after = _pending_triage_rows(project_id).count()
+            if pending_after == 0:
+                break
+            if not n or int(n) <= 0 or pending_after >= pending_before:
+                error = "分诊批次未推进剩余待办"
+                break
+        else:
+            error = "分诊批次达到上限，仍有待办"
+    except Exception as e:
+        error = str(e)[:500]
+        logger.warning("AI triage failed for project %s: %s", project_id, e)
+
+    resubmit = None
+    with transaction.atomic():
+        row = Q.objects.select_for_update().filter(pk=job_id).first()
+        if not row:
+            return
+        if job_key and row.job_key and row.job_key != job_key:
+            # 处理期间出现新版本入队：保留新键并交给下一轮执行。
+            row.status = "pending"
+            row.save(update_fields=["status"])
+            resubmit = (row.id, row.job_key)
+        else:
+            remaining = _pending_triage_rows(project_id).count()
+            row.processed = total
+            if error or remaining:
+                row.status = "error"
+                row.error = error or "仍有待处理结果"
+            else:
+                row.status = "done"
+                row.error = ""
+            row.save(update_fields=["status", "processed", "error"])
+    if resubmit:
+        _get_executor().submit(_run_triage_job, project_id, resubmit[0], resubmit[1])
+
+
+def enqueue_project_triage(project_id):
+    """扫描完成后调用：按任务与证据版本入队；同版本幂等，新证据可再次执行。"""
+    from django.db import transaction
+    from web.index.models import AiTriageQueue
+
+    key, pending_count, task_id = _pending_triage_snapshot(project_id)
+    if key is None:
+        return AiTriageQueue.objects.filter(project_id=project_id).order_by('-id').first()
+    with transaction.atomic():
+        row = (AiTriageQueue.objects.select_for_update()
+               .filter(project_id=project_id).order_by('id').first())
+        submit = False
+        if row is None:
+            row = AiTriageQueue.objects.create(
+                project_id=project_id, job_key=key, task_id=task_id,
+                evidence_version=key, status="pending", attempts=0)
+            submit = True
+        elif row.job_key != key:
+            row.job_key = key
+            row.task_id = task_id
+            row.evidence_version = key
+            row.status = "pending"
+            row.processed = 0
+            row.error = ""
+            row.attempts = 0
+            row.save()
+            submit = True
+        # 同版本（pending/running/done/error）都不重复提交，避免无限重试。
+    if submit:
+        _get_executor().submit(_run_triage_job, project_id, row.id, key)
+    return row
 
 
 def project_fingerprint(project_id):

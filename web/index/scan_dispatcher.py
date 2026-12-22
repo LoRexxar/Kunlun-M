@@ -2,6 +2,8 @@ import json
 import os
 import sys
 import subprocess
+import uuid
+from datetime import timedelta
 
 from django.db import connection, transaction
 from django.utils import timezone
@@ -23,7 +25,8 @@ def owns_claim(task):
 
 def current_run(task):
     return ScanTask.objects.filter(pk=task.pk, is_finished=2, started_at=task.started_at,
-                                   pid=task.pid, options_json=task.options_json)
+                                   pid=task.pid, options_json=task.options_json,
+                                   dispatch_attempt=task.dispatch_attempt)
 
 
 def _slots_ready():
@@ -33,11 +36,14 @@ def _slots_ready():
         return False
 
 
-def release_slot(task_id):
+def release_slot(task_id, claim=None):
     """任务结束、失败或取消后释放其槽位；仅清除仍由该任务持有的槽位。"""
     if not task_id or not _slots_ready():
         return
-    ScanSlot.objects.filter(task_id=int(task_id)).update(task_id=None, claim='')
+    query = ScanSlot.objects.filter(task_id=int(task_id))
+    if claim is not None:
+        query = query.filter(claim=str(claim))
+    query.update(task_id=None, claim='')
 
 
 def _ensure_slots(max_concurrency):
@@ -81,12 +87,16 @@ def _claim_candidate(task, started_at, options, max_concurrency):
     options = dict(options)
     options['_dispatch_claim'] = started_at.timestamp()
     options_json = json.dumps(options, ensure_ascii=False)
+    attempt = uuid.uuid4().hex
+    timeout = int(getattr(settings, "WEB_SCAN_CLAIM_TIMEOUT_SECONDS", 600) or 600)
+    expires_at = started_at + timedelta(seconds=max(1, timeout))
     with transaction.atomic():
         updated = ScanTask.objects.filter(
             pk=task.pk, is_finished=3, started_at__isnull=True, pid__isnull=True,
             options_json=task.options_json, target_path=task.target_path,
         ).update(is_finished=2, started_at=started_at, options_json=options_json,
-                 exit_code=None, error_message=None)
+                 exit_code=None, error_message=None,
+                 dispatch_attempt=attempt, claim_expires_at=expires_at)
         if not updated:
             return False
         claimed = False
@@ -100,15 +110,30 @@ def _claim_candidate(task, started_at, options, max_concurrency):
     task.is_finished = 2
     task.started_at = started_at
     task.options_json = options_json
+    task.dispatch_attempt = attempt
+    task.claim_expires_at = expires_at
     return True
 
 
 def _reap_dead_processes():
-    """仅在能够确认进程不存在时回收本调度器认领的执行。"""
-    if not sys.platform.startswith('linux') or not os.path.isdir('/proc/self'):
-        return
-    for task in ScanTask.objects.filter(is_finished=2, pid__gt=0, started_at__isnull=False):
+    """回收启动阶段超时认领，以及能够确认进程不存在的运行中执行。"""
+    now = timezone.now()
+    timeout = int(getattr(settings, "WEB_SCAN_CLAIM_TIMEOUT_SECONDS", 600) or 600)
+    can_check_proc = sys.platform.startswith('linux') and os.path.isdir('/proc/self')
+    for task in ScanTask.objects.filter(is_finished=2, started_at__isnull=False):
         if not owns_claim(task):
+            continue
+        if not task.pid or task.pid <= 0:
+            expires = task.claim_expires_at or (task.started_at + timedelta(seconds=timeout))
+            if expires > now:
+                continue
+            updated = current_run(task).update(
+                is_finished=0, finished_at=now, exit_code=-1,
+                error_message="Scan process did not start before claim expired.", pid=None)
+            if updated:
+                release_slot(task.pk, claim=str(task.started_at.timestamp()))
+            continue
+        if not can_check_proc:
             continue
         try:
             os.stat(f'/proc/{task.pid}')
@@ -116,7 +141,7 @@ def _reap_dead_processes():
             current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1,
                                      error_message="Scan process exited unexpectedly (no exit code captured).",
                                      pid=None)
-            release_slot(task.pk)
+            release_slot(task.pk, claim=str(task.started_at.timestamp()))
         except OSError:
             continue
 
@@ -192,11 +217,11 @@ def try_dispatch():
             current_run(task).update(
                 is_finished=0, finished_at=timezone.now(), exit_code=-1,
                 error_message=skip_reason)
-            release_slot(task.pk)
+            release_slot(task.pk, claim=str(task.started_at.timestamp()))
             continue
         # 预检期间可能已被取消并补位；失去本次认领归属后不得再启动原任务。
         if not current_run(task).exists():
-            release_slot(task.pk)
+            release_slot(task.pk, claim=str(task.started_at.timestamp()))
             continue
 
         try:
@@ -209,13 +234,14 @@ def try_dispatch():
             )
             if current_run(task).update(pid=proc.pid):
                 started += 1
-            elif ScanTask.objects.filter(pk=task.pk, started_at=task.started_at, is_finished=0,
-                                         error_message="Cancelled by user.").exists() and proc.poll() is None:
-                proc.terminate()
-                release_slot(task.pk)
+            else:
+                # 归属已变化（取消/超时恢复/新认领）：旧启动流程不得保留进程或释放新名额。
+                if proc.poll() is None:
+                    proc.terminate()
+                release_slot(task.pk, claim=str(task.started_at.timestamp()))
         except Exception as e:
             current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1, error_message=str(e)[:2000])
-            release_slot(task.pk)
+            release_slot(task.pk, claim=str(task.started_at.timestamp()))
 
     return started
 

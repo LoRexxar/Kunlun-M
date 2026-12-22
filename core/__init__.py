@@ -734,7 +734,9 @@ def main():
         try:
             from web.index.scan_dispatcher import release_slot
             if 's' in locals() and getattr(s, 'pk', None):
-                release_slot(s.pk)
+                release_slot(
+                    s.pk, claim=str(s.started_at.timestamp())
+                    if getattr(s, 'started_at', None) else None)
         except Exception:
             pass
         if claimed_start is not None:
