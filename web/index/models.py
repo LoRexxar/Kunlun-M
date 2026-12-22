@@ -1348,8 +1348,7 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     older_late = False
     if sr:
         old_owner = sr.scan_task_id
-        older_late = bool(old_owner and int(old_owner) > int(scan_task_id or 0)
-                          and not sr.task_saved)
+        older_late = bool(old_owner and int(old_owner) > int(scan_task_id or 0))
         old_ai = {
             field: getattr(sr, field) for field in (
                 'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
