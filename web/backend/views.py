@@ -96,6 +96,8 @@ def exportresult(req, task_id):
     if not task:
         return HttpResponse("Task not found.", status=404)
 
+    if task.is_finished != 1:
+        return HttpResponse("任务未成功完成，无法下载完整报告。", status=409)
     fmt = (req.GET.get("format", "json") or "json").lower()
     rows = task_rows(task)
     if fmt in ('csv', 'html', 'md') and any('analyses' in r for r in rows):

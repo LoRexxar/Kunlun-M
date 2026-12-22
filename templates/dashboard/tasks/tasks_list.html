@@ -67,6 +67,8 @@
                         <span class="badge bg-warning status-label"><i class="fa fa-circle-notch fa-spin"></i> 运行中{% if task.elapsed_sec %} · {{ task.elapsed_sec }}s{% endif %}</span>
                         {% elif task.is_finished == 1 %}
                         <span class="badge bg-success status-label">成功</span>
+                        {% elif task.is_finished == 4 %}
+                        <a href="{% url 'dashboard:task_config' task.id %}">待配置</a>
                         {% elif task.is_finished == 3 %}
                         <span class="badge bg-info status-label">队列中</span>
                         {% else %}

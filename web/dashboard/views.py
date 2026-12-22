@@ -16,7 +16,6 @@ from web.index.models import ScanTask, Project, ScanResultTask
 from web.index.models import get_and_check_scantask_project_id
 
 from utils.utils import del_sensitive_for_config
-from web.index.scan_dispatcher import try_dispatch
 
 from Kunlun_M.settings import API_TOKEN
 from utils.path_safety import safe_join, is_path_under
@@ -373,7 +372,6 @@ def _build_file_tree(root, max_depth=3, current_depth=0):
 
 @login_required
 def overview(req):
-    try_dispatch()
     # 项目视角总览：最近扫描的项目 + 聚合结果摘要
     from django.db.models import Count
 

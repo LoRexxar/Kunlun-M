@@ -55,6 +55,7 @@ except NameError as e:
 
 
 def main():
+    claimed_start = None
     scan_mode = False
     active = None
     try:
@@ -590,7 +591,12 @@ def main():
             if not s:
                 logger.warning("[INIT] ScanTask {} not found.".format(args.task_id))
                 return 1
-            if s.is_finished == 0:
+            from web.index.scan_dispatcher import owns_claim
+            if owns_claim(s):
+                if s.pid is not None and s.pid != os.getpid():
+                    return 1
+                claimed_start = s.started_at
+            if s.is_finished in (-1, 0, 4):
                 logger.warning("[INIT] Task already failed or cancelled.")
                 return 1
 
@@ -605,7 +611,8 @@ def main():
                 s.task_name = get_mainstr_from_filename(args.target)
             s.save(update_fields=["target_path", "parameter_config", "last_scan_time", "task_name"])
 
-            check_and_new_project_id(s.id, s.task_name, origin, project_des=args.description)
+            if claimed_start is None:
+                check_and_new_project_id(s.id, s.task_name, origin, project_des=args.description)
         else:
             if args.newpro:
                 logger.info('[INIT] Use new project for scan task.')
@@ -650,16 +657,19 @@ def main():
             settings.WITH_VENDOR = False if args.without_vendor else settings.WITH_VENDOR
             logger.info("[INIT] Vendor Vuls Scan Status: {}".format(settings.WITH_VENDOR))
 
-        started = timezone.now()
+        started = claimed_start or timezone.now()
         if not active.update(is_finished=2, started_at=started, finished_at=None,
                              exit_code=None, error_message=None):
             logger.warning("[INIT] Task state changed before start.")
             return 1
         active = task.filter(is_finished=2, started_at=started)
+        if claimed_start is not None:
+            from django.db.models import Q
+            active = active.filter(Q(pid=None) | Q(pid=os.getpid()), options_json=s.options_json)
         Running(sid).status({'status': 'running', 'report': ''})
         cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file)
 
-        if not active.update(is_finished=1, finished_at=timezone.now(), exit_code=0):
+        if not active.update(is_finished=1, pid=None, finished_at=timezone.now(), exit_code=0):
             logger.warning("[INIT] Task state changed during execution.")
             return 1
 
@@ -696,7 +706,7 @@ def main():
             raise
         code = e.code if isinstance(e.code, int) and e.code else 1
         message = f"任务提前退出（SystemExit: {e.code}）"
-        active.update(is_finished=0, finished_at=timezone.now(), exit_code=code,
+        active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=code,
                       error_message=message[:2000])
         logger.warning("[INIT] %s", message)
         raise SystemExit(code) from e
@@ -704,7 +714,7 @@ def main():
     except (KeyboardInterrupt, Exception) as e:
         interrupted = isinstance(e, KeyboardInterrupt)
         if active is not None:
-            active.update(is_finished=0, finished_at=timezone.now(), exit_code=130 if interrupted else 1,
+            active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=130 if interrupted else 1,
                           error_message=(str(e) or type(e).__name__)[:2000])
         if interrupted:
             logger.warning("[KunLun-M] Stop KunLun-M.")
@@ -712,6 +722,14 @@ def main():
         logger.warning(traceback.format_exc())
         if scan_mode:
             return 1
+    finally:
+        if claimed_start is not None:
+            try:
+                from web.index.scan_dispatcher import try_dispatch
+                if ScanTask.objects.filter(pk=s.pk, started_at=claimed_start, is_finished__in=(0, 1)).exists():
+                    try_dispatch()
+            except Exception as exc:
+                logger.warning("[INIT] 后续任务调度失败 %s", exc)
 
 
 if __name__ == '__main__':

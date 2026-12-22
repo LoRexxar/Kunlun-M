@@ -13,6 +13,7 @@ import zipfile
 from types import SimpleNamespace
 
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.http import JsonResponse, HttpResponseNotFound
 from django.views.generic import TemplateView
 from django.views import View
@@ -36,11 +37,6 @@ class TaskListView(TemplateView):
     template_name = "dashboard/tasks/tasks_list.html"
 
     def get_context_data(self, **kwargs):
-        try:
-            from web.index.scan_dispatcher import try_dispatch
-            try_dispatch()
-        except Exception:
-            pass
         context = super(TaskListView, self).get_context_data(**kwargs)
         task_count = ScanTask.objects.all().count()
 
@@ -144,7 +140,7 @@ class TaskNewView(View):
             task_name=task_name,
             target_path="",
             parameter_config=repr(["web", "upload", filename]),
-            is_finished=3,
+            is_finished=4,
             source_type="upload",
             options_json=json.dumps({}, ensure_ascii=False),
             created_at=timezone.now(),
@@ -270,7 +266,7 @@ class TaskConfigView(View):
         if not task:
             return HttpResponseNotFound("Task Not Found.")
 
-        if int(task.is_finished) in [0, 1, 2]:
+        if not task.target_path or not (task.is_finished == 4 or (task.is_finished == 3 and task.options_json == "{}")):
             return redirect("dashboard:task_detail", task_id=task.id)
 
         task_name = (request.POST.get("task_name", "") or "").strip()
@@ -289,14 +285,16 @@ class TaskConfigView(View):
             "without_vendor": 1 if (request.POST.get("without_vendor", "") or "").strip() else 0,
         }
 
-        task.task_name = task_name
-        task.options_json = json.dumps(options, ensure_ascii=False)
-        task.last_scan_time = timezone.now()
-        task.is_finished = 3
-        task.save()
-
-        origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")
-        check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des)
+        with transaction.atomic():
+            updated = ScanTask.objects.filter(
+                pk=task.pk, is_finished=task.is_finished, options_json=task.options_json,
+                started_at=None, pid=None, target_path=task.target_path,
+            ).update(task_name=task_name, options_json=json.dumps(options, ensure_ascii=False),
+                     last_scan_time=timezone.now(), is_finished=3)
+            if not updated:
+                return redirect("dashboard:task_detail", task_id=task.pk)
+            origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")
+            check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des)
 
         from web.index.scan_dispatcher import try_dispatch
         try_dispatch()
@@ -319,7 +317,7 @@ class TaskDetailView(View):
         project_id = get_and_check_scantask_project_id(task.id)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = [SimpleNamespace(**row) for row in task_rows(task)]
+        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 else []
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据
@@ -478,7 +476,7 @@ class TaskPathView(View):
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["web", "path", target_path]),
-            is_finished=3,
+            is_finished=4,
             source_type="path",
             options_json=json.dumps({}, ensure_ascii=False),
             created_at=timezone.now(),
