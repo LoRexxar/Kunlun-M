@@ -10839,11 +10839,72 @@ class GraphAnalyzer:
             self._adj_in = idx
         return idx.get((label, vid), ())
 
+    def _php_display_member(self, pos, *, direct=False):
+        """只读本次表达式的成员语法。数组的实参节点可能是容器，也可能是首个下标。"""
+        part = self.graph.vs[pos]
+        kind = _vattr(part, "type", "")
+        if kind not in ("variable", "property"):
+            return None
+        unknown = "来源未知"
+        if kind == "property":
+            owners = self._edge_in(pos, "member")
+            if len(owners) != 1:
+                return unknown
+            base = owners[0].source
+        else:
+            base = pos
+        edges = self._edge_out(base, "member")
+        if not edges and base == pos:
+            return None
+        owner = self.graph.vs[base]
+        name = str(_vattr(owner, "name", "") or "")
+        if (_vattr(owner, "type", "") != "variable" or not re.fullmatch(r"\$\w{1,20}", name)
+                or len(edges) != 1 or (base != pos and edges[0].target != pos)):
+            return unknown
+        # 同一容器下多个并列节点无法确定实际顺序。不沿赋值或调用去补齐键。
+        keys = []
+        while edges:
+            if len(edges) != 1 or len(keys) >= 3:
+                return unknown
+            edge = edges[0]
+            member = self.graph.vs[edge.target]
+            key = str(_vattr(member, "name", "") or "")
+            if _vattr(member, "type", "") != "property":
+                return unknown
+            access = _vattr(edge, "access_type", "")
+            if access == "property":
+                if keys or not re.fullmatch(r"\w{1,20}", key) or self._edge_out(edge.target, "member"):
+                    return unknown
+                # 普通属性的既有说明可能还含写入信息，不用属性名覆盖它。
+                return None if direct else f"属性 {name}->{key}（值来源未知）"
+            if access != "array_offset":
+                return unknown
+            if re.fullmatch(r"\$\w{1,20}", key):
+                if self._edge_out(edge.target, "member"):
+                    return unknown
+                container = name + ''.join(f'[{part}]' for part in keys)
+                return f"{container} 中下标记为 {key} 的项（实际键和来源未知）"
+            if not re.fullmatch(r"\w{1,20}", key):
+                return unknown
+            keys.append(key)
+            edges = self._edge_out(edge.target, "member")
+        if len(name) + sum(map(len, keys)) > 21:
+            return unknown
+        return f"{name} 的 {' / '.join(keys)} 项"
+
     def _php_choice_explanation(self, vid, path):
         """优先说明已核实的格式输出。三元分支名称只记录条件。"""
         display_note = _vattr(self.graph.vs[vid], "formatted_display", "")
         if display_note:
             return display_note
+        args = [e.target for e in self._edge_out(vid, "ast") if _vattr(e, "role", "") == "arg"]
+        if len(args) == 1 and str(_vattr(self.graph.vs[vid], "output_count", "") or "1") == "1":
+            detail = self._php_display_member(args[0], direct=True)
+            if detail:
+                return f"显示{detail}" if detail == "来源未知" else f"显示 {detail}"
+            if _vattr(self.graph.vs[args[0]], "raw_type", "") == "TernaryOp":
+                # 关联节点可能只记录某个分支，展示时以当前显示语句的三个位置为准。
+                return self._php_display_choice(args[0])
         if not path:
             return None
         branch = self.graph.vs[path[-1]]
@@ -10864,7 +10925,11 @@ class GraphAnalyzer:
                        for e in self._edge_out(parent, "ast")):
                 return unknown
 
-        edges = self._edge_out(path[-1], "ast")
+        return self._php_display_choice(path[-1])
+
+    def _php_display_choice(self, pos):
+        branch = self.graph.vs[pos]
+        edges = self._edge_out(pos, "ast")
 
         # 三项合计需留在结果说明的 100 字符内，不能截断名称造成误认。
         def describe(role):
@@ -10875,17 +10940,12 @@ class GraphAnalyzer:
             kind = _vattr(part, "type", "")
             if _vattr(part, "label", "") == "const" and kind == "literal":
                 return "固定值"
+            detail = self._php_display_member(parts[0])
+            if detail:
+                return detail
             name = str(_vattr(part, "name", "") or "")
             if kind == "variable" and re.fullmatch(r"\$\w{1,20}", name):
                 return name
-            if kind == "property" and re.fullmatch(r"\w{1,20}", name):
-                members = self._edge_in(parts[0], "member")
-                if len(members) == 1 and _vattr(members[0], "access_type", "") == "array_offset":
-                    owner = self.graph.vs[members[0].source]
-                    base = str(_vattr(owner, "name", "") or "")
-                    if (_vattr(owner, "type", "") == "variable" and re.fullmatch(r"\$\w+", base)
-                            and len(base) + len(name) <= 21):
-                        return f"{base} 的 {name} 项"
             return "来源未知"
 
         yes = "条件值本身" if _vattr(branch, "shorthand_ternary", "") == "yes" else describe("iftrue")
@@ -10893,7 +10953,8 @@ class GraphAnalyzer:
         def display(value):
             return "来源未知" if value == "来源未知" else f"显示 {value}"
 
-        return f"选择条件为 {describe('condition')}，真分支{display(yes)}，假分支{display(describe('iffalse'))}"
+        note = f"选择条件为 {describe('condition')}，真分支{display(yes)}，假分支{display(describe('iffalse'))}"
+        return note if len(note) <= 100 else "三元选择的说明过长，显示来源未知"
 
     def _php_format_origin(self, vid: int):
         """仅校正既有输出记录的来源。缺少字符串位的边时保留记录，不能借用整数位。"""

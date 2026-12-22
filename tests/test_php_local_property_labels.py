@@ -345,3 +345,33 @@ def test_local_temporary_caption(tmp_path, body, expected):
     graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
     call, = graph.vs.select(type_eq="call", name_eq="echo")
     assert GraphAnalyzer(graph, language="php")._php_proven_output(call.index) is expected
+
+
+def test_current_display_members(tmp_path):
+    """只按当前语句的语法位置说明键、条件和显示内容。"""
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "book.php"
+    sample.write_text("""<?php
+echo $_GET['shelf']['title'];
+echo $_GET['shelf'][$key];
+echo $_GET['title'] ? $book['title'] : 'title'; print $_GET['title'] ? $card->title : 'title';
+echo $_GET['shelf']['title'] ? $_GET[$key] : $book['title'];
+echo $_GET['title'] ? $_GET['abcdefghijklmnopqrstuvwxyz'] : 'Book';
+echo $_GET['shelf']['book']['title'];
+echo 'title';
+echo $_GET['$key']; echo $_GET[$key];
+""", encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    analyzer = GraphAnalyzer(graph, language="php")
+    calls = graph.vs.select(type_eq="call", name_in=["echo", "print"])
+    notes = [analyzer._php_choice_explanation(call.index, []) for call in calls]
+    assert notes[0] == "显示 $_GET 的 shelf / title 项"
+    assert "$_GET[shelf]" in notes[1] and "$key" in notes[1] and "来源未知" in notes[1]
+    assert notes[2] == "选择条件为 $_GET 的 title 项，真分支显示 $book 的 title 项，假分支显示 固定值"
+    assert "属性 $card->title" in notes[3] and "$book" not in notes[3]
+    assert "选择条件为 $_GET 的 shelf / title 项" in notes[4] and "实际键和来源未知" in notes[4]
+    assert "真分支来源未知" in notes[5]
+    assert notes[6:8] == ["显示来源未知", None]
+    # 旧图中这两个下标的文本相同，不据此断定运行时键值。
+    assert notes[8] == notes[9] == "显示 $_GET 中下标记为 $key 的项（实际键和来源未知）"
