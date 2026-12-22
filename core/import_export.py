@@ -27,12 +27,13 @@ from datetime import datetime
 
 from django.db import connection, transaction
 from django.db.models.fields import DateTimeField
+from django.utils import timezone
 
 from utils.log import logger
 
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
-    ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, md5, display_source,
+    ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch, md5, display_source,
     result_identity, result_ai_evidence_version,
 )
 from core.graph.workspace import WORKSPACE_ROOT
@@ -114,6 +115,35 @@ def _file_digest(path):
         for chunk in iter(lambda: stream.read(8192), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _mkdir_tracked(path, created_dirs):
+    path = os.path.abspath(path)
+    missing = []
+    current = path
+    while current and not os.path.exists(current):
+        missing.append(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    os.makedirs(path, exist_ok=True)
+    created_dirs.extend(reversed(missing))
+
+
+def _cleanup_workspace(created_files, created_dirs):
+    for filename in reversed(created_files):
+        try:
+            if os.path.exists(filename):
+                os.remove(filename)
+        except OSError:
+            pass
+    for directory in reversed(created_dirs):
+        try:
+            if os.path.isdir(directory):
+                os.rmdir(directory)
+        except OSError:
+            pass
 
 
 def _indexed_parts(ws_dir):
@@ -332,11 +362,16 @@ def import_project(archive_path, force=False):
     """
     if not os.path.isfile(archive_path):
         raise ValueError("Archive not found: {}".format(archive_path))
+    archive_digest = _file_digest(archive_path)
 
     logger.info("[IMPORT] Importing from {} ...".format(archive_path))
 
     # 1. 解压到临时目录
     tmpdir = tempfile.mkdtemp(prefix="kunlun-import-")
+    import_atomic = None
+    created_workspace_files = []
+    created_workspace_dirs = []
+    missing_by_scan = set()
     try:
         with tarfile.open(archive_path, mode="r:gz") as tar:
             tar.extractall(tmpdir)
@@ -392,6 +427,7 @@ def import_project(archive_path, force=False):
         isolated_results = []
         verdict_events_imported = 0
         missing_history_refs = 0
+        unfinished_tasks = []
 
 
         if not project_data or not scantasks_data:
@@ -401,6 +437,14 @@ def import_project(archive_path, force=False):
 
         # 4. 处理 Project
         existing = Project.objects.filter(project_hash=old_project_hash).first()
+        if force and existing:
+            batch = ImportBatch.objects.filter(
+                archive_digest=archive_digest,
+                target_project_id=existing.id).first()
+            if batch:
+                return json.loads(batch.report_json)
+        import_atomic = transaction.atomic()
+        import_atomic.__enter__()
         if existing:
             if not force and manifest.get("version") != EXPORT_VERSION:
                 raise ValueError(
@@ -452,18 +496,65 @@ def import_project(archive_path, force=False):
         with transaction.atomic():
             scan_id_map = {}   # old_scan_id → new_scan_id
             result_id_map = {} # old_result_id → new_result_id
+            reuse_existing = bool(
+                force and existing
+                and old_project_hash == existing.project_hash)
+            reused_result_old_ids = set()
+            reused_conflict_old_ids = set()
 
             # 5a. 导入 scantasks
             for st_data in scantasks_data:
                 fields = _dict_to_model_fields(st_data)
                 old_sid = fields.pop('id', None)
+                if (reuse_existing and old_sid is not None
+                        and ScanTask.objects.filter(
+                            pk=int(old_sid), project_id=new_project_id).exists()):
+                    scan_id_map[int(old_sid)] = int(old_sid)
+                    continue
                 # 设置新的 project_id，生成新的 visit_token
                 fields['project_id'] = new_project_id
                 fields['visit_token'] = str(uuid.uuid4())
+                source_state = fields.get('is_finished')
+                fields['archived_state'] = source_state
+                fields['archived_pid'] = fields.get('pid')
+                fields['archived_execution_attempt'] = (
+                    fields.get('execution_attempt') or '')
+                fields['archived_started_at'] = fields.get('started_at')
+                fields['pid'] = None
+                fields['execution_attempt'] = ''
+                fields['settled_execution_attempt'] = ''
+                fields['dispatch_attempt'] = ''
+                fields['claim_expires_at'] = None
+                fields['started_at'] = None
+                fields['export_status'] = ''
+                fields['export_path'] = ''
+                fields['export_pending_path'] = ''
+                fields['export_digest'] = ''
+                fields['export_error'] = ''
+                fields['export_attempt'] = ''
+                fields['export_delivered_at'] = None
+                fields['vendor_declarations'] = '[]'
+                if source_state in (2, 3):
+                    fields['is_finished'] = 0
+                    fields['exit_code'] = -1
+                    fields['finished_at'] = timezone.now()
+                    fields['error_message'] = (
+                        '归档历史任务原状态为{}，已标记为未完成，需在本机人工重跑'.format(
+                            '运行中' if source_state == 2 else '排队中'))
                 # 移除 id（自增），保留其他字段
                 new_st = ScanTask.objects.create(**fields)
                 if old_sid is not None:
                     scan_id_map[int(old_sid)] = new_st.id
+                if source_state in (2, 3):
+                    unfinished_tasks.append({
+                        'old_task_id': old_sid,
+                        'new_task_id': new_st.id,
+                        'source_state': source_state,
+                        'reason': '归档中未完成的执行快照不可直接调度，需创建本机新任务',
+                    })
+                    warnings.append(
+                        '任务 {} 归档时为{}状态，已标记为历史未完成，需人工重跑'.format(
+                            old_sid, '运行中' if source_state == 2 else '排队中'))
 
             logger.info("[IMPORT]   Imported {} scan tasks".format(len(scantasks_data)))
 
@@ -507,6 +598,28 @@ def import_project(archive_path, force=False):
                         new_project_id, old_rid, old_hash, stored_path))
                 else:
                     new_hash = with_old_project
+                if reuse_existing and old_rid is not None:
+                    matches = list(ScanResultTask.objects.filter(
+                        scan_project_id=new_project_id, vul_hash=new_hash)[:2])
+                    if len(matches) == 1:
+                        existing_result = matches[0]
+                        archive_status = fields.get('verification_status') or ''
+                        local_status = existing_result.verification_status or ''
+                        if (local_status and archive_status
+                                and local_status != archive_status):
+                            reused_conflict_old_ids.add(int(old_rid))
+                            warnings.append(
+                                '结果 {} 归档人工判定 {} 与本地 {} 冲突，保留本地判断'.format(
+                                    old_rid, archive_status, local_status))
+                            missing_evidence.append({
+                                'result_id': existing_result.id,
+                                'reason': '归档人工判定与本地冲突，保留原判断',
+                            })
+                        result_id_map[int(old_rid)] = existing_result.id
+                        imported_results[int(old_rid)] = existing_result
+                        reused_result_old_ids.add(int(old_rid))
+                        results_imported += 1
+                        continue
                 # 映射到新的 ID
                 fields['scan_project_id'] = new_project_id
                 mapped_scan = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
@@ -548,6 +661,13 @@ def import_project(archive_path, force=False):
                 if not new_rid:
                     warnings.append('analysis {} 缺少对应结果 {}'.format(old_aid, old_rid))
                     continue
+                if (old_rid is not None and int(old_rid) in reused_result_old_ids
+                        and ResultAnalysis.objects.filter(
+                            result_id=new_rid, task_id=new_tid,
+                            analysis=fields.get('analysis', ''),
+                            is_unconfirm=fields.get('is_unconfirm', False)).exists()):
+                    analyses_imported += 1
+                    continue
                 ResultAnalysis.objects.create(
                     result_id=new_rid, task_id=new_tid,
                     analysis=fields.get('analysis', ''),
@@ -571,6 +691,11 @@ def import_project(archive_path, force=False):
                 if not new_rid or not new_task:
                     warnings.append('ai_triage {} 缺少对应结果/任务 {}:{}'.format(
                         old_tid, old_rid, old_task))
+                    continue
+                if (old_rid is not None and int(old_rid) in reused_result_old_ids
+                        and ResultAiTriage.objects.filter(
+                            result_id=new_rid, task_id=new_task).exists()):
+                    ai_triages_imported += 1
                     continue
                 new_source = None
                 if old_source:
@@ -669,7 +794,18 @@ def import_project(archive_path, force=False):
                 fields = _dict_to_model_fields(e_data)
                 old_eid = fields.pop('id', None)
                 old_vid = fields.pop('vul_id', None)
+                if (old_vid is not None
+                        and int(old_vid) in reused_conflict_old_ids):
+                    verdict_events_imported += 1
+                    continue
                 new_vid = result_id_map.get(int(old_vid) if old_vid else 0)
+                if (old_vid is not None and int(old_vid) in reused_result_old_ids
+                        and fields.get('origin_key') and VerdictEvent.objects.filter(
+                            vul_id=new_vid, origin_key=fields.get('origin_key'),
+                            new_status=fields.get('new_status'),
+                            actor=fields.get('actor')).exists()):
+                    verdict_events_imported += 1
+                    continue
                 if not new_vid:
                     missing_history_refs += 1
                     warnings.append('verdict_event {} 缺少对应结果 {}'.format(
@@ -713,6 +849,11 @@ def import_project(archive_path, force=False):
                 old_vid = fields.pop('id', None)
                 fields['project_id'] = new_project_id
                 fields['hash'] = ''  # 让 save() 重新计算
+                if (reuse_existing and ProjectVendors.objects.filter(
+                        project_id=new_project_id, name=fields.get('name'),
+                        language=fields.get('language'),
+                        source=fields.get('source')).exists()):
+                    continue
                 try:
                     ProjectVendors.objects.create(**fields)
                 except Exception as e:
@@ -736,6 +877,18 @@ def import_project(archive_path, force=False):
                 new_vul_result = result_id_map.get(int(old_vul_result) if old_vul_result else 0, 0)
                 if not new_vul_result:
                     missing_chain_refs += 1
+                    continue
+                if (old_vul_result is not None
+                        and int(old_vul_result) in reused_result_old_ids
+                        and TaintChain.objects.filter(
+                            scan_task=new_scan_task, vul_result=new_vul_result,
+                            chain_index=fields.get('chain_index', 0),
+                            step_order=fields.get('step_order', 0),
+                            node_label=fields.get('node_label', ''),
+                            node_name=fields.get('node_name', ''),
+                            file_path=fields.get('file_path', ''),
+                            lineno=fields.get('lineno', 0),
+                            source_code=fields.get('source_code', '')).exists()):
                     continue
                 key = new_vul_result
                 step = step_counter.get(key, 0)
@@ -765,14 +918,15 @@ def import_project(archive_path, force=False):
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
             if os.path.isdir(src_dir):
-                os.makedirs(dst_dir, exist_ok=True)
+                _mkdir_tracked(dst_dir, created_workspace_dirs)
                 for dirpath, _dirnames, filenames in os.walk(src_dir):
                     for f in sorted(filenames):
                         src_f = os.path.join(dirpath, f)
                         rel = os.path.relpath(src_f, src_dir).replace(os.sep, '/')
                         dst_f = os.path.join(dst_dir, *rel.split('/'))
-                        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                        _mkdir_tracked(os.path.dirname(dst_f), created_workspace_dirs)
                         if not os.path.exists(dst_f):
+                            created_workspace_files.append(dst_f)
                             shutil.copy2(src_f, dst_f)
                             graphs_copied += 1
                             copied_workspace.add((str(old_sid), rel))
@@ -789,16 +943,20 @@ def import_project(archive_path, force=False):
                     old_sid_key = old_sid
                 if old_sid_key not in scan_id_map or not rel:
                     missing_files.append('workspace/{}/{}'.format(old_sid, rel))
+                    missing_by_scan.add(str(old_sid))
                     continue
                 new_sid = scan_id_map[old_sid_key]
                 dst_f = os.path.join(WORKSPACE_ROOT, str(new_sid), *rel.split('/'))
                 if not os.path.isfile(dst_f):
                     missing_files.append('workspace/{}/{}'.format(old_sid, rel))
+                    missing_by_scan.add(str(old_sid))
                     continue
                 if item.get('size') is not None and os.path.getsize(dst_f) != int(item['size']):
                     missing_files.append('workspace/{}/{} (size mismatch)'.format(old_sid, rel))
+                    missing_by_scan.add(str(old_sid))
                 elif item.get('sha256') and _file_digest(dst_f) != item['sha256']:
                     missing_files.append('workspace/{}/{} (digest mismatch)'.format(old_sid, rel))
+                    missing_by_scan.add(str(old_sid))
 
         # 校验每份已恢复图的可读性及索引完整性。
         from core.graph.graph_io import AstGraphIO
@@ -813,6 +971,8 @@ def import_project(archive_path, force=False):
             try:
                 loaded = AstGraphIO(dst_dir).load() if os.path.isfile(index_path) else None
             except Exception:
+                if str(old_sid) not in missing_by_scan:
+                    raise
                 loaded = None
             graph_readable[str(new_sid)] = loaded is not None
             if loaded is None:
@@ -821,6 +981,38 @@ def import_project(archive_path, force=False):
                     missing_files.append('workspace/{}/{}'.format(old_sid, missing))
 
         logger.info("[IMPORT]   Copied {} workspace files".format(graphs_copied))
+        pre_counts_match = (
+            results_imported == len(results_data)
+            and analyses_imported == len(analyses_data)
+            and ai_triages_imported == len(ai_triages_data)
+            and (manifest.get("result_count") is None
+                 or int(manifest.get("result_count", 0)) == results_imported)
+            and (manifest.get("analyses_count") is None
+                 or int(manifest.get("analyses_count", 0)) == analyses_imported)
+            and (manifest.get("ai_triages_count") is None
+                 or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported))
+        pre_snapshot_complete = not (
+            missing_files or graph_unreadable
+            or [s for s in missing_sections if s != 'verdict_events']
+            or missing_chain_refs or missing_evidence or warnings
+            or not pre_counts_match)
+        ImportBatch.objects.update_or_create(
+            archive_digest=archive_digest, target_project_id=new_project_id,
+            defaults={'old_project_hash': old_project_hash,
+                      'report_json': ''})
+        if import_atomic is not None:
+            import_atomic.__exit__(None, None, None)
+            import_atomic = None
+
+    except BaseException as exc:
+        if import_atomic is not None:
+            try:
+                import_atomic.__exit__(type(exc), exc, exc.__traceback__)
+            except Exception:
+                pass
+            import_atomic = None
+        _cleanup_workspace(created_workspace_files, created_workspace_dirs)
+        raise
 
     finally:
         # 清理临时目录
@@ -881,6 +1073,7 @@ def import_project(archive_path, force=False):
         "missing_files": missing_files if 'missing_files' in dir() else [],
         "missing_sections": missing_sections if 'missing_sections' in dir() else [],
         "missing_evidence": missing_evidence if 'missing_evidence' in dir() else [],
+        "unfinished_tasks": unfinished_tasks if 'unfinished_tasks' in dir() else [],
         "isolated_results": isolated_results if 'isolated_results' in dir() else [],
         "warnings": warnings if 'warnings' in dir() else [],
         "complete": complete,
@@ -889,4 +1082,7 @@ def import_project(archive_path, force=False):
 
     logger.info("[IMPORT] Done. Summary: {}".format(
         json.dumps(report, ensure_ascii=False)))
+    ImportBatch.objects.filter(
+        archive_digest=archive_digest, target_project_id=new_project_id
+    ).update(report_json=json.dumps(report, ensure_ascii=False, default=str))
     return report
