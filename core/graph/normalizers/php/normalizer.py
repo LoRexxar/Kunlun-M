@@ -179,7 +179,7 @@ def _local_caption_calls(nodes):
     captions = {}
     for fn in nodes:
         if (not isinstance(fn, phpast.Function) or fn.is_ref or not fn.name.isascii()
-                or len(fn.nodes) != 1 or not isinstance(fn.nodes[0], phpast.Return)
+                or len(fn.nodes) not in (1, 2) or not isinstance(fn.nodes[-1], phpast.Return)
                 or any(p.is_ref for p in fn.params)):
             continue
         names = {p.name for p in fn.params}
@@ -187,7 +187,17 @@ def _local_caption_calls(nodes):
         def parameter(v):
             return isinstance(v, phpast.Variable) and isinstance(v.name, str) and v.name in names
 
-        if _fixed_display(fn.nodes[0].node, parameter):
+        value = fn.nodes[-1].node
+        if len(fn.nodes) == 2:
+            # 只接受先存新局部量再原样返回；不跨语句推演调用、引用或改写。
+            prev = fn.nodes[0]
+            if not (isinstance(prev, phpast.Assignment) and not prev.is_ref
+                    and isinstance(value, phpast.Variable) and isinstance(value.name, str)
+                    and value.name not in names and value.name not in _RESERVED_VARIABLES
+                    and isinstance(prev.node, phpast.Variable) and prev.node.name == value.name):
+                continue
+            value = prev.expr
+        if _fixed_display(value, parameter):
             captions[fn.name.lower()] = len(fn.params)
 
     def caption(call):
@@ -208,23 +218,30 @@ def _local_caption_calls(nodes):
                     value = stmt.node
                 else:
                     continue
-                if i and isinstance(value, phpast.Variable) and isinstance(value.name, str):
+                assigned = None
+                if i:
                     prev = block[i - 1]
                     if (isinstance(prev, phpast.Assignment) and not prev.is_ref
-                            and isinstance(prev.node, phpast.Variable) and prev.node.name == value.name
-                            and value.name not in _RESERVED_VARIABLES):
-                        value = prev.expr
+                            and isinstance(prev.node, phpast.Variable) and isinstance(prev.node.name, str)
+                            and prev.node.name not in _RESERVED_VARIABLES):
+                        if isinstance(value, phpast.Variable) and value.name == prev.node.name:
+                            value = prev.expr
+                        elif caption(prev.expr):
+                            # 整体显示仍须逐槽核对，其他变量不能借用这个返回值。
+                            assigned = prev.node.name
                 names = set()
 
                 def fixed_call(part):
-                    name = caption(part)
+                    stored = assigned and isinstance(part, phpast.Variable) and part.name == assigned
+                    name = caption(prev.expr if stored else part)
                     if name:
-                        names.add(name)
+                        # 另一次调用的实参可能改写暂存变量，不能组合两种证明。
+                        names.add((name, bool(stored)))
                         return True
 
                 # 整个显示表达式只依赖一种可在图上核对唯一性的本地函数。
                 if _fixed_display(value, _simple_selector, fixed_call) and len(names) == 1:
-                    outputs[id(stmt)] = names.pop()
+                    outputs[id(stmt)] = names.pop()[0]
     return outputs
 
 

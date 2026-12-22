@@ -227,6 +227,11 @@ def test_top_level_may_share_references(tmp_path, body, expected):
 
 @pytest.mark.parametrize("result,display,duplicate,expected", [
     ("'New'", "echo Badge($word);", False, True),
+    ("'New'", "$t = Badge($word); echo '[' . $t . ']';", False, True),
+    ("'New'", "$t = Badge($word); echo sprintf('%s %s', $t, $t);", False, True),
+    ("'New'", "$t = Badge($word); echo sprintf('%s %s', $t, $word);", False, False),
+    ("'New'", "$t = Badge($word); echo '[' . $t . ']';", True, False),
+    ("$x", "$t = Badge($word); echo '[' . $t . ']';", False, False),
     ("'New'", "echo sprintf('%s', Badge($word));", False, True),
     ("$x", "echo sprintf('%s', Badge($word));", False, False),
     ("'New'", "echo sprintf('%s', $word ? 'Sale' : Badge('Used'));", False, True),
@@ -322,3 +327,21 @@ def test_custom_format_method(tmp_path, result, call, expected):
     analyzer = GraphAnalyzer(graph, language="php")
     calls = graph.vs.select(type_eq="call", name_eq="echo")
     assert [analyzer._php_proven_output(v.index) for v in calls] == [expected, False]
+
+
+@pytest.mark.parametrize('body,expected', [
+    ("$v = 'Book'; return $v;", True),
+    ("$v = $x ? 'Book' : 'Title'; return $v;", True),
+    ("$v = 'Book' . $x; return $v;", False),
+    ("$v = $_GET['title']; return $v;", False),
+    ("$v =& $x; return $v;", False),
+    ("$GLOBALS['title'] = 'Book'; return 'New';", False),
+])
+def test_local_temporary_caption(tmp_path, body, expected):
+    from core.graph.graph_analyzer import GraphAnalyzer
+
+    sample = tmp_path / "book.php"
+    sample.write_text("<?php function badge($x) { " + body + " } echo Badge($_GET['title']);", encoding="utf8")
+    graph = graph_pipeline.build_ast_graph(files=[(".php", {"list": [str(sample)]})], language=["php"])
+    call, = graph.vs.select(type_eq="call", name_eq="echo")
+    assert GraphAnalyzer(graph, language="php")._php_proven_output(call.index) is expected
