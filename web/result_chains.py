@@ -8,6 +8,12 @@ from django.db.models import Max, Q
 from web.index.models import TaintChain, TaskResultStage
 
 
+def append_stage_chain(task_id, stage_id, rows):
+    TaskResultStage.objects.filter(
+        pk=int(stage_id), task_id=int(task_id)
+    ).update(chain_json=json.dumps(rows, ensure_ascii=False))
+
+
 class ChainWriter:
     """一个任务的串行写入批次，续写时从各结果已有的最大组号之后开始。"""
 
@@ -28,9 +34,7 @@ class ChainWriter:
                 'vid': node[4] if len(node) >= 5 else None,
                 'source_code': self.context(node[2], node[3]) if self.context else '',
             } for node in nodes]
-            TaskResultStage.objects.filter(
-                pk=int(result_id), task_id=int(self.task_id)
-            ).update(chain_json=json.dumps(rows, ensure_ascii=False))
+            append_stage_chain(self.task_id, result_id, rows)
             return
         if self.next_group is None:
             existing = (TaintChain.objects.filter(scan_task=int(self.task_id)).order_by()

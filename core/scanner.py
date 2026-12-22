@@ -95,7 +95,7 @@ from Kunlun_M.settings import RUNNING_PATH
 from web.index.models import ScanResultTask, NewEvilFunc
 from web.result_chains import ChainWriter
 from web.result_occurrences import persist_results
-from web.index.models import check_update_or_new_scanresult
+from web.index.models import check_update_or_new_scanresult, TaskResultStage
 
 
 class Running:
@@ -4282,6 +4282,7 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
         sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
 
         if sr:
+            chain_writer.staged = isinstance(sr, TaskResultStage)
             chain_writer.append(sr.id, x.chain)
 
         data.append(row)

@@ -31,7 +31,9 @@ from utils.utils import compare_vendor, abstract_version
 from Kunlun_M.const import VENDOR_FILE_DICT, VENDOR_ECOSYSTEM, VENDOR_CVIID, vendor_source_match
 
 from web.index.models import ProjectVendors, update_and_new_project_vendor, update_and_new_vendor_vuln
-from web.index.models import Project, VendorVulns, check_update_or_new_scanresult, TaintChain
+from web.index.models import (Project, VendorVulns, check_update_or_new_scanresult,
+                              TaintChain, TaskResultStage)
+from web.result_chains import append_stage_chain
 
 
 def get_project_vendor_by_name(vendor_name):
@@ -161,18 +163,28 @@ def check_and_save_result(task_id, language, vendor_name, vendor_version):
                 )
                 # save TaintChain for vendor vuln
                 if sr:
-                    tc = TaintChain(
-                        scan_task=int(task_id),
-                        vul_result=sr.id,
-                        chain_index=0,
-                        step_order=0,
-                        node_label='sca_scan',
-                        node_name=vv.title,
-                        file_path=vv.reference[:280] if vv.reference else '',
-                        lineno=0,
-                        source_code=vv.description or '',
-                    )
-                    tc.save()
+                    if isinstance(sr, TaskResultStage):
+                        append_stage_chain(int(task_id), sr.pk, [{
+                            'node_label': 'sca_scan',
+                            'node_name': vv.title,
+                            'file_path': vv.reference[:280] if vv.reference else '',
+                            'lineno': 0,
+                            'vid': None,
+                            'source_code': vv.description or '',
+                        }])
+                    else:
+                        tc = TaintChain(
+                            scan_task=int(task_id),
+                            vul_result=sr.id,
+                            chain_index=0,
+                            step_order=0,
+                            node_label='sca_scan',
+                            node_name=vv.title,
+                            file_path=vv.reference[:280] if vv.reference else '',
+                            lineno=0,
+                            source_code=vv.description or '',
+                        )
+                        tc.save()
 
             else:
                 result_list.append(vv)

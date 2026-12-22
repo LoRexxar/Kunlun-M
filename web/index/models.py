@@ -238,12 +238,8 @@ class ScanTask(models.Model):
     is_finished = models.IntegerField(default=3)
     pid = models.IntegerField(null=True, default=None)
 
-    def save(self, *args, **kwargs):
+    def _save_fields(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个
-        old_state = None
-        if self.pk:
-            old_state = ScanTask.objects.filter(pk=self.pk).values_list(
-                'is_finished', flat=True).first()
         project = Project.objects.filter(id=self.project_id).first()
 
         if not project:
@@ -260,9 +256,20 @@ class ScanTask(models.Model):
                 self.project_id = p.id
 
         super().save(*args, **kwargs)
+
+    def save(self, *args, **kwargs):
+        old_state = None
+        if self.pk:
+            old_state = ScanTask.objects.filter(pk=self.pk).values_list(
+                'is_finished', flat=True).first()
         if (self.pk and self.is_finished == 1 and old_state is not None
                 and old_state != 1):
-            publish_task_results(int(self.pk))
+            # 状态置成功与暂存结果发布必须同事务生效；发布失败整体回滚可重试。
+            with transaction.atomic():
+                self._save_fields(*args, **kwargs)
+                publish_task_results(int(self.pk))
+        else:
+            self._save_fields(*args, **kwargs)
 
 
 class ScanSlot(models.Model):
@@ -569,6 +576,10 @@ def _stage_table_ready():
 
 
 def _stage_scan_result(scan_task_id, params):
+    params = dict(params)
+    params.setdefault('is_active', True)
+    params.setdefault('is_unconfirm', None)
+    params.setdefault('occurrence', None)
     next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
                      .aggregate(last=Max('sequence'))['last'] or 0) + 1
     return TaskResultStage.objects.create(
@@ -784,8 +795,12 @@ def publish_task_results(scan_task_id):
     published = 0
     for stage in stages:
         params = json.loads(stage.params_json)
+        if not isinstance(params, dict):
+            params = {}
+        params = dict(params)
+        params.pop('scan_task_id', None)
         result = check_update_or_new_scanresult(
-            scan_task_id=int(scan_task_id), is_active=True, **params)
+            scan_task_id=int(scan_task_id), **params)
         if result is None:
             raise RuntimeError('result publication failed for task %s' % scan_task_id)
         chain_rows = json.loads(stage.chain_json or '[]')
@@ -812,8 +827,14 @@ def publish_task_results(scan_task_id):
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
                                    is_unconfirm=None, is_active=True, occurrence=None):
-    if _stage_table_ready():
+    if scan_task_id is not None:
         task = ScanTask.objects.filter(pk=int(scan_task_id)).only('is_finished').first()
+    else:
+        task = None
+    if task is not None and task.is_finished in (0, -1):
+        # 失败/取消后的迟到回执不得改写已发布结果或再把任务写回成功路径。
+        return None
+    if _stage_table_ready():
         if task is not None and task.is_finished == 2:
             # 运行中任务只能写入任务暂存，不改动项目已发布结果。
             return _stage_scan_result(scan_task_id, dict(
