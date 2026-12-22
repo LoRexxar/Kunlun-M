@@ -619,14 +619,33 @@ def _copy_ai_fields(target, source):
         setattr(target, field, getattr(source, field))
 
 
+def _matching_ai_donor(result, evidence_version, task_id):
+    return (ResultAiTriage.objects.filter(result=result,
+                                          evidence_version=evidence_version)
+            .exclude(task_id=int(task_id)).exclude(ai_verdict='')
+            .order_by('-ai_analyzed_at', '-id').first())
+
+
+def _copy_record_ai(record, donor, evidence_version, *, inherited):
+    for field in _AI_ROW_FIELDS:
+        setattr(record, field, getattr(donor, field))
+    record.source_task_id = donor.source_task_id or int(donor.task_id)
+    record.evidence_version = evidence_version
+    record.inherited = inherited
+    record.needs_review = False
+
+
 def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_owner):
     """新任务更新同一结果时继承或标记重判，保留历史任务各自判断。"""
     task_id = int(task_id)
     record = ResultAiTriage.objects.filter(result=result, task_id=task_id).first()
     if record is not None:
         if record.evidence_version != evidence_version:
-            record.evidence_version = evidence_version
-            if record.ai_verdict:
+            donor = _matching_ai_donor(result, evidence_version, task_id)
+            if donor is not None:
+                _copy_record_ai(record, donor, evidence_version, inherited=True)
+            else:
+                record.evidence_version = evidence_version
                 record.ai_verdict = ''
                 record.ai_confidence = ''
                 record.ai_reasoning = ''
@@ -636,11 +655,12 @@ def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_own
                 record.source_task_id = None
                 record.inherited = False
                 record.needs_review = True
-            else:
-                record.source_task_id = None
-                record.inherited = False
-                record.needs_review = True
             record.save()
+        elif not record.ai_verdict:
+            donor = _matching_ai_donor(result, evidence_version, task_id)
+            if donor is not None:
+                _copy_record_ai(record, donor, evidence_version, inherited=True)
+                record.save()
         _copy_ai_fields(result, record)
         result.ai_source_task_id = record.source_task_id
         result.ai_evidence_version = evidence_version
@@ -658,7 +678,17 @@ def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_own
     old_verdict = (old_ai or {}).get('ai_verdict', '')
     old_evidence = (old_ai or {}).get('ai_evidence_version', '')
     old_needs_review = bool((old_ai or {}).get('ai_needs_review'))
-    if old_verdict:
+    donor = _matching_ai_donor(result, evidence_version, task_id)
+    if donor is not None:
+        record = ResultAiTriage(result=result, task_id=task_id)
+        _copy_record_ai(record, donor, evidence_version, inherited=True)
+        record.save()
+        _copy_ai_fields(result, record)
+        result.ai_source_task_id = record.source_task_id
+        result.ai_evidence_version = evidence_version
+        result.ai_inherited = True
+        result.ai_needs_review = False
+    elif old_verdict:
         if old_evidence == evidence_version:
             source_task = (old_ai or {}).get('ai_source_task_id') or old_owner or task_id
             record = ResultAiTriage.objects.create(
