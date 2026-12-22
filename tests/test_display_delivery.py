@@ -45,15 +45,15 @@ def samples():
             ("拼入", "'Book' . $x", ("[BookPear]", "[BookPeach]"), True,
              "拼接 'Book' . 文字值，两次首段分别显示 [BookPear]、[BookPeach]，"
              "按预先审阅的显示语义预期产生一条首段回执。",
-             "调用名大小写变化后拼接可变文案"),
+             None),
             ("变化", "$x ? $x : 'Sale'", ("[Pear]", "[Peach]"), True,
              "有商品名时完整条件表达式取商品名，两次首段分别显示 [Pear]、[Peach]，"
              "预期产生一条首段回执；当前输入未覆盖备用文案分支。",
-             "调用名大小写变化后拼接可变文案"),
+             None),
             ("简写", "$x ?: 'Sale'", ("[Pear]", "[Peach]"), True,
              "简写回退表达式与完整写法分别验收，两次首段分别显示 [Pear]、[Peach]，"
              "预期产生一条首段回执。",
-             "调用名大小写变化后拼接可变文案"),
+             None),
         ]:
             code = ("<?php\nfunction caption($x) { return " + value + "; }\n"
                     "echo '[' . " + call + "($_GET['label']) . ']';\necho $_GET['label'];\n")
@@ -91,7 +91,7 @@ def samples():
         ]:
             body = value if dynamic else "'Unit'"
             code = "<?php function caption($x) { return " + body + "; }\n"
-            gap = "选择分支的可变返回值" if branch and dynamic else None
+            gap = None
             if dynamic:
                 detail = ("显示分支选择 caption 的可变返回值" if branch else "通过实参读取 $_GET['gift']")
                 basis = (f"预先审阅：{detail}，两次首段显示 Apple、Lime，按样例语义预期产生一条首段回执。")
@@ -219,7 +219,8 @@ def verify_delivery(record):
 
 
 cases = list(samples())
-KNOWN_GAPS = ("Caption拼入", "Caption变化", "Caption简写", "分支可变")
+# 四例首段原始回执已恢复，不再保留严格预期失败标记。
+KNOWN_GAPS = ()
 FIXED_CONTROLS = frozenset({
     "caption固定", "Caption固定", "空刷新固定", "对象传入固定", "补全类型固定",
     "指定字段固定", "实参固定", "分支固定", "数量固定",

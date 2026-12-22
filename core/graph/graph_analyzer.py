@@ -4627,6 +4627,30 @@ class GraphAnalyzer:
         sv = self.graph.vs[start_vid]
         sname = _vattr(sv, "name", "")
 
+        # 三元/条件节点的值来自 iftrue/iffalse 值分支，条件本身不进入结果。
+        # 任一元可控即可判为可控；避免从 branch 节点直接走 BFS 无入边而空转。
+        if _vattr(sv, "label", "") == NodeLabel.BRANCH.value:
+            _arms = self._155_branch_arg_arms(start_vid)
+            if _arms:
+                _branch_fallback = None
+                for _arm in _arms:
+                    _arm_res = self.parameters_back(
+                        _arm, context_vid=context_vid, max_depth=max_depth - 1)
+                    if _arm_res is not None and _arm_res.is_controllable:
+                        _arm_res.path = [start_vid] + (_arm_res.path or [])
+                        return self._cached(cache_key, _arm_res)
+                    if (_arm_res is not None and _branch_fallback is None
+                            and not _arm_res.is_uncontrollable):
+                        _branch_fallback = _arm_res
+                if _branch_fallback is not None:
+                    return self._cached(cache_key, _branch_fallback)
+                return self._cached(cache_key, AnalysisResult(
+                    code=3,
+                    reason=f"branch '{sname}' has no controllable value arm",
+                    chain=[{"step": "branch_arms", "vid": start_vid,
+                            "name": sname, "code": 3}],
+                    path=[start_vid], expr_lineno=_vattr(sv, "lineno", 0)))
+
         # Fix 224b: negative-proof fallback — a resolved-pt call whose pt
         # args all trace clean proves the return is clean.  Initialized HERE
         # (not with the BFS fallbacks below) because the start-node
