@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -151,6 +152,8 @@ def plan(c, tasks, sources, snapshot, target_like):
 
 def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
     moved = Counter()
+    event_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(verdict_event)")}
+    has_origin = "origin_key" in event_columns
     with c:
         c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
@@ -163,13 +166,24 @@ def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
                          verification_notes=?, verified_by=?, verified_at=? WHERE id=?""",
                       (status, src["notes"] or "", src["actor"], src["created_at"], row["id"]))
             origin = "同 ID 历史回放" if row is src else f"来源任务 {src['scan_task_id']}"
-            c.execute("""INSERT INTO verdict_event
-                         (vul_id, old_status, new_status, source, actor, notes, cvi_id,
-                          scan_project_id, pattern_hash, created_at)
-                         VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                      (row["id"], row["verification_status"] or "", status, "migration", ACTOR,
-                       f"{origin}，行 {src['id']}，事件 {src['event_id']}，目标任务 {row['scan_task_id']}",
-                       row["cvi_id"], row["scan_project_id"], src["pattern_hash"], now))
+            values = [
+                row["id"], row["verification_status"] or "", status, "migration", ACTOR,
+                f"{origin}，行 {src['id']}，事件 {src['event_id']}，目标任务 {row['scan_task_id']}",
+                row["cvi_id"], row["scan_project_id"], src["pattern_hash"], now,
+            ]
+            if has_origin:
+                c.execute("""INSERT INTO verdict_event
+                             (vul_id, old_status, new_status, source, actor, notes, cvi_id,
+                              scan_project_id, pattern_hash, created_at, origin_key)
+                             VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                          values + [uuid.uuid4().hex])
+            else:
+                c.execute("""INSERT INTO verdict_event
+                             (vul_id, old_status, new_status, source, actor, notes, cvi_id,
+                              scan_project_id, pattern_hash, created_at)
+                             VALUES (?,?,?,?,?,?,?,?,?,?)""", values)
+        if dry_run:
+            c.rollback()
     return moved
 
 

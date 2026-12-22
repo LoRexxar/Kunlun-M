@@ -21,12 +21,21 @@ import os
 import re
 import sqlite3
 import sys
+import uuid
 from datetime import datetime
 
 DB = os.environ.get(
     "KUNLUN_DB", "/home/ubuntu/.hermes/hermes-agent/Kunlun-M/db/kunlun.db"
 )
 ACTOR = "audit-20261211"
+
+
+def _pattern(code):
+    import hashlib
+    code = re.sub(r"'[^']*'|\"[^\"]*\"", "STR", code)
+    code = re.sub(r"\$\w+", "$V", code)
+    code = re.sub(r"\b\d+\b", "N", code)
+    return hashlib.md5(" ".join(code.split()).encode()).hexdigest()
 
 
 def connect(ro=True):
@@ -121,57 +130,66 @@ def cmd_apply(args):
     with open(args.file) as fh:
         spec = json.load(fh)
     c = connect(ro=False)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.utcnow().isoformat(" ")
     total = 0
-    for item in spec:
-        rule, sig, status, notes = (
-            item["rule"],
-            item["signature"],
-            item["status"],
-            item.get("notes", ""),
-        )
-        assert status in ("tp", "fp", "stale"), status
-        if item.get("all_in_signature"):
-            ids = [
-                r[0]
-                for r in c.execute(
-                    "select id from index_scanresulttask where is_active=1 and cvi_id=? and result_type=?",
-                    (rule, sig),
+    event_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(verdict_event)")}
+    has_origin = "origin_key" in event_columns
+    c.execute("BEGIN" if args.dry_run else "BEGIN IMMEDIATE")
+    try:
+        for item in spec:
+            rule, sig, status, notes = (
+                item["rule"],
+                item["signature"],
+                item["status"],
+                item.get("notes", ""),
+            )
+            assert status in ("tp", "fp", "stale"), status
+            if item.get("all_in_signature"):
+                ids = [
+                    r[0]
+                    for r in c.execute(
+                        "select id from index_scanresulttask where is_active=1 and cvi_id=? and result_type=?",
+                        (rule, sig),
+                    )
+                ]
+            else:
+                ids = item["ids"]
+            for vid in ids:
+                old = c.execute(
+                    "select verification_status, cvi_id, scan_project_id, source_code from index_scanresulttask where id=?",
+                    (vid,),
+                ).fetchone()
+                if not old:
+                    continue
+                c.execute(
+                    """update index_scanresulttask
+                       set verification_status=?, verified_by=?, verified_at=?, verification_notes=?
+                       where id=?""",
+                    (status, ACTOR, now, notes, vid),
                 )
-            ]
-        else:
-            ids = item["ids"]
-        for vid in ids:
-            old = c.execute(
-                "select verification_status, cvi_id, scan_project_id from index_scanresulttask where id=?",
-                (vid,),
-            ).fetchone()
-            if not old:
-                continue
-            c.execute(
-                """update index_scanresulttask
-                   set verification_status=?, verified_by=?, verified_at=?, verification_notes=?
-                   where id=?""",
-                (status, ACTOR, now, notes, vid),
-            )
-            c.execute(
-                """insert into verdict_event
-                   (vul_id, old_status, new_status, source, actor, notes, cvi_id, scan_project_id, pattern_hash, created_at)
-                   values (?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    vid,
-                    old[0],
-                    status,
-                    "audit",
-                    ACTOR,
-                    notes,
-                    old[1],
-                    old[2],
-                    str(abs(hash(sig)) % (10**12)),
-                    now,
-                ),
-            )
-            total += 1
+                pattern_hash = _pattern(old[3] or "")
+                values = [
+                    vid, old[0], status, "audit", ACTOR, notes,
+                    old[1], old[2], pattern_hash, now,
+                ]
+                if has_origin:
+                    c.execute(
+                        """insert into verdict_event
+                           (vul_id, old_status, new_status, source, actor, notes, cvi_id,
+                            scan_project_id, pattern_hash, created_at, origin_key)
+                           values (?,?,?,?,?,?,?,?,?,?,?)""",
+                        values + [uuid.uuid4().hex],
+                    )
+                else:
+                    c.execute(
+                        """insert into verdict_event
+                           (vul_id, old_status, new_status, source, actor, notes, cvi_id,
+                            scan_project_id, pattern_hash, created_at)
+                           values (?,?,?,?,?,?,?,?,?,?)""", values)
+                total += 1
+    except Exception:
+        c.rollback()
+        raise
     if args.dry_run:
         c.rollback()
         print(f"DRY-RUN would update {total} rows")
