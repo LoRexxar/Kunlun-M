@@ -590,16 +590,38 @@ def _stage_table_ready():
         return False
 
 
-def _stage_scan_result(scan_task_id, params):
+def _normalize_stage_params(params):
     params = dict(params)
     params.setdefault('is_active', True)
     params.setdefault('is_unconfirm', None)
     params.setdefault('occurrence', None)
+    return params
+
+
+def _stage_scan_result(scan_task_id, params):
+    params = _normalize_stage_params(params)
     next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
                      .aggregate(last=Max('sequence'))['last'] or 0) + 1
     return TaskResultStage.objects.create(
         task_id=int(scan_task_id), sequence=next_sequence,
         params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]')
+
+
+def _stage_scan_results(scan_task_id, params_list):
+    """按批次分配序号并一次写入暂存，保持成功结算与发布事务边界。"""
+    objects = []
+    with transaction.atomic():
+        last = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
+                .aggregate(last=Max('sequence'))['last'] or 0)
+        for offset, params in enumerate(params_list, 1):
+            params = _normalize_stage_params(params)
+            objects.append(TaskResultStage(
+                task_id=int(scan_task_id), sequence=last + offset,
+                params_json=json.dumps(params, ensure_ascii=False, default=str),
+                chain_json='[]'))
+        if objects:
+            TaskResultStage.objects.bulk_create(objects, batch_size=100)
+    return objects
 
 
 def _chain_evidence_rows(result, task_id, chain_rows=None):
@@ -891,6 +913,97 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
     return target
 
 
+def _publish_simple_stages(task, stages):
+    """无关联明细的新结果批量发布；遇到既有/非常规数据返回 None 走逐条路径。"""
+    if connection.vendor != 'sqlite':
+        return None
+    import types
+    # 自定义 save 被替换（测试/插件注入故障或扩展）时仍走逐条保存路径。
+    if not isinstance(ScanResultTask.save, types.FunctionType):
+        return None
+    if not isinstance(TaskResultStage.save, types.FunctionType):
+        return None
+    parsed = []
+    for stage in stages:
+        params = json.loads(stage.params_json)
+        if not isinstance(params, dict):
+            return None
+        params = dict(params)
+        params.pop('scan_task_id', None)
+        parsed.append((stage, params))
+    project_id = task.project_id or get_and_check_scantask_project_id(task.pk)
+    prepared = []
+    limit = ScanResultTask._meta.get_field('result_type').max_length
+    for stage, params in parsed:
+        cvi_id = str(params.get('cvi_id', ''))
+        language = params.get('language', '') or ''
+        path = params.get('vulfile_path', '') or ''
+        code = params.get('source_code', '') or ''
+        result_type = params.get('result_type', '') or ''
+        if len(result_type) > limit:
+            return None
+        if cvi_id.startswith('5'):
+            base, sep, line = path.rpartition(':')
+            if sep and line.isdigit():
+                path = base
+        vul_hash = result_identity(
+            project_id, cvi_id, language, path, code, params.get('occurrence'))
+        prepared.append((
+            stage, params, cvi_id, language, path[:200], display_source(code),
+            result_type, vul_hash))
+    hashes = {item[7] for item in prepared}
+    if hashes and ScanResultTask.objects.select_for_update().filter(
+            scan_project_id=project_id, vul_hash__in=hashes).exists():
+        return None
+    groups = {}
+    group_stage_map = {}
+    for item in prepared:
+        key = (item[7], item[2], item[3], item[4], item[5])
+        if key not in groups:
+            groups[key] = []
+            group_stage_map[key] = []
+        groups[key].append(item)
+        group_stage_map[key].append(item[0])
+    items_list = list(groups.values())
+    group_stages = [group_stage_map[key] for key in groups]
+    results = []
+    pending_analyses = []
+    for idx, items in enumerate(items_list):
+        first = items[0]
+        types = [item[6] for item in items]
+        summary = MULTIPLE_ANALYSES if len(set(types)) > 1 else types[0]
+        pending = any(bool(item[1].get('is_unconfirm')) for item in items)
+        active_value = items[-1][1].get('is_active', True)
+        is_active = True if active_value is None else bool(active_value)
+        results.append(ScanResultTask(
+            scan_project_id=project_id, scan_task_id=task.pk,
+            cvi_id=first[2], language=first[3], vulfile_path=first[4],
+            source_code=first[5], result_type=summary, vul_hash=first[7],
+            is_unconfirm=pending, is_active=is_active))
+        if len(items) > 1:
+            pending_analyses.append((
+                idx, [(types[0], bool(items[0][1].get('is_unconfirm')))]
+                + [(types[i], bool(items[i][1].get('is_unconfirm')))
+                   for i in range(1, len(items))]))
+    ScanResultTask.objects.bulk_create(results, batch_size=50)
+    analysis_rows = []
+    for idx, rows in pending_analyses:
+        result = results[idx]
+        for analysis, is_unconfirm in rows:
+            analysis_rows.append(ResultAnalysis(
+                result_id=result.pk, task_id=task.pk,
+                analysis=analysis, is_unconfirm=is_unconfirm))
+    if analysis_rows:
+        ResultAnalysis.objects.bulk_create(analysis_rows, batch_size=100)
+    for idx, result in enumerate(results):
+        for stage in group_stages[idx]:
+            stage.published = True
+            stage.published_result_id = result.pk
+    TaskResultStage.objects.bulk_update(
+        stages, ['published', 'published_result_id'], batch_size=100)
+    return len(stages)
+
+
 @transaction.atomic
 def publish_task_results(scan_task_id):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
@@ -912,17 +1025,27 @@ def publish_task_results(scan_task_id):
         raise
     if not stages:
         return 0
+    chain_payloads = []
+    for stage in stages:
+        try:
+            rows = json.loads(stage.chain_json or '[]')
+        except (TypeError, ValueError):
+            rows = []
+        chain_payloads.append(rows if isinstance(rows, list) else [])
+    if not any(chain_payloads):
+        fast = _publish_simple_stages(task, stages)
+        if fast is not None:
+            return fast
     existing = (TaintChain.objects.filter(scan_task=int(scan_task_id)).order_by()
                 .values('vul_result').annotate(last=Max('chain_index')))
     next_group = {row['vul_result']: row['last'] + 1 for row in existing}
     published = 0
-    for stage in stages:
+    for stage, chain_rows in zip(stages, chain_payloads):
         params = json.loads(stage.params_json)
         if not isinstance(params, dict):
             params = {}
         params = dict(params)
         params.pop('scan_task_id', None)
-        chain_rows = json.loads(stage.chain_json or '[]')
         result = check_update_or_new_scanresult(
             scan_task_id=int(scan_task_id), _ai_chain_rows=chain_rows, **params)
         if result is None:

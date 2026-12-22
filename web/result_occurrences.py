@@ -2,7 +2,7 @@
 from collections import defaultdict
 
 from utils.log import logger
-from web.index.models import (ScanTask, _stage_scan_result,
+from web.index.models import (ScanTask, _stage_scan_result, _stage_scan_results,
                               check_update_or_new_scanresult, publish_task_results)
 
 
@@ -83,11 +83,14 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
     if chain_writer is not None:
         chain_writer.staged = True
     try:
+        prepared = []
         for row in findings:
             params = row.to_db_params(target_directory=target)
             if row in positions:
                 params['occurrence'] = positions[row]
-            stage = _stage_scan_result(task_id, params)
+            prepared.append((row, params))
+        stages = _stage_scan_results(task_id, [params for _, params in prepared])
+        for (row, _params), stage in zip(prepared, stages):
             if row.chain and chain_writer is not None:
                 chain_writer.append(stage.pk, row.chain)
     finally:
