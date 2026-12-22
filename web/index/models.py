@@ -224,45 +224,95 @@ class ProjectVendors(models.Model):
 
 
 def update_and_new_project_vendor(project_id, name, version, language, source=None, ext=None):
+    active_task = current_active_execution_task()
+    if active_task is not None:
+        task = (ScanTask.objects.filter(pk=int(active_task))
+                .only('project_id', 'is_finished', 'execution_attempt').first())
+        context_attempt = current_execution_attempt(active_task)
+        if (task is not None and int(task.project_id or 0) == int(project_id or 0)
+                and task.is_finished == 2 and context_attempt
+                and (task.execution_attempt or '') == context_attempt):
+            with transaction.atomic():
+                locked = ScanTask.objects.select_for_update().get(pk=task.pk)
+                try:
+                    declarations = json.loads(locked.vendor_declarations or '[]')
+                except (TypeError, ValueError):
+                    declarations = []
+                item = {
+                    'name': name, 'version': version, 'language': language,
+                    'source': (source or '').strip() or None, 'ext': ext,
+                }
+                key = (item['name'], item['language'], item['source'] or '')
+                declarations = [
+                    old for old in declarations
+                    if (old.get('name'), old.get('language'),
+                        (old.get('source') or '').strip()) != key
+                ]
+                declarations.append(item)
+                locked.vendor_declarations = json.dumps(
+                    declarations, ensure_ascii=False, default=str)
+                locked.save(update_fields=['vendor_declarations'])
+            return True
+        # 处于失效执行上下文的回调不得绕过暂存直接修改项目清单。
+        return False
+    return _upsert_project_vendor(project_id, name, version, language, source, ext)
+
+
+def _upsert_project_vendor(project_id, name, version, language, source=None, ext=None):
     source = source or ""
     hash = md5("{},{},{},{}".format(project_id, name, language, source))
-    vendor = ProjectVendors.objects.filter(project_id=project_id, name=name, language=language).first()
-
-    if vendor:
-        # 兼容性处理，如果source未指定，先更新source进去
-        if not vendor.source:
-            vendor.version = version
-            vendor.source = source or None
-            vendor.ext = ext
-            vendor.version = version
-
-            try:
-                vendor.save()
-            except IntegrityError:
-                logger.warn("[Model Save] vendor model not changed")
-
+    base = ProjectVendors.objects.filter(
+        project_id=project_id, name=name, language=language)
+    if source:
+        vendor = base.filter(source=source).first()
     else:
-        vendor = ProjectVendors.objects.filter(project_id=project_id, hash=hash).first()
+        vendor = base.filter(models.Q(source__isnull=True) | models.Q(source='')).first()
+    if vendor is None:
+        vendor = ProjectVendors.objects.filter(
+            project_id=project_id, hash=hash).first()
 
     if vendor:
+        changed = False
         if vendor.version != version and version != 'unknown':
             logger.debug("[Vendors] Component {} update to version {}".format(name, version))
-
             vendor.version = version
-            if source and not vendor.source:
-                vendor.source = source
-            if ext and not vendor.ext:
-                vendor.ext = ext
+            changed = True
+        if source and not vendor.source:
+            vendor.source = source
+            changed = True
+        if ext and not vendor.ext:
+            vendor.ext = ext
+            changed = True
+        if changed:
             try:
                 vendor.save()
             except IntegrityError:
                 logger.warn("[Model Save] vendor model not changed")
-
     else:
-        v = ProjectVendors(project_id=project_id, name=name, version=version, language=language, source=source or None, ext=ext)
+        v = ProjectVendors(project_id=project_id, name=name, version=version,
+                           language=language, source=source or None, ext=ext)
         v.save()
-
     return True
+
+
+def apply_task_vendor_declarations(task_id):
+    task = ScanTask.objects.filter(pk=int(task_id)).only(
+        'project_id', 'vendor_declarations').first()
+    if not task or not task.vendor_declarations:
+        return 0
+    try:
+        declarations = json.loads(task.vendor_declarations)
+    except (TypeError, ValueError):
+        return 0
+    applied = 0
+    for item in declarations:
+        if not isinstance(item, dict) or not item.get('name'):
+            continue
+        _upsert_project_vendor(
+            task.project_id, item.get('name'), item.get('version'),
+            item.get('language') or '', item.get('source'), item.get('ext'))
+        applied += 1
+    return applied
 
 
 class VendorVulns(models.Model):
@@ -1301,6 +1351,9 @@ def publish_task_results(scan_task_id, execution_attempt=None):
         if not installed:
             return 0
         raise
+    if apply_task_vendor_declarations(scan_task_id):
+        ScanTask.objects.filter(pk=int(scan_task_id)).update(
+            vendor_declarations='[]')
     if not stages:
         return 0
     chain_payloads = []
