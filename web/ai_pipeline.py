@@ -158,7 +158,7 @@ def analyze_vul_object(vul, chain_text, rule_desc):
                     (data.get("fix") or "")[:2000], sev,
                     expected_task_id=request_task,
                     expected_evidence_version=request_evidence)
-    return True, verdict
+    return getattr(vul, '_ai_write_status', '') in ('saved', 'history'), verdict
 
 
 def _pattern_hash(code):
@@ -246,19 +246,23 @@ def _triage_project_inner(project_id, cap=60):
                 source = seen_hash_verdicts[h]
                 for m in group:
                     save_inherited_ai_verdict(m, source, inherited=True)
-                ok_count += len(group)
+                    if getattr(m, '_ai_write_status', '') == 'saved':
+                        ok_count += 1
                 continue
             try:
-                _, verdict = analyze_vul_object(
+                saved, verdict = analyze_vul_object(
                     rep, chain_of(rep), rule_map.get(cvi_id, "")) \
                     if len(group) == 1 else \
                     _analyze_cluster(rep, chain_of(rep), rule_map.get(cvi_id, ""), len(group))
-                seen_hash_verdicts[h] = rep
-                rep_done_hashes.add(h)
-                # 同 hash 其余成员直接继承
-                for m in group[1:]:
-                    save_inherited_ai_verdict(m, rep, inherited=True)
-                ok_count += len(group)
+                if saved:
+                    seen_hash_verdicts[h] = rep
+                    rep_done_hashes.add(h)
+                    ok_count += 1
+                    # 同 hash 其余成员直接继承
+                    for m in group[1:]:
+                        save_inherited_ai_verdict(m, rep, inherited=True)
+                        if getattr(m, '_ai_write_status', '') == 'saved':
+                            ok_count += 1
                 consecutive_failures = 0
             except Exception as e:
                 consecutive_failures += 1
@@ -298,7 +302,7 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
                     (data.get("fix") or "")[:2000], sev,
                     expected_task_id=request_task,
                     expected_evidence_version=request_evidence)
-    return True, verdict
+    return getattr(vul, '_ai_write_status', '') in ('saved', 'history'), verdict
 
 
 def _pending_triage_rows(project_id):

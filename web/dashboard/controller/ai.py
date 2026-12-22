@@ -96,8 +96,9 @@ class AiVulAnalyzeView(View):
                 "#%s %s %s:%s  %s" % (r.chain_index, r.node_label, r.file_path,
                                        r.lineno, (r.source_code or "")[:120])
                 for r in rows)
-            analyze_vul_object(vul, chain_text, rule_desc)
-            return {"verdict": vul.ai_verdict, "confidence": vul.ai_confidence,
+            saved, verdict = analyze_vul_object(vul, chain_text, rule_desc)
+            return {"saved": bool(saved), "verdict": vul.ai_verdict,
+                    "confidence": vul.ai_confidence,
                     "reasoning": vul.ai_reasoning, "fix": vul.ai_fix,
                     "severity_adjust": vul.ai_severity_adjust}
 
