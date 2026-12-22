@@ -80,6 +80,45 @@ def triage_write_allowed():
             and lease is not None and lease > timezone.now())
 
 
+def triage_claim_active():
+    context = _TRIAGE_OWNER.get()
+    if context is None:
+        return True
+    job_id, owner = context
+    row = (AiTriageQueue.objects.filter(pk=job_id)
+           .values_list('owner_token', 'status', 'lease_expires_at').first())
+    if not row:
+        return False
+    token, status, lease = row
+    return (token == owner and status == 'running'
+            and lease is not None and lease > timezone.now())
+
+
+def renew_triage_lease(seconds=300):
+    from datetime import timedelta
+    context = _TRIAGE_OWNER.get()
+    if context is None:
+        return True
+    job_id, owner = context
+    now = timezone.now()
+    return bool(AiTriageQueue.objects.filter(
+        pk=job_id, owner_token=owner, status='running',
+        lease_expires_at__gt=now
+    ).update(lease_expires_at=now + timedelta(seconds=seconds), updated_at=now))
+
+
+def record_triage_progress(delta=1):
+    context = _TRIAGE_OWNER.get()
+    if context is None:
+        return False
+    job_id, owner = context
+    now = timezone.now()
+    return bool(AiTriageQueue.objects.filter(
+        pk=job_id, owner_token=owner, status='running',
+        lease_expires_at__gt=now
+    ).update(processed=models.F('processed') + int(delta), updated_at=now))
+
+
 def md5(content):
     """
     MD5 Hash

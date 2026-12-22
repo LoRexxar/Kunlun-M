@@ -228,7 +228,9 @@ def _cluster_representative_prompt(vul, chain_text, rule_desc, member_count):
 def _triage_project_inner(project_id, cap=60):
     """对一个项目的未分析漏洞做批量 AI 分诊（判例 few-shot + 簇共享判定）。"""
     from web.index.models import (Rules, ScanResultTask,
-                                  save_inherited_ai_verdict)
+                                  save_inherited_ai_verdict,
+                                  triage_claim_active, renew_triage_lease,
+                                  record_triage_progress)
     from web.result_chains import chain_map
     from django.db.models import Q
 
@@ -260,8 +262,9 @@ def _triage_project_inner(project_id, cap=60):
     seen_hash_verdicts = {}  # vul_hash -> (verdict, reasoning 摘要)：同 hash 直接复用，不再调 API
 
     clusters = _cluster_vuls(vuls)
+    stop_all = False
     for (cvi_id, fpath), members in clusters.items():
-        if consecutive_failures >= 3:
+        if stop_all or consecutive_failures >= 3:
             logger.warning("AI triage circuit-break: %d consecutive failures", consecutive_failures)
             break
 
@@ -272,15 +275,24 @@ def _triage_project_inner(project_id, cap=60):
 
         rep_done_hashes = set()
         for h, group in hash_groups.items():
-            if consecutive_failures >= 3:
+            if stop_all or consecutive_failures >= 3:
+                break
+            if not triage_claim_active():
+                stop_all = True
                 break
             rep = group[0]
             if h in seen_hash_verdicts:
                 source = seen_hash_verdicts[h]
+                saved_any = False
                 for m in group:
                     save_inherited_ai_verdict(m, source, inherited=True)
                     if getattr(m, '_ai_write_status', '') == 'saved':
                         ok_count += 1
+                        saved_any = True
+                        record_triage_progress(1)
+                if not triage_claim_active() or (saved_any and not renew_triage_lease()):
+                    stop_all = True
+                    break
                 continue
             try:
                 saved, verdict = analyze_vul_object(
@@ -291,12 +303,17 @@ def _triage_project_inner(project_id, cap=60):
                     seen_hash_verdicts[h] = rep
                     rep_done_hashes.add(h)
                     ok_count += 1
+                    record_triage_progress(1)
                     # 同 hash 其余成员直接继承
                     for m in group[1:]:
                         save_inherited_ai_verdict(m, rep, inherited=True)
                         if getattr(m, '_ai_write_status', '') == 'saved':
                             ok_count += 1
+                            record_triage_progress(1)
                 consecutive_failures = 0
+                if not triage_claim_active() or not renew_triage_lease():
+                    stop_all = True
+                    break
             except Exception as e:
                 consecutive_failures += 1
                 logger.warning("AI triage failed for vul %s (cluster %s/%s): %s",
@@ -352,9 +369,13 @@ def _pending_triage_snapshot(project_id):
     from web.index.models import result_ai_evidence_versions_batch
     pending = []
     first_task = None
-    rows = list(_pending_triage_rows(project_id))
+    from web.index.models import ScanResultTask
+    rows = list(ScanResultTask.objects.filter(
+        scan_project_id=project_id, is_active=1).order_by('pk'))
     versions = result_ai_evidence_versions_batch(rows)
     for row in rows:
+        if row.ai_verdict and not row.ai_needs_review:
+            continue
         task_id = int(row.scan_task_id)
         evidence = versions.get(int(row.id), '')
         pending.append([int(row.id), task_id, evidence])
@@ -362,8 +383,10 @@ def _pending_triage_snapshot(project_id):
             first_task = task_id
     if not pending:
         return None, 0, None
+    identity = [[int(row.id), int(row.scan_task_id),
+                 versions.get(int(row.id), '')] for row in rows]
     key = hashlib.sha256(json.dumps(
-        pending, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:64]
+        identity, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()[:64]
     return key, len(pending), first_task
 
 
@@ -432,6 +455,8 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
     if not claim:
         return
     job_id, job_key, owner = claim
+    start_processed = int(
+        Q.objects.filter(pk=job_id).values_list('processed', flat=True).first() or 0)
     owner_context = set_triage_owner(job_id, owner)
 
     total = 0
@@ -487,6 +512,8 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
                     and row.lease_expires_at > now):
                 remaining = _pending_triage_rows(project_id).count()
                 row.processed = total
+                row.processed = max(int(row.processed or 0),
+                                    start_processed + int(total or 0))
                 if error or remaining:
                     row.status = "error"
                     row.error = error or "仍有待处理结果"
