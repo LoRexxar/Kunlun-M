@@ -49,11 +49,50 @@ def all_vote_events():
 
 
 def valid_votes(events=None):
-    return list(_votes(events if events is not None else all_vote_events().iterator()))
+    from web.index.models import ScanResultTask
+    rows = list(events) if events is not None else list(all_vote_events())
+    ordered = sorted(rows, key=lambda item: item.get('id') or 0)
+    canonical_event = {}
+    for event in ordered:
+        origin = event.get('origin_key') or ''
+        if origin and origin not in canonical_event:
+            canonical_event[origin] = event
+    actor_latest = {}
+    overall_latest = {}
+    for event in ordered:
+        if event.get('source') in ('migration', 'inherit-rescan'):
+            continue
+        actor_latest[(event['vul_id'], event.get('actor') or '')] = event
+        overall_latest[event['vul_id']] = event
+    canonical_ids = {event['vul_id'] for event in canonical_event.values()}
+    origin_results = (ScanResultTask.objects.only(
+        'id', 'verification_status', 'is_active')
+        .in_bulk(canonical_ids) if canonical_ids else {})
+    origin_invalid = set()
+    for origin, original in canonical_event.items():
+        vul_id = original['vul_id']
+        actor = original.get('actor') or ''
+        original_id = original.get('id')
+        latest = actor_latest.get((vul_id, actor))
+        if latest is not None and original_id is not None and latest.get('id') != original_id:
+            origin_invalid.add(origin)
+            continue
+        latest_overall = overall_latest.get(vul_id)
+        if latest_overall is not None and latest_overall.get('source') == 'undo':
+            origin_invalid.add(origin)
+            continue
+        result = origin_results.get(vul_id)
+        if result is not None and (
+                not result.is_active
+                or (result.verification_status or '')
+                not in ('', original.get('new_status') or '')):
+            origin_invalid.add(origin)
+    return list(_votes(rows, origin_invalid=origin_invalid))
 
 
-def _votes(events):
+def _votes(events, origin_invalid=None):
     """输入按事件号倒序，撤销和复制事件均不能作为独立判定。"""
+    origin_invalid = origin_invalid or set()
     revoked_vuls = set()
     revoked_keys = set()
     seen = set()
@@ -64,6 +103,8 @@ def _votes(events):
             continue
         origin = event.get('origin_key') or ''
         if origin:
+            if origin in origin_invalid:
+                continue
             if origin in seen_origins:
                 continue
             seen_origins.add(origin)

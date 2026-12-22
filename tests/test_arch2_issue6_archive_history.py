@@ -152,4 +152,47 @@ class ArchiveHistoryTests(TestCase):
         other_project, other_task, other_result = self.make_project('独立判定')
         record_event(other_result.pk, '', 'fp', 'human', actor='乙', notes='独立复核',
                      vul=other_result)
+        ScanResultTask.objects.filter(pk=other_result.pk).update(
+            verification_status='fp', verified_by='乙')
         self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 2)
+
+    def test_revoked_original_invalidates_archived_copy_vote(self):
+        project, task, result = self.make_project('归档撤销')
+        record_event(result.pk, '', 'fp', 'human', actor='甲', vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            verification_status='fp', verified_by='甲')
+        event = VerdictEvent.objects.get(vul_id=result.pk)
+        pat = event.pattern_hash or _norm_pattern(result.source_code)
+        archive = self.export(project.id)
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            report = import_export.import_project(archive)
+        copy = ScanResultTask.objects.get(scan_project_id=report['new_project_id'])
+        self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 1)
+        record_event(result.pk, 'fp', 'unknown', 'human', actor='甲', vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(verification_status='unknown')
+        self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 0)
+        self.assertFalse(build_suggestion_index()['exact'])
+        # 副本自身的历史与回放仍保留，独立人工操作仍可投票。
+        self.assertEqual(copy.verification_status, 'fp')
+        self.assertEqual(fold_status(copy.pk), 'fp')
+        other_project, _, other = self.make_project('撤销后独立')
+        record_event(other.pk, '', 'fp', 'human', actor='乙', vul=other)
+        ScanResultTask.objects.filter(pk=other.pk).update(
+            verification_status='fp', verified_by='乙')
+        self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 1)
+
+    def test_import_without_original_still_counts_copy_vote(self):
+        project, task, result = self.make_project('独立导入库')
+        record_event(result.pk, '', 'fp', 'human', actor='甲', vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            verification_status='fp', verified_by='甲')
+        event = VerdictEvent.objects.get(vul_id=result.pk)
+        pat = event.pattern_hash or _norm_pattern(result.source_code)
+        archive = self.export(project.id)
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            report = import_export.import_project(archive)
+        copy = ScanResultTask.objects.get(scan_project_id=report['new_project_id'])
+        VerdictEvent.objects.filter(vul_id=result.pk).delete()
+        ScanResultTask.objects.filter(pk=result.pk).delete()
+        self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 1)
+        self.assertEqual(fold_status(copy.pk), 'fp')
