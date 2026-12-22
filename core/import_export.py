@@ -372,6 +372,7 @@ def import_project(archive_path, force=False):
         warnings = []
         graph_unreadable = []
         missing_evidence = []
+        isolated_results = []
 
 
         if not project_data or not scantasks_data:
@@ -483,13 +484,17 @@ def import_project(archive_path, force=False):
                         'reason': '项目编号变化后缺少完整原身份证据（截断正文或源位置）',
                         'old_vul_hash': old_hash,
                     })
+                    new_hash = md5('unresolved-identity:{}:{}:{}:{}'.format(
+                        new_project_id, old_rid, old_hash, stored_path))
+                else:
+                    new_hash = with_old_project
                 # 映射到新的 ID
                 fields['scan_project_id'] = new_project_id
                 mapped_scan = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
                 if not mapped_scan:
                     warnings.append('result {} 缺少对应任务 {}'.format(old_rid, old_scan_id))
                 fields['scan_task_id'] = mapped_scan
-                fields['vul_hash'] = with_old_project
+                fields['vul_hash'] = new_hash
                 fields['ai_evidence_version'] = ''
                 old_source = fields.get('ai_source_task_id')
                 if old_source:
@@ -500,6 +505,12 @@ def import_project(archive_path, force=False):
                 if old_rid is not None:
                     result_id_map[int(old_rid)] = new_r.id
                     imported_results[int(old_rid)] = new_r
+                    if not exact_identity:
+                        isolated_results.append({
+                            'old_result_id': old_rid,
+                            'new_result_id': new_r.id,
+                            'reason': 'identity_unresolved',
+                        })
                 results_imported += 1
 
             logger.info("[IMPORT]   Imported {} results".format(results_imported))
@@ -805,6 +816,7 @@ def import_project(archive_path, force=False):
         "missing_files": missing_files if 'missing_files' in dir() else [],
         "missing_sections": missing_sections if 'missing_sections' in dir() else [],
         "missing_evidence": missing_evidence if 'missing_evidence' in dir() else [],
+        "isolated_results": isolated_results if 'isolated_results' in dir() else [],
         "warnings": warnings if 'warnings' in dir() else [],
         "complete": complete,
         "incomplete": not complete,
