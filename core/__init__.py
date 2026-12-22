@@ -667,7 +667,7 @@ def main():
             from django.db.models import Q
             active = active.filter(Q(pid=None) | Q(pid=os.getpid()), options_json=s.options_json)
         Running(sid).status({'status': 'running', 'report': ''})
-        cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file)
+        cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file, skip_display=True)
 
         from django.db import transaction
         with transaction.atomic():
@@ -678,6 +678,10 @@ def main():
             publish_task_results(int(s.pk))
 
         active = None
+        try:
+            cli.display_result(int(s.pk))
+        except Exception:
+            logger.warning("[INIT] display result failed.", exc_info=True)
 
         # AI 自动分诊入队（web 界面深度接入；任何异常不得影响扫描结果）
         # Fix 132 (CVE-2026-111217 战役): CLI 扫描结束后的自动 triage 在

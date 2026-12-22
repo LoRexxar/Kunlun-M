@@ -143,7 +143,10 @@ def main(argv):
         settings.WITH_VENDOR = bool(args.with_vendor) and (not args.without_vendor)
 
         from django.utils import timezone
-        from web.index.models import ScanTask, Rules, VendorVulns, get_and_check_scantask_project_id
+        from web.index.models import (ScanTask, Rules, VendorVulns,
+                                      get_and_check_scantask_project_id,
+                                      publish_task_results)
+        from django.db import transaction
         from core import cli as core_cli
         from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
@@ -189,6 +192,7 @@ def main(argv):
                 bool(args.unprecom),
                 None,   # template_path
                 True,   # no_cache — always rebuild graph in CI
+                skip_display=True,
             )
         except Exception as e:
             s.is_finished = 0
@@ -198,10 +202,22 @@ def main(argv):
             s.save()
             raise
 
-        s.is_finished = 1
-        s.finished_at = timezone.now()
-        s.exit_code = 0
-        s.save()
+        try:
+            with transaction.atomic():
+                s.is_finished = 1
+                s.finished_at = timezone.now()
+                s.exit_code = 0
+                s.save()
+                publish_task_results(s.id)
+        except Exception as e:
+            ScanTask.objects.filter(pk=s.pk).update(
+                is_finished=0, finished_at=timezone.now(), exit_code=-1,
+                error_message=str(e)[:2000])
+            raise
+        try:
+            core_cli.display_result(s.id)
+        except Exception:
+            pass
 
         project_id = get_and_check_scantask_project_id(s.id)
         results = _task_results(s, args.include_unconfirm)

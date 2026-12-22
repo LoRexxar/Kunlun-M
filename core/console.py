@@ -40,7 +40,7 @@ from core.engine import Running
 
 from web.index.models import ScanTask, ScanResultTask, Rules, FrameworkTamper, NewEvilFunc
 from web.index.models import TaintChain
-from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult, check_and_new_project_id
+from web.index.models import get_and_check_scantask_project_id, get_and_check_scanresult, check_and_new_project_id, publish_task_results
 
 
 def readline_available():
@@ -1562,6 +1562,7 @@ Tamper Name:
 
             s.is_finished = 1
             s.save()
+            publish_task_results(s.id)
             t2 = time.time()
             logger.info('[INIT] Done! Consume Time:{ct}s'.format(ct=t2 - t1))
 

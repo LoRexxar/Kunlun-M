@@ -226,7 +226,7 @@ def display_result(scan_id, is_ask=False):
         logger.info("[MainThread] Scan id {} has no Result.".format(scan_id))
 
 
-def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False, php_entry_file=None):
+def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False, php_entry_file=None, skip_display=False):
     """
     Start CLI
     :param black_path: 
@@ -380,7 +380,8 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         Running(s_sid).data(receipt)
         if receipt['code'] != 1001:
             raise RuntimeError(receipt['msg'])
-        display_result(task_id)
+        if not skip_display:
+            display_result(task_id)
 
     except Exception:
         if receipt is None:
@@ -582,4 +583,3 @@ def search_project(search_type, keyword, keyword_value, with_vuls=False):
                 logger.info("Vendor {}:{} Vul List:\n{}".format(keyword, keyword_value, table2))
 
     return True
-
