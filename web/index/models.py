@@ -1297,8 +1297,13 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
         task = None
     if task is not None and scan_task_id is not None:
         context_attempt = current_execution_attempt(scan_task_id)
-        if context_attempt and (task.execution_attempt or '') != context_attempt:
-            return None
+        if context_attempt:
+            owner_attempt = task.execution_attempt or ''
+            settled_attempt = getattr(task, 'settled_execution_attempt', '') or ''
+            if owner_attempt != context_attempt and not (
+                    task.is_finished == 1
+                    and settled_attempt == context_attempt):
+                return None
     if task is not None and task.is_finished in (0, -1):
         # 失败/取消后的迟到回执不得改写已发布结果或再把任务写回成功路径。
         return None
