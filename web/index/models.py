@@ -900,8 +900,12 @@ def publish_task_results(scan_task_id):
                       .filter(task_id=int(scan_task_id), published=False)
                       .order_by('sequence', 'id'))
     except OperationalError as exc:
-        # 仅兼容确实未建立暂存表的极简无任务历史库；其余真实读写错误必须传播回滚。
-        if 'no such table' in str(exc).lower() and TaskResultStage._meta.db_table in str(exc):
+        # 仅当 schema 确实未安装暂存表（极简旧库）时视为无暂存；已安装表的读取错误必须上抛。
+        try:
+            installed = TaskResultStage._meta.db_table in connection.introspection.table_names()
+        except Exception:
+            raise exc
+        if not installed:
             return 0
         raise
     if not stages:

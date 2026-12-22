@@ -1,5 +1,6 @@
 """第二批问题1：暂存结构检查不绕过、真实暂存故障回滚与重试、空任务/无任务兼容。"""
 from unittest.mock import Mock, patch
+from django.db.utils import OperationalError
 
 from django.db import connection
 from django.test import TestCase
@@ -124,6 +125,25 @@ class PublicationIsolationTests(TestCase):
         running.save(update_fields=['is_finished'])
         self.assertEqual(TaskResultStage.objects.filter(
             task_id=running.pk, published=True).count(), count)
+
+    def test_stage_table_read_error_with_installed_schema_is_not_swallowed(self):
+        running = ScanTask.objects.create(
+            project_id=self.project.pk, task_name='读表异常', target_path='target',
+            is_finished=2)
+        persist_results(running.pk, '', [make_row('新摘要')], ChainWriter(running.pk, None))
+        stage = TaskResultStage.objects.get(task_id=running.pk)
+        before = self.snapshot()
+        running.is_finished = 1
+        with patch.object(TaskResultStage.objects, 'select_for_update',
+                          side_effect=OperationalError(
+                              'no such table: index_taskresultstage'),
+                          create=True):
+            with self.assertRaises(OperationalError):
+                running.save(update_fields=['is_finished'])
+        running.refresh_from_db()
+        stage.refresh_from_db()
+        self.assertEqual((running.is_finished, stage.published), (2, False))
+        self.assertEqual(self.snapshot(), before)
 
     def test_taskless_persist_keeps_direct_callback_entry(self):
         calls = []
