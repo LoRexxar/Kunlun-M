@@ -189,9 +189,13 @@ def try_dispatch():
             break
         skip_reason = _check_target_too_large(task.target_path) if task.target_path else "Empty target_path."
         if skip_reason:
-            ScanTask.objects.filter(pk=task.pk, started_at=task.started_at).update(
+            current_run(task).update(
                 is_finished=0, finished_at=timezone.now(), exit_code=-1,
                 error_message=skip_reason)
+            release_slot(task.pk)
+            continue
+        # 预检期间可能已被取消并补位；失去本次认领归属后不得再启动原任务。
+        if not current_run(task).exists():
             release_slot(task.pk)
             continue
 
