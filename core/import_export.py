@@ -506,11 +506,18 @@ def import_project(archive_path, force=False):
             for st_data in scantasks_data:
                 fields = _dict_to_model_fields(st_data)
                 old_sid = fields.pop('id', None)
-                if (reuse_existing and old_sid is not None
-                        and ScanTask.objects.filter(
-                            pk=int(old_sid), project_id=new_project_id).exists()):
-                    scan_id_map[int(old_sid)] = int(old_sid)
-                    continue
+                if reuse_existing and old_sid is not None:
+                    existing_task = ScanTask.objects.filter(
+                        pk=int(old_sid), project_id=new_project_id).first()
+                    identity_keys = (
+                        'task_name', 'target_path', 'parameter_config',
+                        'source_type', 'source_archive', 'source_dir')
+                    if (existing_task is not None
+                            and all((getattr(existing_task, key, None) or '')
+                                    == (fields.get(key, None) or '')
+                                    for key in identity_keys)):
+                        scan_id_map[int(old_sid)] = int(old_sid)
+                        continue
                 # 设置新的 project_id，生成新的 visit_token
                 fields['project_id'] = new_project_id
                 fields['visit_token'] = str(uuid.uuid4())
@@ -601,6 +608,14 @@ def import_project(archive_path, force=False):
                 if reuse_existing and old_rid is not None:
                     matches = list(ScanResultTask.objects.filter(
                         scan_project_id=new_project_id, vul_hash=new_hash)[:2])
+                    if len(matches) > 1:
+                        warnings.append(
+                            '结果 {} 在目标项目存在多个同身份记录，保守跳过'.format(old_rid))
+                        missing_evidence.append({
+                            'old_result_id': old_rid,
+                            'reason': '目标项目已有重复身份，无法确定合并对象',
+                        })
+                        continue
                     if len(matches) == 1:
                         existing_result = matches[0]
                         archive_status = fields.get('verification_status') or ''
@@ -981,7 +996,8 @@ def import_project(archive_path, force=False):
                     missing_files.append('workspace/{}/{}'.format(old_sid, missing))
 
         logger.info("[IMPORT]   Copied {} workspace files".format(graphs_copied))
-        pre_counts_match = (
+        # 报告构造、最终有效批次凭据与可见数据在同一事务内提交。
+        base_counts_match = (
             results_imported == len(results_data)
             and analyses_imported == len(analyses_data)
             and ai_triages_imported == len(ai_triages_data)
@@ -990,16 +1006,63 @@ def import_project(archive_path, force=False):
             and (manifest.get("analyses_count") is None
                  or int(manifest.get("analyses_count", 0)) == analyses_imported)
             and (manifest.get("ai_triages_count") is None
-                 or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported))
-        pre_snapshot_complete = not (
-            missing_files or graph_unreadable
-            or [s for s in missing_sections if s != 'verdict_events']
+                 or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported)
+        )
+        events_counts_match = (
+            verdict_events_imported == len(verdict_events_data)
+            and (manifest.get("verdict_events_count") is None
+                 or int(manifest.get("verdict_events_count", 0)) == verdict_events_imported)
+        )
+        counts_match = base_counts_match and events_counts_match
+        snapshot_issues = [s for s in missing_sections if s != 'verdict_events']
+        snapshot_complete = not (
+            missing_files or graph_unreadable or snapshot_issues
             or missing_chain_refs or missing_evidence or warnings
-            or not pre_counts_match)
+            or not base_counts_match)
+        history_complete = bool(
+            audit_history_included and events_counts_match
+            and missing_history_refs == 0)
+        complete = snapshot_complete and history_complete
+        if not counts_match:
+            warnings.append('导入条数与归档清单不一致')
+        report = {
+            "project_name": old_project_name,
+            "old_project_id": old_project_id,
+            "new_project_id": new_project_id,
+            "scans_imported": len(scantasks_data),
+            "results_expected": len(results_data),
+            "results_imported": results_imported if 'results_imported' in dir() else 0,
+            "analyses_expected": len(analyses_data),
+            "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
+            "ai_triages_expected": len(ai_triages_data),
+            "ai_triages_imported": ai_triages_imported if 'ai_triages_imported' in dir() else 0,
+            "newevilfuncs_imported": len(newevilfuncs_data),
+            "vendors_imported": len(vendors_data),
+            "taint_chain_rows_imported": tc_rows_imported if 'tc_rows_imported' in dir() else 0,
+            "verdict_events_expected": len(verdict_events_data),
+            "verdict_events_imported": verdict_events_imported,
+            "missing_history_refs": missing_history_refs,
+            "audit_history_included": audit_history_included,
+            "history_complete": history_complete,
+            "snapshot_complete": snapshot_complete,
+            "missing_chain_refs": missing_chain_refs if 'missing_chain_refs' in dir() else 0,
+            "graph_files_copied": graphs_copied if 'graphs_copied' in dir() else 0,
+            "graph_readable": graph_readable if 'graph_readable' in dir() else {},
+            "graph_unreadable": graph_unreadable if 'graph_unreadable' in dir() else [],
+            "missing_files": missing_files if 'missing_files' in dir() else [],
+            "missing_sections": missing_sections if 'missing_sections' in dir() else [],
+            "missing_evidence": missing_evidence if 'missing_evidence' in dir() else [],
+            "unfinished_tasks": unfinished_tasks if 'unfinished_tasks' in dir() else [],
+            "isolated_results": isolated_results if 'isolated_results' in dir() else [],
+            "warnings": warnings if 'warnings' in dir() else [],
+            "complete": complete,
+            "incomplete": not complete,
+        }
+
         ImportBatch.objects.update_or_create(
             archive_digest=archive_digest, target_project_id=new_project_id,
             defaults={'old_project_hash': old_project_hash,
-                      'report_json': ''})
+                      'report_json': json.dumps(report, ensure_ascii=False, default=str)})
         if import_atomic is not None:
             import_atomic.__exit__(None, None, None)
             import_atomic = None
@@ -1018,71 +1081,6 @@ def import_project(archive_path, force=False):
         # 清理临时目录
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-    base_counts_match = (
-        results_imported == len(results_data)
-        and analyses_imported == len(analyses_data)
-        and ai_triages_imported == len(ai_triages_data)
-        and (manifest.get("result_count") is None
-             or int(manifest.get("result_count", 0)) == results_imported)
-        and (manifest.get("analyses_count") is None
-             or int(manifest.get("analyses_count", 0)) == analyses_imported)
-        and (manifest.get("ai_triages_count") is None
-             or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported)
-    )
-    events_counts_match = (
-        verdict_events_imported == len(verdict_events_data)
-        and (manifest.get("verdict_events_count") is None
-             or int(manifest.get("verdict_events_count", 0)) == verdict_events_imported)
-    )
-    counts_match = base_counts_match and events_counts_match
-    snapshot_issues = [s for s in missing_sections if s != 'verdict_events']
-    snapshot_complete = not (
-        missing_files or graph_unreadable or snapshot_issues
-        or missing_chain_refs or missing_evidence or warnings
-        or not base_counts_match)
-    history_complete = bool(
-        audit_history_included and events_counts_match
-        and missing_history_refs == 0)
-    complete = snapshot_complete and history_complete
-    if not counts_match:
-        warnings.append('导入条数与归档清单不一致')
-    report = {
-        "project_name": old_project_name,
-        "old_project_id": old_project_id,
-        "new_project_id": new_project_id,
-        "scans_imported": len(scantasks_data),
-        "results_expected": len(results_data),
-        "results_imported": results_imported if 'results_imported' in dir() else 0,
-        "analyses_expected": len(analyses_data),
-        "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
-        "ai_triages_expected": len(ai_triages_data),
-        "ai_triages_imported": ai_triages_imported if 'ai_triages_imported' in dir() else 0,
-        "newevilfuncs_imported": len(newevilfuncs_data),
-        "vendors_imported": len(vendors_data),
-        "taint_chain_rows_imported": tc_rows_imported if 'tc_rows_imported' in dir() else 0,
-        "verdict_events_expected": len(verdict_events_data),
-        "verdict_events_imported": verdict_events_imported,
-        "missing_history_refs": missing_history_refs,
-        "audit_history_included": audit_history_included,
-        "history_complete": history_complete,
-        "snapshot_complete": snapshot_complete,
-        "missing_chain_refs": missing_chain_refs if 'missing_chain_refs' in dir() else 0,
-        "graph_files_copied": graphs_copied if 'graphs_copied' in dir() else 0,
-        "graph_readable": graph_readable if 'graph_readable' in dir() else {},
-        "graph_unreadable": graph_unreadable if 'graph_unreadable' in dir() else [],
-        "missing_files": missing_files if 'missing_files' in dir() else [],
-        "missing_sections": missing_sections if 'missing_sections' in dir() else [],
-        "missing_evidence": missing_evidence if 'missing_evidence' in dir() else [],
-        "unfinished_tasks": unfinished_tasks if 'unfinished_tasks' in dir() else [],
-        "isolated_results": isolated_results if 'isolated_results' in dir() else [],
-        "warnings": warnings if 'warnings' in dir() else [],
-        "complete": complete,
-        "incomplete": not complete,
-    }
-
     logger.info("[IMPORT] Done. Summary: {}".format(
         json.dumps(report, ensure_ascii=False)))
-    ImportBatch.objects.filter(
-        archive_digest=archive_digest, target_project_id=new_project_id
-    ).update(report_json=json.dumps(report, ensure_ascii=False, default=str))
     return report
