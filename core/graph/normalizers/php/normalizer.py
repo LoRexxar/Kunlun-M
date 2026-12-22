@@ -244,8 +244,9 @@ def _isolated_property_labels(statements, classes, empty_functions, params=()):
             name = prop.name
             if isinstance(name, phpast.Variable) and isinstance(name.name, str):
                 name = strings.get(name.name)
-            if isinstance(name, str) and '$' + name in objects.get(prop.node.name, ()):
-                return prop.node.name, name
+            instance = objects.get(prop.node.name)
+            if instance and isinstance(name, str) and '$' + name in instance[1]:
+                return instance[0], name
 
     def fixed_member(part):
         key = member(part)
@@ -277,18 +278,22 @@ def _isolated_property_labels(statements, classes, empty_functions, params=()):
             target, value = stmt.node, stmt.expr
             if isinstance(target, phpast.Variable):
                 if (not isinstance(target.name, str) or target.name in reserved
-                        or target.name in objects or target.name in unused or target.name in strings):
+                        or target.name in unused or target.name in strings):
                     return set()
                 if isinstance(value, phpast.New) and not stmt.is_ref:
                     if value.params or not isinstance(value.name, str) or not classes.get(value.name):
                         return set()
-                    objects[target.name] = classes[value.name]
+                    # 普通对象赋值共享实例；再次 new 只替换当前变量所指的实例。
+                    objects[target.name] = (id(value), classes[value.name])
+                elif (not stmt.is_ref and isinstance(value, phpast.Variable)
+                      and isinstance(value.name, str) and value.name in objects):
+                    objects[target.name] = objects[value.name]
+                elif target.name in objects:
+                    return set()
                 elif isinstance(value, str) and not stmt.is_ref:
                     strings[target.name] = value
-                elif (member(value) if stmt.is_ref else
-                      isinstance(value, phpast.Variable) and isinstance(value.name, str)
-                      and value.name in objects):
-                    # 只接受新局部名接收后不再使用，拒绝后续写入、传参和再绑定。
+                elif (member(value) if stmt.is_ref else _simple_selector(value)):
+                    # 无关输入或属性引用只能赋给未使用的新局部名，后续改写仍退出。
                     unused.add(target.name)
                 else:
                     return set()
@@ -305,7 +310,7 @@ def _isolated_property_labels(statements, classes, empty_functions, params=()):
                     and target.name.name not in objects and target.name.name not in unused
                     and target.name.name not in strings):
                 continue
-            if not key or key in writes:
+            if not key:
                 return set()
             # 普通变量或直接下标只作为非固定值保留，不推导来源，也不允许转交对象。
             if not isinstance(value, str) and not simple_input(value):
@@ -320,7 +325,7 @@ def _isolated_property_labels(statements, classes, empty_functions, params=()):
             return set()
         if _fixed_display(value, _simple_selector, fixed_member):
             labels.add(id(stmt))
-        elif not member(value):
+        elif not isinstance(value, str) and not member(value):
             return set()
     return labels
 

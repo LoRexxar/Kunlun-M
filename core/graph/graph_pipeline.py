@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 __all__ = ["build_ast_graph", "load_cached_graph"]
 
 # 第五版在第四版的布尔及格式化文案基础上记录局部对象固定属性输出。
-_PHP_OUTPUT_VERSION = 9
+_PHP_OUTPUT_VERSION = 10
 
 
 # ---------------------------------------------------------------------------
