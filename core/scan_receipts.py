@@ -3,7 +3,7 @@
 
 def aggregate_receipts(shards, file_count, extension_count, target_directory):
     framework = None
-    rows, parts, errors = [], [], []
+    rows, parts, errors, decisions = [], [], [], []
     for language, payload, error in sorted(shards, key=lambda item: item[0]):
         data = payload if isinstance(payload, dict) else {}
         result = data.get('result')
@@ -13,6 +13,14 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         if not isinstance(findings, list) or not all(isinstance(row, dict) and row for row in findings):
             findings = []
             error = error or '缺少有效回执'
+        # 原回执可能没有逐项判定，保留空位以免后续分片的判定错配。
+        details = result.get('decisions')
+        if details is None:
+            details = [None] * len(findings)
+        elif not isinstance(details, list) or len(details) != len(findings):
+            error = error or '判定数量与结果不符'
+            details = [None] * len(findings)
+        decisions.extend(details)
         coverage = result.get('coverage', {})
         if not isinstance(coverage, dict):
             coverage = {}
@@ -38,7 +46,8 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         errors.append('没有语言分片')
     coverage = dict(parts[0]['coverage']) if len(parts) == 1 else {}
     coverage.update(shards=parts, complete=not errors)
-    result = dict(vulnerabilities=rows, language=','.join(p['language'] for p in parts),
+    result = dict(vulnerabilities=rows, decisions=decisions,
+                  language=','.join(p['language'] for p in parts),
                   framework=framework, extension=extension_count, file=file_count,
                   target_directory=target_directory, coverage=coverage,
                   push_rules=sum(p['push_rules'] for p in parts),

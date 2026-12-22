@@ -80,7 +80,7 @@ def run_scan(tmp_path, monkeypatch, caplog):
             assert receipt == {
                 'code': 1001 if ok else 1002,
                 'msg': 'scan finished' if ok else (summary['graph_issue'] or 'analysis_incomplete'),
-                'result': {'vulnerabilities': [], 'language': 'php', 'framework': None,
+                'result': {'vulnerabilities': [], 'decisions': [], 'language': 'php', 'framework': None,
                            'extension': 0, 'file': len(names), 'push_rules': 1,
                            'trigger_rules': 0, 'target_directory': str(tmp_path)}}
         return summary
@@ -145,3 +145,15 @@ def test_partial_receipt_keeps_other_shards(coverage):
     assert task['code'] == 1002 and task['result']['vulnerabilities'] == [{'id': 1}]
     assert not task['result']['coverage']['complete']
     assert [s['complete'] for s in task['result']['coverage']['shards']] == [True, False]
+
+
+def test_shard_decision_order():
+    old = dict(code=1001, result=dict(vulnerabilities=[{'id': '旧'}]))
+    php = dict(code=1001, result=dict(vulnerabilities=[{'id': 1}, {'id': 2}],
+                                      decisions=[{'code': 1}, {'code': 3}]))
+    shards = [('python', old, None), ('php', php, None)]
+    for order in (shards, reversed(shards)):
+        result = aggregate_receipts(order, 1, 1, '示例')['result']
+        assert [row['id'] for row in result['vulnerabilities']] == [1, 2, '旧']
+        assert result['decisions'] == [{'code': 1}, {'code': 3}, None]
+        assert 'decisions' not in result['coverage']

@@ -832,6 +832,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     rules = r.rules(special_rules)
     find_vulnerabilities = []
     occurrence_vertices = {}
+    from Kunlun_M.const import ReceiptDecision
+    decisions = {}
     source_files = files
 
     if len(rules) == 0:
@@ -2044,6 +2046,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     found_unconfirmed = False
                     result = None
                     unconfirmed_result = None
+                    selected_pending = False
                     # ════════ sink-loop segment 3/6: ARG BACKTRACE ════════
                     # (repair context · receiver resolution · per-arg
                     #  parameters_back — the 500-line hot semantic core;
@@ -2893,6 +2896,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         # unconfirm 模式：记录疑似漏洞
                         if found_unconfirmed and is_unconfirm:
                             result = unconfirmed_result
+                            selected_pending = True
                             found_controllable = True
                         elif not arg_vids:
                             # 无参数的 sink（如 rand::thread_rng()）— 跳过 taint 回溯，
@@ -3726,6 +3730,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         continue
 
                     # 构建污点传播链
+                    decision = ReceiptDecision.from_analysis(result, selected_pending=selected_pending)
                     explanation = None
                     if (lang == 'php' and sink_name_lower in ('echo', 'print')
                             and str(matched_rule.svid) in ('1000', '10002')):
@@ -3754,13 +3759,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         rule_name=matched_rule.vulnerability,
                         author=matched_rule.author
                     )
-                    vuln.analysis = result.reason
-                    if explanation:
-                        # 确认状态由原判定推断，不能受展示文字中变量名影响。
-                        original_status = vuln.is_unconfirmed
-                        vuln.analysis = explanation
-                        if vuln.is_unconfirmed != original_status:
-                            vuln.is_unconfirm = original_status
+                    decisions[vuln] = decision
+                    vuln.analysis = explanation or result.reason
                     vuln.chain = chain
                     occurrence_vertices[vuln] = sink_vid
                     find_vulnerabilities.append(vuln)
@@ -3813,6 +3813,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 )
                                 vuln.analysis = r.reason
                                 vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                decisions[vuln] = ReceiptDecision.from_analysis(r)
                                 occurrence_vertices[vuln] = sink_vid
                                 find_vulnerabilities.append(vuln)
                                 logger.debug('[CVI-1006] [GRAPH] sprintf-SQL sentinel found: %s:%s', file_path, lineno)
@@ -3872,6 +3873,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('HTML-entity escape does not neutralize URI schemes in URL-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    decisions[vuln] = ReceiptDecision.from_analysis(r)
                                     occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] url-attr escape sentinel found: %s:%s', _xss_rule.svid, file_path, lineno)
@@ -3959,6 +3961,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('ENT_NOQUOTES escape does not neutralize quote breakout in quoted-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    decisions[vuln] = ReceiptDecision.from_analysis(r)
                                     occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] attr-noquotes escape sentinel found: %s:%s', _xss_rule2.svid, file_path, lineno)
@@ -4092,6 +4095,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
     # 写入数据库（复用旧逻辑）
     trigger_rules = {str(x.id) for x in find_vulnerabilities if x.id}
+    decision_log = []
+    for item in find_vulnerabilities:
+        decision = decisions.get(item) or ReceiptDecision('rule', 'rule_match', False)
+        item.apply_decision(decision)
+        detail = dict(code=decision.code, basis=decision.basis, pending=item.is_unconfirmed)
+        if item.language == 'php':
+            detail['entry'] = ('default' if not php_entry_file else
+                               'explicit' if item.file_path and os.path.realpath(item.file_path)
+                               == os.path.realpath(php_entry_file) else 'other')
+        decision_log.append(detail)
     persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
                     vertices=occurrence_vertices, source_files=source_files,
                     save_result=check_update_or_new_scanresult)
@@ -4119,6 +4132,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         'pb_budget_tripped': budget_tripped,
         'analysis_warnings': sorted(analysis_warnings),
     }
+    if decision_log:
+        coverage['pending_count'] = sum(d['pending'] for d in decision_log)
+    if php_entry_file:
+        coverage['php_entry_explicit'] = True
     logger.info('[SCAN] [COVERAGE] %s', json.dumps(coverage, separators=(',', ':')))
     if s_sid is not None:
         Running(s_sid).data({
@@ -4126,6 +4143,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             'msg': 'scan finished' if complete else (graph_issue or 'analysis_incomplete'),
             'result': {
                 'vulnerabilities': [x.__dict__ for x in find_vulnerabilities],
+                'decisions': decision_log,
                 'language': ",".join(languages),
                 'framework': framework,
                 'extension': extension_count,

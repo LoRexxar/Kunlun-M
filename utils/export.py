@@ -137,8 +137,6 @@ def _normalize_vulnerabilities(vul_list, target_directory):
         location = "{}{}".format(relative_file, "" if line_number is None else ":" + str(line_number))
 
         is_unconfirm = v.get("is_unconfirm")
-        if is_unconfirm is None:
-            is_unconfirm = "unconfirmed" in _safe_str(analysis).lower()
 
         nv = dict(v)
         nv["severity"] = sev

@@ -45,6 +45,10 @@ def test_explicit_entry_labels(tmp_path, monkeypatch):
                             php_entry_file=entry)
         rows = receipts[-1]["result"]["vulnerabilities"]
         assert sorted(int(row["line_number"]) for row in rows) == expected
+        decisions = receipts[-1]["result"]["decisions"]
+        context = "default" if not entry else "other" if entry == wrapper else "explicit"
+        assert [d["entry"] for d in decisions] == [context] * len(rows)
+        assert [d["pending"] for d in decisions] == [r["is_unconfirm"] for r in rows]
 
 
 @pytest.mark.parametrize("old,new,lines", [

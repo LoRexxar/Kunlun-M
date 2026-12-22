@@ -205,6 +205,24 @@ class TaskAnalysisTests(TestCase):
         self.assertIn(['说明乙', '说明甲'], [r.get('analyses') for r in new])
         self.assertEqual(len(self.download(self.a)), 2)
 
+    def test_status_ignores_display_text(self):
+        from Kunlun_M.const import ReceiptDecision
+        from utils.export import _normalize_vulnerabilities
+
+        for code, downgraded, expected in ((1, False, False), (3, False, True), (1, True, True)):
+            decision = ReceiptDecision.from_analysis(SimpleNamespace(code=code), selected_pending=downgraded)
+            for text in ('unconfirmed', '变量 $unconfirmed', '普通翻译'):
+                row = VulnerabilityResult.from_match(('说明.txt', 4, '文字'), 12, 'text')
+                row.analysis = text
+                row.apply_decision(decision)
+                self.assertIs(row.to_db_params()['is_unconfirm'], expected)
+                self.assertIs(_normalize_vulnerabilities([vars(row)], '')[0]['is_unconfirm'], expected)
+                row.is_unconfirm = not expected
+                row.apply_decision(decision)
+                self.assertIs(row.is_unconfirmed, not expected)
+        legacy = {'analysis': 'unconfirmed', 'is_unconfirm': None}
+        self.assertIs(_normalize_vulnerabilities([legacy], '')[0]['is_unconfirm'], False)
+
     def test_chain_only_and_missing_evidence(self):
         row = record(self.b, '只属于乙')
         TaintChain.objects.create(scan_task=self.a.pk, vul_result=row.pk, node_name='步骤')
