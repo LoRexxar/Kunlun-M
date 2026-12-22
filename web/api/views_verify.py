@@ -78,16 +78,13 @@ class TaskVerifyBatchApiView(View):
         task = ScanTask.objects.filter(pk=task_id).first()
         if not task:
             return JsonResponse({"code": 404, "error": "Task not found"})
-        scope = task_queryset(task)
-        writable_ids = list(scope.values_list('id', flat=True))
-        project_id = task.project_id
-        skipped = 0
-        if project_id:
-            skipped = (ScanResultTask.objects.filter(
-                scan_project_id=project_id, is_active=1)
-                .exclude(id__in=writable_ids).count())
+        snapshot = task_queryset(task)
+        snapshot_ids = set(snapshot.values_list('id', flat=True))
+        writable = snapshot.filter(scan_task_id=task.pk)
+        writable_ids = set(writable.values_list('id', flat=True))
+        skipped = len(snapshot_ids - writable_ids)
         rows = review_results(
-            scope, status, actor=verified_by, notes='', source='bulk', mode='api',
+            writable, status, actor=verified_by, notes='', source='bulk', mode='api',
             event_notes='batch verify task %s' % task_id, update_notes=False)
         count = len(rows)
 

@@ -62,7 +62,9 @@ class HistoryScopeTests(TestCase):
         self.assertIn('verification_scope', data)
         old_batch = self.batch(prev, 'fp')
         self.assertEqual((old_batch['count'], old_batch['writable'],
-                          old_batch['skipped']), (1, 1, 0))
+                          old_batch['skipped']), (0, 0, 1))
+        _, old_rows = self.read(prev)
+        self.assertEqual(old_rows[0]['label'], '')
         new_batch = self.batch(cur, 'tp')
         self.assertEqual(new_batch['count'], 1)
         _, old_rows = self.read(prev)
