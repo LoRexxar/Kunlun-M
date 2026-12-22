@@ -30,8 +30,31 @@ if TYPE_CHECKING:
 
 __all__ = ["build_ast_graph", "load_cached_graph"]
 
-# 第五版在第四版的布尔及格式化文案基础上记录局部对象固定属性输出。
-_PHP_OUTPUT_VERSION = 11
+# 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
+# 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
+_GRAPH_BUILD_VERSIONS = {
+    "php": 12,  # 11 -> 12: 大小写函数绑定、成员来源摘要与三元值臂回溯修复
+    "java": 1,
+    "javascript": 1,
+    "typescript": 1,
+    "python": 1,
+    "go": 1,
+    "c": 1,
+    "cpp": 1,
+    "ruby": 1,
+    "rust": 1,
+    "csharp": 1,
+    "kotlin": 1,
+    "lua": 1,
+}
+_DEFAULT_GRAPH_BUILD_VERSION = 1
+# 兼容旧属性名，值来自同一份构建兼容版本表。
+_PHP_OUTPUT_VERSION = _GRAPH_BUILD_VERSIONS["php"]
+
+
+def _graph_build_version(language: str) -> int:
+    return _GRAPH_BUILD_VERSIONS.get((language or "").lower(),
+                                     _DEFAULT_GRAPH_BUILD_VERSION)
 
 
 # ---------------------------------------------------------------------------
@@ -614,6 +637,11 @@ def build_ast_graph(
     graph["incomplete_files"] = applicable - completed
     graph["edges_complete"] = False
     # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
+    built_languages = sorted({lang for lang, cls in normalizer_cache.items() if cls is not None})
+    if built_languages:
+        # 随图持久化每种实际构建语言的版本；读取时逐语言核对，未变更语言互不影响。
+        graph["build_versions"] = {
+            lang: _graph_build_version(lang) for lang in built_languages}
     if normalizer_cache.get("php") is not None:
         graph["php_output_version"] = _PHP_OUTPUT_VERSION
         graph["php_incomplete_files"] = php_incomplete
@@ -831,14 +859,49 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         return None, info
 
     # 只限制复用，不影响 AstGraphIO 对历史任务图的直接读取。
-    if "php" in (scope or info["language"] or "").lower().split(","):
-        if ("php_output_version" not in graph.attributes()
+    graph_attrs = graph.attributes()
+    build_versions = graph["build_versions"] if "build_versions" in graph_attrs else None
+    if not isinstance(build_versions, dict):
+        build_versions = None
+    languages = {
+        lang.strip().lower()
+        for lang in (scope or info["language"] or "").split(",")
+        if lang.strip()
+    }
+    if not languages and build_versions:
+        languages = set(build_versions)
+    if not languages and "php_output_version" in graph_attrs:
+        languages = {"php"}
+    for lang in sorted(languages):
+        expected = _graph_build_version(lang)
+        if lang == "php":
+            # 兼容旧版仅写 php_output_version 的历史产物。
+            legacy = graph["php_output_version"] if "php_output_version" in graph_attrs else None
+            actual = build_versions.get(lang) if build_versions is not None else None
+            if ((legacy is not None and legacy != expected)
+                    or (legacy is None and actual != expected)
+                    or (actual is not None and actual != expected)):
+                info["reason"] = "php_output_version_changed"
+                return None, info
+        elif build_versions is not None:
+            if build_versions.get(lang) != expected:
+                info["reason"] = "build_version_changed"
+                info["language"] = lang
+                return None, info
+        elif expected != _DEFAULT_GRAPH_BUILD_VERSION:
+            # 尚未写入版本表的旧产物只对仍未变更的语言保持可复用。
+            info["reason"] = "build_version_changed"
+            info["language"] = lang
+            return None, info
+
+    if "php" in languages:
+        if ("php_output_version" not in graph_attrs
                 or graph["php_output_version"] != _PHP_OUTPUT_VERSION):
             info["reason"] = "php_output_version_changed"
             return None, info
 
         # 旧版图仍可直接查看。输入摘要和输出版本都不能证明解析完整。
-        incomplete = graph["php_incomplete_files"] if "php_incomplete_files" in graph.attributes() else None
+        incomplete = graph["php_incomplete_files"] if "php_incomplete_files" in graph_attrs else None
         if type(incomplete) is not int or incomplete < 0:
             info["reason"] = "php_coverage_unknown"
             return None, info
