@@ -10,6 +10,8 @@ from core import import_export
 from web.index.models import (Project, ScanResultTask, ScanTask, VerdictEvent,
                               check_update_or_new_scanresult)
 from web.verdict_ledger import fold_status, record_event
+from web.pattern_suggest import _norm_pattern, build_suggestion_index
+from web.verdict_ledger import pattern_verdict_mix
 
 
 class ArchiveHistoryTests(TestCase):
@@ -113,3 +115,41 @@ class ArchiveHistoryTests(TestCase):
         self.assertEqual(VerdictEvent.objects.filter(vul_id=moved.pk).count(), 0)
         # 原项目历史保持不变，旧包不依据当前标签补造事件。
         self.assertEqual(VerdictEvent.objects.filter(vul_id=result.pk).count(), 2)
+
+    def test_archive_copy_does_not_add_independent_votes(self):
+        project, task, result = self.make_project('归档判例复用')
+        record_event(result.pk, '', 'fp', 'human', actor='甲', notes='一次判定',
+                     vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            verification_status='fp', verified_by='甲', verification_notes='一次判定')
+        event = VerdictEvent.objects.get(vul_id=result.pk)
+        pat = event.pattern_hash or _norm_pattern(result.source_code)
+
+        def counts():
+            mix = pattern_verdict_mix(pat, '1000')
+            exact = build_suggestion_index()['exact']
+            return mix['major_n'], exact.get(('1000', pat))
+
+        before = counts()
+        self.assertEqual(before, (1, None))
+        archive = self.export(project.id)
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            first = import_export.import_project(archive)
+            second = import_export.import_project(archive)
+        self.assertEqual(counts(), (1, None))
+        for report in (first, second):
+            copy = ScanResultTask.objects.get(scan_project_id=report['new_project_id'])
+            events = list(VerdictEvent.objects.filter(vul_id=copy.pk).order_by('id'))
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].origin_key, event.origin_key)
+            self.assertEqual((events[0].old_status, events[0].new_status,
+                              events[0].source, events[0].actor, events[0].notes),
+                             ('', 'fp', 'human', '甲', '一次判定'))
+            self.assertEqual((copy.verification_status, copy.verified_by,
+                              copy.verification_notes), ('fp', '甲', '一次判定'))
+            self.assertEqual(fold_status(copy.pk), 'fp')
+        # 独立人工判定仍计票，不能仅按相同正文合并所有项目。
+        other_project, other_task, other_result = self.make_project('独立判定')
+        record_event(other_result.pk, '', 'fp', 'human', actor='乙', notes='独立复核',
+                     vul=other_result)
+        self.assertEqual(pattern_verdict_mix(pat, '1000')['major_n'], 2)

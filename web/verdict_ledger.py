@@ -7,6 +7,7 @@
 - 互斥结论以事件共存：判例冲突不被多数吞掉，而是显式暴露（contested 态）
 """
 from collections import Counter, defaultdict
+import uuid
 
 from django.utils import timezone
 
@@ -30,6 +31,7 @@ def record_event(vul_id, old_status, new_status, source, actor='',
         source=source,
         actor=actor or '',
         notes=(notes or '')[:2000],
+        origin_key=uuid.uuid4().hex,
         cvi_id=vul.cvi_id if vul else '',
         scan_project_id=vul.scan_project_id if vul else 0,
         pattern_hash=pat,

@@ -45,4 +45,3 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
             notes=(event_notes if event_notes is not None else notes), vul=row)
         handled.append(row)
     return handled
-

@@ -43,7 +43,8 @@ def build_suggestion_index():
 def all_vote_events():
     from web.index.models import VerdictEvent
     return (VerdictEvent.objects.all().order_by('-id')
-            .values('vul_id', 'cvi_id', 'pattern_hash', 'new_status',
+            .values('id', 'vul_id', 'cvi_id', 'pattern_hash', 'new_status',
+                    'origin_key',
                     'source', 'actor', 'notes', 'created_at'))
 
 
@@ -56,10 +57,16 @@ def _votes(events):
     revoked_vuls = set()
     revoked_keys = set()
     seen = set()
+    seen_origins = set()
     for event in events:
         source = event.get('source')
         if source in ('migration', 'inherit-rescan'):
             continue
+        origin = event.get('origin_key') or ''
+        if origin:
+            if origin in seen_origins:
+                continue
+            seen_origins.add(origin)
         vul = event['vul_id']
         actor = event.get('actor') or ''
         key = (vul, actor)

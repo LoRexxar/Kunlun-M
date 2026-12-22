@@ -685,7 +685,8 @@ def import_project(archive_path, force=False):
                     notes=fields.get('notes', '') or '',
                     cvi_id=fields.get('cvi_id', '') or '',
                     scan_project_id=new_project_id,
-                    pattern_hash=fields.get('pattern_hash', '') or '')
+                    pattern_hash=fields.get('pattern_hash', '') or '',
+                    origin_key=fields.get('origin_key', '') or '')
                 if created_at:
                     VerdictEvent.objects.filter(pk=event.pk).update(
                         created_at=created_at)

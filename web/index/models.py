@@ -1401,6 +1401,7 @@ class VerdictEvent(models.Model):
     source = models.CharField(max_length=30, choices=SOURCES)
     actor = models.CharField(max_length=80, default='')
     notes = models.TextField(blank=True, default='')
+    origin_key = models.CharField(max_length=64, default='', blank=True, db_index=True)
     cvi_id = models.CharField(max_length=20, default='')
     scan_project_id = models.IntegerField(default=0)
     pattern_hash = models.CharField(max_length=64, default='', help_text='判定时的源码模式指纹')
