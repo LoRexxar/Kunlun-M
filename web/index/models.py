@@ -17,6 +17,7 @@ from utils.log import logger
 from utils.utils import compare_vendor, abstract_version
 
 import json
+import os
 import uuid
 import hashlib
 
@@ -46,6 +47,28 @@ class Project(models.Model):
     project_des = models.TextField(null=True)
     project_origin = models.CharField(max_length=500, null=True)
     project_hash = models.CharField(max_length=32)
+    # 稳定来源标识与核对状态；显示名可重复，历史无名源项目保留待核。
+    project_identity = models.CharField(max_length=500, null=True, blank=True, default=None)
+    identity_status = models.CharField(max_length=20, default='needs_review', db_index=True)
+
+
+def task_project_identity(task):
+    """为任务计算可重复的来源标识；只有真实持久路径或归档可作为来源。"""
+    target = (getattr(task, 'target_path', '') or '').strip()
+    if target:
+        return 'path:' + os.path.normcase(os.path.realpath(os.path.abspath(target)))
+    archive = (getattr(task, 'source_archive', '') or '').strip()
+    if archive:
+        return 'archive:' + archive
+    return 'name:' + (getattr(task, 'task_name', '') or '')
+
+
+def list_identity_review_projects():
+    """列出历史来源信息缺失、需要人工核对的存量项目；不自动改名或改标签。"""
+    return list(Project.objects.filter(identity_status='needs_review')
+                .order_by('project_name', 'id')
+                .values('id', 'project_name', 'project_hash', 'project_identity',
+                        'identity_status', 'project_origin'))
 
 
 def _escape_like(value):
@@ -220,12 +243,15 @@ class ScanTask(models.Model):
         project = Project.objects.filter(id=self.project_id).first()
 
         if not project:
-            project2 = Project.objects.filter(project_hash=md5(self.task_name)).first()
+            identity = task_project_identity(self)
+            identity_hash = md5(identity)
+            project2 = Project.objects.filter(project_hash=identity_hash).first()
 
             if project2:
                 self.project_id = project2.id
             else:
-                p = Project(project_name=self.task_name, project_hash=md5(self.task_name))
+                p = Project(project_name=self.task_name, project_hash=identity_hash,
+                            project_identity=identity, identity_status='verified')
                 p.save()
                 self.project_id = p.id
 
@@ -237,26 +263,45 @@ def get_and_check_scantask_project_id(scantask_id):
     if st.project_id:
         return st.project_id
 
-    p = Project.objects.filter(project_hash=md5(st.task_name)).first()
+    identity = task_project_identity(st)
+    p = Project.objects.filter(project_hash=md5(identity)).first()
     if not p:
-        p = Project(project_name=st.task_name, project_hash=md5(st.task_name))
+        p = Project(project_name=st.task_name, project_hash=md5(identity),
+                    project_identity=identity, identity_status='verified')
         p.save()
 
         st.project_id = p.id
-        st.save()
+        st.save(update_fields=['project_id'])
     return p.id
 
 
 def check_and_new_project_id(scantask_id, task_name, project_origin, project_des=""):
     st = ScanTask.objects.filter(id=scantask_id).first()
-    p = Project.objects.filter(project_hash=md5(task_name)).first()
+    if st is None:
+        return None
+    p = Project.objects.filter(id=st.project_id).first() if st.project_id else None
 
     if not p:
-        p2 = Project(project_name=st.task_name, project_des=project_des, project_hash=md5(task_name), project_origin=project_origin)
-        p2.save()
-
-        st.project_id = p2.id
-        st.save()
+        identity = task_project_identity(st)
+        identity_hash = md5(identity)
+        p = Project.objects.filter(project_hash=identity_hash).first()
+        if not p:
+            p = Project(project_name=task_name, project_des=project_des,
+                        project_hash=identity_hash, project_origin=project_origin,
+                        project_identity=identity, identity_status='verified')
+            p.save()
+        else:
+            p.project_des = project_des
+            p.project_origin = project_origin
+            if not p.project_identity:
+                p.project_identity = identity
+                p.identity_status = 'verified'
+            try:
+                p.save()
+            except IntegrityError:
+                logger.warn("[Model Save] Project model not changed")
+        st.project_id = p.id
+        st.save(update_fields=['project_id'])
     else:
         p.project_des = project_des
         p.project_origin = project_origin

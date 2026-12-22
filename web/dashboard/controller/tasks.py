@@ -275,6 +275,15 @@ class TaskConfigView(View):
             task_name = task.task_name
 
         project_des = (request.POST.get("description", "") or "").strip()
+        project_id = None
+        project_raw = (request.POST.get("project_id", "") or "").strip()
+        if project_raw:
+            try:
+                project_id = int(project_raw)
+            except (TypeError, ValueError):
+                return HttpResponseNotFound("Project Not Found.")
+            if not Project.objects.filter(pk=project_id).exists():
+                return HttpResponseNotFound("Project Not Found.")
 
         options = {
             "language": (request.POST.get("language", "") or "").strip(),
@@ -288,11 +297,14 @@ class TaskConfigView(View):
         }
 
         with transaction.atomic():
+            updates = dict(task_name=task_name, options_json=json.dumps(options, ensure_ascii=False),
+                           last_scan_time=timezone.now(), is_finished=3)
+            if project_id is not None:
+                updates['project_id'] = project_id
             updated = ScanTask.objects.filter(
                 pk=task.pk, is_finished=task.is_finished, options_json=task.options_json,
                 started_at=None, pid=None, target_path=task.target_path,
-            ).update(task_name=task_name, options_json=json.dumps(options, ensure_ascii=False),
-                     last_scan_time=timezone.now(), is_finished=3)
+            ).update(**updates)
             if not updated:
                 return redirect("dashboard:task_detail", task_id=task.pk)
             origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")

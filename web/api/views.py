@@ -95,6 +95,19 @@ def _unavailable(task):
                          "task_status": TASK_STATES.get(task.is_finished, "unknown")})
 
 
+def _requested_project(request):
+    raw = (request.POST.get("project_id", "") or "").strip()
+    if not raw:
+        return 0, None
+    try:
+        project_id = int(raw)
+    except (TypeError, ValueError):
+        return None, JsonResponse({"code": 400, "status": False, "message": "project_id invalid."})
+    if not Project.objects.filter(pk=project_id).exists():
+        return None, JsonResponse({"code": 404, "status": False, "message": "Project not found."})
+    return project_id, None
+
+
 class TaskResultApiView(View):
     """展示当前任务所有结果细节"""
 
@@ -523,6 +536,9 @@ class TaskCreateApiView(View):
     def post(request):
         from Kunlun_M import settings
 
+        project_id, error = _requested_project(request)
+        if error:
+            return error
         allowed_paths = getattr(settings, "WEB_SCAN_ALLOWED_PATHS", [])
         if not allowed_paths:
             return JsonResponse({"code": 403, "status": False, "message": "Path scan not enabled. Configure WEB_SCAN_ALLOWED_PATHS in settings."})
@@ -562,6 +578,7 @@ class TaskCreateApiView(View):
         }
 
         task = ScanTask(
+            project_id=project_id,
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["api", "path", target_path]),
@@ -589,6 +606,9 @@ class TaskCreateWithConfigApiView(View):
         from Kunlun_M import settings
         from web.index.scan_dispatcher import try_dispatch
 
+        project_id, error = _requested_project(request)
+        if error:
+            return error
         allowed_paths = getattr(settings, "WEB_SCAN_ALLOWED_PATHS", [])
         if not allowed_paths:
             return JsonResponse({"code": 403, "status": False, "message": "Path scan not enabled."})
@@ -624,6 +644,7 @@ class TaskCreateWithConfigApiView(View):
         }
 
         task = ScanTask(
+            project_id=project_id,
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["api", "path", target_path]),
