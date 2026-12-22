@@ -155,6 +155,31 @@ def _normalize_vulnerabilities(vul_list, target_directory):
     return normalized
 
 
+def _normalize_vulnerabilities_with_decisions(vul_list, decisions, target_directory):
+    raw = list(vul_list or [])
+    if isinstance(decisions, list) and len(decisions) == len(raw):
+        aligned = list(decisions)
+    else:
+        aligned = [None] * len(raw)
+    marked = []
+    for index, item in enumerate(raw):
+        if isinstance(item, dict):
+            copy = dict(item)
+        else:
+            try:
+                copy = dict(vars(item))
+            except TypeError:
+                copy = {'value': item}
+        copy['_raw_order'] = index
+        marked.append(copy)
+    normalized = _normalize_vulnerabilities(marked, target_directory)
+    decisions_out = []
+    for item in normalized:
+        index = item.pop('_raw_order', None)
+        decisions_out.append(aligned[index] if index is not None else None)
+    return normalized, decisions_out
+
+
 def _build_summary(vul_list):
     total = len(vul_list)
     by_sev = Counter(_safe_str(v.get("severity")) or "unknown" for v in vul_list)
@@ -741,7 +766,14 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
     scan_data['target'] = target
 
     target_directory = scan_data.get("target_directory") or ""
-    normalized_vulns = _normalize_vulnerabilities(scan_data.get("vulnerabilities") or [], target_directory)
+    raw_decisions = scan_data.get("decisions")
+    if isinstance(raw_decisions, list):
+        normalized_vulns, aligned_decisions = _normalize_vulnerabilities_with_decisions(
+            scan_data.get("vulnerabilities") or [], raw_decisions, target_directory)
+    else:
+        normalized_vulns = _normalize_vulnerabilities(
+            scan_data.get("vulnerabilities") or [], target_directory)
+        aligned_decisions = None
     meta = {
         "target": target,
         "sid": sid,
@@ -760,6 +792,8 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
     rich_scan_data["meta"] = meta
     rich_scan_data["summary"] = _build_summary(normalized_vulns)
     rich_scan_data["vulnerabilities"] = normalized_vulns
+    if aligned_decisions is not None:
+        rich_scan_data["decisions"] = aligned_decisions
 
     if output_format == '' or output_format == 'stream':
         if len(rich_scan_data.get("vulnerabilities") or []) == 0:
