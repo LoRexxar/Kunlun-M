@@ -195,3 +195,38 @@ class AttemptTests(TestCase):
         for state in (0, 2, 3, 4):
             ScanTask.objects.filter(pk=self.task.pk).update(is_finished=state)
             self.assertEqual(exportresult(self.request, self.task.pk).status_code, 409)
+
+    @patch('web.index.controller.API_TOKEN', 'local-test')
+    @patch.object(tasks.settings, 'WEB_SCAN_ALLOWED_PATHS', ['*'], create=True)
+    def test_create_modes(self):
+        request = RequestFactory().post('/', {'target_path': 'synthetic', 'apitoken': 'local-test',
+                                               'language': 'python', 'no_cache': '1'})
+        with patch.object(os.path, 'isdir', return_value=True), patch.object(dispatcher, 'try_dispatch') as start:
+            draft = json.loads(views.TaskCreateApiView.as_view()(request).content)['message']
+            start.assert_not_called()
+            task = ScanTask.objects.get(pk=draft['task_id'])
+            self.assertEqual(task.is_finished, 4)
+            page = RequestFactory().get('/')
+            page.user = SimpleNamespace(is_authenticated=True)
+            response = tasks.TaskConfigView.as_view()(page, task_id=task.pk)
+            self.assertContains(response, 'value="python" selected')
+            self.assertContains(response, 'name="no_cache" value="1" checked')
+            tasks.TaskConfigView.as_view()(request, task_id=task.pk)
+            task.refresh_from_db()
+            self.assertEqual(task.is_finished, 3)
+            self.assertEqual(json.loads(task.options_json)['no_cache'], 1)
+            start.assert_called_once()
+            start.reset_mock()
+            queued = json.loads(views.TaskCreateWithConfigApiView.as_view()(request).content)['message']
+            self.assertEqual(ScanTask.objects.get(pk=queued['task_id']).is_finished, 3)
+            start.assert_called_once()
+
+    def test_cancel_advances(self):
+        child = self.retry()['task_id']
+        self.assertEqual(self.dispatch(lambda *a, **kw: Mock(pid=123)), 1)
+        with patch.object(os, 'kill') as stop, patch.object(dispatcher, 'try_dispatch') as advance:
+            with self.captureOnCommitCallbacks(execute=True):
+                views.TaskCancelApiView.as_view()(self.request, task_id=child)
+                views.TaskCancelApiView.as_view()(self.request, task_id=child)
+            stop.assert_called_once_with(123, 9)
+            advance.assert_called_once()

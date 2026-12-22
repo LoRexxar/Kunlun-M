@@ -409,6 +409,8 @@ class TaskCancelApiView(View):
                 os.kill(task.pid, 9)
             except OSError:
                 pass
+            from web.index.scan_dispatcher import try_dispatch
+            transaction.on_commit(try_dispatch, robust=True)
         return JsonResponse({"code": 200, "message": "Task cancelled."})
 
 
@@ -552,7 +554,7 @@ class TaskCreateApiView(View):
             task_name=task_name,
             target_path=target_path,
             parameter_config=repr(["api", "path", target_path]),
-            is_finished=3,
+            is_finished=4,
             source_type="path",
             options_json=json.dumps(opts, ensure_ascii=False),
             created_at=timezone.now(),

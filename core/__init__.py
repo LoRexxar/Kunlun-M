@@ -726,7 +726,8 @@ def main():
         if claimed_start is not None:
             try:
                 from web.index.scan_dispatcher import try_dispatch
-                if ScanTask.objects.filter(pk=s.pk, started_at=claimed_start, is_finished__in=(0, 1)).exists():
+                if ScanTask.objects.filter(pk=s.pk, started_at=claimed_start, is_finished__in=(0, 1)).exclude(
+                        error_message="Cancelled by user.").exists():
                     try_dispatch()
             except Exception as exc:
                 logger.warning("[INIT] 后续任务调度失败 %s", exc)

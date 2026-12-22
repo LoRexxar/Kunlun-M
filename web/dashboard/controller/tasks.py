@@ -238,6 +238,7 @@ class TaskConfigView(View):
             "black_path": (opts.get("black_path", "") or "").strip(),
             "unconfirm": int(opts.get("unconfirm", 0) or 0),
             "unprecom": int(opts.get("unprecom", 0) or 0),
+            "no_cache": int(opts.get("no_cache", 0) or 0),
             "without_vendor": int(opts.get("without_vendor", 0) or 0),
         }
 
@@ -281,6 +282,7 @@ class TaskConfigView(View):
             "tamper_name": (request.POST.get("tamper_name", "") or "").strip(),
             "black_path": (request.POST.get("black_path", "") or "").strip(),
             "unconfirm": 1 if (request.POST.get("unconfirm", "") or "").strip() else 0,
+            "no_cache": 1 if request.POST.get("no_cache") == "1" else 0,
             "unprecom": 1 if (request.POST.get("unprecom", "") or "").strip() else 0,
             "without_vendor": 1 if (request.POST.get("without_vendor", "") or "").strip() else 0,
         }
