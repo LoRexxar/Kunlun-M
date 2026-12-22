@@ -54,6 +54,27 @@ def valid_event(row, cutoff):
             and row["actor"] and row["actor"].strip())
 
 
+def full_identity(row):
+    language, value = row.get("language"), row.get("vul_hash")
+    if (isinstance(language, str) and language.strip() and isinstance(value, str)
+            and re.fullmatch("[0-9a-f]{32}", value)):
+        return language, value
+
+
+def matches_snapshot(snapshot, row, key):
+    if identity(snapshot) != key:
+        return False
+    # 显式冻结的字段必须可核对，旧快照没有这些字段时维持原有同 ID 语义。
+    if "language" in snapshot:
+        language = snapshot["language"]
+        if not isinstance(language, str) or not language.strip() or language != row.get("language"):
+            return False
+    if "vul_hash" in snapshot:
+        if not full_identity(row) or snapshot["vul_hash"] != row["vul_hash"]:
+            return False
+    return True
+
+
 def plan(c, tasks, sources, snapshot, target_like):
     if not tasks or tasks & sources or not all(map(valid_id, tasks | sources)):
         raise ValueError("请指定有效且不重叠的任务")
@@ -61,17 +82,21 @@ def plan(c, tasks, sources, snapshot, target_like):
     for row in snapshot:
         if not valid_id(row["id"]) or row["id"] in frozen:
             raise ValueError("快照 ID 无效或重复")
-        frozen[row["id"]] = identity(row)
+        frozen[row["id"]] = row
 
     history, active = defaultdict(list), defaultdict(list)
     ids = sorted(tasks | sources)
     params = ",".join("?" for _ in ids)
+    columns = {column[1].lower() for column in c.execute("PRAGMA table_info(index_scanresulttask)")}
+    # 只允许两列都不存在的历史库沿用旧规则。残缺结构或空值不降级。
+    modern = bool(columns & {"language", "vul_hash"})
+    extra = ", r.language, r.vul_hash" if {"language", "vul_hash"} <= columns else ""
     rows = c.execute(f"""
         SELECT r.id, r.scan_task_id, r.scan_project_id, r.cvi_id, r.vulfile_path,
                r.source_code, r.verification_status, r.is_active, t.target_path,
                t.project_id, t.is_finished, t.exit_code, t.finished_at, t.created_at task_created,
                e.id event_id, e.new_status, e.actor, e.notes, e.created_at, e.source event_source,
-               e.scan_project_id event_project, e.cvi_id event_rule, e.pattern_hash
+               e.scan_project_id event_project, e.cvi_id event_rule, e.pattern_hash{extra}
         FROM index_scanresulttask r JOIN index_scantask t ON t.id=r.scan_task_id
         LEFT JOIN verdict_event e ON e.id=(
             SELECT MAX(id) FROM verdict_event WHERE vul_id=r.id)
@@ -107,17 +132,19 @@ def plan(c, tasks, sources, snapshot, target_like):
             if (not successful(src) or src["scan_task_id"] >= row["scan_task_id"]
                     or timestamp(src["finished_at"]) > cutoff or not valid_event(src, cutoff)
                     or timestamp(src["created_at"]) < timestamp(src["task_created"])
-                    or frozen.get(src["id"], key) != key
+                    or (src["id"] in frozen and not matches_snapshot(frozen[src["id"]], src, key))
                     or src["verification_status"] not in (None, "", src["new_status"])):
                 continue
         if row["event_id"] is not None:
             # 任何末事件都阻断跨行回退。旧事件没有完整位置与代码，另核冻结身份。
-            if frozen.get(row["id"]) != key or not valid_event(row, cutoff):
+            if not matches_snapshot(frozen.get(row["id"]), row, key) or not valid_event(row, cutoff):
                 continue
             if src and src["new_status"] != row["new_status"]:
                 continue
             src = row
         elif not src or old or row["id"] in frozen:
+            continue
+        elif modern and (not full_identity(src) or full_identity(src) != full_identity(row)):
             continue
         yield row, src
 

@@ -251,6 +251,52 @@ class MigrationTests(unittest.TestCase):
             FROM index_scanresulttask WHERE is_active=1 ORDER BY id""").fetchall(),
                          [(7, "fp", "tester"), (8, "", "")])
 
+    def full_identity(self):
+        self.row(1, 1, "fp")
+        self.event(1, "fp")
+        self.db.executescript("""
+            ALTER TABLE index_scanresulttask ADD COLUMN vul_hash TEXT;
+            ALTER TABLE index_scanresulttask ADD COLUMN language TEXT;
+        """)
+        self.db.execute("UPDATE index_scanresulttask SET vul_hash=?, language='php'", ("a" * 32,))
+
+    def test_complete_identity_required(self):
+        self.full_identity()
+        for field, value in (("vul_hash", "b" * 32), ("language", "python"),
+                             ("vul_hash", None), ("language", ""), ("language", "   ")):
+            with self.subTest(field=field, value=value):
+                self.db.execute(f"UPDATE index_scanresulttask SET {field}=? WHERE id=7", (value,))
+                self.assertFalse(self.apply(dry_run=True))
+                self.assertFalse(self.apply())
+                self.db.execute("UPDATE index_scanresulttask SET vul_hash=?, language='php'", ("a" * 32,))
+        self.assertEqual(self.apply(dry_run=True), {"fp": 1})
+        self.assertEqual(self.apply(), {"fp": 1})
+        self.assertFalse(self.apply())
+
+    def test_frozen_identity(self):
+        self.full_identity()
+        source = dict(OLD, id=1, language="php", vul_hash="a" * 32)
+        for invalid in (dict(vul_hash="b" * 32), dict(language="python"), dict(vul_hash=None)):
+            self.assertFalse(self.apply([{**source, **invalid}]))
+        self.assertEqual(self.apply([source]), {"fp": 1})
+
+    def test_same_id_with_full_columns(self):
+        self.full_identity()
+        self.event(7, "fp")
+        self.assertFalse(self.apply([dict(OLD, vul_hash="b" * 32)]))
+        self.assertFalse(self.apply([dict(OLD, language="python")]))
+        self.assertEqual(self.apply([OLD]), {"fp": 1})
+
+    def test_incomplete_schema(self):
+        self.row(1, 1, "fp")
+        self.event(1, "fp")
+        self.db.execute("ALTER TABLE index_scanresulttask ADD COLUMN language TEXT DEFAULT 'php'")
+        self.assertFalse(self.apply())
+        self.db.execute("ALTER TABLE index_scanresulttask ADD COLUMN vul_hash TEXT DEFAULT ''")
+        self.assertFalse(self.apply())
+        self.db.execute("UPDATE index_scanresulttask SET vul_hash='invalid'")
+        self.assertFalse(self.apply())
+
     def test_cross_row_rejections(self):
         self.row(1, 1, "fp")
         self.event(1, "fp")
