@@ -130,7 +130,9 @@ def analyze_vul_object(vul, chain_text, rule_desc):
     """分析单条漏洞并写回 ai_* 字段，返回 (ok, verdict)。供管线与单条接口共用。"""
     from web.dashboard.controller.ai import VUL_SYSTEM_PROMPT
     from web.utils_ai import chat_json
-    from web.index.models import save_ai_verdict
+    from web.index.models import result_ai_evidence_version, save_ai_verdict
+    request_task = int(vul.scan_task_id)
+    request_evidence = result_ai_evidence_version(vul, task_id=request_task)
 
     precedents = few_shot_examples(vul.cvi_id, exclude_id=vul.id,
                                    project_id=getattr(vul, "scan_project_id", None),
@@ -151,7 +153,9 @@ def analyze_vul_object(vul, chain_text, rule_desc):
         sev = "keep"
 
     save_ai_verdict(vul, verdict, conf, (data.get("reasoning") or "")[:4000],
-                    (data.get("fix") or "")[:2000], sev)
+                    (data.get("fix") or "")[:2000], sev,
+                    expected_task_id=request_task,
+                    expected_evidence_version=request_evidence)
     return True, verdict
 
 
@@ -188,8 +192,9 @@ def _cluster_representative_prompt(vul, chain_text, rule_desc, member_count):
 
 def _triage_project_inner(project_id, cap=60):
     """对一个项目的未分析漏洞做批量 AI 分诊（判例 few-shot + 簇共享判定）。"""
-    from web.index.models import (Rules, ScanResultTask, TaintChain,
+    from web.index.models import (Rules, ScanResultTask,
                                   save_inherited_ai_verdict)
+    from web.result_chains import chain_map
     from django.db.models import Q
 
     vuls = list(ScanResultTask.objects.filter(
@@ -202,17 +207,18 @@ def _triage_project_inner(project_id, cap=60):
     rule_map = {r.svid: r.description for r in
                 Rules.objects.filter(svid__in=svids).only('svid', 'description')}
 
-    vul_ids = [v.id for v in vuls]
-    chain_map = {}
-    for tc in TaintChain.objects.filter(vul_result__in=vul_ids).order_by(
-            'vul_result', 'chain_index', 'step_order'):
-        chain_map.setdefault(tc.vul_result, []).append(
-            "#%s %s %s:%s  %s" % (tc.chain_index, tc.node_label,
-                                  tc.file_path, tc.lineno,
-                                  (tc.source_code or "")[:160]))
+    chain_rows = chain_map(vuls)
+    chain_text = defaultdict(list)
+    for v in vuls:
+        for node in chain_rows.get((v.scan_task_id, v.id), []):
+            chain_text[v.id].append(
+                "#%s %s %s %s:%s  %s" % (
+                    node['chain_index'], node['type'], node.get('content') or '',
+                    node['path'],
+                    node['lineno'], (node.get('source') or '')[:160]))
 
     def chain_of(v):
-        return "\n".join(chain_map.get(v.id, []))
+        return "\n".join(chain_text.get(v.id, []))
 
     ok_count = 0
     consecutive_failures = 0
@@ -263,7 +269,9 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
     """簇代表分析：用簇增强 prompt，判定写回代表，其余成员由调用方继承。"""
     from web.dashboard.controller.ai import VUL_SYSTEM_PROMPT
     from web.utils_ai import chat_json
-    from web.index.models import save_ai_verdict
+    from web.index.models import result_ai_evidence_version, save_ai_verdict
+    request_task = int(vul.scan_task_id)
+    request_evidence = result_ai_evidence_version(vul, task_id=request_task)
 
     precedents = few_shot_examples(vul.cvi_id, exclude_id=vul.id,
                                    project_id=getattr(vul, "scan_project_id", None),
@@ -285,7 +293,9 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
         sev = "keep"
 
     save_ai_verdict(vul, verdict, conf, (data.get("reasoning") or "")[:4000],
-                    (data.get("fix") or "")[:2000], sev)
+                    (data.get("fix") or "")[:2000], sev,
+                    expected_task_id=request_task,
+                    expected_evidence_version=request_evidence)
     return True, verdict
 
 

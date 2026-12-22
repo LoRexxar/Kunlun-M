@@ -600,7 +600,53 @@ def _stage_scan_result(scan_task_id, params):
         params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]')
 
 
-def result_ai_evidence_version(result, task_id=None, analysis_text=None, occurrence=None):
+def _chain_evidence_rows(result, task_id, chain_rows=None):
+    if chain_rows is None:
+        rows = TaintChain.objects.filter(
+            scan_task=int(task_id), vul_result=result.id
+        ).order_by('chain_index', 'step_order', 'id')
+        return [{
+            'node_label': r.node_label or '',
+            'node_name': r.node_name or '',
+            'file_path': r.file_path or '',
+            'lineno': int(r.lineno or 0),
+            'vid': r.vid,
+            'source_code': r.source_code or '',
+        } for r in rows]
+    out = []
+    for row in chain_rows or []:
+        if hasattr(row, 'node_label'):
+            out.append({
+                'node_label': row.node_label or '',
+                'node_name': row.node_name or '',
+                'file_path': row.file_path or '',
+                'lineno': int(row.lineno or 0),
+                'vid': row.vid,
+                'source_code': row.source_code or '',
+            })
+        elif isinstance(row, dict):
+            out.append({
+                'node_label': str(row.get('node_label') or row.get('type') or ''),
+                'node_name': str(row.get('node_name') or row.get('content') or ''),
+                'file_path': str(row.get('file_path') or row.get('path') or ''),
+                'lineno': int(row.get('lineno') or 0),
+                'vid': row.get('vid'),
+                'source_code': str(row.get('source_code') or row.get('source') or ''),
+            })
+        elif isinstance(row, (list, tuple)):
+            out.append({
+                'node_label': str(row[0] if len(row) > 0 else ''),
+                'node_name': str(row[1] if len(row) > 1 else ''),
+                'file_path': str(row[2] if len(row) > 2 else ''),
+                'lineno': int(float(row[3])) if len(row) > 3 and row[3] else 0,
+                'vid': row[4] if len(row) > 4 else None,
+                'source_code': str(row[5] if len(row) > 5 else ''),
+            })
+    return out
+
+
+def result_ai_evidence_version(result, task_id=None, analysis_text=None, occurrence=None,
+                               chain_rows=None):
     """按当前任务可见证据生成版本指纹，用于区分可继承与需要重判。"""
     task_id = int(task_id if task_id is not None else result.scan_task_id)
     analyses = set(ResultAnalysis.objects.filter(
@@ -617,6 +663,7 @@ def result_ai_evidence_version(result, task_id=None, analysis_text=None, occurre
         'code': result.source_code,
         'analyses': sorted(analyses),
         'occurrence': occurrence,
+        'chains': _chain_evidence_rows(result, task_id, chain_rows),
     }
     return hashlib.sha256(json.dumps(
         payload, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
@@ -754,26 +801,40 @@ def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_own
             ai_inherited=result.ai_inherited, ai_needs_review=result.ai_needs_review)
 
 
-def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust):
+@transaction.atomic
+def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust,
+                    *, expected_task_id=None, expected_evidence_version=None):
     from django.utils import timezone as _tz
     analyzed_at = _tz.now()
-    evidence = result_ai_evidence_version(result)
+    request_task = int(expected_task_id if expected_task_id is not None
+                       else result.scan_task_id)
+    evidence = (expected_evidence_version if expected_evidence_version is not None
+                else result_ai_evidence_version(result, task_id=request_task))
+    current = (ScanResultTask.objects.select_for_update()
+               .filter(pk=result.pk).first())
+    if current is None:
+        return result
+    current_task = int(current.scan_task_id)
+    current_evidence = result_ai_evidence_version(current, task_id=current_task)
     ResultAiTriage.objects.update_or_create(
-        result=result, task_id=int(result.scan_task_id),
+        result=result, task_id=request_task,
         defaults={
             'ai_verdict': verdict, 'ai_confidence': confidence,
             'ai_reasoning': reasoning, 'ai_fix': fix,
             'ai_severity_adjust': severity_adjust, 'ai_analyzed_at': analyzed_at,
-            'source_task_id': int(result.scan_task_id), 'evidence_version': evidence,
+            'source_task_id': request_task, 'evidence_version': evidence,
             'inherited': False, 'needs_review': False,
         })
+    if current_task != request_task or current_evidence != evidence:
+        # 迟到回复或证据已变化：只留在原任务历史，不覆盖当前任务展示。
+        return result
     result.ai_verdict = verdict
     result.ai_confidence = confidence
     result.ai_reasoning = reasoning
     result.ai_fix = fix
     result.ai_severity_adjust = severity_adjust
     result.ai_analyzed_at = analyzed_at
-    result.ai_source_task_id = int(result.scan_task_id)
+    result.ai_source_task_id = request_task
     result.ai_evidence_version = evidence
     result.ai_inherited = False
     result.ai_needs_review = False
@@ -784,12 +845,18 @@ def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust
     return result
 
 
+@transaction.atomic
 def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=False):
     analyzed_at = source.ai_analyzed_at
-    evidence = result_ai_evidence_version(target)
+    request_task = int(target.scan_task_id)
+    evidence = result_ai_evidence_version(target, task_id=request_task)
     source_task = source.ai_source_task_id or int(source.scan_task_id)
+    current = (ScanResultTask.objects.select_for_update()
+               .filter(pk=target.pk).first())
+    if current is None:
+        return target
     ResultAiTriage.objects.update_or_create(
-        result=target, task_id=int(target.scan_task_id),
+        result=target, task_id=request_task,
         defaults={
             'ai_verdict': source.ai_verdict,
             'ai_confidence': source.ai_confidence,
@@ -802,20 +869,23 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
             'inherited': inherited,
             'needs_review': needs_review,
         })
-    result.ai_verdict = source.ai_verdict
-    result.ai_confidence = source.ai_confidence
-    result.ai_reasoning = source.ai_reasoning
-    result.ai_fix = source.ai_fix
-    result.ai_severity_adjust = source.ai_severity_adjust
-    result.ai_analyzed_at = analyzed_at
-    result.ai_source_task_id = source_task
-    result.ai_evidence_version = evidence
-    result.ai_inherited = inherited
-    result.ai_needs_review = needs_review
-    result.save(update_fields=[
-        'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
-        'ai_severity_adjust', 'ai_analyzed_at', 'ai_source_task_id',
-        'ai_evidence_version', 'ai_inherited', 'ai_needs_review'])
+    current_task = int(current.scan_task_id)
+    current_evidence = result_ai_evidence_version(current, task_id=current_task)
+    if current_task == request_task and current_evidence == evidence:
+        target.ai_verdict = source.ai_verdict
+        target.ai_confidence = source.ai_confidence
+        target.ai_reasoning = source.ai_reasoning
+        target.ai_fix = source.ai_fix
+        target.ai_severity_adjust = source.ai_severity_adjust
+        target.ai_analyzed_at = analyzed_at
+        target.ai_source_task_id = source_task
+        target.ai_evidence_version = evidence
+        target.ai_inherited = inherited
+        target.ai_needs_review = needs_review
+        target.save(update_fields=[
+            'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
+            'ai_severity_adjust', 'ai_analyzed_at', 'ai_source_task_id',
+            'ai_evidence_version', 'ai_inherited', 'ai_needs_review'])
     return target
 
 
@@ -846,11 +916,11 @@ def publish_task_results(scan_task_id):
             params = {}
         params = dict(params)
         params.pop('scan_task_id', None)
+        chain_rows = json.loads(stage.chain_json or '[]')
         result = check_update_or_new_scanresult(
-            scan_task_id=int(scan_task_id), **params)
+            scan_task_id=int(scan_task_id), _ai_chain_rows=chain_rows, **params)
         if result is None:
             raise RuntimeError('result publication failed for task %s' % scan_task_id)
-        chain_rows = json.loads(stage.chain_json or '[]')
         if chain_rows:
             index = next_group.get(result.id, 0)
             TaintChain.objects.bulk_create([
@@ -873,7 +943,8 @@ def publish_task_results(scan_task_id):
 
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
-                                   is_unconfirm=None, is_active=True, occurrence=None):
+                                   is_unconfirm=None, is_active=True, occurrence=None,
+                                   _ai_chain_rows=None):
     if scan_task_id is not None:
         task = ScanTask.objects.filter(pk=int(scan_task_id)).only('is_finished').first()
     else:
@@ -986,7 +1057,8 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
                                       is_unconfirm=bool(is_unconfirm))
 
     evidence_version = result_ai_evidence_version(
-        sr, scan_task_id, analysis_text=result_type, occurrence=occurrence)
+        sr, scan_task_id, analysis_text=result_type, occurrence=occurrence,
+        chain_rows=_ai_chain_rows)
     sync_result_ai_provenance(sr, scan_task_id, evidence_version, old_ai, old_owner)
     return sr
 

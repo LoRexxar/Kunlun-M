@@ -28,16 +28,21 @@ def _ai_or_error(fn):
         return False, "AI 分析异常: %s" % e, False
 
 
-def _chain_summary(vul_id):
+def _chain_summary(vul_id, task_id=None):
     """取传播链，格式化为紧凑文本（入口→...→sink）"""
+    if task_id is None:
+        from web.index.models import ScanResultTask as _SRT
+        task_id = (_SRT.objects.filter(id=vul_id)
+                   .values_list('scan_task_id', flat=True).first())
     rows = TaintChain.objects.filter(
-        vul_result=vul_id).order_by("chain_index", "step_order")[:40]
+        vul_result=vul_id, scan_task=task_id).order_by(
+        "chain_index", "step_order")[:40] if task_id is not None else []
     if not rows:
         return ""
     lines = []
     for r in rows:
-        lines.append("#%s %s %s:%s  %s" % (
-            r.chain_index, r.node_label, r.file_path, r.lineno,
+        lines.append("#%s %s %s %s:%s  %s" % (
+            r.chain_index, r.node_label, r.node_name or '', r.file_path, r.lineno,
             (r.source_code or "")[:120]))
     return "\n".join(lines)
 
@@ -63,7 +68,7 @@ class AiVulAnalyzeView(View):
         if not vul:
             return JsonResponse({"code": 404, "message": "漏洞不存在"})
 
-        chain = _chain_summary(vul_id)
+        chain = _chain_summary(vul_id, vul.scan_task_id)
         rule = Rules.objects.filter(svid=vul.cvi_id).first()
         rule_desc = (rule.description if rule else "") or ""
 
@@ -85,7 +90,8 @@ class AiVulAnalyzeView(View):
             from web.ai_pipeline import analyze_vul_object
             from web.index.models import TaintChain
             rows = TaintChain.objects.filter(
-                vul_result=vul_id).order_by("chain_index", "step_order")[:40]
+                vul_result=vul_id, scan_task=vul.scan_task_id).order_by(
+                "chain_index", "step_order")[:40]
             chain_text = "\n".join(
                 "#%s %s %s:%s  %s" % (r.chain_index, r.node_label, r.file_path,
                                        r.lineno, (r.source_code or "")[:120])
