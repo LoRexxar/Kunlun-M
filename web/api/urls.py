@@ -20,6 +20,7 @@ urlpatterns = [
     path("task/<int:task_id>", views.TaskDetailApiView.as_view(), name="task_detail"),
     # task result details
     path("task/<int:task_id>/result", views.TaskResultApiView.as_view(), name="task_result_detail"),
+    path("task/<int:task_id>/result/<int:result_id>", views.TaskResultDetailApiView.as_view(), name="task_result_detail_one"),
     # task taint chain
     path("task/<int:task_id>/taintchain", views.TaskTaintChainApiView.as_view(), name="task_taintchain"),
     # task vendors

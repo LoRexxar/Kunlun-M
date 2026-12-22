@@ -6,6 +6,7 @@ from django.db.utils import IntegrityError
 from datetime import datetime
 
 from django.db import models
+from django.db.models import Max
 from django.db import connection, transaction
 from django.db.utils import OperationalError
 import django.utils.timezone as timezone
@@ -350,6 +351,23 @@ class ResultAnalysis(models.Model):
         indexes = [models.Index(fields=['task_id', 'result'], name='result_analysis_task_idx')]
 
 
+class TaskResultStage(models.Model):
+    """按任务暂存的原始回执与关联，成功结算时再发布到项目主表。"""
+    task_id = models.IntegerField(db_index=True)
+    sequence = models.IntegerField(default=0)
+    params_json = models.TextField()
+    chain_json = models.TextField(default='[]')
+    published = models.BooleanField(default=False, db_index=True)
+    published_result_id = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ('task_id', 'sequence', 'id')
+        indexes = [
+            models.Index(fields=['task_id', 'published'], name='task_stage_task_pub_idx'),
+        ]
+
+
 class TaintChain(models.Model):
     """漏洞传播链路存储（替代 ResultFlow_* 动态表）"""
     scan_task = models.IntegerField(db_index=True)
@@ -397,9 +415,76 @@ def get_and_check_scanresult(scan_task_id):
 MULTIPLE_ANALYSES = "多条说明（并列）"
 
 
+def _stage_table_ready():
+    try:
+        return TaskResultStage._meta.db_table in connection.introspection.table_names()
+    except Exception:
+        return False
+
+
+def _stage_scan_result(scan_task_id, params):
+    next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
+                     .aggregate(last=Max('sequence'))['last'] or 0) + 1
+    return TaskResultStage.objects.create(
+        task_id=int(scan_task_id), sequence=next_sequence,
+        params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]')
+
+
+@transaction.atomic
+def publish_task_results(scan_task_id):
+    """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
+    if not _stage_table_ready():
+        return 0
+    task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
+    if not task or task.is_finished != 1:
+        return 0
+    stages = list(TaskResultStage.objects.select_for_update()
+                  .filter(task_id=int(scan_task_id), published=False)
+                  .order_by('sequence', 'id'))
+    if not stages:
+        return 0
+    existing = (TaintChain.objects.filter(scan_task=int(scan_task_id)).order_by()
+                .values('vul_result').annotate(last=Max('chain_index')))
+    next_group = {row['vul_result']: row['last'] + 1 for row in existing}
+    published = 0
+    for stage in stages:
+        params = json.loads(stage.params_json)
+        result = check_update_or_new_scanresult(
+            scan_task_id=int(scan_task_id), is_active=True, **params)
+        if result is None:
+            raise RuntimeError('result publication failed for task %s' % scan_task_id)
+        chain_rows = json.loads(stage.chain_json or '[]')
+        if chain_rows:
+            index = next_group.get(result.id, 0)
+            TaintChain.objects.bulk_create([
+                TaintChain(scan_task=int(scan_task_id), vul_result=result.id,
+                           chain_index=index, step_order=step,
+                           node_label=str(node.get('node_label') or ''),
+                           node_name=str(node.get('node_name') or ''),
+                           file_path=str(node.get('file_path') or ''),
+                           lineno=int(node.get('lineno') or 0),
+                           vid=node.get('vid'),
+                           source_code=str(node.get('source_code') or ''))
+                for step, node in enumerate(chain_rows)])
+            next_group[result.id] = index + 1
+        stage.published = True
+        stage.published_result_id = result.id
+        stage.save(update_fields=['published', 'published_result_id'])
+        published += 1
+    return published
+
+
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
                                    is_unconfirm=None, is_active=True, occurrence=None):
+    if _stage_table_ready():
+        task = ScanTask.objects.filter(pk=int(scan_task_id)).only('is_finished').first()
+        if task is not None and task.is_finished == 2:
+            # 运行中任务只能写入任务暂存，不改动项目已发布结果。
+            return _stage_scan_result(scan_task_id, dict(
+                cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,
+                source_code=source_code, result_type=result_type,
+                is_unconfirm=is_unconfirm, is_active=is_active, occurrence=occurrence))
     # 优化基础扫描结果
     if str(cvi_id).startswith('5'):
         base, sep, line = vulfile_path.rpartition(':')

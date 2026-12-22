@@ -2,7 +2,8 @@
 from collections import defaultdict
 
 from utils.log import logger
-from web.index.models import check_update_or_new_scanresult
+from web.index.models import (ScanTask, _stage_scan_result,
+                              check_update_or_new_scanresult, publish_task_results)
 
 
 def _source_lines(vertices, target, source_files):
@@ -69,10 +70,21 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
                 for row in group:
                     positions[row] = ('unresolved', task_id, evidence[row])
 
-    for row in findings:
-        params = row.to_db_params(target_directory=target)
-        if row in positions:
-            params['occurrence'] = positions[row]
-        result = save_result(scan_task_id=task_id, is_active=True, **params)
-        if result:
-            chain_writer.append(result.id, row.chain)
+    previous_staged = getattr(chain_writer, 'staged', None)
+    if chain_writer is not None:
+        chain_writer.staged = True
+    try:
+        for row in findings:
+            params = row.to_db_params(target_directory=target)
+            if row in positions:
+                params['occurrence'] = positions[row]
+            stage = _stage_scan_result(task_id, params)
+            if row.chain and chain_writer is not None:
+                chain_writer.append(stage.pk, row.chain)
+    finally:
+        if chain_writer is not None and previous_staged is not None:
+            chain_writer.staged = previous_staged
+
+    task = ScanTask.objects.filter(pk=int(task_id)).only('is_finished').first()
+    if task is not None and task.is_finished == 1:
+        publish_task_results(int(task_id))

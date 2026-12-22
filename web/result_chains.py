@@ -1,10 +1,11 @@
 """已生成结果的关联记录写入与页面批量读取。"""
 from collections import defaultdict
 from itertools import groupby
+import json
 
 from django.db.models import Max, Q
 
-from web.index.models import TaintChain
+from web.index.models import TaintChain, TaskResultStage
 
 
 class ChainWriter:
@@ -14,10 +15,22 @@ class ChainWriter:
         self.task_id = task_id
         self.context = context
         self.next_group = None
+        self.staged = False
 
     def append(self, result_id, chain):
         nodes = [c for c in chain if type(c) is tuple]
         if not nodes:
+            return
+        if self.staged:
+            rows = [{
+                'node_label': node[0], 'node_name': node[1], 'file_path': node[2],
+                'lineno': int(float(node[3])) if node[3] else 0,
+                'vid': node[4] if len(node) >= 5 else None,
+                'source_code': self.context(node[2], node[3]) if self.context else '',
+            } for node in nodes]
+            TaskResultStage.objects.filter(
+                pk=int(result_id), task_id=int(self.task_id)
+            ).update(chain_json=json.dumps(rows, ensure_ascii=False))
             return
         if self.next_group is None:
             existing = (TaintChain.objects.filter(scan_task=int(self.task_id)).order_by()

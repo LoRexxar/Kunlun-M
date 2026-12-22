@@ -38,7 +38,7 @@ from .__version__ import __copyright__, __epilog__, __scan_epilog__
 from core.rule import RuleCheck, TamperCheck
 from core.scaffold import write_rule_file, write_tamper_file
 from core.console import KunlunInterpreter
-from web.index.models import ScanTask, check_and_new_project_id
+from web.index.models import ScanTask, check_and_new_project_id, publish_task_results
 
 # 注册 scan_id 提供者回调，解耦 utils/status.py 对 web 层的直接依赖
 set_scan_id_provider(lambda: (lambda o: o.id if o else -1)(ScanTask.objects.order_by("-id").first()))
@@ -669,9 +669,13 @@ def main():
         Running(sid).status({'status': 'running', 'report': ''})
         cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file)
 
-        if not active.update(is_finished=1, pid=None, finished_at=timezone.now(), exit_code=0):
-            logger.warning("[INIT] Task state changed during execution.")
-            return 1
+        from django.db import transaction
+        with transaction.atomic():
+            if not active.update(is_finished=1, pid=None, finished_at=timezone.now(), exit_code=0):
+                logger.warning("[INIT] Task state changed during execution.")
+                return 1
+            # 与成功状态同一事务发布暂存结果；发布失败则任务失败且旧结果不被覆盖。
+            publish_task_results(int(s.pk))
 
         active = None
 

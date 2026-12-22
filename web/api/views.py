@@ -23,7 +23,7 @@ from django.utils import timezone
 
 from web.index.models import ScanTask, VendorVulns, Rules, Project, ProjectVendors, ScanResultTask
 from web.index.models import get_and_check_scantask_project_id
-from web.task_results import SCOPE_NOTE, analysis_fields, current_analyses, task_queryset, task_rows
+from web.task_results import SCOPE_NOTE, analysis_fields, current_analyses, task_queryset, task_row, task_rows
 from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
 from Kunlun_M.settings import LOGS_PATH
@@ -115,7 +115,18 @@ class TaskResultDetailApiView(View):
 
     @staticmethod
     @api_token_required
-    def get(request, result_id):
+    def get(request, result_id, task_id=None):
+        task_id = task_id if task_id is not None else request.GET.get('task_id')
+        if task_id not in (None, ''):
+            task = ScanTask.objects.filter(pk=task_id).first()
+            if not task or task.is_finished != 1:
+                return _unavailable(task)
+            row = task_row(task, result_id)
+            if row is None:
+                return JsonResponse({"code": 403, "status": False,
+                                     "message": "TaskResult {} not exist.".format(result_id)})
+            return JsonResponse({"code": 200, "status": True, "message": [row]})
+
         srt = ScanResultTask.objects.filter(id=result_id, is_active=1).values().first()
 
         if not srt:

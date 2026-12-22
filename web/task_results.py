@@ -37,6 +37,20 @@ def task_queryset(task):
 
 def task_rows(task):
     rows = list(task_queryset(task).values())
+    evidence, pending = _task_evidence(task)
+    return [_decorate_row(row, task, evidence, pending) for row in rows]
+
+
+def task_row(task, result_id):
+    """按任务和结果编号读取一行，保持与任务列表相同的归属与说明规则。"""
+    row = task_queryset(task).filter(pk=result_id).values().first()
+    if not row:
+        return None
+    evidence, pending = _task_evidence(task)
+    return _decorate_row(row, task, evidence, pending)
+
+
+def _task_evidence(task):
     evidence = defaultdict(set)
     pending = set()
     for rid, text, flag in ResultAnalysis.objects.filter(task_id=task.pk).values_list(
@@ -44,16 +58,19 @@ def task_rows(task):
         evidence[rid].add(text)
         if flag:
             pending.add(rid)
-    for row in rows:
-        rid = row['id']
-        if row['scan_task_id'] != task.pk:
-            # 链路仅证明归属。不能复制另一任务的说明或自动分诊。
-            row['scan_task_id'] = task.pk
-            row['result_type'] = '历史说明缺失'
-            for key in row:
-                if key.startswith('ai_'):
-                    row[key] = None if key == 'ai_analyzed_at' else ''
-            if not row['verification_status']:
-                row['is_unconfirm'] = rid in pending if rid in evidence else None
-        row.update(analysis_fields(row['result_type'], sorted(evidence[rid])))
-    return rows
+    return evidence, pending
+
+
+def _decorate_row(row, task, evidence, pending):
+    rid = row['id']
+    if row['scan_task_id'] != task.pk:
+        # 链路仅证明归属。不能复制另一任务的说明或自动分诊。
+        row['scan_task_id'] = task.pk
+        row['result_type'] = '历史说明缺失'
+        for key in row:
+            if key.startswith('ai_'):
+                row[key] = None if key == 'ai_analyzed_at' else ''
+        if not row['verification_status']:
+            row['is_unconfirm'] = rid in pending if rid in evidence else None
+    row.update(analysis_fields(row['result_type'], sorted(evidence[rid])))
+    return row
