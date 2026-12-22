@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import threading
+import uuid
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -332,8 +333,63 @@ def _pending_triage_snapshot(project_id):
     return key, len(pending), first_task
 
 
+_TRIAGE_LEASE_SECONDS = 300
+_TRIAGE_RETRY_LIMIT = 3
+_TRIAGE_RETRY_DELAY = 60
+
+
+def _claim_triage_job(project_id, job_id, job_key):
+    from django.db import transaction
+    from datetime import timedelta
+    from django.utils import timezone
+    from web.index.models import AiTriageQueue as Q
+
+    now = timezone.now()
+    with transaction.atomic():
+        row = Q.objects.select_for_update().filter(pk=job_id, project_id=project_id).first()
+        if not row:
+            return None
+        if job_key and row.job_key != job_key:
+            return None
+        stale = row.updated_at is None or row.updated_at <= now - timedelta(
+            seconds=_TRIAGE_RETRY_DELAY)
+        if row.status == "pending":
+            if row.owner_token and row.lease_expires_at and row.lease_expires_at > now:
+                return None
+        elif row.status == "running":
+            lease_active = (row.lease_expires_at is not None
+                            and row.lease_expires_at > now
+                            and row.updated_at is not None
+                            and row.updated_at > now - timedelta(seconds=_TRIAGE_LEASE_SECONDS))
+            if lease_active:
+                return None
+        elif row.status == "error":
+            if int(row.attempts or 0) >= _TRIAGE_RETRY_LIMIT:
+                return None
+            due = stale or (row.next_retry_at is not None and row.next_retry_at <= now)
+            if not due:
+                return None
+        else:
+            return None
+        owner = uuid.uuid4().hex
+        row.owner_token = owner
+        row.lease_expires_at = now + timedelta(seconds=_TRIAGE_LEASE_SECONDS)
+        row.last_attempt_at = now
+        row.next_retry_at = None
+        row.status = "running"
+        row.attempts = int(row.attempts or 0) + 1
+        row.error = ""
+        row.updated_at = now
+        row.save(update_fields=["status", "attempts", "error", "owner_token",
+                                "lease_expires_at", "last_attempt_at",
+                                "next_retry_at", "updated_at"])
+    return row.id, row.job_key, owner
+
+
 def _run_triage_job(project_id, job_id=None, job_key=None):
     from django.db import transaction
+    from datetime import timedelta
+    from django.utils import timezone
     from web.index.models import AiTriageQueue as Q
 
     if job_id is None:
@@ -342,21 +398,14 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
         if not row:
             return
         job_id, job_key = row.id, row.job_key
-    with transaction.atomic():
-        row = Q.objects.select_for_update().filter(pk=job_id, project_id=project_id).first()
-        if not row:
-            return
-        if job_key and row.job_key != job_key:
-            return
-        if row.status not in ("pending", "running"):
-            return
-        row.status = "running"
-        row.attempts = int(row.attempts or 0) + 1
-        row.error = ""
-        row.save(update_fields=["status", "attempts", "error"])
+    claim = _claim_triage_job(project_id, job_id, job_key)
+    if not claim:
+        return
+    job_id, job_key, owner = claim
 
     total = 0
     error = ""
+    fatal = None
     try:
         for _batch in range(20):
             pending_before = _pending_triage_rows(project_id).count()
@@ -373,30 +422,58 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
         else:
             error = "分诊批次达到上限，仍有待办"
     except Exception as e:
+        error = str(e)[:500] or type(e).__name__
+        logger.warning("AI triage failed for project %s: %s", project_id, e)
+    except BaseException as e:
         error = str(e)[:500]
+        if not error:
+            error = type(e).__name__
+        fatal = e
         logger.warning("AI triage failed for project %s: %s", project_id, e)
 
     with transaction.atomic():
+        now = timezone.now()
         row = Q.objects.select_for_update().filter(pk=job_id).first()
         if not row:
+            if fatal is not None:
+                raise fatal
             return
         if job_key and row.job_key and row.job_key != job_key:
             # 旧版本作业发现新版本已入队/结算时不得回写或再提交，交由新版本持有者完成。
+            if fatal is not None:
+                raise fatal
+            return
+        if row.owner_token and row.owner_token != owner:
+            if fatal is not None:
+                raise fatal
             return
         remaining = _pending_triage_rows(project_id).count()
         row.processed = total
         if error or remaining:
             row.status = "error"
             row.error = error or "仍有待处理结果"
+            if int(row.attempts or 0) < _TRIAGE_RETRY_LIMIT:
+                row.next_retry_at = now + timedelta(seconds=_TRIAGE_RETRY_DELAY)
+            else:
+                row.next_retry_at = None
         else:
             row.status = "done"
             row.error = ""
-        row.save(update_fields=["status", "processed", "error"])
+            row.next_retry_at = None
+        row.owner_token = ""
+        row.lease_expires_at = None
+        row.updated_at = now
+        row.save(update_fields=["status", "processed", "error", "owner_token",
+                                "lease_expires_at", "next_retry_at", "updated_at"])
+    if fatal is not None:
+        raise fatal
 
 
 def enqueue_project_triage(project_id):
     """扫描完成后调用：按任务与证据版本入队；同版本幂等，新证据可再次执行。"""
     from django.db import transaction
+    from datetime import timedelta
+    from django.utils import timezone
     from web.index.models import AiTriageQueue
 
     key, pending_count, task_id = _pending_triage_snapshot(project_id)
@@ -406,6 +483,7 @@ def enqueue_project_triage(project_id):
         row = (AiTriageQueue.objects.select_for_update()
                .filter(project_id=project_id).order_by('id').first())
         submit = False
+        now = timezone.now()
         if row is None:
             row = AiTriageQueue.objects.create(
                 project_id=project_id, job_key=key, task_id=task_id,
@@ -419,12 +497,51 @@ def enqueue_project_triage(project_id):
             row.processed = 0
             row.error = ""
             row.attempts = 0
+            row.owner_token = ""
+            row.lease_expires_at = None
+            row.next_retry_at = None
             row.save()
             submit = True
-        # 同版本（pending/running/done/error）都不重复提交，避免无限重试。
+        else:
+            stale = row.updated_at is None or row.updated_at <= now - timedelta(
+                seconds=_TRIAGE_RETRY_DELAY)
+            if row.status == "pending" and stale:
+                row.owner_token = ""
+                row.lease_expires_at = None
+                row.next_retry_at = None
+                row.save()
+                submit = True
+            elif row.status == "running":
+                lease_expired = (
+                    row.lease_expires_at is None or row.lease_expires_at <= now
+                    or stale or not row.owner_token)
+                if lease_expired:
+                    row.status = "pending"
+                    row.owner_token = ""
+                    row.lease_expires_at = None
+                    row.next_retry_at = None
+                    row.save()
+                    submit = True
+            elif row.status == "error":
+                if (int(row.attempts or 0) < _TRIAGE_RETRY_LIMIT
+                        and (stale or (row.next_retry_at is not None
+                                       and row.next_retry_at <= now))):
+                    row.status = "pending"
+                    row.owner_token = ""
+                    row.lease_expires_at = None
+                    row.next_retry_at = None
+                    row.save()
+                    submit = True
     if submit:
         pid, jid, job_key = project_id, row.id, key
-        _get_executor().submit(lambda: _run_triage_job(pid, jid, job_key))
+        try:
+            _get_executor().submit(lambda: _run_triage_job(pid, jid, job_key))
+        except Exception as exc:
+            AiTriageQueue.objects.filter(pk=jid).update(
+                error=("提交失败: %s" % exc)[:500],
+                next_retry_at=timezone.now() + timedelta(seconds=_TRIAGE_RETRY_DELAY),
+                updated_at=timezone.now())
+            raise
     return row
 
 

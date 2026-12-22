@@ -1519,6 +1519,10 @@ class AiTriageQueue(models.Model):
     task_id = models.IntegerField(null=True, blank=True, db_index=True)
     evidence_version = models.CharField(max_length=64, default='', blank=True)
     attempts = models.IntegerField(default=0)
+    owner_token = models.CharField(max_length=64, default='', blank=True)
+    lease_expires_at = models.DateTimeField(null=True, blank=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
     updated_at = models.DateTimeField(auto_now=True)
 
 
