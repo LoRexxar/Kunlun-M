@@ -62,9 +62,6 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         elif coverage_state == 'incomplete':
             error = error or '覆盖不完整'
         coverage['complete'] = coverage_complete
-        coverage['coverage_state'] = coverage_state
-        if reasons:
-            coverage['reasons'] = reasons
         push_rules = result.get('push_rules', 0)
         if type(push_rules) is not int or push_rules < 0:
             push_rules = 0
@@ -79,11 +76,12 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         rows.extend(findings)
         parts.append(dict(language=language, complete=not error, error=error,
                           count=len(findings), push_rules=push_rules,
-                          coverage=coverage))
+                          coverage=coverage, coverage_state=coverage_state,
+                          coverage_reasons=reasons))
     if not parts:
         errors.append('没有语言分片')
     coverage = dict(parts[0]['coverage']) if len(parts) == 1 else {}
-    states = [p['coverage'].get('coverage_state') for p in parts]
+    states = [p.get('coverage_state') for p in parts]
     if errors:
         aggregate_state = 'incomplete'
     elif states and all(state == 'complete' for state in states):
