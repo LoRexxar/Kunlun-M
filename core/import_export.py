@@ -16,8 +16,10 @@ Console 用法:
 """
 
 import json
+import hashlib
 import os
 import shutil
+import sqlite3
 import tarfile
 import tempfile
 import uuid
@@ -29,12 +31,13 @@ from django.db.models.fields import DateTimeField
 from utils.log import logger
 
 from web.index.models import (
-    Project, ProjectVendors, ScanTask, ScanResultTask, NewEvilFunc, TaintChain,
+    Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
+    NewEvilFunc, TaintChain, md5,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
 
-EXPORT_VERSION = "1.0"
+EXPORT_VERSION = "2.0"
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +69,7 @@ def _dict_to_model_fields(data):
                 'vulfile_path', 'source_code', 'result_type', 'vul_hash',
                 'func_name', 'origin_func_name', 'func_hash', 'name', 'version',
                 'project_origin', 'project_name', 'project_des', 'project_hash',
+                'project_identity', 'identity_status',
                 'hash', 'source', 'ext'):
             # 尝试解析为 datetime
             try:
@@ -96,6 +100,41 @@ def list_projects():
     return list(Project.objects.values_list('id', 'project_name').order_by('-id'))
 
 
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(8192), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _indexed_parts(ws_dir):
+    index_path = os.path.join(ws_dir, 'graphs.sqlite3')
+    if not os.path.isfile(index_path):
+        return None
+    try:
+        with sqlite3.connect(index_path) as conn:
+            return [row[0] for row in conn.execute(
+                'SELECT directory FROM parts ORDER BY rowid').fetchall()]
+    except sqlite3.Error:
+        return None
+
+
+def _missing_indexed_graph_files(ws_dir):
+    parts = _indexed_parts(ws_dir)
+    if parts is None:
+        return []
+    missing = []
+    for part in parts:
+        part_dir = os.path.join(ws_dir, part)
+        if not (os.path.isfile(os.path.join(part_dir, 'graph.pkz'))
+                or os.path.isfile(os.path.join(part_dir, 'graph.graphmlz'))):
+            missing.append('{}/graph.pkz'.format(part))
+        if not os.path.isfile(os.path.join(part_dir, 'meta.json')):
+            missing.append('{}/meta.json'.format(part))
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # 导出
 # ---------------------------------------------------------------------------
@@ -119,20 +158,41 @@ def export_project(project_id_or_name, output_dir=None):
     scan_ids = [st.id for st in scantasks]
 
     results = list(ScanResultTask.objects.filter(scan_project_id=pid))
+    result_ids = [r.id for r in results]
+    analyses = list(ResultAnalysis.objects.filter(result_id__in=result_ids).order_by('id'))
     newevilfuncs = list(NewEvilFunc.objects.filter(project_id=pid))
     vendors = list(ProjectVendors.objects.filter(project_id=pid))
 
     # 2. TaintChain
     taint_chains = list(TaintChain.objects.filter(scan_task__in=scan_ids).order_by('vul_result', 'chain_index', 'step_order'))
 
-    # 3. Workspace 图文件
-    graph_dirs = []
+    # 3. Workspace 图文件（递归包含分片与索引，并按索引检查缺件）
+    workspace_files = []
+    missing_graph_files = []
+    graph_scan_dirs = 0
+    graph_files_to_copy = []
     for sid in scan_ids:
         ws_dir = os.path.join(WORKSPACE_ROOT, str(sid))
-        if os.path.isdir(ws_dir):
-            files = os.listdir(ws_dir)
-            if files:
-                graph_dirs.append((str(sid), ws_dir, files))
+        if not os.path.isdir(ws_dir):
+            continue
+        files_here = []
+        for dirpath, _dirnames, filenames in os.walk(ws_dir):
+            for fname in sorted(filenames):
+                fpath = os.path.join(dirpath, fname)
+                rel = os.path.relpath(fpath, ws_dir).replace(os.sep, '/')
+                item = {
+                    'scan_id': str(sid),
+                    'path': rel,
+                    'size': os.path.getsize(fpath),
+                    'sha256': _file_digest(fpath),
+                }
+                workspace_files.append(item)
+                files_here.append((rel, fpath))
+                graph_files_to_copy.append((str(sid), rel, fpath))
+        if files_here:
+            graph_scan_dirs += 1
+        for missing in _missing_indexed_graph_files(ws_dir):
+            missing_graph_files.append('workspace/{}/{}'.format(sid, missing))
 
     # 4. 构造 manifest
     now = datetime.utcnow()
@@ -144,26 +204,36 @@ def export_project(project_id_or_name, output_dir=None):
         "project_hash": project.project_hash,
         "project_des": project.project_des or "",
         "project_origin": project.project_origin or "",
+        "project_identity": project.project_identity,
+        "identity_status": project.identity_status,
         "scan_ids": scan_ids,
         "scan_count": len(scantasks),
         "result_count": len(results),
+        "analyses_count": len(analyses),
         "newevilfunc_count": len(newevilfuncs),
         "vendor_count": len(vendors),
         "taint_chain_rows": len(taint_chains),
-        "graph_files": len(graph_dirs),
+        "graph_files": len(workspace_files),
+        "graph_scan_dirs": graph_scan_dirs,
+        "workspace_files": workspace_files,
+        "missing_graph_files": missing_graph_files,
+        "complete": not missing_graph_files,
     }
 
-    logger.info("[EXPORT]   scans={}, results={}, newevilfuncs={}, vendors={}, "
-                "taint_chains={}, graphs={}".format(
+    logger.info("[EXPORT]   scans={}, results={}, analyses={}, newevilfuncs={}, vendors={}, "
+                "taint_chains={}, graph_files={}, graph_missing={}".format(
                     manifest["scan_count"], manifest["result_count"],
+                    manifest["analyses_count"],
                     manifest["newevilfunc_count"], manifest["vendor_count"],
-                    manifest["taint_chain_rows"], manifest["graph_files"]))
+                    manifest["taint_chain_rows"], manifest["graph_files"],
+                    len(missing_graph_files)))
 
     # 5. 序列化 DB 数据
     db_data = {
         "project.json": [_model_to_dict(project)],
         "scantasks.json": [_model_to_dict(st) for st in scantasks],
         "results.json": [_model_to_dict(r) for r in results],
+        "analyses.json": [_model_to_dict(a) for a in analyses],
         "newevilfuncs.json": [_model_to_dict(n) for n in newevilfuncs],
         "vendors.json": [_model_to_dict(v) for v in vendors],
     }
@@ -192,11 +262,8 @@ def export_project(project_id_or_name, output_dir=None):
             _add_to_tar(tar, data, "db/" + fname)
 
         # workspace/
-        for sid, ws_dir, files in graph_dirs:
-            for f in files:
-                fpath = os.path.join(ws_dir, f)
-                if os.path.isfile(fpath):
-                    tar.add(fpath, arcname="workspace/{}/{}".format(sid, f))
+        for sid, rel, fpath in graph_files_to_copy:
+            tar.add(fpath, arcname="workspace/{}/{}".format(sid, rel))
 
     size_mb = os.path.getsize(archive_path) / 1024.0 / 1024.0
     logger.info("[EXPORT] Done. Archive: {} ({:.2f} MB)".format(archive_path, size_mb))
@@ -266,6 +333,14 @@ def import_project(archive_path, force=False):
         newevilfuncs_data = _load_json("newevilfuncs.json") or []
         vendors_data = _load_json("vendors.json") or []
         taint_chains_data = _load_json("taint_chains.json") or []
+        analyses_data = _load_json("analyses.json")
+        missing_sections = []
+        if analyses_data is None:
+            analyses_data = []
+            missing_sections.append("analyses")
+        missing_files = list(manifest.get("missing_graph_files") or [])
+        warnings = []
+        graph_unreadable = []
 
 
         if not project_data or not scantasks_data:
@@ -276,24 +351,46 @@ def import_project(archive_path, force=False):
         # 4. 处理 Project
         existing = Project.objects.filter(project_hash=old_project_hash).first()
         if existing:
-            if not force:
+            if not force and manifest.get("version") != EXPORT_VERSION:
                 raise ValueError(
                     "Project '{}' (hash={}) already exists (id={}). "
                     "Use --force to overwrite.".format(
                         existing.project_name, old_project_hash, existing.id))
-            # 复用已有 project
-            new_project_id = existing.id
-            existing.project_des = project_record.get("project_des", "") or existing.project_des
-            existing.project_origin = project_record.get("project_origin", "") or existing.project_origin
-            existing.save()
-            logger.info("[IMPORT]   Reusing existing project id={} '{}'".format(
-                new_project_id, existing.project_name))
+            if force:
+                # 复用已有 project
+                new_project_id = existing.id
+                existing.project_des = project_record.get("project_des", "") or existing.project_des
+                existing.project_origin = project_record.get("project_origin", "") or existing.project_origin
+                if project_record.get("project_identity"):
+                    existing.project_identity = project_record.get("project_identity")
+                if project_record.get("identity_status"):
+                    existing.identity_status = project_record.get("identity_status")
+                existing.save()
+                logger.info("[IMPORT]   Reusing existing project id={} '{}'".format(
+                    new_project_id, existing.project_name))
+            else:
+                # 新格式往返导入同一库时保留原项目，另建项目编号。
+                copy_hash = md5(old_project_hash + ':' + uuid.uuid4().hex)
+                new_project = Project(
+                    project_name=old_project_name,
+                    project_des=project_record.get("project_des", ""),
+                    project_origin=project_record.get("project_origin", ""),
+                    project_hash=copy_hash,
+                    project_identity=project_record.get("project_identity"),
+                    identity_status=project_record.get("identity_status") or 'needs_review')
+                new_project.save()
+                new_project_id = new_project.id
+                logger.info("[IMPORT]   Created copied project id={} '{}'".format(
+                    new_project_id, old_project_name))
         else:
             new_project = Project(
                 project_name=old_project_name,
                 project_des=project_record.get("project_des", ""),
                 project_origin=project_record.get("project_origin", ""),
                 project_hash=old_project_hash,
+                project_identity=project_record.get("project_identity"),
+                identity_status=project_record.get("identity_status") or (
+                    'verified' if project_record.get("project_identity") else 'needs_review'),
             )
             new_project.save()
             new_project_id = new_project.id
@@ -320,31 +417,48 @@ def import_project(archive_path, force=False):
             logger.info("[IMPORT]   Imported {} scan tasks".format(len(scantasks_data)))
 
             # 5b. 导入 results
+            result_fields = {f.name for f in ScanResultTask._meta.fields}
+            results_imported = 0
             for r_data in results_data:
                 fields = _dict_to_model_fields(r_data)
                 old_rid = fields.pop('id', None)
                 old_scan_id = fields.pop('scan_task_id', None)
                 # 映射到新的 ID
                 fields['scan_project_id'] = new_project_id
-                fields['scan_task_id'] = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
-                # 移除 vul_hash，让 save() 重新计算
-                # 但 ScanResultTask.save() 会查重 — 用 create 跳过自定义 save
-                new_r = ScanResultTask(
-                    scan_project_id=fields['scan_project_id'],
-                    scan_task_id=fields['scan_task_id'],
-                    cvi_id=fields.get('cvi_id', ''),
-                    language=fields.get('language', ''),
-                    vulfile_path=fields.get('vulfile_path', ''),
-                    source_code=fields.get('source_code', ''),
-                    result_type=fields.get('result_type', ''),
-                    is_unconfirm=fields.get('is_unconfirm', False),
-                    is_active=fields.get('is_active', True),
-                )
+                mapped_scan = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
+                if not mapped_scan:
+                    warnings.append('result {} 缺少对应任务 {}'.format(old_rid, old_scan_id))
+                fields['scan_task_id'] = mapped_scan
+                create_fields = {k: v for k, v in fields.items() if k in result_fields}
+                new_r = ScanResultTask(**create_fields)
                 new_r.save()
                 if old_rid is not None:
                     result_id_map[int(old_rid)] = new_r.id
+                results_imported += 1
 
-            logger.info("[IMPORT]   Imported {} results".format(len(results_data)))
+            logger.info("[IMPORT]   Imported {} results".format(results_imported))
+
+            # 5b2. 导入并列说明与逐条待确认状态
+            analyses_imported = 0
+            for a_data in analyses_data:
+                fields = _dict_to_model_fields(a_data)
+                old_aid = fields.pop('id', None)
+                old_rid = fields.pop('result_id', None)
+                old_tid = fields.pop('task_id', None)
+                if old_rid is None:
+                    old_rid = fields.pop('result', None)
+                new_rid = result_id_map.get(int(old_rid) if old_rid else 0)
+                new_tid = scan_id_map.get(int(old_tid) if old_tid else 0, 0)
+                if not new_rid:
+                    warnings.append('analysis {} 缺少对应结果 {}'.format(old_aid, old_rid))
+                    continue
+                ResultAnalysis.objects.create(
+                    result_id=new_rid, task_id=new_tid,
+                    analysis=fields.get('analysis', ''),
+                    is_unconfirm=fields.get('is_unconfirm', False))
+                analyses_imported += 1
+
+            logger.info("[IMPORT]   Imported {} result analyses".format(analyses_imported))
 
             # 5c. 导入 newevilfuncs
             for nef_data in newevilfuncs_data:
@@ -378,6 +492,7 @@ def import_project(archive_path, force=False):
 
         # 5e. 导入 TaintChain
         tc_rows_imported = 0
+        missing_chain_refs = 0
         if taint_chains_data:
             step_counter = {}
             for tc_data in taint_chains_data:
@@ -388,6 +503,7 @@ def import_project(archive_path, force=False):
                 new_scan_task = scan_id_map.get(int(old_scan_task) if old_scan_task else 0, 0)
                 new_vul_result = result_id_map.get(int(old_vul_result) if old_vul_result else 0, 0)
                 if not new_vul_result:
+                    missing_chain_refs += 1
                     continue
                 key = new_vul_result
                 step = step_counter.get(key, 0)
@@ -395,7 +511,7 @@ def import_project(archive_path, force=False):
                     scan_task=new_scan_task,
                     vul_result=new_vul_result,
                     chain_index=fields.get('chain_index', 0),
-                    step_order=step,
+                    step_order=fields.get('step_order', step),
                     node_label=fields.get('node_label', ''),
                     node_name=fields.get('node_name', ''),
                     file_path=fields.get('file_path', ''),
@@ -410,20 +526,67 @@ def import_project(archive_path, force=False):
 
         # 5f. 复制 workspace 图文件
         graphs_copied = 0
+        copied_workspace = set()
+        workspace_manifest = manifest.get("workspace_files")
         for old_sid in scan_id_map:
             new_sid = scan_id_map[old_sid]
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
             if os.path.isdir(src_dir):
                 os.makedirs(dst_dir, exist_ok=True)
-                for f in os.listdir(src_dir):
-                    src_f = os.path.join(src_dir, f)
-                    dst_f = os.path.join(dst_dir, f)
-                    if not os.path.exists(dst_f):
-                        shutil.copy2(src_f, dst_f)
-                        graphs_copied += 1
-                        logger.debug("[IMPORT]   workspace/{}/{} -> workspace/{}/{}".format(
-                            old_sid, f, new_sid, f))
+                for dirpath, _dirnames, filenames in os.walk(src_dir):
+                    for f in sorted(filenames):
+                        src_f = os.path.join(dirpath, f)
+                        rel = os.path.relpath(src_f, src_dir).replace(os.sep, '/')
+                        dst_f = os.path.join(dst_dir, *rel.split('/'))
+                        os.makedirs(os.path.dirname(dst_f), exist_ok=True)
+                        if not os.path.exists(dst_f):
+                            shutil.copy2(src_f, dst_f)
+                            graphs_copied += 1
+                            copied_workspace.add((str(old_sid), rel))
+                            logger.debug("[IMPORT]   workspace/{}/{} -> workspace/{}/{}".format(
+                                old_sid, rel, new_sid, rel))
+
+        if isinstance(workspace_manifest, list):
+            for item in workspace_manifest:
+                old_sid = str(item.get('scan_id'))
+                rel = item.get('path')
+                try:
+                    old_sid_key = int(old_sid)
+                except (TypeError, ValueError):
+                    old_sid_key = old_sid
+                if old_sid_key not in scan_id_map or not rel:
+                    missing_files.append('workspace/{}/{}'.format(old_sid, rel))
+                    continue
+                new_sid = scan_id_map[old_sid_key]
+                dst_f = os.path.join(WORKSPACE_ROOT, str(new_sid), *rel.split('/'))
+                if not os.path.isfile(dst_f):
+                    missing_files.append('workspace/{}/{}'.format(old_sid, rel))
+                    continue
+                if item.get('size') is not None and os.path.getsize(dst_f) != int(item['size']):
+                    missing_files.append('workspace/{}/{} (size mismatch)'.format(old_sid, rel))
+                elif item.get('sha256') and _file_digest(dst_f) != item['sha256']:
+                    missing_files.append('workspace/{}/{} (digest mismatch)'.format(old_sid, rel))
+
+        # 校验每份已恢复图的可读性及索引完整性。
+        from core.graph.graph_io import AstGraphIO
+        graph_readable = {}
+        for old_sid, new_sid in scan_id_map.items():
+            dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
+            index_path = os.path.join(dst_dir, 'graphs.sqlite3')
+            expected_here = isinstance(workspace_manifest, list) and any(
+                str(item.get('scan_id')) == str(old_sid) for item in workspace_manifest)
+            if not (os.path.isfile(index_path) or expected_here):
+                continue
+            try:
+                loaded = AstGraphIO(dst_dir).load() if os.path.isfile(index_path) else None
+            except Exception:
+                loaded = None
+            graph_readable[str(new_sid)] = loaded is not None
+            if loaded is None:
+                graph_unreadable.append(str(old_sid))
+                for missing in _missing_indexed_graph_files(dst_dir):
+                    missing_files.append('workspace/{}/{}'.format(old_sid, missing))
 
         logger.info("[IMPORT]   Copied {} workspace files".format(graphs_copied))
 
@@ -431,16 +594,39 @@ def import_project(archive_path, force=False):
         # 清理临时目录
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+    counts_match = (
+        results_imported == len(results_data)
+        and analyses_imported == len(analyses_data)
+        and (manifest.get("result_count") is None
+             or int(manifest.get("result_count", 0)) == results_imported)
+        and (manifest.get("analyses_count") is None
+             or int(manifest.get("analyses_count", 0)) == analyses_imported)
+    )
+    complete = not (missing_files or graph_unreadable or missing_sections
+                    or missing_chain_refs or warnings or not counts_match)
+    if not counts_match:
+        warnings.append('导入条数与归档清单不一致')
     report = {
         "project_name": old_project_name,
         "old_project_id": old_project_id,
         "new_project_id": new_project_id,
         "scans_imported": len(scantasks_data),
-        "results_imported": len(results_data),
+        "results_expected": len(results_data),
+        "results_imported": results_imported if 'results_imported' in dir() else 0,
+        "analyses_expected": len(analyses_data),
+        "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
         "newevilfuncs_imported": len(newevilfuncs_data),
         "vendors_imported": len(vendors_data),
         "taint_chain_rows_imported": tc_rows_imported if 'tc_rows_imported' in dir() else 0,
+        "missing_chain_refs": missing_chain_refs if 'missing_chain_refs' in dir() else 0,
         "graph_files_copied": graphs_copied if 'graphs_copied' in dir() else 0,
+        "graph_readable": graph_readable if 'graph_readable' in dir() else {},
+        "graph_unreadable": graph_unreadable if 'graph_unreadable' in dir() else [],
+        "missing_files": missing_files if 'missing_files' in dir() else [],
+        "missing_sections": missing_sections if 'missing_sections' in dir() else [],
+        "warnings": warnings if 'warnings' in dir() else [],
+        "complete": complete,
+        "incomplete": not complete,
     }
 
     logger.info("[IMPORT] Done. Summary: {}".format(
