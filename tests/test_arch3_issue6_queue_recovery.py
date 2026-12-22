@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 from django.test import TestCase
 from django.utils import timezone
+from django.core.management import call_command
+from io import StringIO
 
 from web import ai_pipeline as ap
 from web.index.models import (AiTriageQueue, ResultAiTriage, ScanResultTask, ScanTask,
@@ -188,3 +190,36 @@ class QueueRecoveryTests(TestCase):
                 pool2.jobs[0]()
         row.refresh_from_db()
         self.assertEqual((row.status, row.processed), ('done', 1))
+
+    def test_recover_entry_reports_only_real_submissions_and_command_works(self):
+        task, result = self.make('恢复计数')
+        jobs = []
+
+        class Pool:
+            def submit(self, fn, *args, **kwargs):
+                jobs.append(fn)
+
+        with patch.object(ap, '_get_executor', return_value=Pool()):
+            row = ap.enqueue_project_triage(task.project_id)
+            jobs.clear()
+            self.assertEqual(ap.recover_triage_jobs(), [])
+            self.assertEqual(len(jobs), 0)
+            future = timezone.now() + timedelta(days=1)
+            with patch.object(timezone, 'now', return_value=future):
+                self.assertEqual(ap.recover_triage_jobs(), [task.project_id])
+                self.assertEqual(len(jobs), 1)
+                jobs.clear()
+                self.assertEqual(ap.recover_triage_jobs(), [])
+                self.assertEqual(len(jobs), 0)
+            AiTriageQueue.objects.filter(pk=row.pk).update(
+                status='error', attempts=3, updated_at=timezone.now() - timedelta(days=1))
+            self.assertEqual(ap.recover_triage_jobs(), [])
+            # 显式管理命令。
+            AiTriageQueue.objects.filter(pk=row.pk).update(
+                status='pending', attempts=0, updated_at=timezone.now() - timedelta(days=1))
+            jobs.clear()
+            out = StringIO()
+            with patch.object(ap, '_get_executor', return_value=Pool()):
+                call_command('recover_triage_jobs', stdout=out)
+            self.assertEqual(len(jobs), 1)
+            self.assertIn(str(task.project_id), out.getvalue())

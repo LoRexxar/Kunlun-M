@@ -522,7 +522,10 @@ def enqueue_project_triage(project_id):
 
     key, pending_count, task_id = _pending_triage_snapshot(project_id)
     if key is None:
-        return AiTriageQueue.objects.filter(project_id=project_id).order_by('-id').first()
+        row = AiTriageQueue.objects.filter(project_id=project_id).order_by('-id').first()
+        if row is not None:
+            row._triage_submitted = False
+        return row
     with transaction.atomic():
         row = (AiTriageQueue.objects.select_for_update()
                .filter(project_id=project_id).order_by('id').first())
@@ -623,6 +626,7 @@ def enqueue_project_triage(project_id):
                 next_retry_at=timezone.now() + timedelta(seconds=_TRIAGE_RETRY_DELAY),
                 updated_at=timezone.now())
             raise
+    row._triage_submitted = bool(submit)
     return row
 
 
@@ -637,7 +641,7 @@ def recover_triage_jobs():
     for project_id in projects:
         try:
             row = enqueue_project_triage(project_id)
-            if row is not None:
+            if row is not None and getattr(row, '_triage_submitted', False):
                 recovered.append(project_id)
         except Exception:
             logger.warning("AI triage recovery failed for project %s", project_id)
