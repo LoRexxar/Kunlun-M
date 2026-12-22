@@ -125,4 +125,6 @@ class EvidenceTests(SimpleTestCase):
         item.update(aggregate_receipts([('甲', payload, None)], 1, 1, '合成'))
         self.assertEqual(compare([OLD], [item])['身份统计'], {'覆盖内未见': 1})
         coverage.update(graph_required=True)
+        payload = dict(code=1001, result=dict(vulnerabilities=[], coverage=coverage))
+        item.update(aggregate_receipts([('甲', payload, None)], 1, 1, '合成'))
         self.assertEqual(compare([OLD], [item])['身份统计'], {'缺覆盖证据': 1})

@@ -1,4 +1,5 @@
 """第二批问题5：报告全量统计与内容缓存、回执口径分离、显式任务编号。"""
+import copy
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase
@@ -102,6 +103,24 @@ class ReceiptQualityTests(SimpleTestCase):
         complete, accepted = execution(task)
         self.assertFalse(complete)
         self.assertEqual(accepted, set())
+
+    def test_repeated_aggregate_does_not_mutate_input(self):
+        cases = [
+            ('冲突', {'complete': True, 'analysis_state': 'limited'}, 1001),
+            ('空字典', {}, 1001),
+            ('明确不完整', {'complete': False}, 1002),
+            ('明确完整', {'complete': True}, 1001),
+        ]
+        for label, cov, expected in cases:
+            with self.subTest(label=label):
+                args = [('php', {'code': 1001, 'result': {
+                    'vulnerabilities': [], 'push_rules': 1, 'coverage': cov}}, None)]
+                original = copy.deepcopy(args)
+                first = aggregate_receipts(args, 1, 1, '普通')
+                second = aggregate_receipts(args, 1, 1, '普通')
+                self.assertEqual((first['code'], second['code']), (expected, expected))
+                self.assertEqual(first, second)
+                self.assertEqual(args, original)
 
 
 class CliTaskIdTests(SimpleTestCase):

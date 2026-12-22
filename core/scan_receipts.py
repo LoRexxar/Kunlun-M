@@ -8,7 +8,7 @@ def _coverage_status(result):
     raw = result.get('coverage')
     if not isinstance(raw, dict):
         return {}, 'invalid', False, ['覆盖字段损坏'], True
-    cov = raw
+    cov = dict(raw)
     if cov.get('complete') is False:
         return cov, 'incomplete', False, ['覆盖不完整'], True
     if cov.get('complete') is not True:
