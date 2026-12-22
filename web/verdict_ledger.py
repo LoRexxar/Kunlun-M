@@ -73,6 +73,20 @@ def fold_status(vul_id):
     return st
 
 
+def audit_ledger_conflicts(limit=None):
+    """存量差异清单：主表当前状态与账本回放不一致，只读不自动修正。"""
+    rows = ScanResultTask.objects.filter(is_active=1).order_by('pk')
+    if limit:
+        rows = rows[:limit]
+    diffs = []
+    for row in rows:
+        replay = fold_status(row.id)
+        current = row.verification_status or ''
+        if replay != current:
+            diffs.append({'result_id': row.id, 'current': current, 'replay': replay})
+    return diffs
+
+
 def pattern_verdict_mix(pattern_hash, cvi_id):
     """冲突感知的模式判例视图（核心：互斥结论共存，不被多数吞掉）。
 

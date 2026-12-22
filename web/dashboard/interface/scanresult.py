@@ -16,6 +16,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
 
 from web.index.models import ScanResultTask
+from web.review_service import review_results
 
 
 class ScanResultDelInterfaceView(View):
@@ -50,33 +51,14 @@ class ScanResultVerifyView(View):
         if action not in ("tp", "fp", "unconfirm"):
             return JsonResponse({"code": 400, "status": False, "message": "无效操作，可选: tp, fp, unconfirm"})
 
-        old_status = srt.verification_status
-
-        if action == "unconfirm":
-            srt.verification_status = ''
-            srt.verified_by = ''
-            srt.verified_at = None
-            srt.verification_notes = ''
-            srt.is_unconfirm = True
-        else:
-            srt.verification_status = action
-            srt.verified_by = request.user.username
-            srt.verified_at = timezone.now()
-            srt.verification_notes = (request.POST.get("notes") or "")[:500]
-            srt.is_unconfirm = (action != 'tp')
-
-        srt.save(update_fields=[
-            'verification_status', 'verified_by', 'verified_at',
-            'verification_notes', 'is_unconfirm'
-        ])
-
-        # 账本：撤销也是事件（undo），不改写历史
-        from web.verdict_ledger import record_event
-        record_event(srt.id, old_status,
-                     '' if action == 'unconfirm' else action,
-                     'undo' if action == 'unconfirm' else 'human',
-                     actor=request.user.username,
-                     notes=srt.verification_notes, vul=srt)
+        notes = (request.POST.get("notes") or "")[:500]
+        rows = review_results(
+            ScanResultTask.objects.filter(id=vul_id, is_active=True),
+            '' if action == 'unconfirm' else action,
+            actor=request.user.username, notes=notes, source='human',
+            mode='page', update_notes=True)
+        if not rows:
+            return JsonResponse({"code": 404, "status": False, "message": "结果不存在"})
 
         return JsonResponse({"code": 200, "status": True})
 
@@ -108,27 +90,12 @@ class ScanResultBulkVerifyView(View):
         except (TypeError, ValueError):
             return JsonResponse({"code": 400, "status": False, "message": "invalid ids"})
 
-        updated = 0
-        with transaction.atomic():
-            rows = ScanResultTask.objects.filter(id__in=ids, is_active=True)
-            for srt in rows:
-                if action == "unconfirm":
-                    srt.verification_status = ''
-                    srt.verified_by = ''
-                    srt.verified_at = None
-                    srt.verification_notes = ''
-                    srt.is_unconfirm = True
-                else:
-                    srt.verification_status = action
-                    srt.verified_by = request.user.username
-                    srt.verified_at = timezone.now()
-                    srt.verification_notes = notes
-                    srt.is_unconfirm = (action != 'tp')
-                srt.save(update_fields=[
-                    'verification_status', 'verified_by', 'verified_at',
-                    'verification_notes', 'is_unconfirm'
-                ])
-                updated += 1
+        rows = review_results(
+            ScanResultTask.objects.filter(id__in=ids, is_active=True),
+            '' if action == 'unconfirm' else action,
+            actor=request.user.username, notes=notes, source='bulk',
+            mode='page', update_notes=True)
+        updated = len(rows)
 
         return JsonResponse({"code": 200, "status": True, "updated": updated})
 

@@ -9,11 +9,10 @@ from django.http import JsonResponse
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
-from django.utils import timezone
-
 from web.index.models import ScanResultTask
 from web.index.controller import login_or_token_required
 from web.index.controller import api_token_required
+from web.review_service import review_results
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -36,21 +35,13 @@ class TaskResultVerifyApiView(View):
         if status not in valid_statuses:
             return JsonResponse({"code": 400, "error": f"Invalid status. Must be one of: {valid_statuses}"})
 
-        try:
-            result = ScanResultTask.objects.get(id=result_id)
-        except ScanResultTask.DoesNotExist:
+        rows = review_results(
+            ScanResultTask.objects.filter(id=result_id, is_active=True),
+            status, actor=verified_by, notes=notes, source='human',
+            mode='api', update_notes=True)
+        if not rows:
             return JsonResponse({"code": 404, "error": "Result not found"})
-
-        old_status = result.verification_status
-        result.verification_status = status
-        result.verified_by = verified_by
-        result.verified_at = timezone.now()
-        result.verification_notes = notes
-        result.save()
-        if status in ('tp', 'fp'):
-            from web.verdict_ledger import record_event
-            record_event(result.id, old_status, status, 'human',
-                         actor=verified_by, notes=notes, vul=result)
+        result = rows[0]
 
         return JsonResponse({
             "code": 200,
@@ -83,19 +74,11 @@ class TaskVerifyBatchApiView(View):
         if status not in valid_statuses:
             return JsonResponse({"code": 400, "error": f"Invalid status. Must be one of: {valid_statuses}"})
 
-        to_log = list(ScanResultTask.objects.filter(scan_task_id=task_id, is_active=1)
-                      .values_list('id', 'verification_status'))
-        count = ScanResultTask.objects.filter(scan_task_id=task_id).update(
-            verification_status=status,
-            verified_by=verified_by,
-            verified_at=timezone.now()
-        )
-        if status in ('tp', 'fp'):
-            from web.verdict_ledger import record_event
-            for vid, old_st in to_log:
-                if old_st != status:
-                    record_event(vid, old_st, status, 'bulk', actor=verified_by,
-                                 notes='batch verify task %s' % task_id)
+        rows = review_results(
+            ScanResultTask.objects.filter(scan_task_id=task_id, is_active=1),
+            status, actor=verified_by, notes='', source='bulk', mode='api',
+            event_notes='batch verify task %s' % task_id, update_notes=False)
+        count = len(rows)
 
         return JsonResponse({
             "code": 200,

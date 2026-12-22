@@ -419,7 +419,8 @@ class DisplayTests(unittest.TestCase):
         self.assertEqual(index["module"][key + ("root/a",)], index["exact"][key])
 
     def test_rule_total(self):
-        index = self.index(*([("human", "fp")] * 9 + [("audit", "tp"), ("migration", "fp")]))
+        index = self.index(*([("human%d" % i, "fp") for i in range(9)]
+                             + [("audit", "tp"), ("migration", "fp")]))
         other = SimpleNamespace(cvi_id="42", source_code="other", vulfile_path="else:1")
         suggestion = suggest_for(other, index)
         self.assertEqual((suggestion["level"], suggestion["n"]), ("rule", 9))

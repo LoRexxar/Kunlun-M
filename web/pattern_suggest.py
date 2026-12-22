@@ -34,7 +34,7 @@ def build_suggestion_index():
     from django.db.models import Q
     from web.index.models import ScanResultTask, VerdictEvent
 
-    events = (VerdictEvent.objects.filter(Q(new_status__in=('tp', 'fp')) | Q(source='undo'))
+    events = (VerdictEvent.objects.all()
               .order_by('-id').values('vul_id', 'cvi_id', 'pattern_hash', 'new_status',
                                       'source', 'actor', 'notes', 'created_at'))
     votes = list(_votes(events.iterator()))
@@ -46,12 +46,21 @@ def build_suggestion_index():
 def _votes(events):
     """输入按事件号倒序，撤销和复制事件均不能作为独立判定。"""
     revoked = set()
+    seen = set()
     for event in events:
-        if event['source'] == 'undo':
+        source = event.get('source')
+        if source in ('migration', 'inherit-rescan'):
+            continue
+        if source == 'undo' or event.get('new_status') not in ('tp', 'fp'):
             revoked.add(event['vul_id'])
-        elif (event['vul_id'] not in revoked
-              and event['source'] not in ('migration', 'inherit-rescan')):
-            yield event
+            continue
+        if event['vul_id'] in revoked:
+            continue
+        key = (event['vul_id'], event.get('actor') or '')
+        if key in seen:
+            continue
+        seen.add(key)
+        yield event
 
 
 def _vote_index(votes, meta):
