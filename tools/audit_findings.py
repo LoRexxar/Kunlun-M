@@ -134,6 +134,8 @@ def cmd_apply(args):
     total = 0
     event_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(verdict_event)")}
     has_origin = "origin_key" in event_columns
+    result_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(index_scanresulttask)")}
+    has_unconfirm = "is_unconfirm" in result_columns
     c.execute("BEGIN" if args.dry_run else "BEGIN IMMEDIATE")
     try:
         for item in spec:
@@ -169,12 +171,22 @@ def cmd_apply(args):
                 ).fetchone()
                 if already and old[0] == status:
                     continue
-                c.execute(
-                    """update index_scanresulttask
-                       set verification_status=?, verified_by=?, verified_at=?, verification_notes=?
-                       where id=?""",
-                    (status, ACTOR, now, notes, vid),
-                )
+                unconfirm = status not in ("tp", "fp")
+                if has_unconfirm:
+                    c.execute(
+                        """update index_scanresulttask
+                           set verification_status=?, verified_by=?, verified_at=?,
+                               verification_notes=?, is_unconfirm=?
+                           where id=?""",
+                        (status, ACTOR, now, notes, 1 if unconfirm else 0, vid),
+                    )
+                else:
+                    c.execute(
+                        """update index_scanresulttask
+                           set verification_status=?, verified_by=?, verified_at=?, verification_notes=?
+                           where id=?""",
+                        (status, ACTOR, now, notes, vid),
+                    )
                 pattern_hash = _pattern(old[3] or "")
                 values = [
                     vid, old[0], status, "audit", ACTOR, notes,

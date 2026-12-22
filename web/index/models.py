@@ -1457,16 +1457,22 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
 
         if older_late:
             # 较旧任务迟到只保留任务当时的说明，不把项目主表退回旧版本。
-            if not sr.task_saved:
-                ResultAnalysis.objects.create(
-                    result=sr, task_id=scan_task_id, analysis=result_type,
-                    is_unconfirm=bool(is_unconfirm))
+            ResultAnalysis.objects.create(
+                result=sr, task_id=scan_task_id, analysis=result_type,
+                is_unconfirm=bool(is_unconfirm))
+            sr.result_type = summary
             return sr
         sr.result_type = summary
         sr.scan_task_id = scan_task_id
         sr.is_active = is_active
         if sr.verification_status == 'stale':
+            if old_owner and int(old_owner) != int(scan_task_id or 0):
+                from web.verdict_ledger import record_event
+                record_event(
+                    sr.pk, 'stale', '', 'stale-reopen', actor='stale-reopen',
+                    notes='stale 结果在新任务重新出现，自动重开待核', vul=sr)
             sr.verification_status = ''
+            pending = True
         if not sr.verification_status:
             sr.is_unconfirm = pending
         # 保留项目人工标记，原子更新归属和摘要。
