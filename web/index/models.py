@@ -264,12 +264,25 @@ class ScanTask(models.Model):
                 'is_finished', flat=True).first()
         if (self.pk and self.is_finished == 1 and old_state is not None
                 and old_state != 1):
+            if old_state not in (2, 3):
+                logger.warning(
+                    "[INIT] Task %s settlement ignored: current state %s is terminal.",
+                    self.pk, old_state)
+                return None
             # 状态置成功与暂存结果发布必须同事务生效；发布失败整体回滚可重试。
             with transaction.atomic():
+                current_state = (ScanTask.objects.select_for_update()
+                                 .filter(pk=self.pk)
+                                 .values_list('is_finished', flat=True).first())
+                if current_state not in (2, 3):
+                    logger.warning(
+                        "[INIT] Task %s settlement ignored: state changed to %s.",
+                        self.pk, current_state)
+                    return None
                 self._save_fields(*args, **kwargs)
                 publish_task_results(int(self.pk))
-        else:
-            self._save_fields(*args, **kwargs)
+            return None
+        self._save_fields(*args, **kwargs)
 
 
 class ScanSlot(models.Model):
