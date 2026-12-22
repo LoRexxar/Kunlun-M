@@ -370,29 +370,22 @@ def _run_triage_job(project_id, job_id=None, job_key=None):
         error = str(e)[:500]
         logger.warning("AI triage failed for project %s: %s", project_id, e)
 
-    resubmit = None
     with transaction.atomic():
         row = Q.objects.select_for_update().filter(pk=job_id).first()
         if not row:
             return
         if job_key and row.job_key and row.job_key != job_key:
-            # 处理期间出现新版本入队：保留新键并交给下一轮执行。
-            row.status = "pending"
-            row.save(update_fields=["status"])
-            resubmit = (row.id, row.job_key)
+            # 旧版本作业发现新版本已入队/结算时不得回写或再提交，交由新版本持有者完成。
+            return
+        remaining = _pending_triage_rows(project_id).count()
+        row.processed = total
+        if error or remaining:
+            row.status = "error"
+            row.error = error or "仍有待处理结果"
         else:
-            remaining = _pending_triage_rows(project_id).count()
-            row.processed = total
-            if error or remaining:
-                row.status = "error"
-                row.error = error or "仍有待处理结果"
-            else:
-                row.status = "done"
-                row.error = ""
-            row.save(update_fields=["status", "processed", "error"])
-    if resubmit:
-        pid, jid, key = project_id, resubmit[0], resubmit[1]
-        _get_executor().submit(lambda: _run_triage_job(pid, jid, key))
+            row.status = "done"
+            row.error = ""
+        row.save(update_fields=["status", "processed", "error"])
 
 
 def enqueue_project_triage(project_id):

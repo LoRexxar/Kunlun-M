@@ -9,7 +9,8 @@ from django.utils import timezone
 from web.ai_pipeline import enqueue_project_triage
 from web.index import scan_dispatcher as dispatcher
 from web.index.models import (AiTriageQueue, Project, ScanResultTask,
-                              ScanSlot, ScanTask)
+                              ScanSlot, ScanTask, check_update_or_new_scanresult,
+                              save_ai_verdict)
 
 
 class DispatchRecoveryTests(TestCase):
@@ -162,3 +163,47 @@ class QueueVersionTests(TestCase):
             enqueue_project_triage(self.project.pk)
             row.refresh_from_db()
             self.assertEqual((row.status, row.attempts, executor.submits), ('error', 1, 1))
+
+    def test_interleaved_new_version_completes_without_old_job_reset(self):
+        class DeferredQueue:
+            def __init__(self):
+                self.jobs = []
+
+            def submit(self, fn, *args, **kwargs):
+                self.jobs.append((fn, args, kwargs))
+
+            def invoke(self, index):
+                fn, args, kwargs = self.jobs[index]
+                fn(*args, **kwargs)
+
+        queue = DeferredQueue()
+        project = Project.objects.create(project_name='交错独立项目')
+        old = ScanTask.objects.create(
+            project_id=project.pk, task_name='旧资料任务', target_path='target',
+            is_finished=1)
+        old_result = check_update_or_new_scanresult(
+            old.pk, '12', 'text', '普通.txt:7', '普通文案', '旧资料')
+        calls = []
+
+        def analyze(pid, *args, **kwargs):
+            calls.append(pid)
+            if len(calls) == 1:
+                new = ScanTask.objects.create(
+                    project_id=project.pk, task_name='新资料任务',
+                    target_path='target', is_finished=1)
+                check_update_or_new_scanresult(
+                    new.pk, '12', 'text', '普通.txt:7', '普通文案', '新资料')
+                enqueue_project_triage(pid)
+                queue.invoke(1)
+                return 0
+            now = ScanResultTask.objects.get(pk=old_result.pk)
+            save_ai_verdict(now, 'tp', 'high', '确认', '', 'keep')
+            return 1
+
+        with patch('web.ai_pipeline._get_executor', return_value=queue), \
+                patch('web.ai_pipeline._triage_project_inner', side_effect=analyze):
+            enqueue_project_triage(project.pk)
+            queue.invoke(0)
+        row = AiTriageQueue.objects.get(project_id=project.pk)
+        self.assertEqual((len(queue.jobs), len(calls), row.status,
+                          row.attempts, row.processed), (2, 2, 'done', 1, 1))
