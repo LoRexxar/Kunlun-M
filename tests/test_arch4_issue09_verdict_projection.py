@@ -32,3 +32,25 @@ class VerdictProjectionTests(TestCase):
         self.assertEqual(result.verification_status, '')
         self.assertEqual(fold_status(result.pk), '')
         self.assertEqual(audit_ledger_conflicts(), [])
+
+    def test_same_task_stale_appends_history_without_fake_reopen(self):
+        old = ScanTask.objects.create(task_name='旧', target_path='旧', parameter_config='[]',
+                                     is_finished=1)
+        result = check_update_or_new_scanresult(
+            old.pk, '9000', 'php', 'book:1', '书名', '第一条')
+        req = RequestFactory().post(
+            '/?apitoken=local-test',
+            data=json.dumps(dict(status='stale', verified_by='复核员')),
+            content_type='application/json')
+        req.user = SimpleNamespace(is_authenticated=True, username='复核员')
+        with patch('web.index.controller.API_TOKEN', 'local-test'):
+            views_verify.TaskResultVerifyApiView.as_view()(req, result_id=result.pk)
+        check_update_or_new_scanresult(
+            old.pk, '9000', 'php', 'book:1', '书名', '第二条')
+        result.refresh_from_db()
+        self.assertEqual((result.verification_status, result.is_unconfirm),
+                         ('stale', True))
+        from web.index.models import VerdictEvent
+        self.assertEqual(list(VerdictEvent.objects.filter(
+            vul_id=result.pk).values_list('new_status', flat=True)), ['stale'])
+        self.assertEqual(fold_status(result.pk), 'stale')

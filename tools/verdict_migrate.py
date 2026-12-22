@@ -158,6 +158,8 @@ def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
     moved = Counter()
     event_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(verdict_event)")}
     has_origin = "origin_key" in event_columns
+    result_columns = {row[1].lower() for row in c.execute("PRAGMA table_info(index_scanresulttask)")}
+    has_unconfirm = "is_unconfirm" in result_columns
     with c:
         c.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
         now = datetime.now(timezone.utc).replace(tzinfo=None).isoformat(" ")
@@ -166,9 +168,16 @@ def migrate(c, tasks, sources=(), snapshot=(), target_like=None, dry_run=False):
             moved[status] += 1
             if dry_run:
                 continue
-            c.execute("""UPDATE index_scanresulttask SET verification_status=?,
-                         verification_notes=?, verified_by=?, verified_at=? WHERE id=?""",
-                      (status, src["notes"] or "", src["actor"], src["created_at"], row["id"]))
+            if has_unconfirm:
+                c.execute("""UPDATE index_scanresulttask SET verification_status=?,
+                             verification_notes=?, verified_by=?, verified_at=?,
+                             is_unconfirm=? WHERE id=?""",
+                          (status, src["notes"] or "", src["actor"], src["created_at"],
+                           0 if status in ("fp", "tp") else 1, row["id"]))
+            else:
+                c.execute("""UPDATE index_scanresulttask SET verification_status=?,
+                             verification_notes=?, verified_by=?, verified_at=? WHERE id=?""",
+                          (status, src["notes"] or "", src["actor"], src["created_at"], row["id"]))
             origin = "同 ID 历史回放" if row is src else f"来源任务 {src['scan_task_id']}"
             values = [
                 row["id"], row["verification_status"] or "", status, "migration", ACTOR,

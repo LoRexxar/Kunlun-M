@@ -1524,8 +1524,11 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
                 record_event(
                     sr.pk, 'stale', '', 'stale-reopen', actor='stale-reopen',
                     notes='stale 结果在新任务重新出现，自动重开待核', vul=sr)
-            sr.verification_status = ''
-            pending = True
+                sr.verification_status = ''
+                pending = True
+            else:
+                # 同一任务追加说明不是重新出现，保留 stale 不产生虚假重开。
+                sr.is_unconfirm = True
         if not sr.verification_status:
             sr.is_unconfirm = pending
         # 保留项目人工标记，原子更新归属和摘要。
