@@ -71,6 +71,15 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
                     positions[row] = ('unresolved', task_id, evidence[row])
 
     previous_staged = getattr(chain_writer, 'staged', None)
+    if task_id is None:
+        for row in findings:
+            params = row.to_db_params(target_directory=target)
+            if row in positions:
+                params['occurrence'] = positions[row]
+            result = save_result(scan_task_id=task_id, is_active=True, **params)
+            if result and chain_writer is not None:
+                chain_writer.append(result.id, row.chain)
+        return
     if chain_writer is not None:
         chain_writer.staged = True
     try:
