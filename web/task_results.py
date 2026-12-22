@@ -3,8 +3,9 @@ from collections import defaultdict
 
 from django.db.models import F, Q
 
-from web.index.models import (MULTIPLE_ANALYSES, ResultAiTriage, ResultAnalysis, TaintChain,
-                              get_and_check_scanresult, get_and_check_scantask_project_id)
+from web.index.models import (MULTIPLE_ANALYSES, ResultAiTriage, ResultAnalysis,
+                              TaintChain, get_and_check_scanresult,
+                              get_scantask_project_id_readonly)
 
 
 SCOPE_NOTE = '仅列出有本任务归属证据的活跃结果。早期记录可能不完整，空列表不能证明当时没有结果。'
@@ -27,12 +28,17 @@ def analysis_fields(summary, values):
 
 
 def task_queryset(task):
-    project = task.project_id or get_and_check_scantask_project_id(task.pk)
+    project = task.project_id or get_scantask_project_id_readonly(task.pk)
     receipts = ResultAnalysis.objects.filter(task_id=task.pk).values('result_id')
     chains = TaintChain.objects.filter(scan_task=task.pk).order_by().values('vul_result')
-    return get_and_check_scanresult(task.pk).objects.filter(
+    queryset = get_and_check_scanresult(task.pk).objects.filter(
         Q(scan_task_id=task.pk) | Q(pk__in=receipts) | Q(pk__in=chains),
-        scan_project_id=project, is_active=True)
+        is_active=True)
+    if project:
+        queryset = queryset.filter(
+            Q(scan_project_id=project)
+            | Q(scan_project_id=0) | Q(scan_project_id__isnull=True))
+    return queryset
 
 
 def task_rows(task):

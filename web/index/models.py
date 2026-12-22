@@ -286,6 +286,18 @@ def get_and_check_scantask_project_id(scantask_id):
     return p.id
 
 
+def get_scantask_project_id_readonly(scantask_id):
+    """只读解析任务所属项目，不创建项目也不回写任务。"""
+    st = ScanTask.objects.filter(id=scantask_id).first()
+    if not st:
+        return 0
+    if st.project_id:
+        return st.project_id
+    identity = task_project_identity(st)
+    project = Project.objects.filter(project_hash=md5(identity)).first()
+    return project.id if project else 0
+
+
 def check_and_new_project_id(scantask_id, task_name, project_origin, project_des=""):
     st = ScanTask.objects.filter(id=scantask_id).first()
     if st is None:
@@ -471,26 +483,72 @@ class TaintChain(models.Model):
         ]
 
 
-def get_and_check_scanresult(scan_task_id):
-    srtn = ScanResultTask.objects.filter(scan_task_id=scan_task_id).first()
-
-    if not srtn:
-        return ScanResultTask
-
-    scan_project_id = srtn.scan_project_id
-
-    if scan_project_id:
-        return ScanResultTask
-
-    else:
-        srts = ScanResultTask.objects.filter(scan_task_id=scan_task_id)
+def get_and_check_scanresult(scan_task_id, repair=False):
+    """返回结果模型；普通读取不修复历史归属，显式 repair 才写库。"""
+    first = ScanResultTask.objects.filter(scan_task_id=scan_task_id).first()
+    if repair and first and not first.scan_project_id:
         project_id = get_and_check_scantask_project_id(scan_task_id)
-
-        for srt in srts:
-            srt.scan_project_id = project_id
-            srt.save()
-
+        ScanResultTask.objects.filter(
+            scan_task_id=scan_task_id, scan_project_id=0).update(
+            scan_project_id=project_id)
     return ScanResultTask
+
+
+def audit_result_project_ownership(scan_task_id=None):
+    """逐行核对结果归属，仅输出预览；不修改任何结果或任务。"""
+    rows = ScanResultTask.objects.all()
+    if scan_task_id is not None:
+        rows = rows.filter(scan_task_id=scan_task_id)
+    task_map = {task.pk: task.project_id for task in ScanTask.objects.filter(
+        pk__in=rows.values('scan_task_id'))}
+    report = {'total': 0, 'ok': 0, 'missing': 0, 'conflict': 0,
+              'unresolved': 0, 'rows': []}
+    for row in rows.order_by('pk'):
+        expected = task_map.get(row.scan_task_id) or 0
+        if not row.scan_project_id:
+            status = 'missing'
+        elif not expected:
+            status = 'unresolved'
+        elif row.scan_project_id != expected:
+            status = 'conflict'
+        else:
+            status = 'ok'
+        report['total'] += 1
+        report[status] += 1
+        if status != 'ok':
+            report['rows'].append({
+                'result_id': row.pk,
+                'scan_task_id': row.scan_task_id,
+                'scan_project_id': row.scan_project_id,
+                'expected_project_id': expected,
+                'status': status,
+            })
+    return report
+
+
+def migrate_result_project_ownership(scan_task_id=None, apply=False):
+    """先预览再迁移：只补缺失归属，冲突保持待核；apply=True 才明确写库并返回审计记录。"""
+    report = audit_result_project_ownership(scan_task_id=scan_task_id)
+    report['preview'] = not apply
+    report['applied'] = 0
+    report['changes'] = []
+    if apply:
+        for item in report['rows']:
+            if item['status'] != 'missing' or not item['expected_project_id']:
+                continue
+            updated = ScanResultTask.objects.filter(
+                pk=item['result_id'], scan_project_id=0).update(
+                scan_project_id=item['expected_project_id'])
+            if updated:
+                report['applied'] += 1
+                report['changes'].append({
+                    'result_id': item['result_id'],
+                    'old_project_id': 0,
+                    'new_project_id': item['expected_project_id'],
+                })
+                logger.info("[OWNERSHIP] result %s project 0 -> %s",
+                            item['result_id'], item['expected_project_id'])
+    return report
 
 
 MULTIPLE_ANALYSES = "多条说明（并列）"
