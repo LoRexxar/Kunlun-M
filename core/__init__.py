@@ -644,7 +644,8 @@ def main():
                 Q(pid=None) | Q(pid=os.getpid())).update(
                 target_path=s.target_path, parameter_config=s.parameter_config,
                 last_scan_time=s.last_scan_time, task_name=s.task_name,
-                execution_attempt=execution_token)
+                execution_attempt=execution_token,
+                settled_execution_attempt='')
             if not claimed:
                 logger.warning("[INIT] Execution claim changed before start.")
                 return 1
@@ -659,7 +660,8 @@ def main():
                 last_scan_time=s.last_scan_time, task_name=s.task_name,
                 is_finished=2, started_at=started, finished_at=None,
                 exit_code=None, error_message=None, pid=None,
-                execution_attempt=execution_token)
+                execution_attempt=execution_token,
+                settled_execution_attempt='')
             if not claimed:
                 logger.warning("[INIT] Task changed before start.")
                 return 1
@@ -708,7 +710,8 @@ def main():
         from django.db import transaction
         with transaction.atomic():
             if not active.update(is_finished=1, pid=None, finished_at=timezone.now(),
-                                 exit_code=0, execution_attempt=''):
+                                 exit_code=0, execution_attempt='',
+                                 settled_execution_attempt=execution_token):
                 logger.warning("[INIT] Task state changed during execution.")
                 return 1
             # 与成功状态同一事务发布暂存结果；发布失败则任务失败且旧结果不被覆盖。

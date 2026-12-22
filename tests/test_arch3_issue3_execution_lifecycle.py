@@ -145,3 +145,44 @@ class ExecutionLifecycleTests(TestCase):
         self.assertEqual(list(TaskResultStage.objects.filter(
             task_id=task.pk).order_by('sequence').values_list('published', flat=True)),
             [False, True])
+
+    def test_zero_result_success_settles_attempt_without_publishing_old_stage(self):
+        for old_attempt in ('earlier', ''):
+            with self.subTest(old_attempt=old_attempt):
+                task = self.task('零结果')
+                ScanTask.objects.filter(pk=task.pk).update(
+                    is_finished=2, execution_attempt=old_attempt,
+                    started_at=timezone.now())
+                task.refresh_from_db()
+                if old_attempt:
+                    set_execution_attempt(task.pk, old_attempt)
+                self.write(task, 1, '更早的半成品')
+                clear_execution_attempt(task.pk)
+                ScanTask.objects.filter(pk=task.pk).update(
+                    execution_attempt='', started_at=None, is_finished=3)
+                result = self.invoke(task, lambda *a, **k: None)
+                self.assertIsNone(result['returned'])
+                self.assertEqual(result['passed'], str(task.pk))
+                self.assertEqual(list(ScanResultTask.objects.filter(
+                    scan_task_id=task.pk).values_list('result_type', flat=True)), [])
+                if old_attempt:
+                    late = publish_task_results(task.pk, execution_attempt=old_attempt)
+                else:
+                    late = publish_task_results(task.pk)
+                self.assertEqual(late, 0)
+                self.assertEqual(list(ScanResultTask.objects.filter(
+                    scan_task_id=task.pk).values_list('result_type', flat=True)), [])
+                self.assertEqual(list(TaskResultStage.objects.filter(
+                    task_id=task.pk).values_list('published', flat=True)), [False])
+
+    def test_dispatched_positive_run_still_publishes(self):
+        task = self.task('调度正例')
+        sd._ensure_slots(1)
+        self.assertTrue(sd._claim_candidate(task, timezone.now(), dict(language='php'), 1))
+        ScanTask.objects.filter(pk=task.pk).update(pid=os.getpid())
+        result = self.invoke(task, lambda *a, **k: self.write(task, 1, '当前成品'))
+        self.assertIsNone(result['returned'])
+        self.assertEqual(list(ScanResultTask.objects.filter(
+            scan_task_id=task.pk).values_list('result_type', flat=True)), ['当前成品'])
+        self.assertEqual(list(TaskResultStage.objects.filter(
+            task_id=task.pk).values_list('published', flat=True)), [True])

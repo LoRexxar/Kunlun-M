@@ -287,6 +287,7 @@ class ScanTask(models.Model):
     dispatch_attempt = models.CharField(max_length=64, default='', blank=True)
     claim_expires_at = models.DateTimeField(null=True, blank=True)
     execution_attempt = models.CharField(max_length=64, default='', blank=True, db_index=True)
+    settled_execution_attempt = models.CharField(max_length=64, default='', blank=True)
 
     def _save_fields(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个
@@ -329,9 +330,11 @@ class ScanTask(models.Model):
             with transaction.atomic():
                 current = (ScanTask.objects.select_for_update()
                            .filter(pk=self.pk)
-                           .values_list('is_finished', 'execution_attempt').first())
+                           .values_list('is_finished', 'execution_attempt',
+                                        'settled_execution_attempt').first())
                 current_state = current[0] if current else None
                 db_attempt = (current[1] or '') if current else ''
+                settled_attempt = (current[2] or '') if current else ''
                 if current_state not in (2, 3):
                     logger.warning(
                         "[INIT] Task %s settlement ignored: state changed to %s.",
@@ -352,6 +355,9 @@ class ScanTask(models.Model):
                     return None
                 publish_attempt = db_attempt if db_attempt else ''
                 self._save_fields(*args, **kwargs)
+                if (settled_attempt or '') != (publish_attempt or ''):
+                    ScanTask.objects.filter(pk=self.pk).update(
+                        settled_execution_attempt=publish_attempt or '')
                 publish_task_results(int(self.pk), execution_attempt=publish_attempt)
             return None
         self._save_fields(*args, **kwargs)
@@ -1200,15 +1206,24 @@ def publish_task_results(scan_task_id, execution_attempt=None):
     explicit_attempt = execution_attempt is not None
     try:
         if not explicit_attempt:
-            execution_attempt = task.execution_attempt or ''
+            execution_attempt = (task.settled_execution_attempt
+                                 or task.execution_attempt or '')
         else:
             if task.execution_attempt and task.execution_attempt != execution_attempt:
+                return 0
+            if (task.settled_execution_attempt
+                    and task.settled_execution_attempt != execution_attempt):
                 return 0
             if (task.is_finished == 1
                     and TaskResultStage.objects.filter(
                         task_id=int(scan_task_id), published=True)
                     .exclude(execution_attempt=execution_attempt).exists()):
                 return 0
+        if (task.is_finished == 1 and explicit_attempt
+                and not task.settled_execution_attempt):
+            task.settled_execution_attempt = execution_attempt or ''
+            ScanTask.objects.filter(pk=task.pk).update(
+                settled_execution_attempt=task.settled_execution_attempt)
         stage_query = TaskResultStage.objects.select_for_update().filter(
             task_id=int(scan_task_id), published=False,
             execution_attempt=execution_attempt)
