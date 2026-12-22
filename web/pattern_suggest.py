@@ -40,9 +40,14 @@ def build_suggestion_index():
     return _vote_index(votes, meta)
 
 
-def all_vote_events():
+def all_vote_events(pattern_hash=None, cvi_id=None):
     from web.index.models import VerdictEvent
-    return (VerdictEvent.objects.all().order_by('-id')
+    query = VerdictEvent.objects.all()
+    if pattern_hash is not None:
+        query = query.filter(pattern_hash=pattern_hash)
+    if cvi_id is not None:
+        query = query.filter(cvi_id=cvi_id)
+    return (query.order_by('-id')
             .values('id', 'vul_id', 'cvi_id', 'pattern_hash', 'new_status',
                     'origin_key',
                     'source', 'actor', 'notes', 'created_at'))

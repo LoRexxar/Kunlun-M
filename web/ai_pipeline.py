@@ -317,12 +317,14 @@ def _pending_triage_rows(project_id):
 def _pending_triage_snapshot(project_id):
     """按待办结果的任务与当前完整证据生成队列版本键。"""
     import hashlib
-    from web.index.models import result_ai_evidence_version
+    from web.index.models import result_ai_evidence_versions_batch
     pending = []
     first_task = None
-    for row in _pending_triage_rows(project_id):
+    rows = list(_pending_triage_rows(project_id))
+    versions = result_ai_evidence_versions_batch(rows)
+    for row in rows:
         task_id = int(row.scan_task_id)
-        evidence = result_ai_evidence_version(row, task_id=task_id)
+        evidence = versions.get(int(row.id), '')
         pending.append([int(row.id), task_id, evidence])
         if first_task is None:
             first_task = task_id

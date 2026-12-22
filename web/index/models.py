@@ -745,6 +745,57 @@ def result_ai_evidence_version(result, task_id=None, analysis_text=None, occurre
     ).hexdigest()[:64]
 
 
+def result_ai_evidence_versions_batch(results):
+    """批量计算多行当前证据版本，查询次数不随结果数增长。"""
+    from collections import defaultdict
+    rows = list(results)
+    if not rows:
+        return {}
+    ids = {int(r.id) for r in rows}
+    tasks = {int(r.scan_task_id) for r in rows}
+    pairs = {(int(r.scan_task_id), int(r.id)) for r in rows}
+    analyses = defaultdict(set)
+    for rid, tid, text in ResultAnalysis.objects.filter(
+            result_id__in=ids, task_id__in=tasks).values_list(
+            'result_id', 'task_id', 'analysis'):
+        analyses[(int(rid), int(tid))].add(text)
+    chains = defaultdict(list)
+    for node in TaintChain.objects.filter(
+            scan_task__in=tasks, vul_result__in=ids).order_by(
+            'scan_task', 'vul_result', 'chain_index', 'step_order', 'id'):
+        pair = (int(node.scan_task), int(node.vul_result))
+        if pair not in pairs:
+            continue
+        chains[pair].append({
+            'node_label': node.node_label or '',
+            'node_name': node.node_name or '',
+            'file_path': node.file_path or '',
+            'lineno': int(node.lineno or 0),
+            'vid': node.vid,
+            'source_code': node.source_code or '',
+        })
+    versions = {}
+    for result in rows:
+        task_id = int(result.scan_task_id)
+        names = set(analyses.get((int(result.id), task_id), set()))
+        if not names and result.result_type:
+            names.add(result.result_type)
+        payload = {
+            'project': result.scan_project_id,
+            'rule': str(result.cvi_id),
+            'language': result.language,
+            'path': result.vulfile_path,
+            'code': result.source_code,
+            'analyses': sorted(names),
+            'occurrence': None,
+            'chains': chains.get((task_id, int(result.id)), []),
+        }
+        versions[int(result.id)] = hashlib.sha256(json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
+        ).hexdigest()[:64]
+    return versions
+
+
 _AI_ROW_FIELDS = ('ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
                   'ai_severity_adjust', 'ai_analyzed_at')
 
