@@ -1,0 +1,115 @@
+"""第二批问题6：同名项目唯一编号定位，归档审计事件往返与旧包不补造历史。"""
+import os
+import tarfile
+import tempfile
+from unittest.mock import patch
+
+from django.test import TestCase
+
+from core import import_export
+from web.index.models import (Project, ScanResultTask, ScanTask, VerdictEvent,
+                              check_update_or_new_scanresult)
+from web.verdict_ledger import fold_status, record_event
+
+
+class ArchiveHistoryTests(TestCase):
+    def setUp(self):
+        self.root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.root.cleanup)
+        self.ws = os.path.join(self.root.name, 'ws')
+        os.makedirs(self.ws, exist_ok=True)
+
+    def export(self, project_id):
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            return import_export.export_project(project_id, output_dir=self.root.name)
+
+    def test_duplicate_project_name_requires_unique_id(self):
+        first = Project.objects.create(project_name='同名', project_hash='hash-a')
+        second = Project.objects.create(project_name='同名', project_hash='hash-b')
+        with self.assertRaises(ValueError) as ctx:
+            self.export('同名')
+        self.assertIn(str(first.id), str(ctx.exception))
+        self.assertIn(str(second.id), str(ctx.exception))
+        path = self.export(second.id)
+        with tarfile.open(path, 'r:gz') as tar:
+            import json
+            manifest = json.load(tar.extractfile('manifest.json'))
+        self.assertEqual(manifest['project_id'], second.id)
+
+    def make_project(self, name, text='说明'):
+        project = Project.objects.create(
+            project_name=name, project_hash='hash-' + name)
+        task = ScanTask.objects.create(
+            project_id=project.pk, task_name='任务', target_path='target',
+            is_finished=1)
+        result = check_update_or_new_scanresult(
+            task.pk, '1000', 'php', '普通.php:7', '普通文案', text)
+        return project, task, result
+
+    def test_audit_events_roundtrip_mapped_and_replayable(self):
+        project, task, result = self.make_project('历史回放')
+        record_event(result.pk, '', 'tp', 'human', actor='甲', notes='先确认',
+                     vul=result)
+        record_event(result.pk, 'tp', 'fp', 'human', actor='乙', notes='复核误报',
+                     vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            verification_status='fp', verified_by='乙', verification_notes='复核误报')
+        original_events = list(VerdictEvent.objects.filter(vul_id=result.pk)
+                               .order_by('id').values_list(
+                                   'old_status', 'new_status', 'source', 'actor', 'notes'))
+        original_rows = list(ScanResultTask.objects.filter(pk=result.pk).values())
+        archive = self.export(project.id)
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            report = import_export.import_project(archive)
+        self.assertTrue(report['complete'], report)
+        self.assertTrue(report['snapshot_complete'])
+        self.assertTrue(report['history_complete'])
+        self.assertTrue(report['audit_history_included'])
+        self.assertEqual((report['verdict_events_expected'],
+                          report['verdict_events_imported']), (2, 2))
+        self.assertEqual(report['missing_history_refs'], 0)
+        new_project_id = report['new_project_id']
+        self.assertNotEqual(new_project_id, project.id)
+        moved = ScanResultTask.objects.get(scan_project_id=new_project_id)
+        self.assertEqual((moved.verification_status, moved.verified_by,
+                          moved.verification_notes), ('fp', '乙', '复核误报'))
+        new_events = list(VerdictEvent.objects.filter(vul_id=moved.pk)
+                          .order_by('id').values_list(
+                              'old_status', 'new_status', 'source', 'actor', 'notes'))
+        self.assertEqual(new_events, original_events)
+        self.assertEqual(fold_status(moved.pk), 'fp')
+        self.assertEqual(list(ScanResultTask.objects.filter(pk=result.pk).values()),
+                         original_rows)
+        self.assertEqual(list(VerdictEvent.objects.filter(vul_id=result.pk)
+                              .order_by('id').values_list(
+                                  'old_status', 'new_status', 'source', 'actor', 'notes')),
+                         original_events)
+
+    def test_old_archive_without_events_does_not_fabricate_history(self):
+        project, task, result = self.make_project('旧包快照')
+        record_event(result.pk, '', 'tp', 'human', actor='甲', vul=result)
+        record_event(result.pk, 'tp', 'fp', 'human', actor='乙', vul=result)
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            verification_status='fp', verified_by='乙', verification_notes='当前保留')
+        archive = self.export(project.id)
+        old_archive = os.path.join(self.root.name, 'old-no-events.tar.gz')
+        with tarfile.open(archive, 'r:gz') as src, \
+                tarfile.open(old_archive, 'w:gz') as dst:
+            for member in src.getmembers():
+                if member.name == 'db/verdict_events.json':
+                    continue
+                dst.addfile(member, src.extractfile(member))
+        with patch.object(import_export, 'WORKSPACE_ROOT', self.ws):
+            report = import_export.import_project(old_archive)
+        self.assertFalse(report['complete'], report)
+        self.assertTrue(report['snapshot_complete'])
+        self.assertFalse(report['audit_history_included'])
+        self.assertFalse(report['history_complete'])
+        self.assertIn('verdict_events', report['missing_sections'])
+        self.assertEqual(report['verdict_events_imported'], 0)
+        moved = ScanResultTask.objects.get(scan_project_id=report['new_project_id'])
+        self.assertEqual((moved.verification_status, moved.verified_by,
+                          moved.verification_notes), ('fp', '乙', '当前保留'))
+        self.assertEqual(VerdictEvent.objects.filter(vul_id=moved.pk).count(), 0)
+        # 原项目历史保持不变，旧包不依据当前标签补造事件。
+        self.assertEqual(VerdictEvent.objects.filter(vul_id=result.pk).count(), 2)

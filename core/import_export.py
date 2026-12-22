@@ -32,13 +32,13 @@ from utils.log import logger
 
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
-    ResultAiTriage, NewEvilFunc, TaintChain, md5, display_source,
+    ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, md5, display_source,
     result_identity, result_ai_evidence_version,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
 
-EXPORT_VERSION = "2.1"
+EXPORT_VERSION = "2.2"
 
 
 # ---------------------------------------------------------------------------
@@ -88,7 +88,14 @@ def _resolve_project(project_id_or_name):
         pid = int(project_id_or_name)
         project = Project.objects.filter(id=pid).first()
     except (ValueError, TypeError):
-        project = Project.objects.filter(project_name=project_id_or_name).first()
+        matches = list(Project.objects.filter(project_name=project_id_or_name)
+                       .order_by('id'))
+        if len(matches) > 1:
+            raise ValueError(
+                "Project name '{}' is ambiguous (ids: {}). "
+                "Specify a unique project id.".format(
+                    project_id_or_name, ', '.join(str(p.id) for p in matches)))
+        project = matches[0] if matches else None
         pid = project.id if project else None
 
     if not project:
@@ -188,6 +195,8 @@ def export_project(project_id_or_name, output_dir=None):
 
     # 2. TaintChain
     taint_chains = list(TaintChain.objects.filter(scan_task__in=scan_ids).order_by('vul_result', 'chain_index', 'step_order'))
+    verdict_events = list(VerdictEvent.objects.filter(
+        vul_id__in=result_ids).order_by('created_at', 'id'))
 
     # 3. Workspace 图文件（递归包含分片与索引，并按索引检查缺件）
     workspace_files = []
@@ -237,20 +246,22 @@ def export_project(project_id_or_name, output_dir=None):
         "newevilfunc_count": len(newevilfuncs),
         "vendor_count": len(vendors),
         "taint_chain_rows": len(taint_chains),
+        "verdict_events_count": len(verdict_events),
         "graph_files": len(workspace_files),
         "graph_scan_dirs": graph_scan_dirs,
         "workspace_files": workspace_files,
         "missing_graph_files": missing_graph_files,
+        "audit_history_included": True,
         "complete": not missing_graph_files,
     }
 
     logger.info("[EXPORT]   scans={}, results={}, analyses={}, ai_triages={}, newevilfuncs={}, vendors={}, "
-                "taint_chains={}, graph_files={}, graph_missing={}".format(
+                "taint_chains={}, verdict_events={}, graph_files={}, graph_missing={}".format(
                     manifest["scan_count"], manifest["result_count"],
                     manifest["analyses_count"], manifest["ai_triages_count"],
                     manifest["newevilfunc_count"], manifest["vendor_count"],
-                    manifest["taint_chain_rows"], manifest["graph_files"],
-                    len(missing_graph_files)))
+                    manifest["taint_chain_rows"], manifest["verdict_events_count"],
+                    manifest["graph_files"], len(missing_graph_files)))
 
     # 5. 序列化 DB 数据
     db_data = {
@@ -260,6 +271,7 @@ def export_project(project_id_or_name, output_dir=None):
         "analyses.json": [_model_to_dict(a) for a in analyses],
         "ai_triages.json": [
             t if isinstance(t, dict) else _model_to_dict(t) for t in ai_triages],
+        "verdict_events.json": [_model_to_dict(e) for e in verdict_events],
         "newevilfuncs.json": [_model_to_dict(n) for n in newevilfuncs],
         "vendors.json": [_model_to_dict(v) for v in vendors],
     }
@@ -368,11 +380,18 @@ def import_project(archive_path, force=False):
         ai_triages_present = ai_triages_data is not None
         if ai_triages_data is None:
             ai_triages_data = []
+        verdict_events_data = _load_json("verdict_events.json")
+        audit_history_included = verdict_events_data is not None
+        if verdict_events_data is None:
+            verdict_events_data = []
+            missing_sections.append("verdict_events")
         missing_files = list(manifest.get("missing_graph_files") or [])
         warnings = []
         graph_unreadable = []
         missing_evidence = []
         isolated_results = []
+        verdict_events_imported = 0
+        missing_history_refs = 0
 
 
         if not project_data or not scantasks_data:
@@ -645,6 +664,33 @@ def import_project(archive_path, force=False):
                     })
                 ScanResultTask.objects.filter(pk=new_r.id).update(**update_fields)
 
+            # 5b5. 导入人工审计事件并映射结果编号；旧包缺失时不补造。
+            for e_data in verdict_events_data:
+                fields = _dict_to_model_fields(e_data)
+                old_eid = fields.pop('id', None)
+                old_vid = fields.pop('vul_id', None)
+                new_vid = result_id_map.get(int(old_vid) if old_vid else 0)
+                if not new_vid:
+                    missing_history_refs += 1
+                    warnings.append('verdict_event {} 缺少对应结果 {}'.format(
+                        old_eid, old_vid))
+                    continue
+                created_at = fields.get('created_at')
+                event = VerdictEvent.objects.create(
+                    vul_id=new_vid,
+                    old_status=fields.get('old_status', '') or '',
+                    new_status=fields.get('new_status', '') or '',
+                    source=fields.get('source', '') or 'human',
+                    actor=fields.get('actor', '') or '',
+                    notes=fields.get('notes', '') or '',
+                    cvi_id=fields.get('cvi_id', '') or '',
+                    scan_project_id=new_project_id,
+                    pattern_hash=fields.get('pattern_hash', '') or '')
+                if created_at:
+                    VerdictEvent.objects.filter(pk=event.pk).update(
+                        created_at=created_at)
+                verdict_events_imported += 1
+
             # 5c. 导入 newevilfuncs
             for nef_data in newevilfuncs_data:
                 fields = _dict_to_model_fields(nef_data)
@@ -779,7 +825,7 @@ def import_project(archive_path, force=False):
         # 清理临时目录
         shutil.rmtree(tmpdir, ignore_errors=True)
 
-    counts_match = (
+    base_counts_match = (
         results_imported == len(results_data)
         and analyses_imported == len(analyses_data)
         and ai_triages_imported == len(ai_triages_data)
@@ -790,9 +836,21 @@ def import_project(archive_path, force=False):
         and (manifest.get("ai_triages_count") is None
              or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported)
     )
-    complete = not (missing_files or graph_unreadable or missing_sections
-                    or missing_chain_refs or missing_evidence or warnings
-                    or not counts_match)
+    events_counts_match = (
+        verdict_events_imported == len(verdict_events_data)
+        and (manifest.get("verdict_events_count") is None
+             or int(manifest.get("verdict_events_count", 0)) == verdict_events_imported)
+    )
+    counts_match = base_counts_match and events_counts_match
+    snapshot_issues = [s for s in missing_sections if s != 'verdict_events']
+    snapshot_complete = not (
+        missing_files or graph_unreadable or snapshot_issues
+        or missing_chain_refs or missing_evidence or warnings
+        or not base_counts_match)
+    history_complete = bool(
+        audit_history_included and events_counts_match
+        and missing_history_refs == 0)
+    complete = snapshot_complete and history_complete
     if not counts_match:
         warnings.append('导入条数与归档清单不一致')
     report = {
@@ -809,6 +867,12 @@ def import_project(archive_path, force=False):
         "newevilfuncs_imported": len(newevilfuncs_data),
         "vendors_imported": len(vendors_data),
         "taint_chain_rows_imported": tc_rows_imported if 'tc_rows_imported' in dir() else 0,
+        "verdict_events_expected": len(verdict_events_data),
+        "verdict_events_imported": verdict_events_imported,
+        "missing_history_refs": missing_history_refs,
+        "audit_history_included": audit_history_included,
+        "history_complete": history_complete,
+        "snapshot_complete": snapshot_complete,
         "missing_chain_refs": missing_chain_refs if 'missing_chain_refs' in dir() else 0,
         "graph_files_copied": graphs_copied if 'graphs_copied' in dir() else 0,
         "graph_readable": graph_readable if 'graph_readable' in dir() else {},
