@@ -367,6 +367,11 @@ class ScanResultTask(models.Model):
     ai_fix = models.TextField(default='', blank=True)
     ai_severity_adjust = models.CharField(max_length=10, default='', blank=True)  # up/keep/down
     ai_analyzed_at = models.DateTimeField(null=True, blank=True)
+    # 自动结论来源：来源任务、证据版本、是否继承、是否需要重判。
+    ai_source_task_id = models.IntegerField(null=True, blank=True)
+    ai_evidence_version = models.CharField(max_length=64, default='', blank=True)
+    ai_inherited = models.BooleanField(default=False)
+    ai_needs_review = models.BooleanField(default=False)
     verification_status = models.CharField(
         max_length=10,
         choices=VERIFICATION_CHOICES,
@@ -405,6 +410,26 @@ class ResultAnalysis(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=['task_id', 'result'], name='result_analysis_task_idx')]
+
+
+class ResultAiTriage(models.Model):
+    """按任务保存自动分诊判断与来源，区分本次判断、继承和历史判断。"""
+    result = models.ForeignKey(ScanResultTask, on_delete=models.CASCADE)
+    task_id = models.IntegerField(db_index=True)
+    ai_verdict = models.CharField(max_length=20, default='', blank=True)
+    ai_confidence = models.CharField(max_length=10, default='', blank=True)
+    ai_reasoning = models.TextField(default='', blank=True)
+    ai_fix = models.TextField(default='', blank=True)
+    ai_severity_adjust = models.CharField(max_length=10, default='', blank=True)
+    ai_analyzed_at = models.DateTimeField(null=True, blank=True)
+    source_task_id = models.IntegerField(null=True, blank=True)
+    evidence_version = models.CharField(max_length=64, default='', blank=True)
+    inherited = models.BooleanField(default=False)
+    needs_review = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = (('result', 'task_id'),)
+        indexes = [models.Index(fields=['task_id', 'result'], name='result_ai_task_idx')]
 
 
 class TaskResultStage(models.Model):
@@ -484,6 +509,195 @@ def _stage_scan_result(scan_task_id, params):
     return TaskResultStage.objects.create(
         task_id=int(scan_task_id), sequence=next_sequence,
         params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]')
+
+
+def result_ai_evidence_version(result, task_id=None, analysis_text=None, occurrence=None):
+    """按当前任务可见证据生成版本指纹，用于区分可继承与需要重判。"""
+    task_id = int(task_id if task_id is not None else result.scan_task_id)
+    analyses = set(ResultAnalysis.objects.filter(
+        result_id=result.id, task_id=task_id).values_list('analysis', flat=True))
+    if analysis_text is not None:
+        analyses.add(analysis_text)
+    if not analyses and result.result_type:
+        analyses.add(result.result_type)
+    payload = {
+        'project': result.scan_project_id,
+        'rule': str(result.cvi_id),
+        'language': result.language,
+        'path': result.vulfile_path,
+        'code': result.source_code,
+        'analyses': sorted(analyses),
+        'occurrence': occurrence,
+    }
+    return hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
+    ).hexdigest()[:64]
+
+
+_AI_ROW_FIELDS = ('ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
+                  'ai_severity_adjust', 'ai_analyzed_at')
+
+
+def _copy_ai_fields(target, source):
+    for field in _AI_ROW_FIELDS:
+        setattr(target, field, getattr(source, field))
+
+
+def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_owner):
+    """新任务更新同一结果时继承或标记重判，保留历史任务各自判断。"""
+    task_id = int(task_id)
+    record = ResultAiTriage.objects.filter(result=result, task_id=task_id).first()
+    if record is not None:
+        if record.evidence_version != evidence_version:
+            record.evidence_version = evidence_version
+            if record.ai_verdict:
+                record.ai_verdict = ''
+                record.ai_confidence = ''
+                record.ai_reasoning = ''
+                record.ai_fix = ''
+                record.ai_severity_adjust = ''
+                record.ai_analyzed_at = None
+                record.source_task_id = None
+                record.inherited = False
+                record.needs_review = True
+            else:
+                record.source_task_id = None
+                record.inherited = False
+                record.needs_review = True
+            record.save()
+        _copy_ai_fields(result, record)
+        result.ai_source_task_id = record.source_task_id
+        result.ai_evidence_version = evidence_version
+        result.ai_inherited = record.inherited
+        result.ai_needs_review = record.needs_review
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            ai_verdict=result.ai_verdict, ai_confidence=result.ai_confidence,
+            ai_reasoning=result.ai_reasoning, ai_fix=result.ai_fix,
+            ai_severity_adjust=result.ai_severity_adjust,
+            ai_analyzed_at=result.ai_analyzed_at,
+            ai_source_task_id=result.ai_source_task_id,
+            ai_evidence_version=result.ai_evidence_version,
+            ai_inherited=result.ai_inherited, ai_needs_review=result.ai_needs_review)
+        return
+    old_verdict = (old_ai or {}).get('ai_verdict', '')
+    old_evidence = (old_ai or {}).get('ai_evidence_version', '')
+    old_needs_review = bool((old_ai or {}).get('ai_needs_review'))
+    if old_verdict:
+        if old_evidence == evidence_version:
+            source_task = (old_ai or {}).get('ai_source_task_id') or old_owner or task_id
+            record = ResultAiTriage.objects.create(
+                result=result, task_id=task_id,
+                ai_verdict=old_ai.get('ai_verdict', ''),
+                ai_confidence=old_ai.get('ai_confidence', ''),
+                ai_reasoning=old_ai.get('ai_reasoning', ''),
+                ai_fix=old_ai.get('ai_fix', ''),
+                ai_severity_adjust=old_ai.get('ai_severity_adjust', ''),
+                ai_analyzed_at=old_ai.get('ai_analyzed_at'),
+                source_task_id=source_task, evidence_version=evidence_version,
+                inherited=True, needs_review=False)
+            _copy_ai_fields(result, record)
+            result.ai_source_task_id = source_task
+            result.ai_evidence_version = evidence_version
+            result.ai_inherited = True
+            result.ai_needs_review = False
+        else:
+            record = ResultAiTriage.objects.create(
+                result=result, task_id=task_id, ai_verdict='', ai_confidence='',
+                ai_reasoning='', ai_fix='', ai_severity_adjust='', ai_analyzed_at=None,
+                source_task_id=None, evidence_version=evidence_version,
+                inherited=False, needs_review=True)
+            for field in _AI_ROW_FIELDS:
+                setattr(result, field, None if field == 'ai_analyzed_at' else '')
+            result.ai_source_task_id = None
+            result.ai_evidence_version = evidence_version
+            result.ai_inherited = False
+            result.ai_needs_review = True
+    elif old_needs_review:
+        record = ResultAiTriage.objects.create(
+            result=result, task_id=task_id, ai_verdict='', ai_confidence='',
+            ai_reasoning='', ai_fix='', ai_severity_adjust='', ai_analyzed_at=None,
+            source_task_id=None, evidence_version=evidence_version,
+            inherited=False, needs_review=True)
+        for field in _AI_ROW_FIELDS:
+            setattr(result, field, None if field == 'ai_analyzed_at' else '')
+        result.ai_source_task_id = None
+        result.ai_evidence_version = evidence_version
+        result.ai_inherited = False
+        result.ai_needs_review = True
+    if record is not None:
+        ScanResultTask.objects.filter(pk=result.pk).update(
+            ai_verdict=result.ai_verdict, ai_confidence=result.ai_confidence,
+            ai_reasoning=result.ai_reasoning, ai_fix=result.ai_fix,
+            ai_severity_adjust=result.ai_severity_adjust,
+            ai_analyzed_at=result.ai_analyzed_at,
+            ai_source_task_id=result.ai_source_task_id,
+            ai_evidence_version=result.ai_evidence_version,
+            ai_inherited=result.ai_inherited, ai_needs_review=result.ai_needs_review)
+
+
+def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust):
+    from django.utils import timezone as _tz
+    analyzed_at = _tz.now()
+    evidence = result_ai_evidence_version(result)
+    ResultAiTriage.objects.update_or_create(
+        result=result, task_id=int(result.scan_task_id),
+        defaults={
+            'ai_verdict': verdict, 'ai_confidence': confidence,
+            'ai_reasoning': reasoning, 'ai_fix': fix,
+            'ai_severity_adjust': severity_adjust, 'ai_analyzed_at': analyzed_at,
+            'source_task_id': int(result.scan_task_id), 'evidence_version': evidence,
+            'inherited': False, 'needs_review': False,
+        })
+    result.ai_verdict = verdict
+    result.ai_confidence = confidence
+    result.ai_reasoning = reasoning
+    result.ai_fix = fix
+    result.ai_severity_adjust = severity_adjust
+    result.ai_analyzed_at = analyzed_at
+    result.ai_source_task_id = int(result.scan_task_id)
+    result.ai_evidence_version = evidence
+    result.ai_inherited = False
+    result.ai_needs_review = False
+    result.save(update_fields=[
+        'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
+        'ai_severity_adjust', 'ai_analyzed_at', 'ai_source_task_id',
+        'ai_evidence_version', 'ai_inherited', 'ai_needs_review'])
+    return result
+
+
+def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=False):
+    analyzed_at = source.ai_analyzed_at
+    evidence = result_ai_evidence_version(target)
+    source_task = source.ai_source_task_id or int(source.scan_task_id)
+    ResultAiTriage.objects.update_or_create(
+        result=target, task_id=int(target.scan_task_id),
+        defaults={
+            'ai_verdict': source.ai_verdict,
+            'ai_confidence': source.ai_confidence,
+            'ai_reasoning': source.ai_reasoning,
+            'ai_fix': source.ai_fix,
+            'ai_severity_adjust': source.ai_severity_adjust,
+            'ai_analyzed_at': analyzed_at,
+            'source_task_id': source_task,
+            'evidence_version': evidence,
+            'inherited': inherited,
+            'needs_review': needs_review,
+        })
+    result.ai_verdict = source.ai_verdict
+    result.ai_confidence = source.ai_confidence
+    result.ai_reasoning = source.ai_reasoning
+    result.ai_fix = source.ai_fix
+    result.ai_severity_adjust = source.ai_severity_adjust
+    result.ai_analyzed_at = analyzed_at
+    result.ai_source_task_id = source_task
+    result.ai_evidence_version = evidence
+    result.ai_inherited = inherited
+    result.ai_needs_review = needs_review
+    result.save(update_fields=[
+        'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
+        'ai_severity_adjust', 'ai_analyzed_at', 'ai_source_task_id',
+        'ai_evidence_version', 'ai_inherited', 'ai_needs_review'])
+    return target
 
 
 @transaction.atomic
@@ -571,7 +785,36 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     overflow = connection.vendor != 'sqlite' and len(result_type) > limit
     summary = result_type[:limit - 1] + '…' if overflow else result_type
     pending = bool(is_unconfirm)
+    old_ai = None
+    old_owner = None
     if sr:
+        old_owner = sr.scan_task_id
+        old_ai = {
+            field: getattr(sr, field) for field in (
+                'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
+                'ai_severity_adjust', 'ai_analyzed_at', 'ai_source_task_id',
+                'ai_evidence_version', 'ai_inherited', 'ai_needs_review')
+        }
+        if old_ai['ai_verdict']:
+            if not old_ai['ai_evidence_version']:
+                old_ai['ai_evidence_version'] = result_ai_evidence_version(
+                    sr, old_owner)
+            source_old = old_ai['ai_source_task_id'] or old_owner
+            old_ai['ai_source_task_id'] = source_old
+            if old_owner and not ResultAiTriage.objects.filter(
+                    result=sr, task_id=int(old_owner)).exists():
+                ResultAiTriage.objects.create(
+                    result=sr, task_id=int(old_owner),
+                    ai_verdict=old_ai['ai_verdict'],
+                    ai_confidence=old_ai['ai_confidence'],
+                    ai_reasoning=old_ai['ai_reasoning'],
+                    ai_fix=old_ai['ai_fix'],
+                    ai_severity_adjust=old_ai['ai_severity_adjust'],
+                    ai_analyzed_at=old_ai['ai_analyzed_at'],
+                    source_task_id=source_old,
+                    evidence_version=old_ai['ai_evidence_version'],
+                    inherited=bool(old_ai['ai_inherited']),
+                    needs_review=bool(old_ai['ai_needs_review']))
         same_task = sr.scan_task_id == int(scan_task_id)
         history = ResultAnalysis.objects.filter(result=sr, task_id=scan_task_id)
         # 只需区分无记录、单值和多值，避免每次加载所有回执。
@@ -610,6 +853,9 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
         ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type,
                                       is_unconfirm=bool(is_unconfirm))
 
+    evidence_version = result_ai_evidence_version(
+        sr, scan_task_id, analysis_text=result_type, occurrence=occurrence)
+    sync_result_ai_provenance(sr, scan_task_id, evidence_version, old_ai, old_owner)
     return sr
 
 

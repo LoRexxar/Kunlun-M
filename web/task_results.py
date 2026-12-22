@@ -3,7 +3,7 @@ from collections import defaultdict
 
 from django.db.models import F, Q
 
-from web.index.models import (MULTIPLE_ANALYSES, ResultAnalysis, TaintChain,
+from web.index.models import (MULTIPLE_ANALYSES, ResultAiTriage, ResultAnalysis, TaintChain,
                               get_and_check_scanresult, get_and_check_scantask_project_id)
 
 
@@ -38,7 +38,9 @@ def task_queryset(task):
 def task_rows(task):
     rows = list(task_queryset(task).values())
     evidence, pending = _task_evidence(task)
-    return [_decorate_row(row, task, evidence, pending) for row in rows]
+    ai_records = _task_ai_records(task, rows)
+    return [_decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
+            for row in rows]
 
 
 def task_row(task, result_id):
@@ -47,7 +49,8 @@ def task_row(task, result_id):
     if not row:
         return None
     evidence, pending = _task_evidence(task)
-    return _decorate_row(row, task, evidence, pending)
+    ai_records = _task_ai_records(task, [row])
+    return _decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
 
 
 def _task_evidence(task):
@@ -61,7 +64,16 @@ def _task_evidence(task):
     return evidence, pending
 
 
-def _decorate_row(row, task, evidence, pending):
+def _task_ai_records(task, rows):
+    # 当前任务的主表字段已由发布/分诊同步；仅历史任务需要按任务读取自己的判断。
+    historical = [row['id'] for row in rows if row['scan_task_id'] != task.pk]
+    if not historical:
+        return {}
+    return {record.result_id: record for record in ResultAiTriage.objects.filter(
+        task_id=task.pk, result_id__in=historical)}
+
+
+def _decorate_row(row, task, evidence, pending, ai_record=None):
     rid = row['id']
     if row['scan_task_id'] != task.pk:
         # 链路仅证明归属。不能复制另一任务的说明或自动分诊。
@@ -69,8 +81,26 @@ def _decorate_row(row, task, evidence, pending):
         row['result_type'] = '历史说明缺失'
         for key in row:
             if key.startswith('ai_'):
-                row[key] = None if key == 'ai_analyzed_at' else ''
+                if key in ('ai_inherited', 'ai_needs_review'):
+                    row[key] = False
+                elif key in ('ai_analyzed_at', 'ai_source_task_id'):
+                    row[key] = None
+                else:
+                    row[key] = ''
         if not row['verification_status']:
             row['is_unconfirm'] = rid in pending if rid in evidence else None
+    if ai_record is not None:
+        row.update({
+            'ai_verdict': ai_record.ai_verdict,
+            'ai_confidence': ai_record.ai_confidence,
+            'ai_reasoning': ai_record.ai_reasoning,
+            'ai_fix': ai_record.ai_fix,
+            'ai_severity_adjust': ai_record.ai_severity_adjust,
+            'ai_analyzed_at': ai_record.ai_analyzed_at,
+            'ai_source_task_id': ai_record.source_task_id,
+            'ai_evidence_version': ai_record.evidence_version,
+            'ai_inherited': ai_record.inherited,
+            'ai_needs_review': ai_record.needs_review,
+        })
     row.update(analysis_fields(row['result_type'], sorted(evidence[rid])))
     return row

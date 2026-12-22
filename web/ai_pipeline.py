@@ -130,6 +130,7 @@ def analyze_vul_object(vul, chain_text, rule_desc):
     """分析单条漏洞并写回 ai_* 字段，返回 (ok, verdict)。供管线与单条接口共用。"""
     from web.dashboard.controller.ai import VUL_SYSTEM_PROMPT
     from web.utils_ai import chat_json
+    from web.index.models import save_ai_verdict
 
     precedents = few_shot_examples(vul.cvi_id, exclude_id=vul.id,
                                    project_id=getattr(vul, "scan_project_id", None),
@@ -149,14 +150,8 @@ def analyze_vul_object(vul, chain_text, rule_desc):
     if sev not in ("up", "keep", "down"):
         sev = "keep"
 
-    vul.ai_verdict = verdict
-    vul.ai_confidence = conf
-    vul.ai_reasoning = (data.get("reasoning") or "")[:4000]
-    vul.ai_fix = (data.get("fix") or "")[:2000]
-    vul.ai_severity_adjust = sev
-    vul.ai_analyzed_at = timezone.now()
-    vul.save(update_fields=["ai_verdict", "ai_confidence", "ai_reasoning",
-                            "ai_fix", "ai_severity_adjust", "ai_analyzed_at"])
+    save_ai_verdict(vul, verdict, conf, (data.get("reasoning") or "")[:4000],
+                    (data.get("fix") or "")[:2000], sev)
     return True, verdict
 
 
@@ -193,10 +188,13 @@ def _cluster_representative_prompt(vul, chain_text, rule_desc, member_count):
 
 def _triage_project_inner(project_id, cap=60):
     """对一个项目的未分析漏洞做批量 AI 分诊（判例 few-shot + 簇共享判定）。"""
-    from web.index.models import Rules, ScanResultTask, TaintChain
+    from web.index.models import (Rules, ScanResultTask, TaintChain,
+                                  save_inherited_ai_verdict)
+    from django.db.models import Q
 
     vuls = list(ScanResultTask.objects.filter(
-        scan_project_id=project_id, is_active=1, ai_verdict='')[:cap])
+        Q(ai_verdict='') | Q(ai_needs_review=True),
+        scan_project_id=project_id, is_active=1)[:cap])
     if not vuls:
         return 0
 
@@ -237,11 +235,9 @@ def _triage_project_inner(project_id, cap=60):
                 break
             rep = group[0]
             if h in seen_hash_verdicts:
-                verdict = seen_hash_verdicts[h]
+                source = seen_hash_verdicts[h]
                 for m in group:
-                    m.ai_verdict = verdict
-                    m.ai_analyzed_at = timezone.now()
-                    m.save(update_fields=["ai_verdict", "ai_analyzed_at"])
+                    save_inherited_ai_verdict(m, source, inherited=True)
                 ok_count += len(group)
                 continue
             try:
@@ -249,18 +245,11 @@ def _triage_project_inner(project_id, cap=60):
                     rep, chain_of(rep), rule_map.get(cvi_id, "")) \
                     if len(group) == 1 else \
                     _analyze_cluster(rep, chain_of(rep), rule_map.get(cvi_id, ""), len(group))
-                seen_hash_verdicts[h] = verdict
+                seen_hash_verdicts[h] = rep
                 rep_done_hashes.add(h)
                 # 同 hash 其余成员直接继承
                 for m in group[1:]:
-                    m.ai_verdict = rep.ai_verdict
-                    m.ai_confidence = rep.ai_confidence
-                    m.ai_reasoning = rep.ai_reasoning
-                    m.ai_fix = rep.ai_fix
-                    m.ai_severity_adjust = rep.ai_severity_adjust
-                    m.ai_analyzed_at = timezone.now()
-                    m.save(update_fields=["ai_verdict", "ai_confidence", "ai_reasoning",
-                                          "ai_fix", "ai_severity_adjust", "ai_analyzed_at"])
+                    save_inherited_ai_verdict(m, rep, inherited=True)
                 ok_count += len(group)
                 consecutive_failures = 0
             except Exception as e:
@@ -274,6 +263,7 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
     """簇代表分析：用簇增强 prompt，判定写回代表，其余成员由调用方继承。"""
     from web.dashboard.controller.ai import VUL_SYSTEM_PROMPT
     from web.utils_ai import chat_json
+    from web.index.models import save_ai_verdict
 
     precedents = few_shot_examples(vul.cvi_id, exclude_id=vul.id,
                                    project_id=getattr(vul, "scan_project_id", None),
@@ -294,14 +284,8 @@ def _analyze_cluster(vul, chain_text, rule_desc, member_count):
     if sev not in ("up", "keep", "down"):
         sev = "keep"
 
-    vul.ai_verdict = verdict
-    vul.ai_confidence = conf
-    vul.ai_reasoning = (data.get("reasoning") or "")[:4000]
-    vul.ai_fix = (data.get("fix") or "")[:2000]
-    vul.ai_severity_adjust = sev
-    vul.ai_analyzed_at = timezone.now()
-    vul.save(update_fields=["ai_verdict", "ai_confidence", "ai_reasoning",
-                            "ai_fix", "ai_severity_adjust", "ai_analyzed_at"])
+    save_ai_verdict(vul, verdict, conf, (data.get("reasoning") or "")[:4000],
+                    (data.get("fix") or "")[:2000], sev)
     return True, verdict
 
 
