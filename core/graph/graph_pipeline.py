@@ -391,6 +391,8 @@ def build_ast_graph(
     status_counts = {}
     # 只有成功加入图的文件才从未完成数中扣除。
     php_incomplete = 0
+    applicable = 0
+    completed = 0
 
     scan_languages = language or (pretreatment.lan if pretreatment else [])
     if files and language:
@@ -410,9 +412,8 @@ def build_ast_graph(
             if norm_cls is None:
                 norm_cls = _try_get_normalizer(lan)
                 normalizer_cache[lan] = norm_cls
-            if norm_cls is not None:
-                for ext in _CODE_EXT_MAP.get(lan, set()):
-                    code_ext_to_lang[ext] = lan
+            for ext in _CODE_EXT_MAP.get(lan, set()):
+                code_ext_to_lang[ext] = lan
 
         for ext, file_data in files:
             if not isinstance(file_data, dict) or "list" not in file_data:
@@ -490,10 +491,13 @@ def build_ast_graph(
                         except (OSError, IOError):
                             pass
 
-                    # Code file: parse + normalize
+                    applicable += 1
                     if detected_lang == 'php':
                         php_incomplete += 1
                     norm_cls = normalizer_cache[detected_lang]
+                    if norm_cls is None:
+                        skipped_no_normalizer += 1
+                        continue
                     try:
                         ast_nodes = _parse_source(abs_filepath, detected_lang)
                         if ast_nodes is None:
@@ -516,6 +520,7 @@ def build_ast_graph(
                         file_node, nodes, edges = result
                         builder.add_file(file_node, nodes, edges)
                         processed_count += 1
+                        completed += 1
                         if detected_lang == 'php':
                             php_incomplete -= 1
 
@@ -547,6 +552,8 @@ def build_ast_graph(
             language = file_data.get("language", "")
             ast_nodes = file_data.get("ast_nodes")
 
+            if language in _CODE_EXT_MAP:
+                applicable += 1
             status = file_data.get('parse_status')
             if language == 'php' and not status:
                 status = 'unknown'
@@ -588,6 +595,8 @@ def build_ast_graph(
                 file_node, nodes, edges = result
                 builder.add_file(file_node, nodes, edges)
                 processed_count += 1
+                if language in _CODE_EXT_MAP and (language != 'php' or php_ok):
+                    completed += 1
                 if php_ok:
                     php_incomplete -= 1
 
@@ -600,6 +609,10 @@ def build_ast_graph(
                 errors += 1
 
     graph = builder.build()
+    # 仅构建时写入覆盖凭据，转存旧图不能补签。
+    graph["applicable_files"] = applicable
+    graph["incomplete_files"] = applicable - completed
+    graph["edges_complete"] = False
     # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
     if normalizer_cache.get("php") is not None:
         graph["php_output_version"] = _PHP_OUTPUT_VERSION
@@ -624,6 +637,7 @@ def build_ast_graph(
             "[GraphPipeline] Edge builders 完成: 总边数 %d → %d（+ %d）",
             edge_count_before, graph.ecount(), total_added,
         )
+        graph["edges_complete"] = True
     except Exception as e:
         logger.warning("[GraphPipeline] Edge builders 失败，跳过: %s", e)
 
@@ -726,6 +740,21 @@ def get_source_registries() -> dict:
 # load_cached_graph
 # ---------------------------------------------------------------------------
 
+def graph_build_issue(graph):
+    """检查实际构建记录，历史查看不受限制。"""
+    if graph is None:
+        return "build_failed"
+    attrs = graph.attributes()
+    for key in ("applicable_files", "incomplete_files"):
+        if key not in attrs or type(graph[key]) is not int or graph[key] < 0:
+            return "graph_coverage_unknown"
+    if graph["incomplete_files"]:
+        return "parse_incomplete"
+    if "edges_complete" not in attrs or graph["edges_complete"] is not True:
+        return "edges_incomplete"
+    return None
+
+
 def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["igraph.Graph | None", dict]:
     """尝试从 workspace 中加载同一 target 的缓存图。
 
@@ -818,6 +847,10 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             info["reason"] = "php_incomplete"
             return None, info
 
+    reason = graph_build_issue(graph)
+    if reason:
+        info["reason"] = reason
+        return None, info
     if scope:
         return graph, info
 

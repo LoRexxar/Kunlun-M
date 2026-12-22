@@ -45,7 +45,7 @@ echo 'Item ' . ($qty ? 'in' : $label);
     graph, info = pipeline.load_cached_graph(target, ['PHP'], digest)
     assert graph is None and info['reason'] == 'php_output_version_changed'
     assert pipeline.load_cached_graph(target)[1]['reason'] == 'php_output_version_changed'
-    assert pipeline.load_cached_graph(target, 'py', digest)[0].vcount() == 2
+    assert pipeline.load_cached_graph(target, 'py', digest)[1]['reason'] == 'graph_coverage_unknown'
     assert AstGraphIO(workspace.get_scan_dir(1)).load().vcount() == 3
 
     def decisions(graph):

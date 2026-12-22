@@ -1004,7 +1004,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         except Exception as e:
             logger.warning('[SCAN] Failed to mark stale results: %s', e)
 
-    from core.graph.graph_pipeline import load_cached_graph, scan_input_digest, save_scan_graph
+    from core.graph.graph_pipeline import graph_build_issue, load_cached_graph, scan_input_digest, save_scan_graph
     if input_digest is None and (a_sid or not no_cache):
         input_digest = scan_input_digest(target_directory, files)
 
@@ -1543,11 +1543,16 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _db_probe_methods = ({'query', 'exec'}
                                  | set(_framework_db_probe_methods.get(lang, set()))
                                  ) if (lang == 'php' and _sqli_rules_present) else set()
-            analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
-                                     php_entry_file=php_entry_file,
-                                     framework_method_sinks=_framework_method_sinks,
-                                     db_probe_methods=_db_probe_methods,
-                                     framework_static_sinks=_framework_static_sinks)
+            try:
+                analyzer = GraphAnalyzer(graph, language=lang, source_registry=_make_source_registry(lang),
+                                         php_entry_file=php_entry_file,
+                                         framework_method_sinks=_framework_method_sinks,
+                                         db_probe_methods=_db_probe_methods,
+                                         framework_static_sinks=_framework_static_sinks)
+            except Exception:
+                analysis_warnings.add('analyzer_init')
+                logger.exception('[SCAN] %s 分析阶段异常（analyzer_init）', lang)
+                continue
 
             # Fix 172 (CVE-2024-57521 RuoYi): MyBatis mapper ${} statements
             # nominate the mapper INTERFACE method as a CVI 6071 sink.  The
@@ -1626,7 +1631,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             _sprintf_sql_probe = locals().get('_sprintf_sql_probe', False)
             _url_attr_probe = locals().get('_url_attr_probe', False)
             logger.info('[SCAN] [GRAPH] Looking for %d sink patterns in %s', len(all_sink_names), lang)
-            sinks = analyzer.find_sinks(sink_names=all_sink_names)
+            try:
+                sinks = analyzer.find_sinks(sink_names=all_sink_names)
+            except Exception:
+                analysis_warnings.add('analysis_start')
+                logger.exception('[SCAN] %s 分析阶段异常（analysis_start）', lang)
+                continue
             # Fix 70i: sprintf-SQL sentinel pass, isolated analyzer (no
             # shared decision cache with the main loop; ordering can never
             # influence other sinks).  Fires only when SQLi rules exist.
@@ -4112,7 +4122,22 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         data.append(row)
         data2.append(row2)
 
+    graph_required = any(lang_rules.values())
+    graph_issue = graph_build_issue(graph)
+    attrs = graph.attributes() if graph is not None else ()
+    analysis_limited = bool(analysis_warnings or budget_tripped)
+    complete = not graph_required or not (graph_issue or analysis_limited)
     coverage = {
+        'complete': complete,
+        'graph_required': graph_required,
+        'analysis_state': ('not_required' if not graph_required else
+                           'failed' if analysis_warnings else
+                           'limited' if budget_tripped else
+                           'skipped' if graph_state != 'nonempty' else 'finished'),
+        'graph_issue': graph_issue,
+        'applicable_files': graph['applicable_files'] if 'applicable_files' in attrs else None,
+        'incomplete_files': graph['incomplete_files'] if 'incomplete_files' in attrs else None,
+        'edges_complete': graph['edges_complete'] if 'edges_complete' in attrs else None,
         'graph': graph_state,
         'graph_source': graph_source,
         'cache_scan_id': cache_source if type(cache_source) is int and cache_source > 0 else None,
@@ -4123,8 +4148,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     logger.info('[SCAN] [COVERAGE] %s', json.dumps(coverage, separators=(',', ':')))
     if s_sid is not None:
         Running(s_sid).data({
-            'code': 1001,
-            'msg': 'scan finished',
+            'code': 1001 if complete else 1002,
+            'msg': 'scan finished' if complete else (graph_issue or 'analysis_incomplete'),
             'result': {
                 'vulnerabilities': [x.__dict__ for x in find_vulnerabilities],
                 'language': ",".join(languages),
@@ -4138,7 +4163,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             }
         })
     _report_dead_code_skips()  # Fix 58b: scan() end-of-scan summary
-    return True
+    return complete
 
 
 def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,

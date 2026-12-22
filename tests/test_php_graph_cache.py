@@ -47,7 +47,7 @@ def test_partial_graph_is_readable_but_not_reusable(build, tmp_path, caplog):
     assert pipeline.load_cached_graph(target)[1]['reason'] == 'php_incomplete'
     assert AstGraphIO(workspace.get_scan_dir(1)).load().vcount() == partial.vcount()
     pipeline.save_scan_graph(ig.Graph(2), 1, target, ['python'], digest, 1)
-    assert pipeline.load_cached_graph(target, 'py', digest)[0].vcount() == 2
+    assert pipeline.load_cached_graph(target, 'py', digest)[1]['reason'] == 'graph_coverage_unknown'
     assert pipeline.load_cached_graph(target, 'php', digest)[0] is None
     caplog.clear()
     failed, bad_digest = build(2, 'bad')
@@ -131,3 +131,20 @@ def test_preprocessed_coverage(build, tmp_path, caplog, names, coverage, incompl
     assert (cached is None) == bool(incomplete)
     if 'good' in names:
         assert info['php_incomplete_files'] == incomplete
+
+
+def test_edge_failure_and_old_graph(build, tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError('建边中断')
+
+    monkeypatch.setattr('core.graph.edge_builders.run_all', fail)
+    graph, digest = build(1, 'good')
+    assert graph.vcount() and graph['php_incomplete_files'] == 0
+    assert graph['edges_complete'] is False
+    assert AstGraphIO(workspace.get_scan_dir(1)).load().vcount() == graph.vcount()
+    for scan_id in (1, 2):
+        cached, info = pipeline.load_cached_graph(str(tmp_path), 'php', digest)
+        assert cached is None and info['reason'] == 'edges_incomplete'
+        if scan_id == 1:
+            del graph['edges_complete']
+            pipeline.save_scan_graph(graph, 2, str(tmp_path), ['php'], digest, 1)

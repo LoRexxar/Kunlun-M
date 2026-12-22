@@ -12,6 +12,7 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
 django.setup()
 
 from core import scanner
+from core.scan_receipts import aggregate_receipts
 from core.graph import graph_pipeline as pipeline
 
 
@@ -32,7 +33,8 @@ def run_scan(tmp_path, monkeypatch, caplog):
     running = Mock()
     monkeypatch.setattr(scanner, 'Running', running)
 
-    def run(*names, cached=None, trip=None, sid='sample'):
+    def run(*names, cached=None, trip=None, sid='sample', graph_required=True):
+        rule.match_mode = '' if graph_required else 'file-pattern'
         caplog.clear()
         running.reset_mock()
         files = [('.php', {'list': [name + '.php' for name in names]})]
@@ -43,6 +45,9 @@ def run_scan(tmp_path, monkeypatch, caplog):
                 pass
 
             def find_sinks(self, **kwargs):
+                if trip == 'start':
+                    raise RuntimeError('分析中断')
+
                 def read(index, key, default=None):
                     if index == trip:
                         self._pb_budget_tripped = True
@@ -54,21 +59,27 @@ def run_scan(tmp_path, monkeypatch, caplog):
                         SimpleNamespace(get=lambda *a: read(2, *a))]
 
         monkeypatch.setattr('core.graph.graph_analyzer.GraphAnalyzer', Analyzer)
-        assert scanner.scan(str(tmp_path), s_sid=sid, files=files, file_count=len(names),
+        ok = scanner.scan(str(tmp_path), s_sid=sid, files=files, file_count=len(names),
                             language=['php'], auto_yes=True, no_cache=cached is None,
-                            input_digest='sample') is True
+                            input_digest='sample')
         lines = [r.getMessage() for r in caplog.records if '[COVERAGE]' in r.getMessage()]
         assert len(lines) == 1
         summary = json.loads(lines[0].split('[COVERAGE] ')[1])
+        assert ok is summary['complete']
         assert str(tmp_path) not in lines[0] and '.php' not in lines[0]
         if sid is None:
             running.assert_not_called()
         else:
             running.return_value.data.assert_called_once()
             receipt = running.return_value.data.call_args.args[0]
+            task = aggregate_receipts([('php', receipt, None if ok else '失败')], len(names), 0, str(tmp_path))
+            assert task['result']['coverage']['complete'] is ok
+            assert task['result']['coverage']['shards'][0]['complete'] is ok
+            assert task['code'] == receipt['code']
             assert receipt['result'].pop('coverage') == summary
             assert receipt == {
-                'code': 1001, 'msg': 'scan finished',
+                'code': 1001 if ok else 1002,
+                'msg': 'scan finished' if ok else (summary['graph_issue'] or 'analysis_incomplete'),
                 'result': {'vulnerabilities': [], 'language': 'php', 'framework': None,
                            'extension': 0, 'file': len(names), 'push_rules': 1,
                            'trigger_rules': 0, 'target_directory': str(tmp_path)}}
@@ -79,24 +90,58 @@ def run_scan(tmp_path, monkeypatch, caplog):
 def test_graph_evidence(run_scan, monkeypatch):
     clean = run_scan('good')
     assert clean == dict(graph='nonempty', graph_source='build', cache_scan_id=None,
+                         complete=True, analysis_state='finished', graph_required=True, graph_issue=None,
+                         applicable_files=1, incomplete_files=0, edges_complete=True,
                          php_incomplete_files=0, pb_budget_tripped=False, analysis_warnings=[])
-    assert run_scan() == dict(clean, graph='empty')
-    assert run_scan('bad') == dict(clean, graph='empty', php_incomplete_files=1)
-    assert run_scan('good', 'bad') == dict(clean, php_incomplete_files=1)
+    assert run_scan() == dict(clean, graph='empty', analysis_state='skipped', applicable_files=0)
+    assert run_scan('bad') == dict(clean, graph='empty', analysis_state='skipped', php_incomplete_files=1,
+                                  incomplete_files=1, complete=False, graph_issue='parse_incomplete')
+    assert run_scan('good', 'bad') == dict(clean, php_incomplete_files=1, applicable_files=2,
+                                          incomplete_files=1, complete=False, graph_issue='parse_incomplete')
     rejected = (None, dict(reason='php_incomplete', php_incomplete_files=9, scan_id=5))
     assert run_scan('good', cached=rejected) == clean
     blank = run_scan('empty')
     assert blank['graph'] == 'nonempty' and blank['php_incomplete_files'] == 0
-    cached = (igraph.Graph(), dict(scan_id=7, language='php'))
-    assert run_scan(cached=cached) == dict(clean, graph='empty', graph_source='cache',
-                                           cache_scan_id=7, php_incomplete_files=None)
+    graph = igraph.Graph()
+    graph['applicable_files'] = graph['incomplete_files'] = 0
+    graph['edges_complete'] = True
+    cached = (graph, dict(scan_id=7, language='php'))
+    assert run_scan(cached=cached) == dict(clean, graph='empty', analysis_state='skipped', graph_source='cache',
+                                           cache_scan_id=7, php_incomplete_files=None, applicable_files=0)
     monkeypatch.setattr(pipeline, 'build_ast_graph', Mock(side_effect=ValueError('private.php')))
-    assert run_scan() == dict(clean, graph='unavailable', php_incomplete_files=None)
+    failed = run_scan('good')
+    assert failed['graph'] == 'unavailable' and failed['graph_issue'] == 'build_failed'
+    assert failed['complete'] is False
+    assert run_scan('good', graph_required=False)['complete'] is True
 
 
 def test_local_analysis_evidence(run_scan):
     for index in (1, 2):
-        assert run_scan('good', trip=index)['pb_budget_tripped'] is True
-    assert run_scan('good', trip='error')['analysis_warnings'] == ['sink_analysis']
+        budget = run_scan('good', trip=index)
+        assert budget['pb_budget_tripped'] and budget['analysis_state'] == 'limited'
+        assert not budget['complete'] and budget['graph_issue'] is None
+    failed = run_scan('good', trip='start')
+    assert failed['analysis_state'] == 'failed' and failed['analysis_warnings'] == ['analysis_start']
+    assert not failed['complete'] and failed['graph_issue'] is None
+    limited = run_scan('good', trip='error')
+    assert limited['analysis_warnings'] == ['sink_analysis']
+    assert not limited['complete'] and limited['graph_issue'] is None
     clean = run_scan('good', sid=None)
     assert clean['pb_budget_tripped'] is False and clean['analysis_warnings'] == []
+
+
+def test_edge_failure_receipt(run_scan, monkeypatch):
+    monkeypatch.setattr('core.graph.edge_builders.run_all', Mock(side_effect=RuntimeError('建边中断')))
+    failed = run_scan('good')
+    assert failed['graph_issue'] == 'edges_incomplete' and not failed['edges_complete']
+    assert failed['incomplete_files'] == 0 and not failed['complete']
+
+
+@pytest.mark.parametrize('coverage', [None, [], '损坏', {'complete': False}])
+def test_partial_receipt_keeps_other_shards(coverage):
+    good = dict(code=1001, result=dict(vulnerabilities=[{'id': 1}]))
+    partial = dict(code=1001, result=dict(vulnerabilities=[], coverage=coverage))
+    task = aggregate_receipts([('php', good, None), ('python', partial, None)], 2, 1, '示例')
+    assert task['code'] == 1002 and task['result']['vulnerabilities'] == [{'id': 1}]
+    assert not task['result']['coverage']['complete']
+    assert [s['complete'] for s in task['result']['coverage']['shards']] == [True, False]
