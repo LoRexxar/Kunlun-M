@@ -46,6 +46,7 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
     from web.index.models import ScanResultTask
     from web.verdict_ledger import pattern_verdict_mix
     from web.pattern_suggest import _norm_pattern
+    from web.review_semantics import evidence_label, is_human_evidence
 
     # 争议感知：当前源码模式若已知且有争议，先给出提示段
     pat = _norm_pattern(source_code) if source_code else ''
@@ -62,8 +63,7 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
                     mix['major_n'], mix['major'].upper(), mix['minor_n'], minor_lines))
 
     def _fetch(base_qs, n):
-        qs = (base_qs.exclude(verification_status='')
-              .exclude(verification_status__in=('TP', 'tp', 'stale'))
+        qs = (base_qs.filter(verification_status__in=('fp', 'tp', 'FP', 'TP'))
               .exclude(source_code='')
               .order_by('-verified_at'))
         if exclude_id:
@@ -74,7 +74,7 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
     rows = []          # (row, same_project: bool)
     if project_id:
         rows += [(r, True) for r in _fetch(ScanResultTask.objects.filter(
-            is_active=1, scan_project_id=project_id), 2)]  # 同项目口径最优先
+            is_active=1, scan_project_id=project_id, cvi_id=cvi_id), 2)]
     need = limit - len(rows)
     if need > 0:
         got_ids = {r['id'] for r, _ in rows}
@@ -91,7 +91,9 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
     if any(not sp for _, sp in rows):
         lines.append("【其他项目判例】仅供了解判定风格；不同项目安全基线不同，不得直接照搬到本项目。")
     for r, same_proj in rows:
-        verdict_cn = "真实漏洞 TP" if r['verification_status'].lower() == 'tp' else "误报 FP"
+        if not is_human_evidence(r['verification_status']):
+            continue
+        verdict_cn = evidence_label(r['verification_status'])
         note = (r['verification_notes'] or '').strip()
         tag = "同项目" if same_proj else "其他项目"
         lines.append(

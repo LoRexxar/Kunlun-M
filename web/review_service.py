@@ -5,6 +5,7 @@ from django.utils import timezone
 
 from web.index.models import ScanResultTask
 from web.verdict_ledger import audit_ledger_conflicts, record_event  # noqa: F401
+from web.review_semantics import unconfirm_for_status
 
 
 @transaction.atomic
@@ -16,13 +17,13 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
     handled = []
     for row in rows:
         old_status = row.verification_status or ''
+        row.is_unconfirm = unconfirm_for_status('' if mode == 'page' and status == '' else status)
         if mode == 'page':
             cleared = status == ''
             row.verification_status = '' if cleared else status
             row.verified_by = '' if cleared else actor
             row.verified_at = None if cleared else now
             row.verification_notes = '' if cleared else notes
-            row.is_unconfirm = True if cleared else (status != 'tp')
             row.save(update_fields=[
                 'verification_status', 'verified_by', 'verified_at',
                 'verification_notes', 'is_unconfirm'])
@@ -34,7 +35,7 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
             row.verified_at = now
             if update_notes:
                 row.verification_notes = notes
-            fields = ['verification_status', 'verified_by', 'verified_at']
+            fields = ['verification_status', 'verified_by', 'verified_at', 'is_unconfirm']
             if update_notes:
                 fields.append('verification_notes')
             row.save(update_fields=fields)
