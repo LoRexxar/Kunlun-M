@@ -36,7 +36,8 @@ from Kunlun_M.settings import RULES_PATH
 from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
 from web.index.models import ScanTask, ScanResultTask, Rules, FrameworkTamper, Project, ProjectVendors, VendorVulns
-from web.index.models import get_and_check_scantask_project_id, check_and_new_project_id, get_and_check_scanresult
+from web.index.models import get_and_check_scantask_project_id, check_and_new_project_id
+from web.task_results import SCOPE_NOTE, task_rows
 
 import importlib
 
@@ -127,27 +128,26 @@ def display_result(scan_id, is_ask=False):
     if is_ask:
         logger.warning("[INIT] whether Show Unconfirm Result?(Y/N) (Default Y)")
 
-    project_id = get_and_check_scantask_project_id(scan_id)
-
-    if is_ask:
-        if input().lower() != 'n':
-            srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True)
-        else:
-            srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True,
-                                                                   is_unconfirm=False)
-    else:
-        srs = get_and_check_scanresult(scan_id).objects.filter(scan_project_id=project_id, is_active=True,
-                                                               is_unconfirm=False)
-    logger.info("[INIT] Project ID is {}".format(project_id))
+    include_pending = is_ask and input().lower() != 'n'
+    task = ScanTask.objects.get(pk=scan_id)
+    srs = task_rows(task)
+    if not include_pending:
+        srs = [row for row in srs if row["is_unconfirm"] is False]
+    logger.info("[INIT] Project ID is {}".format(task.project_id))
+    logger.info(SCOPE_NOTE)
 
     if srs:
         logger.info("[MainThread] Scan id {} Result: ".format(scan_id))
 
+        rules = {}
+        rule_ids = {sr["cvi_id"] for sr in srs if sr["cvi_id"] != '9999'}
+        for rule in Rules.objects.filter(svid__in=rule_ids).order_by('pk'):
+            rules.setdefault(rule.svid, rule)
         for sr in srs:
 
             # for vendor scan
-            if sr.cvi_id == '9999':
-                vendor_vuls_id = int(sr.vulfile_path.split(':')[-1])
+            if sr["cvi_id"] == '9999':
+                vendor_vuls_id = int(sr["vulfile_path"].split(':')[-1])
                 vv = VendorVulns.objects.filter(id=vendor_vuls_id).first()
 
                 if vv:
@@ -161,14 +161,14 @@ def display_result(scan_id, is_ask=False):
                     level = VENDOR_VUL_LEVEL[1]
 
             else:
-                rule = Rules.objects.filter(svid=sr.cvi_id).first()
+                rule = rules.get(sr["cvi_id"])
                 if rule:
                     rule_name = rule.rule_name
                     author = rule.author
                     level = VUL_LEVEL[rule.level]
                 else:
                     # 规则表缺失或未初始化时，从规则文件直接读取
-                    rm = _get_rule_meta().get(str(sr.cvi_id))
+                    rm = _get_rule_meta().get(str(sr["cvi_id"]))
                     if rm:
                         rule_name = rm.get('rule_name', 'Unknown')
                         author = rm.get('author', 'Unknown')
@@ -177,10 +177,10 @@ def display_result(scan_id, is_ask=False):
                         rule_name = "Unknown Rule"
                         author = "Unknown"
                         level = VUL_LEVEL[1]
-                        logger.warning("[SCAN] Rule CVI_{} not found in database or rule files.".format(sr.cvi_id))
+                        logger.warning("[SCAN] Rule CVI_{} not found in database or rule files.".format(sr["cvi_id"]))
 
-            row = [sr.id, sr.cvi_id, rule_name, sr.language, level, sr.vulfile_path,
-                   author, sr.source_code, sr.result_type]
+            row = [sr["id"], sr["cvi_id"], rule_name, sr["language"], level, sr["vulfile_path"],
+                   author, sr["source_code"], sr["result_type"]]
 
             table.add_row(row)
 
@@ -196,9 +196,9 @@ def display_result(scan_id, is_ask=False):
             if not _show_chain:
                 continue
             from web.index.models import TaintChain
-            chains = TaintChain.objects.filter(vul_result=sr.id).order_by('chain_index', 'step_order')
+            chains = TaintChain.objects.filter(scan_task=task.pk, vul_result=sr["id"]).order_by('chain_index', 'step_order')
 
-            logger.info("[Chain] Vul {}".format(sr.id))
+            logger.info("[Chain] Vul {}".format(sr["id"]))
             for tc in chains:
                 # Per-node chain lines are the dominant log-volume source (osticket anchor:
                 # ~2.3M lines / 300MB per task log). Keep them at DEBUG; set

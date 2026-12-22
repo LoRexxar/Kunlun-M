@@ -136,6 +136,28 @@ class TaskAnalysisTests(TestCase):
         self.assertIn('空列表不能证明', self.page(self.c))
         self.assertEqual(self.download(self.c), [])
 
+    def test_cli_table_and_chain_are_task_scoped(self):
+        from core import cli
+
+        Rules.objects.create(svid='12', rule_name='合成规则', level=1)
+        row = record(self.a, '旧说明')
+        record(self.b, '新说明')
+        record(self.b, '无关说明', '仅乙')
+        record(self.a, '待确认说明', '待确认', pending=True)
+        for task, name in [(self.a, '甲步骤'), (self.b, '乙步骤')]:
+            TaintChain.objects.create(scan_task=task.pk, vul_result=row.pk, node_name=name)
+        with patch.object(cli, 'logger') as log, patch.object(cli, 'show_context'):
+            cli.display_result(self.a.pk)
+            output = str(log.method_calls)
+            self.assertIn('旧说明', output)
+            self.assertIn('甲步骤', output)
+            for other in ('乙步骤', '新说明', '无关说明', '待确认说明'):
+                self.assertNotIn(other, output)
+            log.reset_mock()
+            with patch('builtins.input', return_value='y'):
+                cli.display_result(self.a.pk, is_ask=True)
+            self.assertIn('待确认说明', str(log.method_calls))
+
     def test_long_single_value_and_bulk_reads(self):
         long_text = '文' * 311 + '末尾全文'
         for code in ('一', '二', '三'):
