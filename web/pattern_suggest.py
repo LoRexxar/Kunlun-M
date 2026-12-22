@@ -34,30 +34,42 @@ def build_suggestion_index():
     from django.db.models import Q
     from web.index.models import ScanResultTask, VerdictEvent
 
-    events = (VerdictEvent.objects.all()
-              .order_by('-id').values('vul_id', 'cvi_id', 'pattern_hash', 'new_status',
-                                      'source', 'actor', 'notes', 'created_at'))
-    votes = list(_votes(events.iterator()))
+    votes = valid_votes()
     ids = {e['vul_id'] for e in votes}
     meta = ScanResultTask.objects.only('id', 'vulfile_path', 'source_code').in_bulk(ids)
     return _vote_index(votes, meta)
 
 
+def all_vote_events():
+    from web.index.models import VerdictEvent
+    return (VerdictEvent.objects.all().order_by('-id')
+            .values('vul_id', 'cvi_id', 'pattern_hash', 'new_status',
+                    'source', 'actor', 'notes', 'created_at'))
+
+
+def valid_votes(events=None):
+    return list(_votes(events if events is not None else all_vote_events().iterator()))
+
+
 def _votes(events):
     """输入按事件号倒序，撤销和复制事件均不能作为独立判定。"""
-    revoked = set()
+    revoked_vuls = set()
+    revoked_keys = set()
     seen = set()
     for event in events:
         source = event.get('source')
         if source in ('migration', 'inherit-rescan'):
             continue
-        if source == 'undo' or event.get('new_status') not in ('tp', 'fp'):
-            revoked.add(event['vul_id'])
+        vul = event['vul_id']
+        actor = event.get('actor') or ''
+        key = (vul, actor)
+        if source == 'undo':
+            revoked_vuls.add(vul)
             continue
-        if event['vul_id'] in revoked:
+        if event.get('new_status') not in ('tp', 'fp'):
+            revoked_keys.add(key)
             continue
-        key = (event['vul_id'], event.get('actor') or '')
-        if key in seen:
+        if vul in revoked_vuls or key in revoked_keys or key in seen:
             continue
         seen.add(key)
         yield event

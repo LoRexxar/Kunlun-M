@@ -10,8 +10,8 @@ from web.dashboard.interface.scanresult import (ScanResultBulkVerifyView,
                                                 ScanResultVerifyView)
 from web.index.models import Project, ScanResultTask, ScanTask, VerdictEvent
 from web.pattern_suggest import _norm_pattern, build_suggestion_index
-from web.review_service import audit_ledger_conflicts
-from web.verdict_ledger import fold_status, record_event
+from web.verdict_ledger import (audit_ledger_conflicts, fold_status,
+                                pattern_verdict_mix, record_event)
 
 
 class ReviewFlowTests(TestCase):
@@ -163,3 +163,16 @@ class ReviewFlowTests(TestCase):
                                   'replay': 'fp'}])
         self.result.refresh_from_db()
         self.assertEqual(self.result.verification_status, 'tp')
+
+    def test_pattern_mix_reuses_independent_vote_rules(self):
+        pat = _norm_pattern('echo $x;')
+        record_event(self.result.pk, '', 'fp', 'human', actor='甲', vul=self.result)
+        self.assertEqual(pattern_verdict_mix(pat, '9000')['major_n'], 1)
+        record_event(self.result.pk, 'fp', 'fp', 'human', actor='甲', vul=self.result)
+        self.assertEqual(pattern_verdict_mix(pat, '9000')['major_n'], 1)
+        record_event(self.result.pk, '', 'fp', 'human', actor='乙', vul=self.result)
+        mix = pattern_verdict_mix(pat, '9000')
+        self.assertEqual((mix['major_n'], mix['status']), (2, 'solid'))
+        record_event(self.result.pk, 'fp', 'unknown', 'human', actor='乙', vul=self.result)
+        mix = pattern_verdict_mix(pat, '9000')
+        self.assertEqual((mix['major_n'], mix['status']), (1, 'thin'))

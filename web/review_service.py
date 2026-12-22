@@ -4,7 +4,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from web.index.models import ScanResultTask
-from web.verdict_ledger import record_event
+from web.verdict_ledger import audit_ledger_conflicts, record_event  # noqa: F401
 
 
 @transaction.atomic
@@ -46,20 +46,3 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
         handled.append(row)
     return handled
 
-
-def audit_ledger_conflicts(limit=None):
-    """只读列出主表当前状态与事件回放不一致的存量，不自动覆盖人工判断。"""
-    from web.verdict_ledger import fold_status
-    rows = ScanResultTask.objects.filter(is_active=1).order_by('pk')
-    if limit:
-        rows = rows[:limit]
-    out = []
-    for row in rows:
-        replay = fold_status(row.id)
-        if replay != (row.verification_status or ''):
-            out.append({
-                'result_id': row.id,
-                'current': row.verification_status or '',
-                'replay': replay,
-            })
-    return out

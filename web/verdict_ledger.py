@@ -99,10 +99,10 @@ def pattern_verdict_mix(pattern_hash, cvi_id):
     - contested: n>=2 且少数派占比 >=20% —— 经验仍有效但需按项目上下文判
     - thin:    n<2 —— 不足为训
     """
-    evs = VerdictEvent.objects.filter(
-        pattern_hash=pattern_hash, cvi_id=cvi_id,
-        new_status__in=_EFFECTIVE).order_by('-created_at')
-    c = Counter(e.new_status for e in evs)
+    from web.pattern_suggest import valid_votes
+    evs = [e for e in valid_votes()
+           if e['pattern_hash'] == pattern_hash and e['cvi_id'] == cvi_id]
+    c = Counter(e['new_status'] for e in evs)
     total = sum(c.values())
     if total < 2:
         return {'status': 'thin', 'major': None, 'major_n': total, 'minor_n': 0,
@@ -112,9 +112,10 @@ def pattern_verdict_mix(pattern_hash, cvi_id):
     minor_v = 'fp' if verdict == 'tp' else 'tp'
     contested = minor_n * 5 >= total  # >=20%
     recent_minor = [
-        {'vul_id': e.vul_id, 'actor': e.actor, 'notes': (e.notes or '')[:120],
-         'at': e.created_at.strftime('%m-%d %H:%M')}
-        for e in evs if e.new_status == minor_v][:3]
+        {'vul_id': e['vul_id'], 'actor': e['actor'],
+         'notes': (e.get('notes') or '')[:120],
+         'at': e['created_at'].strftime('%m-%d %H:%M') if e.get('created_at') else ''}
+        for e in evs if e['new_status'] == minor_v][:3]
     return {
         'status': 'contested' if contested else 'solid',
         'major': verdict, 'major_n': major_n, 'minor_n': minor_n,
