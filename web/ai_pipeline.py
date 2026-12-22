@@ -427,22 +427,30 @@ def enqueue_project_triage(project_id):
     return row
 
 
-def project_fingerprint(project_id):
-    """活跃漏洞 id 排序指纹 —— 报告缓存失效依据。"""
+def project_fingerprint(project_id, user_msg=None, system_prompt=None):
+    """按报告实际输入与模板版本生成缓存标识；只改编号集合不足以描述输入。"""
     import hashlib
-    from web.index.models import ScanResultTask
-    ids = sorted(ScanResultTask.objects.filter(
-        scan_project_id=project_id, is_active=1).values_list("id", flat=True))
-    return hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:64]
+    if user_msg is None:
+        from web.dashboard.controller.ai import _build_project_user_msg
+        user_msg = _build_project_user_msg(project_id) or ''
+    if system_prompt is None:
+        from web.dashboard.controller.ai import PROJECT_SYSTEM_PROMPT
+        system_prompt = PROJECT_SYSTEM_PROMPT
+    payload = (system_prompt or '') + "\n---\n" + (user_msg or '')
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:64]
 
 
 def build_project_report(project_id):
     """生成（或命中缓存）项目 AI 报告。返回 (report_dict, from_cache)。"""
-    from web.index.models import ProjectAiReport, ScanResultTask
-    from web.dashboard.controller.ai import PROJECT_SYSTEM_PROMPT
+    from web.index.models import ProjectAiReport
+    from web.dashboard.controller.ai import PROJECT_SYSTEM_PROMPT, _build_project_user_msg
     from web.utils_ai import chat_json
 
-    fp = project_fingerprint(project_id)
+    user_msg = _build_project_user_msg(project_id)
+    if user_msg is None:
+        return None, False
+    fp = project_fingerprint(project_id, user_msg=user_msg,
+                             system_prompt=PROJECT_SYSTEM_PROMPT)
     cached = ProjectAiReport.objects.filter(
         project_id=project_id, vuls_fingerprint=fp).first()
     if cached:
@@ -450,12 +458,6 @@ def build_project_report(project_id):
             return json.loads(cached.report_json), True
         except Exception:
             pass
-
-    # 复用 ai.py 的统计组装逻辑（导入视图模块拿 prompt 与结构）
-    from web.dashboard.controller.ai import _build_project_user_msg
-    user_msg = _build_project_user_msg(project_id)
-    if user_msg is None:
-        return None, False
 
     report = chat_json(
         [{"role": "system", "content": PROJECT_SYSTEM_PROMPT},

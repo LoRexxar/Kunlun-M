@@ -115,10 +115,12 @@ def _build_project_user_msg(project_id):
     if not project:
         return None
     vuls = list(ScanResultTask.objects.filter(
-        scan_project_id=project_id, is_active=1)[:150])
+        scan_project_id=project_id, is_active=1).order_by('pk'))
     if not vuls:
         return None
 
+    languages = sorted({(v.language or '').strip() for v in vuls
+                        if (v.language or '').strip()})
     by_type = {}
     by_file = {}
     for v in vuls:
@@ -133,21 +135,25 @@ def _build_project_user_msg(project_id):
     ai_tp = sum(1 for v in vuls if v.ai_verdict == "tp")
     ai_fp = sum(1 for v in vuls if v.ai_verdict == "fp")
 
+    sample = vuls[:80]
     listing = "\n".join(
         "- %s | %s | %s | AI:%s" % (v.cvi_id, v.result_type, v.vulfile_path,
                                      v.ai_verdict or "n/a")
-        for v in vuls[:80])
+        for v in sample)
 
     return (
-        "项目: %s (id=%s)\n语言: PHP\n活跃漏洞: %d 条（人工TP %d / 人工FP %d；AI判TP %d / AI判FP %d）\n\n"
-        "漏洞类型分布: %s\n\n热点文件: %s\n\n漏洞清单（前80条）:\n%s\n\n"
+        "项目: %s (id=%s)\n语言: %s\n活跃漏洞: %d 条（人工TP %d / 人工FP %d；AI判TP %d / AI判FP %d）\n"
+        "漏洞清单示例: 前 %d 条（共 %d 条）\n\n"
+        "漏洞类型分布: %s\n\n热点文件: %s\n\n漏洞清单（示例前%d条）:\n%s\n\n"
         "请输出 JSON 报告。" % (
-            project.project_name, project.id, len(vuls),
+            project.project_name, project.id,
+            ",".join(languages) if languages else "未知", len(vuls),
             confirmed_tp, confirmed_fp, ai_tp, ai_fp,
+            len(sample), len(vuls),
             ", ".join("%s×%d" % t for t in top_types),
             "; ".join("%s(%d处: %s)" % (f, len(ids), ",".join(ids[:5]))
                       for f, ids in top_files),
-            listing))
+            len(sample), listing))
 
 
 PROJECT_SYSTEM_PROMPT = (

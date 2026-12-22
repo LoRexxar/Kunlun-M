@@ -20,6 +20,12 @@ def set_scan_id_provider(callback):
     _scan_id_provider = callback
 
 
+def set_scan_id(scan_id):
+    """显式设置当前进程活动任务编号，避免用最新数据库编号或旧缓存推断。"""
+    global SCAN_ID
+    SCAN_ID = int(scan_id) if scan_id is not None else -1
+
+
 def get_scan_id():
     global SCAN_ID
 

@@ -1,6 +1,40 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
+def _coverage_status(result):
+    """区分覆盖信息完整、明确不完整、缺失未知与完整/受限冲突。"""
+    if 'coverage' not in result:
+        return {}, 'unknown', False, ['缺少覆盖信息'], False
+    raw = result.get('coverage')
+    if not isinstance(raw, dict):
+        return {}, 'invalid', False, ['覆盖字段损坏'], True
+    cov = raw
+    if cov.get('complete') is False:
+        return cov, 'incomplete', False, ['覆盖不完整'], True
+    if cov.get('complete') is not True:
+        return cov, 'unknown', False, ['覆盖信息不完整'], False
+    reasons = []
+    if cov.get('error'):
+        reasons.append('error')
+    if cov.get('timeout') or cov.get('timed_out'):
+        reasons.append('timeout')
+    if cov.get('pb_budget_tripped'):
+        reasons.append('pb_budget_tripped')
+    if cov.get('analysis_warnings'):
+        reasons.append('analysis_warnings')
+    if cov.get('analysis_state') in ('failed', 'limited', 'timeout'):
+        reasons.append('analysis_%s' % cov.get('analysis_state'))
+    graph_not_required = (cov.get('graph_required') is False
+                          and cov.get('analysis_state') == 'not_required')
+    if (not graph_not_required
+            and (cov.get('graph_issue') or cov.get('incomplete_files')
+                 or cov.get('php_incomplete_files') or cov.get('edges_complete') is False)):
+        reasons.append('graph_incomplete')
+    if reasons:
+        return cov, 'conflict', False, reasons, False
+    return cov, 'complete', True, [], False
+
+
 def aggregate_receipts(shards, file_count, extension_count, target_directory):
     framework = None
     rows, parts, errors, decisions = [], [], [], []
@@ -21,10 +55,16 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
             error = error or '判定数量与结果不符'
             details = [None] * len(findings)
         decisions.extend(details)
-        coverage = result.get('coverage', {})
-        if not isinstance(coverage, dict):
-            coverage = {}
+        coverage, coverage_state, coverage_complete, reasons, coverage_error = (
+            _coverage_status(result))
+        if coverage_error:
             error = error or '覆盖字段损坏'
+        elif coverage_state == 'incomplete':
+            error = error or '覆盖不完整'
+        coverage['complete'] = coverage_complete
+        coverage['coverage_state'] = coverage_state
+        if reasons:
+            coverage['reasons'] = reasons
         push_rules = result.get('push_rules', 0)
         if type(push_rules) is not int or push_rules < 0:
             push_rules = 0
@@ -34,8 +74,6 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
             if detail and detail != 'Exception':
                 error = detail
             error = error or detail or '扫描失败'
-        if coverage.get('complete') is False:
-            error = error or '覆盖不完整'
         if error:
             errors.append(f'{language} 分片未完成（{error}）')
         rows.extend(findings)
@@ -45,7 +83,24 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
     if not parts:
         errors.append('没有语言分片')
     coverage = dict(parts[0]['coverage']) if len(parts) == 1 else {}
-    coverage.update(shards=parts, complete=not errors)
+    states = [p['coverage'].get('coverage_state') for p in parts]
+    if errors:
+        aggregate_state = 'incomplete'
+    elif states and all(state == 'complete' for state in states):
+        aggregate_state = 'complete'
+    elif 'conflict' in states:
+        aggregate_state = 'conflict'
+    elif 'unknown' in states:
+        aggregate_state = 'unknown'
+    else:
+        aggregate_state = 'incomplete'
+    coverage.update(
+        shards=parts,
+        complete=(not errors and bool(states)
+                  and all(state == 'complete' for state in states)),
+        execution_complete=not errors,
+        coverage_state=aggregate_state,
+    )
     result = dict(vulnerabilities=rows, decisions=decisions,
                   language=','.join(p['language'] for p in parts),
                   framework=framework, extension=extension_count, file=file_count,

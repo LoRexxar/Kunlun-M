@@ -23,7 +23,7 @@ from django.utils import timezone
 from django.core.management import call_command
 from utils.log import log, logger, log_add, log_rm
 from utils.utils import get_mainstr_from_filename, random_generator
-from utils.status import get_scan_id, set_scan_id_provider
+from utils.status import get_scan_id, set_scan_id, set_scan_id_provider
 from utils.web import upload_log
 from utils.file import load_kunlunmignore
 
@@ -631,7 +631,8 @@ def main():
 
         # 标识任务id
         sid = str(s.id)
-        task_id = get_scan_id()
+        task_id = int(s.id)
+        set_scan_id(task_id)
 
         #  for api
         if hasattr(args, "api") and args.api:
