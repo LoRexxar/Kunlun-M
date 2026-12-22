@@ -101,9 +101,8 @@ def pattern_verdict_mix(pattern_hash, cvi_id):
     - contested: n>=2 且少数派占比 >=20% —— 经验仍有效但需按项目上下文判
     - thin:    n<2 —— 不足为训
     """
-    from web.pattern_suggest import all_vote_events, valid_votes
-    evs = [e for e in valid_votes(all_vote_events(
-        pattern_hash=pattern_hash, cvi_id=cvi_id))
+    from web.pattern_suggest import pattern_vote_events, valid_votes
+    evs = [e for e in valid_votes(pattern_vote_events(pattern_hash, cvi_id))
            if e['pattern_hash'] == pattern_hash and e['cvi_id'] == cvi_id]
     c = Counter(e['new_status'] for e in evs)
     total = sum(c.values())

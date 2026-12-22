@@ -53,6 +53,69 @@ def all_vote_events(pattern_hash=None, cvi_id=None):
                     'source', 'actor', 'notes', 'created_at'))
 
 
+_VOTE_FIELDS = ('id', 'vul_id', 'cvi_id', 'pattern_hash', 'new_status',
+                'origin_key', 'source', 'actor', 'notes', 'created_at')
+
+
+def _vote_rows(queryset):
+    return list(queryset.order_by('-id').values(*_VOTE_FIELDS))
+
+
+def related_vote_events(vul_ids, origin_keys=()):
+    """定向加载候选结果及其同源/原判结果的全部后续事件（索引查询）。"""
+    from web.index.models import VerdictEvent
+    collected = {}
+    seen_vuls = set()
+    seen_origins = set()
+
+    def load_vuls(ids):
+        ids = {int(i) for i in ids if i is not None}
+        new = ids - seen_vuls
+        if not new:
+            return []
+        seen_vuls.update(new)
+        rows = _vote_rows(VerdictEvent.objects.filter(vul_id__in=new))
+        for row in rows:
+            collected[row['id']] = row
+        return rows
+
+    def load_origins(origins):
+        origins = {origin for origin in origins if origin}
+        new = origins - seen_origins
+        if not new:
+            return []
+        seen_origins.update(new)
+        rows = _vote_rows(VerdictEvent.objects.filter(origin_key__in=new))
+        for row in rows:
+            collected[row['id']] = row
+        return rows
+
+    initial = load_vuls(vul_ids)
+    pending_origins = set(origin_keys) | {
+        row.get('origin_key') for row in initial if row.get('origin_key')}
+    for _round in range(2):
+        origin_rows = load_origins(pending_origins)
+        discovered = {row['vul_id'] for row in origin_rows}
+        if not discovered:
+            break
+        more_vuls = load_vuls(discovered)
+        pending_origins |= {
+            row.get('origin_key') for row in more_vuls if row.get('origin_key')}
+    return sorted(collected.values(), key=lambda row: row['id'], reverse=True)
+
+
+def pattern_vote_events(pattern_hash, cvi_id):
+    """只加载匹配指纹及对应结果/同源后续撤销事件，避免全表扫描。"""
+    from web.index.models import VerdictEvent
+    seed = _vote_rows(VerdictEvent.objects.filter(
+        cvi_id=cvi_id, pattern_hash=pattern_hash))
+    if not seed:
+        return []
+    return related_vote_events(
+        {row['vul_id'] for row in seed},
+        {row.get('origin_key') for row in seed if row.get('origin_key')})
+
+
 def valid_votes(events=None):
     from web.index.models import ScanResultTask
     rows = list(events) if events is not None else list(all_vote_events())

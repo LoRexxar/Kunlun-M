@@ -1626,6 +1626,11 @@ class VerdictEvent(models.Model):
     class Meta:
         db_table = 'verdict_event'
         ordering = ('-created_at',)
+        indexes = [
+            models.Index(fields=['cvi_id', 'pattern_hash'],
+                         name='verdict_rule_pattern_idx'),
+            models.Index(fields=['pattern_hash'], name='verdict_pattern_idx'),
+        ]
 
     def __str__(self):
         return '#%d %s->%s (%s)' % (self.vul_id, self.old_status or '∅', self.new_status, self.source)

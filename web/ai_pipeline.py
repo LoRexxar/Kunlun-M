@@ -46,7 +46,7 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
     """
     from web.index.models import ScanResultTask
     from web.verdict_ledger import pattern_verdict_mix
-    from web.pattern_suggest import _norm_pattern
+    from web.pattern_suggest import _norm_pattern, related_vote_events, valid_votes
     from web.review_semantics import evidence_label, is_human_evidence
 
     # 争议感知：当前源码模式若已知且有争议，先给出提示段
@@ -63,25 +63,57 @@ def few_shot_examples(cvi_id, exclude_id=None, project_id=None, limit=4,
                 "两方理由都在下方判例中，请依据本项目上下文独立判断，不要默认跟随多数。%s" % (
                     mix['major_n'], mix['major'].upper(), mix['minor_n'], minor_lines))
 
-    def _fetch(base_qs, n):
-        qs = (base_qs.filter(verification_status__in=('fp', 'tp', 'FP', 'TP'))
-              .exclude(source_code='')
-              .order_by('-verified_at'))
-        if exclude_id:
-            qs = qs.exclude(id=exclude_id)
-        return list(qs.values('id', 'source_code', 'verification_status',
-                              'verification_notes', 'vulfile_path')[:n])
-
-    rows = []          # (row, same_project: bool)
+    fields = ('id', 'source_code', 'verification_status',
+              'verification_notes', 'vulfile_path')
+    base = (ScanResultTask.objects.filter(
+        is_active=1, cvi_id=cvi_id,
+        verification_status__in=('fp', 'tp', 'FP', 'TP'))
+        .exclude(source_code='').order_by('-verified_at'))
+    if exclude_id:
+        base = base.exclude(id=exclude_id)
+    raw = []
     if project_id:
-        rows += [(r, True) for r in _fetch(ScanResultTask.objects.filter(
-            is_active=1, scan_project_id=project_id, cvi_id=cvi_id), 2)]
-    need = limit - len(rows)
-    if need > 0:
-        got_ids = {r['id'] for r, _ in rows}
-        rows += [(r, False) for r in
-                 _fetch(ScanResultTask.objects.filter(is_active=1, cvi_id=cvi_id), need + 2)
-                 if r['id'] not in got_ids][:need]
+        same_rows = list(base.filter(scan_project_id=project_id).values(*fields)[:limit * 4])
+        raw.extend((r, True) for r in same_rows)
+        base = base.exclude(id__in=[r['id'] for r in same_rows])
+    raw.extend((r, False) for r in list(base.values(*fields)[:limit * 4]))
+    candidate_by_id = {}
+    for row, _same in raw:
+        candidate_by_id.setdefault(row['id'], row)
+
+    events = related_vote_events(candidate_by_id.keys()) if candidate_by_id else []
+    valid_events = valid_votes(events) if events else []
+    event_vuls = {event['vul_id'] for event in events}
+    origin_first = {}
+    for event in sorted(events, key=lambda item: item.get('id') or 0):
+        origin = event.get('origin_key') or ''
+        if origin and origin not in origin_first:
+            origin_first[origin] = event['vul_id']
+    valid_by_rep = {}
+    for event in valid_events:
+        origin = event.get('origin_key') or ''
+        canonical = origin_first.get(origin)
+        representative = (canonical if canonical in candidate_by_id
+                          else event['vul_id'])
+        if representative in candidate_by_id:
+            valid_by_rep[representative] = event
+    effective = {}
+    for result_id, row in candidate_by_id.items():
+        if result_id in valid_by_rep:
+            row = dict(row)
+            row['verification_status'] = valid_by_rep[result_id]['new_status']
+            effective[result_id] = row
+        elif result_id not in event_vuls:
+            # 没有任何事件的旧记录沿用原兼容约定。
+            effective[result_id] = dict(row)
+    rows = []
+    seen_ids = set()
+    for row, same_project in raw:
+        if row['id'] in effective and row['id'] not in seen_ids:
+            seen_ids.add(row['id'])
+            rows.append((effective[row['id']], same_project))
+            if len(rows) >= limit:
+                break
     if not rows and not contested_note:
         return ""
     lines = ["历史人工判例（你方审计团队的真实结论）："]
