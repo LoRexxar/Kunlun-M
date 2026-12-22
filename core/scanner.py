@@ -94,6 +94,7 @@ from utils.status import get_scan_id
 from Kunlun_M.settings import RUNNING_PATH
 from web.index.models import ScanResultTask, NewEvilFunc
 from web.result_chains import ChainWriter
+from web.result_occurrences import persist_results
 from web.index.models import check_update_or_new_scanresult
 
 
@@ -830,6 +831,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     r = Rule(language)
     rules = r.rules(special_rules)
     find_vulnerabilities = []
+    occurrence_vertices = {}
+    source_files = files
 
     if len(rules) == 0:
         logger.critical('no rules!')
@@ -3759,6 +3762,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                         if vuln.is_unconfirmed != original_status:
                             vuln.is_unconfirm = original_status
                     vuln.chain = chain
+                    occurrence_vertices[vuln] = sink_vid
                     find_vulnerabilities.append(vuln)
                     logger.debug('[CVI-{cvi}] [GRAPH] Found: {sink}'.format(
                         cvi=matched_rule.svid, sink=sink_name))
@@ -3809,6 +3813,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                 )
                                 vuln.analysis = r.reason
                                 vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                occurrence_vertices[vuln] = sink_vid
                                 find_vulnerabilities.append(vuln)
                                 logger.debug('[CVI-1006] [GRAPH] sprintf-SQL sentinel found: %s:%s', file_path, lineno)
                             except Exception as e:
@@ -3867,6 +3872,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('HTML-entity escape does not neutralize URI schemes in URL-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] url-attr escape sentinel found: %s:%s', _xss_rule.svid, file_path, lineno)
                                 except Exception as e:
@@ -3953,6 +3959,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                     vuln.analysis = ('ENT_NOQUOTES escape does not neutralize quote breakout in quoted-attribute context; '
                                                      + (r.reason or ''))
                                     vuln.chain = [(str(c.get('step', '')), str(c.get('name', '')), file_path, lineno, int(c.get('vid', 0) or 0)) for c in (r.chain or [])[:4]]
+                                    occurrence_vertices[vuln] = sink_vid
                                     find_vulnerabilities.append(vuln)
                                     logger.info('[CVI-%s] [GRAPH] attr-noquotes escape sentinel found: %s:%s', _xss_rule2.svid, file_path, lineno)
                                 except Exception as e:
@@ -4084,25 +4091,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             logger.info('[SCAN] [FILE-PATTERN] Found %d file pattern matches', _fp_scan_count)
 
     # 写入数据库（复用旧逻辑）
-    data = []
-    data2 = []
     trigger_rules = {str(x.id) for x in find_vulnerabilities if x.id}
-    chain_writer = ChainWriter(a_sid, quiet_context)
-    for idx, x in enumerate(find_vulnerabilities):
-        db_params = x.to_db_params(target_directory=target_directory)
-        trigger = db_params['vulfile_path']
-        code_content = db_params['source_code']
-        commit = u'@{author}'.format(author=x.commit_author)
-        row = [idx + 1, x.id, x.rule_name, x.language, trigger, commit,
-               code_content, x.analysis]
-        row2 = [idx + 1, x.chain]
-
-        sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
-        if sr:
-            chain_writer.append(sr.id, x.chain)
-
-        data.append(row)
-        data2.append(row2)
+    persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
+                    vertices=occurrence_vertices, source_files=source_files,
+                    save_result=check_update_or_new_scanresult)
 
     graph_required = any(lang_rules.values())
     graph_issue = graph_build_issue(graph)

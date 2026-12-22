@@ -104,12 +104,12 @@ class TaskAnalysisTests(TestCase):
         code = '文' * 50
         first = record(self.a, '原说明', code + '甲')
         self.assertFalse(ResultAnalysis.objects.exists())
-        self.assertEqual(first.source_code, code)
+        self.assertEqual(first.source_code, code + '甲')
         ScanResultTask.objects.filter(pk=first.pk).update(
             verification_status='fp', verification_notes='人工备注', is_unconfirm=True)
-        current = record(self.b, '另一说明', code + '乙')
+        current = record(self.b, '另一说明', code + '甲')
         self.assertEqual((current.pk, current.vul_hash), (first.pk, first.vul_hash))
-        record(self.b, '另一说明', code + '乙')
+        record(self.b, '另一说明', code + '甲')
         record(self.b, '独立说明', '同一行另一句')
         for task, text in [(self.a, '原说明'), (self.b, '另一说明')]:
             row = next(r for r in self.api(task) if r['id'] == first.pk)
@@ -125,6 +125,85 @@ class TaskAnalysisTests(TestCase):
                 content = json.loads(content)['message'][0]['result_type']
             self.assertIn('原说明', content)
             self.assertNotIn('另一说明', content)
+
+    def test_long_prefix_is_not_identity(self):
+        for size in (50, 230):
+            code = '文' * size
+            first = record(self.a, '原说明', code + '甲')
+            first.verification_status = 'fp'
+            first.save()
+            second = record(self.b, '另一说明', code + '乙')
+            self.assertNotEqual(first.pk, second.pk)
+            self.assertEqual(second.verification_status, '')
+            self.assertLessEqual(len(second.source_code), 200)
+            self.assertEqual(record(self.c, '复核', code + '甲').pk, first.pk)
+
+    def test_legacy_duplicate_not_adopted_or_deleted(self):
+        first = record(self.a, '原说明')
+        first.verification_status = 'tp'
+        first.save()
+        first.pk = None
+        first.save()
+        current = record(self.b, '新说明')
+        self.assertEqual(current.verification_status, '')
+        self.assertEqual(record(self.b, '新说明').pk, current.pk)
+        self.assertEqual(ScanResultTask.objects.filter(verification_status='tp').count(), 2)
+
+    def test_file_target_and_similar_directory(self):
+        item = VulnerabilityResult.from_match(('/same_prod/test.txt', 9, '文字'), 12, 'text')
+        self.assertEqual(item.to_db_params('/same')['vulfile_path'], '/same_prod/test.txt:9')
+        first = check_update_or_new_scanresult(self.a.pk, '5001', 'text', 'C:/first.txt:7', '内容', '甲')
+        second = check_update_or_new_scanresult(self.a.pk, '5001', 'text', 'C:/second.txt:9', '内容', '甲')
+        self.assertNotEqual(first.pk, second.pk)
+        self.assertEqual(first.vulfile_path, 'C:/first.txt')
+
+    def test_graph_identity_does_not_take_legacy_label(self):
+        from web.result_occurrences import persist_results
+        from web.result_chains import ChainWriter
+
+        legacy = record(self.a, '旧说明', '文字')
+        legacy.verification_status = 'fp'
+        legacy.save()
+        row = VulnerabilityResult.from_match(('普通.txt', 7, '文字'), 12, 'text')
+        with patch('web.result_occurrences._source_lines', return_value={('普通.txt', 7): '文字（内容）'}):
+            for task, vid in ((self.b, 21), (self.c, 98)):
+                persist_results(task.pk, '', [row], ChainWriter(task.pk, None), vertices={row: vid})
+                current = ScanResultTask.objects.get(scan_task_id=task.pk)
+                if task == self.b:
+                    self.assertNotEqual(current.pk, legacy.pk)
+                    self.assertEqual(current.verification_status, '')
+                    current.verification_status = 'tp'
+                    current.save()
+                    expected = current.pk
+                else:
+                    self.assertEqual((current.pk, current.verification_status), (expected, 'tp'))
+        legacy.refresh_from_db()
+        self.assertEqual((legacy.scan_task_id, legacy.verification_status), (self.a.pk, 'fp'))
+        self.assertEqual(ScanResultTask.objects.count(), 2)
+
+    def test_same_line_occurrences(self):
+        from web.result_occurrences import persist_results
+        from web.result_chains import ChainWriter
+
+        def store(task, ids):
+            rows = [VulnerabilityResult.from_match(('单文件.txt', 3, '文字'), 12, 'text') for _ in ids]
+            for row, text in zip(rows, ['说明甲', '说明乙', '说明丙']):
+                row.analysis = text
+            persist_results(task.pk, '单文件.txt', rows, ChainWriter(task.pk, None),
+                            vertices=dict(zip(rows, ids)))
+            return self.api(task)
+
+        with patch('web.result_occurrences._source_lines', return_value={('单文件.txt', 3): '文字 文字'}):
+            old = store(self.a, [11, 11, 18])
+            new = store(self.b, [210, 210, 215])
+        with patch('web.result_occurrences._source_lines', return_value={('单文件.txt', 3): '文字 变化 文字'}):
+            changed = store(self.c, [11, 11, 18])
+        self.assertFalse({r['id'] for r in new} & {r['id'] for r in changed})
+        self.assertEqual(len(new), 2)
+        self.assertEqual({r['id'] for r in old}, {r['id'] for r in new})
+        self.assertEqual({r['vulfile_path'] for r in new}, {'单文件.txt:3'})
+        self.assertIn(['说明乙', '说明甲'], [r.get('analyses') for r in new])
+        self.assertEqual(len(self.download(self.a)), 2)
 
     def test_chain_only_and_missing_evidence(self):
         row = record(self.b, '只属于乙')

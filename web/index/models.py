@@ -270,6 +270,18 @@ def check_and_new_project_id(scantask_id, task_name, project_origin, project_des
 #     table = PrettyTable(
 #         ['#', 'CVI', 'Rule(ID/Name)', 'Lang/CVE-id', 'Target-File:Line-Number',
 #          'Commit(Author)', 'Source Code Content', 'Analysis'])
+def display_source(code):
+    return code.replace('\r\n', ' ').replace('\n', ' ').strip()[:200]
+
+
+def result_identity(project, rule, language, path, code, occurrence=None):
+    # 旧版恰好 50 字也可能是更长正文截断后的摘要，仅复用明确的短单值。
+    if occurrence is None and len(code) < 50 and code == display_source(code) and len(path) <= 200:
+        return md5(f'{project},{rule},{language},{path},{code}')
+    identity = [project, str(rule), language, path, code, occurrence]
+    return md5('v2:' + json.dumps(identity, ensure_ascii=False, separators=(',', ':')))
+
+
 class ScanResultTask(models.Model):
     VERIFICATION_CHOICES = [
         ('', '未确认'),
@@ -317,17 +329,12 @@ class ScanResultTask(models.Model):
             scan_task = ScanTask.objects.filter(id=self.scan_task_id).first()
             self.scan_project_id = scan_task.project_id
 
-        self.vul_hash = md5("{},{},{},{},{}".format(self.scan_project_id, self.cvi_id, self.language, self.vulfile_path, self.source_code))
-
-        # 加入去重检查
-        srts = ScanResultTask.objects.filter(vul_hash=self.vul_hash)
-
-        if len(srts) > 1:
-            # 如果存在，那么重复
-            srts.last().delete()
-
-            return self.save(*args, **kwargs)
-
+        # 人工复核保存时，展示摘要无法还原完整正文和源位置。
+        if not self.vul_hash:
+            self.vul_hash = result_identity(self.scan_project_id, self.cvi_id, self.language,
+                                            self.vulfile_path, self.source_code)
+            self.source_code = display_source(self.source_code)
+            self.vulfile_path = self.vulfile_path[:200]
         super().save(*args, **kwargs)
 
 
@@ -392,21 +399,32 @@ MULTIPLE_ANALYSES = "多条说明（并列）"
 
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
-                                   is_unconfirm=None, is_active=True):
+                                   is_unconfirm=None, is_active=True, occurrence=None):
     # 优化基础扫描结果
     if str(cvi_id).startswith('5'):
-        vulfile_path = vulfile_path.split(':')[0]
+        base, sep, line = vulfile_path.rpartition(':')
+        if sep and line.isdigit():
+            vulfile_path = base
 
     # 如果漏洞hash存在，那么更新信息，如果hash不存在，那么新建漏洞
     scan_project_id = get_and_check_scantask_project_id(scan_task_id)
-    vul_hash = md5("{},{},{},{},{}".format(scan_project_id, cvi_id, language, vulfile_path, source_code))
+    vul_hash = result_identity(scan_project_id, cvi_id, language, vulfile_path, source_code, occurrence)
+    source_code = display_source(source_code)
+    vulfile_path = vulfile_path[:200]
 
     # 与身份查询一起检查是否有增量记录。普通单值及首次任务转移无需再查历史。
     receipts = ResultAnalysis.objects.filter(result_id=models.OuterRef('pk'))
-    sr = ScanResultTask.objects.select_for_update().filter(vul_hash=vul_hash).annotate(
+    matches = ScanResultTask.objects.select_for_update().filter(
+        scan_project_id=scan_project_id, cvi_id=cvi_id, language=language,
+        vulfile_path=vulfile_path, source_code=source_code).annotate(
         old_saved=models.Exists(receipts.filter(task_id=models.OuterRef('scan_task_id'))),
-        task_saved=models.Exists(receipts.filter(task_id=scan_task_id)),
-    ).first()
+        task_saved=models.Exists(receipts.filter(task_id=scan_task_id)))
+    candidates = list(matches.filter(vul_hash=vul_hash)[:2])
+    sr = candidates[0] if len(candidates) == 1 else None
+    if len(candidates) > 1:
+        # 同一历史身份存在多个主键，不能任选其一继承复核结论。
+        vul_hash = md5(f'ambiguous:{scan_task_id}:{vul_hash}')
+        sr = matches.filter(vul_hash=vul_hash, scan_task_id=scan_task_id).first()
     limit = ScanResultTask._meta.get_field('result_type').max_length
     # SQLite 的原主表允许保存全文，保留既有单值检索和展示。
     overflow = connection.vendor != 'sqlite' and len(result_type) > limit
@@ -444,7 +462,7 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
         sr = ScanResultTask.objects.create(
             scan_project_id=scan_project_id, scan_task_id=scan_task_id, cvi_id=cvi_id,
             language=language, vulfile_path=vulfile_path, source_code=source_code,
-            result_type=summary, is_active=is_active, is_unconfirm=pending)
+            vul_hash=vul_hash, result_type=summary, is_active=is_active, is_unconfirm=pending)
         prior = []
 
     if prior or overflow:

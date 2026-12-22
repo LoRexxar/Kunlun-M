@@ -12,6 +12,8 @@
     :copyright: Copyright (c) 2017 Feei. All rights reserved
 """
 
+import os
+
 # Match-Mode
 mm_function_param_controllable = 'function-param-regex'  # 函数正则匹配（主路径）
 mm_java_function_param_controllable = 'java-function-param-regex'  # LEGACY: all rules migrated to function-param-regex
@@ -242,28 +244,27 @@ class VulnerabilityResult:
         Returns:
             dict: 包含 cvi_id, language, vulfile_path, source_code, result_type, is_unconfirm
         """
-        try:
-            code = self.code_content[:50].strip() if self.code_content else ''
-        except AttributeError:
-            code = str(self.code_content)[:50].strip() if self.code_content else ''
-
-        # 处理 bytes
+        code = self.code_content or ''
         if isinstance(code, bytes):
             try:
-                code = code.decode('utf-8')[:100].strip()
-            except (UnicodeDecodeError, AttributeError):
-                code = str(code)[:100].strip()
-
-        trigger = '{}:{}'.format(
-            self.file_path.replace(target_directory, '') if target_directory and self.file_path else (self.file_path or ''),
-            self.line_number if self.line_number and not isinstance(self.line_number, str) else int(float(self.line_number or 0))
-        )
+                code = code.decode('utf-8')
+            except UnicodeDecodeError:
+                code = str(code)
+        path = self.file_path or ''
+        if target_directory and path:
+            root = os.path.normpath(target_directory)
+            if os.path.normcase(os.path.normpath(path)) == os.path.normcase(root):
+                path = os.path.basename(root)
+            elif (path.startswith(target_directory) and
+                  (target_directory.endswith(('/', '\\')) or path[len(target_directory):].startswith(('/', '\\')))):
+                path = path[len(target_directory):]
+        trigger = '{}:{}'.format(path, int(float(self.line_number or 0)))
 
         return {
             'cvi_id': str(self.id),
             'language': self.language,
             'vulfile_path': trigger,
-            'source_code': code.replace('\r\n', ' ').replace('\n', ' '),
+            'source_code': str(code),
             'result_type': self.analysis,
             'is_unconfirm': self.is_unconfirmed,
         }
