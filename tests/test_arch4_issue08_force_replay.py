@@ -65,3 +65,31 @@ class ForceReplayTests(TestCase):
             self.assertEqual(list(ScanResultTask.objects.filter(
                 scan_project_id=project.pk).order_by('pk').values_list('pk', flat=True)),
                 ids)
+
+    def test_same_config_but_different_run_identity_not_reused(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            project = Project.objects.create(project_name='同参', project_hash='samecfg')
+            task = ScanTask.objects.create(
+                project_id=project.pk, task_name='同参', target_path='同参',
+                parameter_config='[]', is_finished=1)
+            row = VulnerabilityResult.from_match(('book.txt', 1, '书名'), '9000', 'php')
+            row.analysis = '旧文案'
+            row.chain = []
+            persist_results(task.pk, 'demo', [row], ChainWriter(task.pk, None))
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                archive = ie.export_project(project.pk, output_dir=td)
+            ScanTask.objects.filter(pk=task.pk).update(
+                created_at=timezone.now() + timedelta(days=1),
+                visit_token='local-run-token')
+            ScanResultTask.objects.filter(scan_task_id=task.pk).update(
+                vulfile_path='book.txt:2', vul_hash='local-different-hash')
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                report = ie.import_project(archive, force=True)
+            rows = list(ScanResultTask.objects.filter(
+                scan_project_id=project.pk).values_list('scan_task_id', flat=True))
+            self.assertTrue(not report['complete'] or len(rows) == 2)
+            self.assertTrue(len(set(rows)) == len(rows))

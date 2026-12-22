@@ -511,7 +511,8 @@ def import_project(archive_path, force=False):
                         pk=int(old_sid), project_id=new_project_id).first()
                     identity_keys = (
                         'task_name', 'target_path', 'parameter_config',
-                        'source_type', 'source_archive', 'source_dir')
+                        'source_type', 'source_archive', 'source_dir',
+                        'created_at', 'visit_token')
                     if (existing_task is not None
                             and all((getattr(existing_task, key, None) or '')
                                     == (fields.get(key, None) or '')
