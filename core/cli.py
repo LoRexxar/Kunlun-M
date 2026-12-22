@@ -27,7 +27,7 @@ from .engine import scan, Running
 from .vendors import Vendors
 
 from core.pretreatment import ast_object
-from utils.export import write_to_file
+from utils.export import write_to_file, stage_task_export
 from utils.log import logger, logger_console
 from utils.file import Directory, load_kunlunmignore
 from utils.utils import show_context
@@ -37,7 +37,9 @@ from core.vendors import get_project_by_version, get_and_save_vendor_vuls
 from Kunlun_M.settings import RULES_PATH
 from Kunlun_M.const import VUL_LEVEL, VENDOR_VUL_LEVEL
 
-from web.index.models import ScanTask, ScanResultTask, Rules, FrameworkTamper, Project, ProjectVendors, VendorVulns
+from web.index.models import (ScanTask, ScanResultTask, Rules, FrameworkTamper,
+                              Project, ProjectVendors, VendorVulns,
+                              current_execution_attempt)
 from web.index.models import get_and_check_scantask_project_id, check_and_new_project_id
 from web.task_results import SCOPE_NOTE, task_rows
 
@@ -389,8 +391,16 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         raise
 
     # 输出写入文件
-    exported = write_to_file(target=target, sid=s_sid, output_format=formatter,
-                             filename=output, template_path=template_path)
+    attempt = current_execution_attempt(task_id) if task_id else ''
+    staged = (bool(attempt) and ScanTask.objects.filter(
+        pk=int(task_id), is_finished=2, execution_attempt=attempt).exists())
+    if staged:
+        exported = stage_task_export(
+            target, s_sid, formatter, output, template_path,
+            task_id=int(task_id), attempt=attempt, writer=write_to_file)
+    else:
+        exported = write_to_file(target=target, sid=s_sid, output_format=formatter,
+                                 filename=output, template_path=template_path)
     if formatter in ('csv', 'CSV') and not exported:
         raise RuntimeError('CSV 导出失败，请检查任务回执及输出路径')
 

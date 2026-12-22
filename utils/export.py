@@ -12,9 +12,11 @@
     :copyright: Copyright (c) 2017 Feei. All rights reserved
 """
 import csv
+import hashlib
 import json
 import os
 import re
+import shutil
 from collections import Counter
 from codecs import open
 from datetime import datetime
@@ -711,18 +713,7 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
     :return:
     """
     _base_cwd = os.getcwd()
-    if not filename:
-        logger.info('[EXPORT] No filename given, save into default path(result/).')
-
-        targetlist = re.split(r"[\\/]", target)
-        if target.endswith("/") or target.endswith("\\"):
-            filename = targetlist[-2]
-        else:
-            filename = targetlist[-1]
-        filename = os.path.join(DEFAULT_RESULT_PATH, filename + "." + output_format)
-    #     return False
-    if not os.path.isabs(filename):
-        filename = os.path.abspath(os.path.join(EXPORT_PATH, filename))
+    filename = _resolve_export_filename(target, output_format, filename)
     if template_path and (not os.path.isabs(template_path)):
         template_path = os.path.abspath(os.path.join(_base_cwd, template_path))
     _parent = os.path.dirname(filename)
@@ -825,3 +816,148 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
 
     logger.info('[EXPORT] Scan result exported successfully: {fn}'.format(fn=filename))
     return True
+
+
+def _resolve_export_filename(target, output_format, filename):
+    if not filename:
+        logger.info('[EXPORT] No filename given, save into default path(result/).')
+        targetlist = re.split(r"[\\/]", target)
+        if target.endswith("/") or target.endswith("\\"):
+            filename = targetlist[-2]
+        else:
+            filename = targetlist[-1]
+        filename = os.path.join(DEFAULT_RESULT_PATH, filename + "." + output_format)
+    if not os.path.isabs(filename):
+        filename = os.path.abspath(os.path.join(EXPORT_PATH, filename))
+    return filename
+
+
+def _file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stage_task_export(target, sid, output_format, filename, template_path,
+                      task_id, attempt, writer=None):
+    """先写候选文件并记录待交付状态，数据库成功后再原子替换最终文件。"""
+    from web.index.models import ScanTask
+    final_path = _resolve_export_filename(target, output_format, filename)
+    pending = final_path + '.pending-' + str(attempt or 'legacy')
+    parent = os.path.dirname(pending)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        if os.path.exists(pending):
+            os.remove(pending)
+        if (os.path.exists(final_path)
+                and str(output_format).lower() in ('json', 'xml')):
+            shutil.copy2(final_path, pending)
+        ok = (writer or write_to_file)(
+            target=target, sid=sid, output_format=output_format,
+            filename=pending, template_path=template_path)
+        if not ok:
+            if os.path.exists(pending):
+                os.remove(pending)
+            return False
+        digest = _file_sha256(pending)
+    except Exception:
+        try:
+            if os.path.exists(pending):
+                os.remove(pending)
+        except OSError:
+            pass
+        raise
+    ScanTask.objects.filter(
+        pk=int(task_id), execution_attempt=attempt, is_finished=2
+    ).update(export_status='pending', export_path=final_path,
+             export_pending_path=pending, export_digest=digest,
+             export_error='', export_attempt=attempt,
+             export_delivered_at=None)
+    return True
+
+
+def discard_task_export(task_id, attempt=None):
+    from web.index.models import ScanTask
+    task = ScanTask.objects.filter(pk=int(task_id)).first()
+    if not task or task.export_status != 'pending':
+        return
+    if attempt and task.export_attempt and task.export_attempt != attempt:
+        return
+    pending = task.export_pending_path
+    if pending and os.path.exists(pending):
+        try:
+            os.remove(pending)
+        except OSError:
+            pass
+    ScanTask.objects.filter(pk=task.pk, export_attempt=task.export_attempt).update(
+        export_status='failed', export_pending_path='',
+        export_error='任务结算失败，导出文件未交付')
+
+
+def deliver_task_export(task_id, attempt=None):
+    from django.utils import timezone
+    from web.index.models import ScanTask
+    task = ScanTask.objects.filter(pk=int(task_id)).first()
+    if not task:
+        return False
+    if not task.export_status and not task.export_pending_path:
+        return True
+    if task.is_finished != 1:
+        return False
+    if (attempt and task.settled_execution_attempt
+            and task.settled_execution_attempt != attempt):
+        return False
+    if (task.export_status == 'delivered'
+            and (attempt is None or task.export_attempt == attempt)):
+        return True
+    if task.export_status not in ('pending', 'failed'):
+        return False
+    if attempt and task.export_attempt and task.export_attempt != attempt:
+        return False
+    pending = task.export_pending_path
+    final_path = task.export_path
+    if not pending or not final_path or not os.path.isfile(pending):
+        ScanTask.objects.filter(pk=task.pk).update(
+            export_status='failed', export_error='候选导出文件不存在或已清理')
+        return False
+    if task.export_digest and _file_sha256(pending) != task.export_digest:
+        ScanTask.objects.filter(pk=task.pk).update(
+            export_status='failed', export_error='候选导出文件校验值不匹配')
+        return False
+    try:
+        parent = os.path.dirname(final_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(final_path):
+            other_delivered = ScanTask.objects.filter(
+                export_path=final_path, export_status='delivered'
+            ).exclude(pk=task.pk).exists()
+            if (other_delivered
+                    and os.path.getmtime(final_path) > os.path.getmtime(pending)):
+                ScanTask.objects.filter(pk=task.pk).update(
+                    export_status='failed',
+                    export_error='目标路径已有更新的成功导出，拒绝覆盖')
+                return False
+        os.replace(pending, final_path)
+    except Exception as exc:
+        ScanTask.objects.filter(pk=task.pk).update(
+            export_status='failed', export_error=str(exc)[:500])
+        return False
+    updates = dict(export_status='delivered', export_pending_path='',
+                   export_error='', export_delivered_at=timezone.now())
+    if task.error_message and ('导出' in task.error_message
+                               or '交付' in task.error_message):
+        updates['error_message'] = ''
+    ScanTask.objects.filter(pk=task.pk).update(**updates)
+    return True
+
+
+def retry_task_export(task_id):
+    from web.index.models import ScanTask
+    task = ScanTask.objects.filter(pk=int(task_id)).first()
+    if not task:
+        return False
+    return deliver_task_export(task.pk, task.export_attempt or None)

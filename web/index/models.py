@@ -25,6 +25,7 @@ import contextvars
 
 _EXECUTION_ATTEMPTS = contextvars.ContextVar('execution_attempts', default={})
 _TRIAGE_OWNER = contextvars.ContextVar('triage_owner', default=None)
+_ACTIVE_EXECUTION_TASK = contextvars.ContextVar('active_execution_task', default=None)
 
 
 def set_execution_attempt(task_id, attempt):
@@ -43,6 +44,18 @@ def clear_execution_attempt(task_id, attempt=None):
 
 def current_execution_attempt(task_id):
     return _EXECUTION_ATTEMPTS.get().get(int(task_id), '')
+
+
+def set_active_execution_task(task_id):
+    return _ACTIVE_EXECUTION_TASK.set(int(task_id))
+
+
+def reset_active_execution_task(token):
+    _ACTIVE_EXECUTION_TASK.reset(token)
+
+
+def current_active_execution_task():
+    return _ACTIVE_EXECUTION_TASK.get()
 
 
 def set_triage_owner(job_id, owner):
@@ -288,6 +301,18 @@ class ScanTask(models.Model):
     claim_expires_at = models.DateTimeField(null=True, blank=True)
     execution_attempt = models.CharField(max_length=64, default='', blank=True, db_index=True)
     settled_execution_attempt = models.CharField(max_length=64, default='', blank=True)
+    export_status = models.CharField(max_length=20, default='', blank=True)
+    export_path = models.TextField(default='', blank=True)
+    export_pending_path = models.TextField(default='', blank=True)
+    export_digest = models.CharField(max_length=64, default='', blank=True)
+    export_error = models.TextField(default='', blank=True)
+    export_attempt = models.CharField(max_length=64, default='', blank=True)
+    export_delivered_at = models.DateTimeField(null=True, blank=True)
+    vendor_declarations = models.TextField(default='[]', blank=True)
+    archived_state = models.IntegerField(null=True, blank=True)
+    archived_pid = models.IntegerField(null=True, blank=True)
+    archived_execution_attempt = models.CharField(max_length=64, default='', blank=True)
+    archived_started_at = models.DateTimeField(null=True, blank=True)
 
     def _save_fields(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个

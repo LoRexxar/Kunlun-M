@@ -40,7 +40,9 @@ from core.rule import RuleCheck, TamperCheck
 from core.scaffold import write_rule_file, write_tamper_file
 from core.console import KunlunInterpreter
 from web.index.models import (ScanTask, check_and_new_project_id, publish_task_results,
-                              set_execution_attempt, clear_execution_attempt)
+                              set_execution_attempt, clear_execution_attempt,
+                              set_active_execution_task, reset_active_execution_task)
+from utils.export import deliver_task_export, discard_task_export
 
 # 注册 scan_id 提供者回调，解耦 utils/status.py 对 web 层的直接依赖
 set_scan_id_provider(lambda: (lambda o: o.id if o else -1)(ScanTask.objects.order_by("-id").first()))
@@ -63,6 +65,7 @@ def main():
     execution_owned = False
     execution_token = ''
     execution_task_id = None
+    execution_task_context = None
     try:
         # arg parse
         t1 = time.time()
@@ -674,6 +677,7 @@ def main():
         s.refresh_from_db()
         execution_owned = True
         set_execution_attempt(execution_task_id, execution_token)
+        execution_task_context = set_active_execution_task(execution_task_id)
 
         # 标识任务id
         sid = str(s.id)
@@ -718,6 +722,10 @@ def main():
             publish_task_results(int(s.pk), execution_attempt=execution_token)
 
         active = None
+        delivery_ok = deliver_task_export(int(s.pk), execution_token)
+        if not delivery_ok:
+            ScanTask.objects.filter(pk=s.pk).update(
+                error_message='任务结果已保存，但导出文件交付失败，可重试导出')
         try:
             cli.display_result(int(s.pk))
         except Exception:
@@ -747,6 +755,8 @@ def main():
             upload_log(log_path)
 
         logger.info('[INIT] Done! Consume Time:{ct}s'.format(ct=t2 - t1))
+        if not delivery_ok:
+            return 1
 
     except SystemExit as e:
         # 帮助和其他子命令保留原退出语义。任务内提前 exit() 未完成正常返回。
@@ -756,6 +766,11 @@ def main():
         message = f"任务提前退出（SystemExit: {e.code}）"
         active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=code,
                       error_message=message[:2000], execution_attempt='')
+        if execution_task_id is not None and execution_token:
+            try:
+                discard_task_export(execution_task_id, execution_token)
+            except Exception:
+                pass
         logger.warning("[INIT] %s", message)
         raise SystemExit(code) from e
 
@@ -766,6 +781,11 @@ def main():
                           exit_code=130 if interrupted else 1,
                           error_message=(str(e) or type(e).__name__)[:2000],
                           execution_attempt='')
+            if execution_task_id is not None and execution_token:
+                try:
+                    discard_task_export(execution_task_id, execution_token)
+                except Exception:
+                    pass
         if interrupted:
             logger.warning("[KunLun-M] Stop KunLun-M.")
             sys.exit(130 if scan_mode else 0)
@@ -785,6 +805,9 @@ def main():
         if execution_task_id is not None and execution_token:
             try:
                 clear_execution_attempt(execution_task_id, execution_token)
+                if execution_task_context is not None:
+                    reset_active_execution_task(execution_task_context)
+                    execution_task_context = None
                 ScanTask.objects.filter(
                     pk=execution_task_id, execution_attempt=execution_token
                 ).update(execution_attempt='')
