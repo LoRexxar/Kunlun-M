@@ -8,7 +8,8 @@ from web.index.models import (MULTIPLE_ANALYSES, ResultAiTriage, ResultAnalysis,
                               get_scantask_project_id_readonly)
 
 
-SCOPE_NOTE = '仅列出有本任务归属证据的活跃结果。早期记录可能不完整，空列表不能证明当时没有结果。'
+SCOPE_NOTE = ('仅列出有本任务归属证据的活跃结果；说明为任务当时快照，人工判定为项目当前状态，'
+              '与项目当前活跃存量口径不同。早期记录可能不完整，空列表不能证明当时没有结果。')
 
 
 def current_analyses(result_ids):

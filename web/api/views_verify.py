@@ -9,10 +9,11 @@ from django.http import JsonResponse
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
-from web.index.models import ScanResultTask
+from web.index.models import ScanResultTask, ScanTask
 from web.index.controller import login_or_token_required
 from web.index.controller import api_token_required
 from web.review_service import review_results
+from web.task_results import task_queryset
 
 
 @method_decorator(csrf_exempt, name='dispatch')
@@ -74,14 +75,25 @@ class TaskVerifyBatchApiView(View):
         if status not in valid_statuses:
             return JsonResponse({"code": 400, "error": f"Invalid status. Must be one of: {valid_statuses}"})
 
+        task = ScanTask.objects.filter(pk=task_id).first()
+        if not task:
+            return JsonResponse({"code": 404, "error": "Task not found"})
+        scope = task_queryset(task)
+        writable_ids = list(scope.values_list('id', flat=True))
+        project_id = task.project_id
+        skipped = 0
+        if project_id:
+            skipped = (ScanResultTask.objects.filter(
+                scan_project_id=project_id, is_active=1)
+                .exclude(id__in=writable_ids).count())
         rows = review_results(
-            ScanResultTask.objects.filter(scan_task_id=task_id, is_active=1),
-            status, actor=verified_by, notes='', source='bulk', mode='api',
+            scope, status, actor=verified_by, notes='', source='bulk', mode='api',
             event_notes='batch verify task %s' % task_id, update_notes=False)
         count = len(rows)
 
         return JsonResponse({
             "code": 200,
             "message": f"Marked {count} results as {status}",
-            "data": {"count": count, "status": status}
+            "data": {"count": count, "writable": count, "skipped": skipped,
+                     "status": status}
         })

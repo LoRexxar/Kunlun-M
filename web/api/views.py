@@ -120,7 +120,10 @@ class TaskResultApiView(View):
             return _unavailable(scantask)
 
         return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask),
-                             "scope_note": SCOPE_NOTE})
+                             "scope_note": SCOPE_NOTE,
+                             "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
+                             "verification_scope": "项目当前人工判定（同一结果跨任务共享）",
+                             "project_active_scope": "项目当前活跃存量不等于本任务明细"})
 
 
 class TaskResultDetailApiView(View):

@@ -1196,8 +1196,11 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
     pending = bool(is_unconfirm)
     old_ai = None
     old_owner = None
+    older_late = False
     if sr:
         old_owner = sr.scan_task_id
+        older_late = bool(old_owner and int(old_owner) > int(scan_task_id or 0)
+                          and not sr.task_saved)
         old_ai = {
             field: getattr(sr, field) for field in (
                 'ai_verdict', 'ai_confidence', 'ai_reasoning', 'ai_fix',
@@ -1240,6 +1243,13 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
         elif prior:
             pending |= history.filter(is_unconfirm=True).exists()
 
+        if older_late:
+            # 较旧任务迟到只保留任务当时的说明，不把项目主表退回旧版本。
+            if not sr.task_saved:
+                ResultAnalysis.objects.create(
+                    result=sr, task_id=scan_task_id, analysis=result_type,
+                    is_unconfirm=bool(is_unconfirm))
+            return sr
         sr.result_type = summary
         sr.scan_task_id = scan_task_id
         sr.is_active = is_active
@@ -1258,7 +1268,7 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
             vul_hash=vul_hash, result_type=summary, is_active=is_active, is_unconfirm=pending)
         prior = []
 
-    if prior or overflow:
+    if not older_late and (prior or overflow):
         ResultAnalysis.objects.create(result=sr, task_id=scan_task_id, analysis=result_type,
                                       is_unconfirm=bool(is_unconfirm))
 

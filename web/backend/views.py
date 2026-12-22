@@ -108,6 +108,7 @@ def exportresult(req, task_id):
         resp = HttpResponse(content_type="text/csv; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.csv".format(task_id)
         resp['X-Result-Scope'] = 'attributed-only'
+        resp['X-Verification-Scope'] = 'current-project'
         fieldnames = list(rows[0]) if rows else [f.name for f in ScanResultTask._meta.fields]
         w = csv.DictWriter(resp, fieldnames=fieldnames)
         w.writeheader()
@@ -141,6 +142,8 @@ def exportresult(req, task_id):
 
         resp = HttpResponse('\n'.join(html_parts), content_type="text/html; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.html".format(task_id)
+        resp['X-Result-Scope'] = 'attributed-only'
+        resp['X-Verification-Scope'] = 'current-project'
         return resp
 
     if fmt == "md":
@@ -163,10 +166,16 @@ def exportresult(req, task_id):
 
         resp = HttpResponse('\n'.join(md_parts), content_type="text/markdown; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.md".format(task_id)
+        resp['X-Result-Scope'] = 'attributed-only'
+        resp['X-Verification-Scope'] = 'current-project'
         return resp
 
-    resp = JsonResponse({"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE})
+    resp = JsonResponse({"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE,
+                         "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
+                         "verification_scope": "项目当前人工判定（同一结果跨任务共享）"})
     resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.json".format(task_id)
+    resp['X-Result-Scope'] = 'attributed-only'
+    resp['X-Verification-Scope'] = 'current-project'
     return resp
 
 

@@ -144,7 +144,8 @@ def _build_project_user_msg(project_id):
 
     return (
         "项目: %s (id=%s)\n语言: %s\n活跃漏洞: %d 条（人工TP %d / 人工FP %d；AI判TP %d / AI判FP %d）\n"
-        "漏洞清单示例: 前 %d 条（共 %d 条）\n\n"
+        "漏洞清单示例: 前 %d 条（共 %d 条）\n"
+        "口径: 以上为项目当前活跃存量，不等于最近单任务明细或历史任务下载范围。\n\n"
         "漏洞类型分布: %s\n\n热点文件: %s\n\n漏洞清单（示例前%d条）:\n%s\n\n"
         "请输出 JSON 报告。" % (
             project.project_name, project.id,
