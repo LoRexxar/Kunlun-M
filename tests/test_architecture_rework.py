@@ -132,6 +132,41 @@ class ResultPublicationReworkTests(TestCase):
         payload = json.loads(response.content)
         self.assertEqual(payload['message'][0]['result_type'], '原始说明')
 
+    def test_stale_running_object_cannot_settle_terminal_task(self):
+        ok_task = ScanTask.objects.create(
+            project_id=self.project.pk, task_name='原始成功', target_path='target',
+            is_finished=1)
+        original = check_update_or_new_scanresult(
+            ok_task.pk, '1000', 'php', '普通.php:7', '普通文案', '原始说明')
+        for terminal, partial in ((0, True), (-1, False)):
+            running = ScanTask.objects.create(
+                project_id=self.project.pk, task_name='运行{}'.format(terminal),
+                target_path='target', is_finished=2)
+            persist_results(running.pk, '', [make_row('新摘要')],
+                            ChainWriter(running.pk, None))
+            stale = ScanTask.objects.get(pk=running.pk)
+            ScanTask.objects.filter(pk=running.pk).update(
+                is_finished=terminal, exit_code=-1, error_message='终态错误')
+            stale.is_finished = 1
+            if partial:
+                stale.save(update_fields=['is_finished'])
+            else:
+                stale.save()
+            running.refresh_from_db()
+            self.assertEqual((running.is_finished, running.exit_code,
+                              running.error_message), (terminal, -1, '终态错误'))
+            stage = TaskResultStage.objects.get(task_id=running.pk)
+            self.assertFalse(stage.published)
+            master = ScanResultTask.objects.get(pk=original.pk)
+            self.assertEqual((master.scan_task_id, master.result_type),
+                             (ok_task.pk, '原始说明'))
+        console_task = ScanTask.objects.create(
+            project_id=self.project.pk, task_name='控制台', target_path='target')
+        console_task.is_finished = 1
+        console_task.save()
+        console_task.refresh_from_db()
+        self.assertEqual(console_task.is_finished, 1)
+
 
 class ArchiveTriageReworkTests(TestCase):
     def snapshot(self, project, tasks, result):
@@ -236,6 +271,83 @@ class ArchiveTriageReworkTests(TestCase):
             self.assertFalse(report['complete'], report)
             self.assertTrue(report['missing_evidence'])
             self.assertTrue(report['incomplete'])
+
+    def test_unresolved_identity_is_isolated_from_future_short_text(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            ws = os.path.join(root, 'ws')
+            os.makedirs(ws)
+            project = Project.objects.create(
+                project_name='截断隔离', project_hash='isolated-hash')
+            task = ScanTask.objects.create(
+                project_id=project.pk, task_name='长文案', target_path='target',
+                is_finished=1)
+            long_a = '甲' * 200 + '尾'
+            short_b = '甲' * 200
+            imported_source = check_update_or_new_scanresult(
+                task.pk, '1000', 'php', '普通.php:7', long_a, '说明')
+            ScanResultTask.objects.filter(pk=imported_source.pk).update(
+                verification_status='fp', verified_by='只核对了长文案',
+                verification_notes='人工长文案', ai_verdict='fp',
+                ai_reasoning='长文案自动结论')
+            before = list(ScanResultTask.objects.filter(pk=imported_source.pk).values())
+            with patch.object(import_export, 'WORKSPACE_ROOT', ws):
+                archive = import_export.export_project(project.id, output_dir=root)
+                report = import_export.import_project(archive)
+            self.assertFalse(report['complete'], report)
+            self.assertTrue(report['missing_evidence'])
+            self.assertEqual(len(report['isolated_results']), 1)
+            self.assertEqual(list(ScanResultTask.objects.filter(
+                pk=imported_source.pk).values()), before)
+            new_project_id = report['new_project_id']
+            new_task = ScanTask.objects.create(
+                project_id=new_project_id, task_name='后续短文案',
+                target_path='target', is_finished=1)
+            isolated = ScanResultTask.objects.get(scan_project_id=new_project_id)
+            short = check_update_or_new_scanresult(
+                new_task.pk, '1000', 'php', '普通.php:7', short_b, '说明')
+            self.assertNotEqual(short.pk, isolated.pk)
+            self.assertEqual(ScanResultTask.objects.filter(
+                scan_project_id=new_project_id).count(), 2)
+            isolated.refresh_from_db()
+            self.assertEqual((isolated.verification_status, isolated.verified_by,
+                              isolated.verification_notes, isolated.ai_verdict),
+                             ('fp', '只核对了长文案', '人工长文案', 'fp'))
+            self.assertEqual((short.verification_status, short.verified_by,
+                              short.verification_notes, short.ai_verdict),
+                             ('', '', '', ''))
+
+    def test_position_evidence_change_is_also_isolated(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
+            ws = os.path.join(root, 'ws')
+            os.makedirs(ws)
+            project = Project.objects.create(
+                project_name='位置隔离', project_hash='position-hash')
+            task = ScanTask.objects.create(
+                project_id=project.pk, task_name='位置', target_path='target',
+                is_finished=1)
+            positional = check_update_or_new_scanresult(
+                task.pk, '1000', 'php', '普通.php:7', '短文案', '说明',
+                occurrence=('line', '普通.php', 2, 0))
+            ScanResultTask.objects.filter(pk=positional.pk).update(
+                verification_status='fp', verified_by='只核对位置')
+            with patch.object(import_export, 'WORKSPACE_ROOT', ws):
+                archive = import_export.export_project(project.id, output_dir=root)
+                report = import_export.import_project(archive)
+            self.assertFalse(report['complete'], report)
+            self.assertTrue(report['isolated_results'])
+            new_project_id = report['new_project_id']
+            new_task = ScanTask.objects.create(
+                project_id=new_project_id, task_name='后续无位置',
+                target_path='target', is_finished=1)
+            imported = ScanResultTask.objects.get(scan_project_id=new_project_id)
+            normal = check_update_or_new_scanresult(
+                new_task.pk, '1000', 'php', '普通.php:7', '短文案', '说明')
+            self.assertNotEqual(normal.pk, imported.pk)
+            self.assertEqual(ScanResultTask.objects.filter(
+                scan_project_id=new_project_id).count(), 2)
+            imported.refresh_from_db()
+            self.assertEqual(imported.verification_status, 'fp')
+            self.assertEqual(normal.verification_status, '')
 
 
 class AiEvidenceReworkTests(TestCase):
