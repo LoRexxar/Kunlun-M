@@ -32,12 +32,13 @@ from utils.log import logger
 
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
-    NewEvilFunc, TaintChain, md5,
+    ResultAiTriage, NewEvilFunc, TaintChain, md5, display_source,
+    result_identity, result_ai_evidence_version,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
 
-EXPORT_VERSION = "2.0"
+EXPORT_VERSION = "2.1"
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +161,28 @@ def export_project(project_id_or_name, output_dir=None):
     results = list(ScanResultTask.objects.filter(scan_project_id=pid))
     result_ids = [r.id for r in results]
     analyses = list(ResultAnalysis.objects.filter(result_id__in=result_ids).order_by('id'))
+    ai_triages = list(ResultAiTriage.objects.filter(
+        result_id__in=result_ids).order_by('id'))
+    recorded_ai = {(t.result_id, int(t.task_id)) for t in ai_triages}
+    for r in results:
+        if r.ai_verdict and (r.id, int(r.scan_task_id)) not in recorded_ai:
+            ai_triages.append({
+                'id': None,
+                'result_id': r.id,
+                'task_id': int(r.scan_task_id),
+                'ai_verdict': r.ai_verdict,
+                'ai_confidence': r.ai_confidence,
+                'ai_reasoning': r.ai_reasoning,
+                'ai_fix': r.ai_fix,
+                'ai_severity_adjust': r.ai_severity_adjust,
+                'ai_analyzed_at': (r.ai_analyzed_at.isoformat()
+                                   if r.ai_analyzed_at else None),
+                'source_task_id': r.ai_source_task_id or int(r.scan_task_id),
+                'evidence_version': (r.ai_evidence_version or
+                                     result_ai_evidence_version(r, r.scan_task_id)),
+                'inherited': bool(r.ai_inherited),
+                'needs_review': bool(r.ai_needs_review),
+            })
     newevilfuncs = list(NewEvilFunc.objects.filter(project_id=pid))
     vendors = list(ProjectVendors.objects.filter(project_id=pid))
 
@@ -210,6 +233,7 @@ def export_project(project_id_or_name, output_dir=None):
         "scan_count": len(scantasks),
         "result_count": len(results),
         "analyses_count": len(analyses),
+        "ai_triages_count": len(ai_triages),
         "newevilfunc_count": len(newevilfuncs),
         "vendor_count": len(vendors),
         "taint_chain_rows": len(taint_chains),
@@ -220,10 +244,10 @@ def export_project(project_id_or_name, output_dir=None):
         "complete": not missing_graph_files,
     }
 
-    logger.info("[EXPORT]   scans={}, results={}, analyses={}, newevilfuncs={}, vendors={}, "
+    logger.info("[EXPORT]   scans={}, results={}, analyses={}, ai_triages={}, newevilfuncs={}, vendors={}, "
                 "taint_chains={}, graph_files={}, graph_missing={}".format(
                     manifest["scan_count"], manifest["result_count"],
-                    manifest["analyses_count"],
+                    manifest["analyses_count"], manifest["ai_triages_count"],
                     manifest["newevilfunc_count"], manifest["vendor_count"],
                     manifest["taint_chain_rows"], manifest["graph_files"],
                     len(missing_graph_files)))
@@ -234,6 +258,8 @@ def export_project(project_id_or_name, output_dir=None):
         "scantasks.json": [_model_to_dict(st) for st in scantasks],
         "results.json": [_model_to_dict(r) for r in results],
         "analyses.json": [_model_to_dict(a) for a in analyses],
+        "ai_triages.json": [
+            t if isinstance(t, dict) else _model_to_dict(t) for t in ai_triages],
         "newevilfuncs.json": [_model_to_dict(n) for n in newevilfuncs],
         "vendors.json": [_model_to_dict(v) for v in vendors],
     }
@@ -338,9 +364,14 @@ def import_project(archive_path, force=False):
         if analyses_data is None:
             analyses_data = []
             missing_sections.append("analyses")
+        ai_triages_data = _load_json("ai_triages.json")
+        ai_triages_present = ai_triages_data is not None
+        if ai_triages_data is None:
+            ai_triages_data = []
         missing_files = list(manifest.get("missing_graph_files") or [])
         warnings = []
         graph_unreadable = []
+        missing_evidence = []
 
 
         if not project_data or not scantasks_data:
@@ -419,21 +450,56 @@ def import_project(archive_path, force=False):
             # 5b. 导入 results
             result_fields = {f.name for f in ScanResultTask._meta.fields}
             results_imported = 0
+            imported_results = {}
+            for r_data in results_data:
+                if any(r_data.get(k) for k in (
+                        'ai_verdict', 'ai_source_task_id', 'ai_evidence_version',
+                        'ai_inherited', 'ai_needs_review')):
+                    if not ai_triages_present:
+                        if 'ai_triages' not in missing_sections:
+                            missing_sections.append('ai_triages')
+                    break
             for r_data in results_data:
                 fields = _dict_to_model_fields(r_data)
                 old_rid = fields.pop('id', None)
                 old_scan_id = fields.pop('scan_task_id', None)
+                old_result_project = fields.get('scan_project_id') or old_project_id
+                old_hash = fields.get('vul_hash') or ''
+                stored_code = fields.get('source_code', '') or ''
+                stored_path = fields.get('vulfile_path', '') or ''
+                old_identity = result_identity(
+                    old_result_project, fields.get('cvi_id', ''),
+                    fields.get('language', ''), stored_path, stored_code)
+                with_old_project = result_identity(
+                    new_project_id, fields.get('cvi_id', ''),
+                    fields.get('language', ''), stored_path, stored_code)
+                exact_identity = (
+                    bool(old_hash) and old_hash == old_identity
+                    and stored_code == display_source(stored_code)
+                    and len(stored_path) <= 200)
+                if not exact_identity:
+                    missing_evidence.append({
+                        'result_id': old_rid,
+                        'reason': '项目编号变化后缺少完整原身份证据（截断正文或源位置）',
+                        'old_vul_hash': old_hash,
+                    })
                 # 映射到新的 ID
                 fields['scan_project_id'] = new_project_id
                 mapped_scan = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
                 if not mapped_scan:
                     warnings.append('result {} 缺少对应任务 {}'.format(old_rid, old_scan_id))
                 fields['scan_task_id'] = mapped_scan
+                fields['vul_hash'] = with_old_project
+                fields['ai_evidence_version'] = ''
+                old_source = fields.get('ai_source_task_id')
+                if old_source:
+                    fields['ai_source_task_id'] = scan_id_map.get(int(old_source))
                 create_fields = {k: v for k, v in fields.items() if k in result_fields}
                 new_r = ScanResultTask(**create_fields)
                 new_r.save()
                 if old_rid is not None:
                     result_id_map[int(old_rid)] = new_r.id
+                    imported_results[int(old_rid)] = new_r
                 results_imported += 1
 
             logger.info("[IMPORT]   Imported {} results".format(results_imported))
@@ -459,6 +525,114 @@ def import_project(archive_path, force=False):
                 analyses_imported += 1
 
             logger.info("[IMPORT]   Imported {} result analyses".format(analyses_imported))
+
+            # 5b3. 导入逐任务自动分诊记录，映射结果、任务和来源任务编号。
+            ai_triages_imported = 0
+            for t_data in ai_triages_data:
+                fields = _dict_to_model_fields(t_data)
+                old_tid = fields.pop('id', None)
+                old_rid = fields.pop('result_id', None)
+                if old_rid is None:
+                    old_rid = fields.pop('result', None)
+                old_task = fields.pop('task_id', None)
+                old_source = fields.pop('source_task_id', None)
+                new_rid = result_id_map.get(int(old_rid) if old_rid else 0)
+                new_task = scan_id_map.get(int(old_task) if old_task else 0)
+                if not new_rid or not new_task:
+                    warnings.append('ai_triage {} 缺少对应结果/任务 {}:{}'.format(
+                        old_tid, old_rid, old_task))
+                    continue
+                new_source = None
+                if old_source:
+                    new_source = scan_id_map.get(int(old_source))
+                    if new_source is None:
+                        missing_evidence.append({
+                            'ai_triage_id': old_tid,
+                            'reason': '自动分诊来源任务 {} 不在归档任务范围内'.format(old_source),
+                        })
+                ResultAiTriage.objects.create(
+                    result_id=new_rid, task_id=new_task,
+                    ai_verdict=fields.get('ai_verdict', ''),
+                    ai_confidence=fields.get('ai_confidence', ''),
+                    ai_reasoning=fields.get('ai_reasoning', ''),
+                    ai_fix=fields.get('ai_fix', ''),
+                    ai_severity_adjust=fields.get('ai_severity_adjust', ''),
+                    ai_analyzed_at=fields.get('ai_analyzed_at'),
+                    source_task_id=new_source, evidence_version='',
+                    inherited=bool(fields.get('inherited')),
+                    needs_review=bool(fields.get('needs_review')))
+                ai_triages_imported += 1
+
+            # 5b4. 项目编号变化后重算证据版本并同步当前归属任务的主表分诊字段。
+            for new_r in imported_results.values():
+                owner = int(new_r.scan_task_id)
+                if not ai_triages_present and (
+                        new_r.ai_verdict or new_r.ai_source_task_id
+                        or new_r.ai_inherited or new_r.ai_needs_review):
+                    evidence = result_ai_evidence_version(new_r, task_id=owner)
+                    source = new_r.ai_source_task_id
+                    ResultAiTriage.objects.update_or_create(
+                        result=new_r, task_id=owner,
+                        defaults={
+                            'ai_verdict': new_r.ai_verdict,
+                            'ai_confidence': new_r.ai_confidence,
+                            'ai_reasoning': new_r.ai_reasoning,
+                            'ai_fix': new_r.ai_fix,
+                            'ai_severity_adjust': new_r.ai_severity_adjust,
+                            'ai_analyzed_at': new_r.ai_analyzed_at,
+                            'source_task_id': source,
+                            'evidence_version': evidence,
+                            'inherited': bool(new_r.ai_inherited),
+                            'needs_review': bool(new_r.ai_needs_review),
+                        })
+                elif ai_triages_present:
+                    record = ResultAiTriage.objects.filter(
+                        result=new_r, task_id=owner).first()
+                    if record is None:
+                        # 当前归属任务没有逐任务记录：标缺证，不伪造判断。
+                        if new_r.ai_verdict:
+                            missing_evidence.append({
+                                'result_id': new_r.id,
+                                'task_id': owner,
+                                'reason': '主表自动结论缺少逐任务分诊记录',
+                            })
+                    else:
+                        ScanResultTask.objects.filter(pk=new_r.id).update(
+                            ai_verdict=record.ai_verdict,
+                            ai_confidence=record.ai_confidence,
+                            ai_reasoning=record.ai_reasoning,
+                            ai_fix=record.ai_fix,
+                            ai_severity_adjust=record.ai_severity_adjust,
+                            ai_analyzed_at=record.ai_analyzed_at,
+                            ai_source_task_id=record.source_task_id,
+                            ai_inherited=record.inherited,
+                            ai_needs_review=record.needs_review)
+            for record in ResultAiTriage.objects.filter(
+                    result_id__in=[r.id for r in imported_results.values()]):
+                new_result = ScanResultTask.objects.get(pk=record.result_id)
+                record.evidence_version = result_ai_evidence_version(
+                    new_result, task_id=record.task_id)
+                record.save(update_fields=['evidence_version'])
+            for new_r in imported_results.values():
+                owner = int(new_r.scan_task_id)
+                record = ResultAiTriage.objects.filter(
+                    result=new_r, task_id=owner).first()
+                evidence = (record.evidence_version if record is not None else
+                            result_ai_evidence_version(new_r, task_id=owner))
+                update_fields = {'ai_evidence_version': evidence}
+                if record is not None:
+                    update_fields.update({
+                        'ai_verdict': record.ai_verdict,
+                        'ai_confidence': record.ai_confidence,
+                        'ai_reasoning': record.ai_reasoning,
+                        'ai_fix': record.ai_fix,
+                        'ai_severity_adjust': record.ai_severity_adjust,
+                        'ai_analyzed_at': record.ai_analyzed_at,
+                        'ai_source_task_id': record.source_task_id,
+                        'ai_inherited': record.inherited,
+                        'ai_needs_review': record.needs_review,
+                    })
+                ScanResultTask.objects.filter(pk=new_r.id).update(**update_fields)
 
             # 5c. 导入 newevilfuncs
             for nef_data in newevilfuncs_data:
@@ -597,13 +771,17 @@ def import_project(archive_path, force=False):
     counts_match = (
         results_imported == len(results_data)
         and analyses_imported == len(analyses_data)
+        and ai_triages_imported == len(ai_triages_data)
         and (manifest.get("result_count") is None
              or int(manifest.get("result_count", 0)) == results_imported)
         and (manifest.get("analyses_count") is None
              or int(manifest.get("analyses_count", 0)) == analyses_imported)
+        and (manifest.get("ai_triages_count") is None
+             or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported)
     )
     complete = not (missing_files or graph_unreadable or missing_sections
-                    or missing_chain_refs or warnings or not counts_match)
+                    or missing_chain_refs or missing_evidence or warnings
+                    or not counts_match)
     if not counts_match:
         warnings.append('导入条数与归档清单不一致')
     report = {
@@ -615,6 +793,8 @@ def import_project(archive_path, force=False):
         "results_imported": results_imported if 'results_imported' in dir() else 0,
         "analyses_expected": len(analyses_data),
         "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
+        "ai_triages_expected": len(ai_triages_data),
+        "ai_triages_imported": ai_triages_imported if 'ai_triages_imported' in dir() else 0,
         "newevilfuncs_imported": len(newevilfuncs_data),
         "vendors_imported": len(vendors_data),
         "taint_chain_rows_imported": tc_rows_imported if 'tc_rows_imported' in dir() else 0,
@@ -624,6 +804,7 @@ def import_project(archive_path, force=False):
         "graph_unreadable": graph_unreadable if 'graph_unreadable' in dir() else [],
         "missing_files": missing_files if 'missing_files' in dir() else [],
         "missing_sections": missing_sections if 'missing_sections' in dir() else [],
+        "missing_evidence": missing_evidence if 'missing_evidence' in dir() else [],
         "warnings": warnings if 'warnings' in dir() else [],
         "complete": complete,
         "incomplete": not complete,
