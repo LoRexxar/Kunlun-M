@@ -24,6 +24,7 @@ import contextvars
 
 
 _EXECUTION_ATTEMPTS = contextvars.ContextVar('execution_attempts', default={})
+_TRIAGE_OWNER = contextvars.ContextVar('triage_owner', default=None)
 
 
 def set_execution_attempt(task_id, attempt):
@@ -42,6 +43,28 @@ def clear_execution_attempt(task_id, attempt=None):
 
 def current_execution_attempt(task_id):
     return _EXECUTION_ATTEMPTS.get().get(int(task_id), '')
+
+
+def set_triage_owner(job_id, owner):
+    return _TRIAGE_OWNER.set((int(job_id), owner))
+
+
+def reset_triage_owner(token):
+    _TRIAGE_OWNER.reset(token)
+
+
+def triage_write_allowed():
+    context = _TRIAGE_OWNER.get()
+    if context is None:
+        return True
+    job_id, owner = context
+    row = (AiTriageQueue.objects.filter(pk=job_id)
+           .values_list('owner_token', 'status', 'lease_expires_at').first())
+    if not row:
+        return False
+    token, status, lease = row
+    return (token == owner and status == 'running'
+            and lease is not None and lease > timezone.now())
 
 
 def md5(content):
@@ -965,6 +988,9 @@ def sync_result_ai_provenance(result, task_id, evidence_version, old_ai, old_own
 def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust,
                     *, expected_task_id=None, expected_evidence_version=None):
     from django.utils import timezone as _tz
+    if not triage_write_allowed():
+        result._ai_write_status = 'stale_owner'
+        return result
     analyzed_at = _tz.now()
     request_task = int(expected_task_id if expected_task_id is not None
                        else result.scan_task_id)
@@ -1021,6 +1047,9 @@ def save_ai_verdict(result, verdict, confidence, reasoning, fix, severity_adjust
 
 @transaction.atomic
 def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=False):
+    if not triage_write_allowed():
+        target._ai_write_status = 'stale_owner'
+        return target
     analyzed_at = source.ai_analyzed_at
     request_task = int(target.scan_task_id)
     evidence = result_ai_evidence_version(target, task_id=request_task)
