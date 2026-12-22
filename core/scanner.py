@@ -4094,7 +4094,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     # 写入数据库（复用旧逻辑）
     data = []
     data2 = []
-    trigger_rules = []
+    trigger_rules = {str(x.id) for x in find_vulnerabilities if x.id}
     chain_writer = ChainWriter(a_sid, quiet_context)
     for idx, x in enumerate(find_vulnerabilities):
         db_params = x.to_db_params(target_directory=target_directory)

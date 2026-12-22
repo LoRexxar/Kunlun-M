@@ -1,5 +1,6 @@
 """用独立进程执行真实 CLI，任务执行由替身提供，不读取项目或运行扫描。"""
 import csv
+import json
 from contextlib import closing
 import runpy
 import sqlite3
@@ -48,6 +49,12 @@ def child(folder, case):
     cli.Detection.return_value.language = ["php"]
     cli.ast_object = Mock(decompiled_files=[])
 
+    if case.startswith("multi"):
+        cli.Detection.return_value.language = (["python", "php"] if case == "multi_reverse"
+                                               else ["php", "python"])
+        cli.Directory.return_value.collect_files.return_value = ([], 3, 0)
+        cli.get_sid = Mock(return_value="summary")
+
     def simulate(**kwargs):
         assert kwargs["php_entry_file"] == (str(folder / "entry.php") if case == "one" else None)
         task = ScanTask.objects.filter(pk=1)
@@ -60,6 +67,18 @@ def child(folder, case):
             raise RuntimeError("示例异常")
         if case == "interrupt":
             raise KeyboardInterrupt
+        if case.startswith("multi"):
+            lang, = kwargs["language"]
+            if lang == "python" and case in ("multi_false", "multi_missing"):
+                return False if case == "multi_false" else True
+            row = vars(VulnerabilityResult())
+            row.update(id={"php": 12, "python": 34}[lang], language=lang)
+            rows = [row] * (2 if case == "multi_repeat" else 1)
+            if case == "multi_empty" or (case == "multi_last" and lang == "python"):
+                rows = []
+            cli.Running(kwargs["s_sid"]).data(dict(code=1001, result=dict(
+                vulnerabilities=rows, coverage=dict(graph="empty"), push_rules=1)))
+            return True
         rows = [vars(VulnerabilityResult())] if case == "one" else []
         cli.Running(kwargs["s_sid"]).data({"code": 1001, "result": {"vulnerabilities": rows}})
 
@@ -70,6 +89,8 @@ def child(folder, case):
         cli.write_to_file = Mock(return_value=False)
     target = folder / "absent" if case == "absent" else folder
     args = ["scan", "-t", str(target), "--task-id", "1", "-o", str(folder / "result.csv")]
+    if case.startswith("multi"):
+        args.extend(["--language", "all"])
     if case == "one":
         args.extend(["--php-entry-file", str(folder / "entry.php")])
     sys.argv = ["kunlun.py"] + {"help": ["--help"], "export": ["export"]}.get(case, args)
@@ -105,6 +126,31 @@ def test_cli_exit(tmp_path, case, code, state, stored):
         with (folder / "result.csv").open(encoding="utf-8", newline="") as f:
             rows = csv.DictReader(f)
             assert "target" in rows.fieldnames and len(list(rows)) == int(case == "one")
+
+
+@pytest.mark.parametrize("case,count,triggers,failed", [
+    ("multi", 2, 2, False), ("multi_reverse", 2, 2, False), ("multi_last", 1, 1, False),
+    ("multi_empty", 0, 0, False), ("multi_repeat", 4, 2, False),
+    ("multi_false", 1, 1, True), ("multi_missing", 1, 1, True),
+])
+def test_shards(tmp_path, case, count, triggers, failed):
+    path = tmp_path / "result.csv"
+    path.write_text("原报告", encoding="utf8")
+    code, task = invoke(tmp_path, case)
+    assert (code, task[0]) == (int(failed), int(not failed)), task
+    receipt = json.loads(next(tmp_path.rglob("summary_data")).read_text())
+    result = receipt["result"]
+    assert receipt["code"] == (1002 if failed else 1001)
+    assert (result["file"], result["trigger_rules"]) == (3, triggers)
+    assert len(result["vulnerabilities"]) == count
+    assert [p["complete"] for p in result["coverage"]["shards"]] == [True, not failed]
+    if failed:
+        assert path.read_text(encoding="utf8") == "原报告"
+    else:
+        with path.open(encoding="utf8", newline="") as stream:
+            rows = csv.DictReader(stream)
+            assert "target" in rows.fieldnames and len(rows.fieldnames) == 15
+            assert [row["language"] for row in rows] == sorted((["php", "python"] * 2)[:count])
 
 
 if __name__ == "__main__":

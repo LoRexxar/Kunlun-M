@@ -13,6 +13,8 @@
 """
 
 import os
+from uuid import uuid4
+from core.scan_receipts import aggregate_receipts
 import codecs
 import logging
 import pprint
@@ -261,6 +263,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
     output_mode = pa.output_mode
     black_path_list = pa.black_path_list
 
+    receipt = None
     # target directory
     try:
         logger.info('[CLI] Target Mode: {}'.format(target_mode))
@@ -349,24 +352,39 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         _scan_langs = [l for l in _scan_langs if l] or main_language
         from core.graph.graph_pipeline import scan_input_digest
         input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
+        shards = []
         for _si, _sl in enumerate(_scan_langs, 1):
             if len(_scan_langs) > 1:
                 logger.info('[CLI] [ALL-MODE] %d/%d scanning language %s',
                             _si, len(_scan_langs), _sl)
-            scan(target_directory=target_directory, a_sid=a_sid, s_sid=s_sid, special_rules=pa.special_rules,
-                 language=[_sl], framework=main_framework, file_count=file_count, extension_count=len(files),
-                 files=files, tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
-                 auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file)
+            shard_sid = uuid4().hex
+            error = None
+            try:
+                ok = scan(target_directory=target_directory, a_sid=a_sid, s_sid=shard_sid,
+                          special_rules=pa.special_rules, language=[_sl], framework=main_framework,
+                          file_count=file_count, extension_count=len(files), files=files,
+                          tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
+                          auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file)
+                if ok is False:
+                    error = '扫描返回失败'
+            except Exception as exc:
+                logger.exception('[CLI] %s 分片异常', _sl)
+                error = str(exc) or type(exc).__name__
+            try:
+                payload = Running(shard_sid).data()
+            except (ValueError, OSError):
+                payload = None
+            shards.append((_sl, payload, error))
 
-        # show result
+        receipt = aggregate_receipts(shards, file_count, len(files), target_directory)
+        Running(s_sid).data(receipt)
+        if receipt['code'] != 1001:
+            raise RuntimeError(receipt['msg'])
         display_result(task_id)
 
     except Exception:
-        result = {
-            'code': 1002,
-            'msg': 'Exception'
-        }
-        Running(s_sid).data(result)
+        if receipt is None:
+            Running(s_sid).data({'code': 1002, 'msg': 'Exception'})
         raise
 
     # 输出写入文件
