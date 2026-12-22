@@ -18,6 +18,7 @@ import time
 import argparse
 import logging
 import traceback
+import uuid
 
 from django.utils import timezone
 from django.core.management import call_command
@@ -38,7 +39,8 @@ from .__version__ import __copyright__, __epilog__, __scan_epilog__
 from core.rule import RuleCheck, TamperCheck
 from core.scaffold import write_rule_file, write_tamper_file
 from core.console import KunlunInterpreter
-from web.index.models import ScanTask, check_and_new_project_id, publish_task_results
+from web.index.models import (ScanTask, check_and_new_project_id, publish_task_results,
+                              set_execution_attempt, clear_execution_attempt)
 
 # 注册 scan_id 提供者回调，解耦 utils/status.py 对 web 层的直接依赖
 set_scan_id_provider(lambda: (lambda o: o.id if o else -1)(ScanTask.objects.order_by("-id").first()))
@@ -58,6 +60,9 @@ def main():
     claimed_start = None
     scan_mode = False
     active = None
+    execution_owned = False
+    execution_token = ''
+    execution_task_id = None
     try:
         # arg parse
         t1 = time.time()
@@ -592,7 +597,8 @@ def main():
                 logger.warning("[INIT] ScanTask {} not found.".format(args.task_id))
                 return 1
             from web.index.scan_dispatcher import owns_claim
-            if owns_claim(s):
+            owns = owns_claim(s)
+            if owns:
                 if s.pid is not None and s.pid != os.getpid():
                     return 1
                 claimed_start = s.started_at
@@ -604,15 +610,15 @@ def main():
                 logger.info("[INIT] Finished Task.")
                 exit()
 
+            if not owns and int(s.is_finished) != 3:
+                logger.warning("[INIT] Task is already running without ownership.")
+                return 1
+
             s.target_path = args.target
             s.parameter_config = sys.argv
             s.last_scan_time = timezone.now()
             if not s.task_name:
                 s.task_name = get_mainstr_from_filename(args.target)
-            s.save(update_fields=["target_path", "parameter_config", "last_scan_time", "task_name"])
-
-            if claimed_start is None:
-                check_and_new_project_id(s.id, s.task_name, origin, project_des=args.description)
         else:
             if args.newpro:
                 logger.info('[INIT] Use new project for scan task.')
@@ -625,9 +631,47 @@ def main():
                 logger.info("[INIT] Finished Task.")
                 exit()
 
-        # 已选定任务后，初始化失败也应结算。状态和启动时间必须仍属于本次调用。
         task = ScanTask.objects.filter(pk=s.pk)
-        active = task.filter(is_finished=s.is_finished, started_at=s.started_at)
+        execution_token = uuid.uuid4().hex
+        execution_task_id = int(s.pk)
+        started = timezone.now()
+        if claimed_start is not None:
+            from django.db.models import Q
+            claimed = task.filter(
+                pk=s.pk, is_finished=2, started_at=claimed_start,
+                options_json=s.options_json, dispatch_attempt=s.dispatch_attempt,
+                execution_attempt='').filter(
+                Q(pid=None) | Q(pid=os.getpid())).update(
+                target_path=s.target_path, parameter_config=s.parameter_config,
+                last_scan_time=s.last_scan_time, task_name=s.task_name,
+                execution_attempt=execution_token)
+            if not claimed:
+                logger.warning("[INIT] Execution claim changed before start.")
+                return 1
+            started = claimed_start
+            active = task.filter(
+                is_finished=2, started_at=started,
+                execution_attempt=execution_token, options_json=s.options_json)
+        else:
+            claimed = task.filter(
+                pk=s.pk, is_finished=3, started_at__isnull=True).update(
+                target_path=s.target_path, parameter_config=s.parameter_config,
+                last_scan_time=s.last_scan_time, task_name=s.task_name,
+                is_finished=2, started_at=started, finished_at=None,
+                exit_code=None, error_message=None, pid=None,
+                execution_attempt=execution_token)
+            if not claimed:
+                logger.warning("[INIT] Task changed before start.")
+                return 1
+            active = task.filter(
+                is_finished=2, started_at=started,
+                execution_attempt=execution_token)
+            if hasattr(args, "task_id") and args.task_id:
+                check_and_new_project_id(s.id, s.task_name, origin,
+                                         project_des=args.description)
+        s.refresh_from_db()
+        execution_owned = True
+        set_execution_attempt(execution_task_id, execution_token)
 
         # 标识任务id
         sid = str(s.id)
@@ -658,25 +702,17 @@ def main():
             settings.WITH_VENDOR = False if args.without_vendor else settings.WITH_VENDOR
             logger.info("[INIT] Vendor Vuls Scan Status: {}".format(settings.WITH_VENDOR))
 
-        started = claimed_start or timezone.now()
-        if not active.update(is_finished=2, started_at=started, finished_at=None,
-                             exit_code=None, error_message=None):
-            logger.warning("[INIT] Task state changed before start.")
-            return 1
-        active = task.filter(is_finished=2, started_at=started)
-        if claimed_start is not None:
-            from django.db.models import Q
-            active = active.filter(Q(pid=None) | Q(pid=os.getpid()), options_json=s.options_json)
         Running(sid).status({'status': 'running', 'report': ''})
         cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file, skip_display=True)
 
         from django.db import transaction
         with transaction.atomic():
-            if not active.update(is_finished=1, pid=None, finished_at=timezone.now(), exit_code=0):
+            if not active.update(is_finished=1, pid=None, finished_at=timezone.now(),
+                                 exit_code=0, execution_attempt=''):
                 logger.warning("[INIT] Task state changed during execution.")
                 return 1
             # 与成功状态同一事务发布暂存结果；发布失败则任务失败且旧结果不被覆盖。
-            publish_task_results(int(s.pk))
+            publish_task_results(int(s.pk), execution_attempt=execution_token)
 
         active = None
         try:
@@ -716,15 +752,17 @@ def main():
         code = e.code if isinstance(e.code, int) and e.code else 1
         message = f"任务提前退出（SystemExit: {e.code}）"
         active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=code,
-                      error_message=message[:2000])
+                      error_message=message[:2000], execution_attempt='')
         logger.warning("[INIT] %s", message)
         raise SystemExit(code) from e
 
     except (KeyboardInterrupt, Exception) as e:
         interrupted = isinstance(e, KeyboardInterrupt)
         if active is not None:
-            active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=130 if interrupted else 1,
-                          error_message=(str(e) or type(e).__name__)[:2000])
+            active.update(is_finished=0, pid=None, finished_at=timezone.now(),
+                          exit_code=130 if interrupted else 1,
+                          error_message=(str(e) or type(e).__name__)[:2000],
+                          execution_attempt='')
         if interrupted:
             logger.warning("[KunLun-M] Stop KunLun-M.")
             sys.exit(130 if scan_mode else 0)
@@ -732,14 +770,23 @@ def main():
         if scan_mode:
             return 1
     finally:
-        try:
-            from web.index.scan_dispatcher import release_slot
-            if 's' in locals() and getattr(s, 'pk', None):
-                release_slot(
-                    s.pk, claim=str(s.started_at.timestamp())
-                    if getattr(s, 'started_at', None) else None)
-        except Exception:
-            pass
+        if execution_owned:
+            try:
+                from web.index.scan_dispatcher import release_slot
+                if 's' in locals() and getattr(s, 'pk', None):
+                    release_slot(
+                        s.pk, claim=str(s.started_at.timestamp())
+                        if getattr(s, 'started_at', None) else None)
+            except Exception:
+                pass
+        if execution_task_id is not None and execution_token:
+            try:
+                clear_execution_attempt(execution_task_id, execution_token)
+                ScanTask.objects.filter(
+                    pk=execution_task_id, execution_attempt=execution_token
+                ).update(execution_attempt='')
+            except Exception:
+                pass
         if claimed_start is not None:
             try:
                 from web.index.scan_dispatcher import try_dispatch

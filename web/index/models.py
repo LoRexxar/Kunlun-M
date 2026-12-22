@@ -20,6 +20,28 @@ import json
 import os
 import uuid
 import hashlib
+import contextvars
+
+
+_EXECUTION_ATTEMPTS = contextvars.ContextVar('execution_attempts', default={})
+
+
+def set_execution_attempt(task_id, attempt):
+    values = dict(_EXECUTION_ATTEMPTS.get())
+    values[int(task_id)] = attempt or ''
+    _EXECUTION_ATTEMPTS.set(values)
+
+
+def clear_execution_attempt(task_id, attempt=None):
+    values = dict(_EXECUTION_ATTEMPTS.get())
+    task_id = int(task_id)
+    if attempt is None or values.get(task_id) == attempt:
+        values.pop(task_id, None)
+        _EXECUTION_ATTEMPTS.set(values)
+
+
+def current_execution_attempt(task_id):
+    return _EXECUTION_ATTEMPTS.get().get(int(task_id), '')
 
 
 def md5(content):
@@ -241,6 +263,7 @@ class ScanTask(models.Model):
     pid = models.IntegerField(null=True, default=None)
     dispatch_attempt = models.CharField(max_length=64, default='', blank=True)
     claim_expires_at = models.DateTimeField(null=True, blank=True)
+    execution_attempt = models.CharField(max_length=64, default='', blank=True, db_index=True)
 
     def _save_fields(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个
@@ -505,6 +528,7 @@ class TaskResultStage(models.Model):
     chain_json = models.TextField(default='[]')
     published = models.BooleanField(default=False, db_index=True)
     published_result_id = models.IntegerField(null=True, blank=True)
+    execution_attempt = models.CharField(max_length=64, default='', blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -624,16 +648,19 @@ def _normalize_stage_params(params):
 
 def _stage_scan_result(scan_task_id, params):
     params = _normalize_stage_params(params)
+    attempt = current_execution_attempt(scan_task_id)
     next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
                      .aggregate(last=Max('sequence'))['last'] or 0) + 1
     return TaskResultStage.objects.create(
         task_id=int(scan_task_id), sequence=next_sequence,
-        params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]')
+        params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]',
+        execution_attempt=attempt)
 
 
 def _stage_scan_results(scan_task_id, params_list):
     """按批次分配序号并一次写入暂存，保持成功结算与发布事务边界。"""
     objects = []
+    attempt = current_execution_attempt(scan_task_id)
     with transaction.atomic():
         last = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
                 .aggregate(last=Max('sequence'))['last'] or 0)
@@ -642,7 +669,7 @@ def _stage_scan_results(scan_task_id, params_list):
             objects.append(TaskResultStage(
                 task_id=int(scan_task_id), sequence=last + offset,
                 params_json=json.dumps(params, ensure_ascii=False, default=str),
-                chain_json='[]'))
+                chain_json='[]', execution_attempt=attempt))
         if objects:
             TaskResultStage.objects.bulk_create(objects, batch_size=100)
     return objects
@@ -1044,15 +1071,17 @@ def _publish_simple_stages(task, stages):
 
 
 @transaction.atomic
-def publish_task_results(scan_task_id):
+def publish_task_results(scan_task_id, execution_attempt=None):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
     if not task or task.is_finished != 1:
         return 0
     try:
-        stages = list(TaskResultStage.objects.select_for_update()
-                      .filter(task_id=int(scan_task_id), published=False)
-                      .order_by('sequence', 'id'))
+        stage_query = TaskResultStage.objects.select_for_update().filter(
+            task_id=int(scan_task_id), published=False)
+        if execution_attempt is not None:
+            stage_query = stage_query.filter(execution_attempt=execution_attempt)
+        stages = list(stage_query.order_by('sequence', 'id'))
     except OperationalError as exc:
         # 仅当 schema 确实未安装暂存表（极简旧库）时视为无暂存；已安装表的读取错误必须上抛。
         try:

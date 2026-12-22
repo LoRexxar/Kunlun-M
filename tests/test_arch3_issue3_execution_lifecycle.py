@@ -1,0 +1,106 @@
+import io
+import json
+import os
+import re
+import sys
+from contextlib import ExitStack, redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from django.test import TestCase
+from django.utils import timezone
+
+from Kunlun_M.const import VulnerabilityResult
+from core import cli
+from web import ai_pipeline as ap
+from web.index import scan_dispatcher as sd
+from web.index.models import (ScanResultTask, ScanSlot, ScanTask,
+                              TaskResultStage)
+from web.result_chains import ChainWriter
+from web.result_occurrences import persist_results
+
+
+class ExecutionLifecycleTests(TestCase):
+    def task(self, name):
+        return ScanTask.objects.create(
+            task_name=name, target_path=name, parameter_config='[]',
+            options_json=json.dumps(dict(language='php')), is_finished=3)
+
+    def write(self, task, line, title):
+        obj = VulnerabilityResult.from_match(('book.txt', line, 'book-%s' % line), '9000', 'php')
+        obj.analysis = title
+        obj.chain = []
+        persist_results(task.pk, 'demo', [obj], ChainWriter(task.pk, None))
+
+    def invoke(self, task, handler):
+        output = io.StringIO()
+        with ExitStack() as stack:
+            for p in [
+                    patch('web.index.scan_dispatcher.try_dispatch', return_value=0),
+                    patch.object(__import__('core'), 'RuleCheck'),
+                    patch.object(__import__('core'), 'TamperCheck'),
+                    patch.object(__import__('core'), 'log_add'),
+                    patch.object(__import__('core'), 'log_rm'),
+                    patch.object(__import__('core'), 'IS_OPEN_REMOTE_SERVER', False),
+                    patch.object(__import__('core'), 'upload_log', create=True),
+                    patch.object(cli, 'display_result'),
+                    patch.object(ap, 'enqueue_project_triage'),
+                    patch.object(__import__('core'), 'Running'),
+                    patch.object(sys, 'argv', ['kunlun.py', 'scan', '-t', 'input',
+                                               '--task-id', str(task.pk), '--api']),
+                    redirect_stdout(output)]:
+                stack.enter_context(p)
+            fake = stack.enter_context(patch.object(cli, 'start', side_effect=handler))
+            try:
+                returned = __import__('core').main()
+            except SystemExit as exc:
+                returned = exc.code
+            passed = fake.call_args.args[4] if fake.call_args else None
+        task.refresh_from_db()
+        return dict(returned=returned, passed=passed,
+                    displayed=re.findall(r'TaskID: (\d+)', output.getvalue()))
+
+    def test_duplicate_run_is_rejected_and_stages_do_not_mix(self):
+        one = self.task('重入')
+        seen = {}
+
+        def outer(*args, **kwargs):
+            self.write(one, 1, '甲的半成品')
+            seen['before'] = list(ScanResultTask.objects.filter(
+                scan_task_id=one.pk).values_list('result_type', flat=True))
+            seen['inner'] = self.invoke(one, lambda *a, **k: self.write(one, 2, '乙的成品'))
+            seen['after_inner'] = list(TaskResultStage.objects.filter(
+                task_id=one.pk).values_list('published', flat=True))
+            raise RuntimeError('模拟甲失败')
+
+        inserted = self.invoke(one, outer)
+        self.assertEqual(seen['before'], [])
+        self.assertEqual(seen['inner']['returned'], 1)
+        self.assertIsNone(seen['inner']['passed'])
+        self.assertEqual(inserted['returned'], 1)
+        self.assertEqual(inserted['passed'], str(one.pk))
+        self.assertEqual(list(ScanResultTask.objects.filter(
+            scan_task_id=one.pk).values_list('result_type', flat=True)), [])
+        self.assertEqual(list(TaskResultStage.objects.filter(
+            task_id=one.pk).values_list('published', flat=True)), [False])
+
+        two = self.task('单次')
+        control = self.invoke(two, lambda *a, **k: self.write(two, 2, '乙的成品'))
+        self.assertIsNone(control['returned'])
+        self.assertEqual(list(ScanResultTask.objects.filter(
+            scan_task_id=two.pk).values_list('result_type', flat=True)), ['乙的成品'])
+        self.assertEqual(list(TaskResultStage.objects.filter(
+            task_id=two.pk).values_list('published', flat=True)), [True])
+
+    def test_rejected_claimed_run_does_not_release_slot(self):
+        task = self.task('带占位')
+        sd._ensure_slots(1)
+        self.assertTrue(sd._claim_candidate(task, timezone.now(), dict(language='php'), 1))
+        ScanTask.objects.filter(pk=task.pk).update(pid=os.getpid() + 100)
+        fake = Mock()
+        before = list(ScanSlot.objects.values_list('task_id', flat=True))
+        result = self.invoke(task, fake)
+        self.assertEqual(result['returned'], 1)
+        self.assertEqual(fake.call_count, 0)
+        self.assertEqual(list(ScanSlot.objects.values_list('task_id', flat=True)), before)
+        self.assertEqual(before, [task.pk])
