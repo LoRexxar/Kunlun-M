@@ -240,6 +240,10 @@ class ScanTask(models.Model):
 
     def save(self, *args, **kwargs):
         # 检查project存不存在，如果不存在，那么新建一个
+        old_state = None
+        if self.pk:
+            old_state = ScanTask.objects.filter(pk=self.pk).values_list(
+                'is_finished', flat=True).first()
         project = Project.objects.filter(id=self.project_id).first()
 
         if not project:
@@ -256,6 +260,9 @@ class ScanTask(models.Model):
                 self.project_id = p.id
 
         super().save(*args, **kwargs)
+        if (self.pk and self.is_finished == 1 and old_state is not None
+                and old_state != 1):
+            publish_task_results(int(self.pk))
 
 
 class ScanSlot(models.Model):
