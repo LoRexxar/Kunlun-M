@@ -65,7 +65,9 @@ def task_project_identity(task):
 
 def list_identity_review_projects():
     """列出历史来源信息缺失、需要人工核对的存量项目；不自动改名或改标签。"""
-    return list(Project.objects.filter(identity_status='needs_review')
+    return list(Project.objects.filter(
+                    models.Q(identity_status='needs_review')
+                    | models.Q(project_identity__startswith='name:'))
                 .order_by('project_name', 'id')
                 .values('id', 'project_name', 'project_hash', 'project_identity',
                         'identity_status', 'project_origin'))
@@ -245,7 +247,11 @@ class ScanTask(models.Model):
         project = Project.objects.filter(id=self.project_id).first()
 
         if not project:
-            identity = task_project_identity(self)
+            is_draft = (getattr(self, 'source_type', '') == 'upload'
+                        and not (self.target_path or '').strip()
+                        and not (self.source_archive or '').strip())
+            identity = ('draft:' + uuid.uuid4().hex if is_draft
+                        else task_project_identity(self))
             identity_hash = md5(identity)
             project2 = Project.objects.filter(project_hash=identity_hash).first()
 
@@ -253,7 +259,9 @@ class ScanTask(models.Model):
                 self.project_id = project2.id
             else:
                 p = Project(project_name=self.task_name, project_hash=identity_hash,
-                            project_identity=identity, identity_status='verified')
+                             project_origin='Upload' if is_draft else '',
+                             project_identity=identity,
+                             identity_status='needs_review' if is_draft else 'verified')
                 p.save()
                 self.project_id = p.id
 
@@ -355,6 +363,22 @@ def check_and_new_project_id(scantask_id, task_name, project_origin, project_des
         st.project_id = p.id
         st.save(update_fields=['project_id'])
     else:
+        if ((p.project_identity or '').startswith('draft:')
+                and ((st.target_path or '').strip()
+                     or (st.source_archive or '').strip())):
+            identity = task_project_identity(st)
+            identity_hash = md5(identity)
+            other = Project.objects.filter(
+                project_hash=identity_hash).exclude(pk=p.pk).first()
+            if other:
+                st.project_id = other.id
+                st.save(update_fields=['project_id'])
+                p = other
+            else:
+                p.project_name = task_name
+                p.project_identity = identity
+                p.project_hash = identity_hash
+                p.identity_status = 'verified'
         p.project_des = project_des
         p.project_origin = project_origin
         try:
