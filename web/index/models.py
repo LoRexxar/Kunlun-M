@@ -917,12 +917,6 @@ def _publish_simple_stages(task, stages):
     """无关联明细的新结果批量发布；遇到既有/非常规数据返回 None 走逐条路径。"""
     if connection.vendor != 'sqlite':
         return None
-    import types
-    # 自定义 save 被替换（测试/插件注入故障或扩展）时仍走逐条保存路径。
-    if not isinstance(ScanResultTask.save, types.FunctionType):
-        return None
-    if not isinstance(TaskResultStage.save, types.FunctionType):
-        return None
     parsed = []
     for stage in stages:
         params = json.loads(stage.params_json)
@@ -1029,9 +1023,11 @@ def publish_task_results(scan_task_id):
     for stage in stages:
         try:
             rows = json.loads(stage.chain_json or '[]')
-        except (TypeError, ValueError):
-            rows = []
-        chain_payloads.append(rows if isinstance(rows, list) else [])
+        except (TypeError, ValueError) as exc:
+            raise ValueError('invalid chain_json for stage %s' % stage.pk) from exc
+        if not isinstance(rows, list) or any(not isinstance(node, dict) for node in rows):
+            raise ValueError('invalid chain_json for stage %s' % stage.pk)
+        chain_payloads.append(rows)
     if not any(chain_payloads):
         fast = _publish_simple_stages(task, stages)
         if fast is not None:

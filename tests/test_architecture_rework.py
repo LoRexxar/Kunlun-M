@@ -88,7 +88,7 @@ class ResultPublicationReworkTests(TestCase):
     def test_task_save_publish_failure_rolls_back_and_retries(self):
         persist_results(self.task.pk, '', [make_row()], ChainWriter(self.task.pk, None))
         stage = TaskResultStage.objects.get(task_id=self.task.pk)
-        with patch('web.index.models.ScanResultTask.save',
+        with patch('web.index.models.ScanResultTask.objects.bulk_create',
                    side_effect=RuntimeError('模拟保存失败')):
             self.task.is_finished = 1
             with self.assertRaises(RuntimeError):

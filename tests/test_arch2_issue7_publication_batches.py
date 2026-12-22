@@ -7,7 +7,7 @@ from django.test.utils import CaptureQueriesContext
 
 from Kunlun_M.const import VulnerabilityResult
 from web.index.models import (Project, ResultAnalysis, ScanResultTask, ScanTask,
-                              TaskResultStage)
+                              TaskResultStage, check_update_or_new_scanresult)
 from web.result_chains import ChainWriter
 from web.result_occurrences import persist_results
 
@@ -80,3 +80,46 @@ class PublicationBatchTests(TestCase):
             .values_list('analysis', flat=True)), ['甲', '乙'])
         self.assertEqual(TaskResultStage.objects.filter(
             task_id=task.pk, published=True).count(), 2)
+
+    def test_corrupted_chain_json_rolls_back_and_repair_retries(self):
+        for broken in ('{broken', '{"node": 1}', '"text"', '123', '[1]'):
+            with self.subTest(broken=broken):
+                task = self.task()
+                persist_results(task.pk, '', [make_rows(1)[0]],
+                                ChainWriter(task.pk, None))
+                stage = TaskResultStage.objects.get(task_id=task.pk)
+                TaskResultStage.objects.filter(pk=stage.pk).update(chain_json=broken)
+                task.is_finished = 1
+                with self.assertRaises(ValueError):
+                    task.save(update_fields=['is_finished'])
+                task.refresh_from_db()
+                stage.refresh_from_db()
+                self.assertEqual((task.is_finished, stage.published,
+                                  ScanResultTask.objects.filter(
+                                      scan_task_id=task.pk).count()), (2, False, 0))
+                TaskResultStage.objects.filter(pk=stage.pk).update(chain_json='[]')
+                task.is_finished = 1
+                task.save(update_fields=['is_finished'])
+                task.refresh_from_db()
+                stage.refresh_from_db()
+                self.assertEqual((task.is_finished, stage.published,
+                                  ScanResultTask.objects.filter(
+                                      scan_task_id=task.pk).count()), (1, True, 1))
+
+    def test_single_row_batch_fields_match_normal_path(self):
+        row = make_rows(1)[0]
+        row.code_content = '第一行\n第二行'
+        task = self.task()
+        persist_results(task.pk, '', [row], ChainWriter(task.pk, None))
+        stage = TaskResultStage.objects.get(task_id=task.pk)
+        TaskResultStage.objects.filter(pk=stage.pk).update(chain_json='[]')
+        task.is_finished = 1
+        task.save(update_fields=['is_finished'])
+        fast = ScanResultTask.objects.get(scan_task_id=task.pk)
+        normal_task = self.task(1)
+        normal = check_update_or_new_scanresult(
+            normal_task.pk, '1000', 'php', 'f0.php:1', '第一行\n第二行', '说明0')
+        fields = ('scan_project_id', 'cvi_id', 'language', 'vulfile_path',
+                  'source_code', 'result_type', 'vul_hash', 'is_unconfirm', 'is_active')
+        self.assertEqual({f: getattr(fast, f) for f in fields},
+                         {f: getattr(normal, f) for f in fields})
