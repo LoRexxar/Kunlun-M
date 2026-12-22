@@ -30,20 +30,21 @@ class ReviewSemanticsTests(TestCase):
             if batch:
                 response = views_verify.TaskVerifyBatchApiView.as_view()(request, task_id=item.pk)
             else:
-                response = views_verify.TaskVerifyResultApiView if False else \
-                    views_verify.TaskResultVerifyApiView.as_view()(request, result_id=item.pk)
+                response = views_verify.TaskResultVerifyApiView.as_view()(
+                    request, result_id=item.pk)
         return json.loads(response.content)
 
     def test_only_fp_tp_are_evidence_labels_and_same_rule(self):
-        for status, present, markfp, marktp in (
+        statuses = (
                 ('fp', True, True, False), ('tp', True, False, True),
                 ('unknown', False, False, False), ('pending', False, False, False),
                 ('stale', False, False, False), ('verified', False, False, False),
-                ('confirmed', False, False, False), ('', False, False, False)):
+                ('confirmed', False, False, False), ('', False, False, False))
+        for index, (status, present, markfp, marktp) in enumerate(statuses):
             with self.subTest(status=status):
-                rule = '9240' if status == '' else '9240' + str(abs(hash(status)) % 1000)
+                rule = '924%02d' % index
                 t = self.task('语义' + status)
-                r = self.add(t, '9200', '样本') if False else self.add(t, rule, '样本')
+                r = self.add(t, rule, '样本')
                 ScanResultTask.objects.filter(pk=r.pk).update(verification_status=status)
                 msg = ap.few_shot_examples(rule, project_id=t.project_id, source_code='书名')
                 self.assertEqual('误报 FP' in msg, markfp)

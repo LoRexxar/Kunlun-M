@@ -55,8 +55,7 @@ class UploadIdentityTests(TestCase):
             # 上传失败不创建按名字绑定的已验证项目，也不影响已完成项目。
             bad = self.upload('catalog.zip', 'bad', '', payload=b'not-a-zip')
             self.assertEqual(bad['task'].is_finished, 0)
-            bad_project = Project.objects.filter(
-                tasks__isnull=True).first() if False else bad['task'].project_id
+            bad_project = bad['task'].project_id
             if bad_project:
                 self.assertEqual(Project.objects.get(pk=bad_project).identity_status, 'needs_review')
             self.assertEqual(Project.objects.get(pk=first['project'].pk).project_des, '书店甲')
