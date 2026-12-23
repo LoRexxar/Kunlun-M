@@ -8,11 +8,14 @@ from django.http import JsonResponse
 from django.views.generic import TemplateView, View
 from django.db.models import Count, Exists, F, OuterRef, Q
 
-from web.index.models import ResultAnalysis, ScanResultTask, ScanTask, Rules, Project
+from web.index.models import (ResultAnalysis, ScanResultTask, ScanTask, Rules,
+                              Project, tasks_for_project_readonly,
+                              resolve_tasks_project_ids_readonly)
 from web.task_results import analysis_fields, current_analyses
 from web.result_chains import chain_map, chain_summary
 from web.index.models import get_and_check_scantask_project_id
 from Kunlun_M.const import VUL_LEVEL
+from web.status_contract import unconfirmed_q, rule_level_name
 
 
 # 节点 label → 可读角色（链的首尾节点语义推断）
@@ -65,7 +68,7 @@ class VulListView(TemplateView):
         elif confirm == 'fp':
             qs = qs.filter(verification_status='fp')
         elif confirm == 'unconfirmed':
-            qs = qs.filter(Q(verification_status='') | Q(verification_status='pending') | Q(verification_status='unknown'))
+            qs = qs.filter(unconfirmed_q('verification_status'))
         elif confirm == 'ai-tp':
             qs = qs.filter(ai_verdict='tp')
         elif confirm == 'ai-fp':
@@ -85,7 +88,16 @@ class VulListView(TemplateView):
                 task_id=OuterRef('scan_task_id'), analysis__icontains=result_type)
             qs = qs.filter(Q(result_type__icontains=result_type) | Exists(matches))
         if project_id:
-            qs = qs.filter(scan_project_id=int(project_id))
+            try:
+                pid_value = int(project_id)
+            except (TypeError, ValueError):
+                qs = qs.none()
+            else:
+                matching = [task.pk for task in
+                            tasks_for_project_readonly(pid_value)]
+                qs = qs.filter(
+                    Q(scan_project_id=pid_value)
+                    | Q(scan_task_id__in=matching))
         if search:
             qs = qs.filter(
                 Q(vulfile_path__icontains=search)
@@ -147,7 +159,14 @@ class VulListView(TemplateView):
         from web.pattern_suggest import build_suggestion_index, suggest_for
         _sugg_index = build_suggestion_index()
 
-        for t in ScanTask.objects.filter(id__in=task_ids).only('id', 'project_id', 'task_name'):
+        page_tasks = list(ScanTask.objects.filter(
+            id__in=task_ids).only(
+            'id', 'project_id', 'task_name', 'target_path',
+            'source_archive'))
+        resolved_projects = (
+            resolve_tasks_project_ids_readonly(page_tasks)
+            if any(not task.project_id for task in page_tasks) else {})
+        for t in page_tasks:
             task_project_map[t.id] = t
 
         project_cache = {}
@@ -161,16 +180,25 @@ class VulListView(TemplateView):
         results = []
         for r in rows:
             rule = rules_map.get(r.cvi_id)
-            level_str = VUL_LEVEL[rule.level] if rule and rule.level < len(VUL_LEVEL) else ''
+            if rule and 0 <= int(rule.level) < len(VUL_LEVEL):
+                level_str = VUL_LEVEL[int(rule.level)]
+            else:
+                level_str = '未知'
             rule_name = rule.rule_name if rule else r.cvi_id
 
             chains = by_result.get((r.scan_task_id, r.id), [])
 
             task_info = task_project_map.get(r.scan_task_id)
-            project_name = get_project_name(task_info.project_id) if task_info else '-'
+            project_id_val = (
+                (task_info.project_id
+                 or resolved_projects.get(task_info.id, 0))
+                if task_info else 0)
+            project_name = (
+                get_project_name(project_id_val)
+                if project_id_val else '-')
             task_name = task_info.task_name if task_info else '-'
-
-            project_id_val = task_info.project_id if task_info else 0
+            if task_info and task_info.project_id:
+                project_id_val = task_info.project_id
             results.append({
                 'id': r.id,
                 'scan_task_id': r.scan_task_id,

@@ -33,6 +33,8 @@ from web.index.models import (get_and_check_scantask_project_id,
                               get_and_check_evil_func, check_and_new_project_id,
                               resolve_tasks_project_ids_readonly)
 from web.task_results import SCOPE_NOTE, task_result_counts, task_rows
+from web.status_contract import (filter_task_status, task_status_counts,
+                                 task_status_key, task_status_label)
 
 
 class TaskListView(TemplateView):
@@ -41,22 +43,23 @@ class TaskListView(TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super(TaskListView, self).get_context_data(**kwargs)
-        task_count = ScanTask.objects.all().count()
+        from django.core.paginator import Paginator
+        from django.db.models import Count, Q
 
-        if 'p' in self.request.GET:
-            page = int(self.request.GET['p'])
-        else:
-            page = 1
-
-        # check page
-        if page*50 > task_count:
-            page = 1
-
-        rows = list(ScanTask.objects.all().order_by('-id')[(page-1)*50: page*50])
+        base_qs = ScanTask.objects.all().order_by('-id')
+        status_raw = (self.request.GET.get('status')
+                      or self.request.GET.get('st') or '')
+        base_qs = filter_task_status(base_qs, status_raw)
+        search_q = (self.request.GET.get('q')
+                    or self.request.GET.get('task_name') or '').strip()
+        if search_q:
+            base_qs = base_qs.filter(task_name__icontains=search_q)
+        paginator = Paginator(base_qs, 50)
+        page_obj = paginator.get_page(self.request.GET.get('p', 1))
+        rows = list(page_obj.object_list)
 
         # 批量获取每个任务的扫描结果：总数 + 已确认数
         task_ids = [t.id for t in rows]
-        from django.db.models import Count, Q
         project_ids = resolve_tasks_project_ids_readonly(rows)
         counts = task_result_counts(task_ids, tasks=rows,
                                     project_ids=project_ids)
@@ -65,19 +68,22 @@ class TaskListView(TemplateView):
             'id', 'project_name'))
 
         # 状态计数（快速过滤 chips 用）
-        from django.db.models import Value, IntegerField
-        all_ids = ScanTask.objects.all()
-        context['st_running'] = all_ids.filter(is_finished=2).count()
-        context['st_queued'] = all_ids.filter(is_finished=3).count()
-        context['st_done'] = all_ids.filter(is_finished=1).count()
-        context['st_failed'] = all_ids.filter(is_finished__in=[0, -1]).count()
+        status_counts = task_status_counts(ScanTask.objects.all())
+        context['st_running'] = status_counts['running']
+        context['st_queued'] = status_counts['pending']
+        context['st_done'] = status_counts['success']
+        context['st_failed'] = status_counts['failed']
 
         context['tasks'] = rows
 
-        context['page'] = page
-        max_page = task_count / 50 if task_count % 50 == 0 else (task_count / 50)+1
-        context['max_page'] = max_page
-        context['page_range'] = range(int(max_page))[1:]
+        context['page'] = page_obj.number
+        context['max_page'] = paginator.num_pages
+        context['page_range'] = list(paginator.page_range)
+        query_copy = self.request.GET.copy()
+        query_copy.pop('p', None)
+        context['query_string'] = query_copy.urlencode()
+        context['status_filter'] = status_raw
+        context['search_q'] = search_q
 
         for task in context['tasks']:
             task.is_finished = int(task.is_finished)
@@ -86,6 +92,10 @@ class TaskListView(TemplateView):
 
             project_id = project_ids.get(task.id, 0)
             task.project_name = project_names.get(project_id, '-')
+            task.display_project_id = project_id if project_id else None
+            task.stored_project_id = task.project_id
+            task.status_key = task_status_key(task.is_finished)
+            task.status_label = task_status_label(task.is_finished)
 
             # 预计算耗时（秒）与是否运行中（模板无减法）
             task.is_running = (task.is_finished == 2)
@@ -384,7 +394,10 @@ class TaskDetailView(View):
 
             else:
                 r = rules.get(taskresult.cvi_id)
-                taskresult.level = VUL_LEVEL[r.level] if r else ''
+                if r and 0 <= int(r.level) < len(VUL_LEVEL):
+                    taskresult.level = VUL_LEVEL[int(r.level)]
+                else:
+                    taskresult.level = '未知'
                 taskresult.rule_name = r.rule_name if r else taskresult.cvi_id
 
         # AI 分诊统计（任务维度，来自 ai_pipeline 落库数据）

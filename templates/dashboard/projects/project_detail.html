@@ -266,9 +266,7 @@
   <span class="km-pill km-pill-gray">{{ scan_records|length }} 次</span>
   {% with rec=scan_records|first %}
   <span style="font-size:12px;color:#6c757d;">· 最近 {{ rec.last_scan_time|localtime|date:'Y-m-d H:i' }}
-    {% if rec.status == 1 %}<span class="km-pill km-pill-green">完成</span>
-    {% elif rec.status == 2 %}<span class="km-pill km-pill-amber">运行中</span>
-    {% else %}<span class="km-pill km-pill-red">失败</span>{% endif %}
+    <span class="km-pill {% if rec.status_key == 'success' %}km-pill-green{% elif rec.status_key == 'running' %}km-pill-amber{% elif rec.status_key == 'failed' %}km-pill-red{% else %}km-pill-gray{% endif %}">{{ rec.status_label }}</span>
   </span>
   {% endwith %}
   {% else %}
@@ -291,15 +289,7 @@
       <tr>
         <td class="km-td-time" data-time="{{ rec.last_scan_time|localtime|date:'Y-m-d H:i:s' }}">{{ rec.last_scan_time|localtime|date:'Y-m-d H:i:s' }}</td>
         <td class="km-td-nowrap">
-          {% if rec.status == 0 or rec.status == -1 %}
-          <span class="km-pill km-pill-red">失败</span>
-          {% elif rec.status == 2 %}
-          <span class="km-pill km-pill-amber">运行中</span>
-          {% elif rec.status == 1 %}
-          <span class="km-pill km-pill-green">完成</span>
-          {% else %}
-          <span class="km-pill km-pill-gray">队列中</span>
-          {% endif %}
+          <span class="km-pill {% if rec.status_key == 'success' %}km-pill-green{% elif rec.status_key == 'running' %}km-pill-amber{% elif rec.status_key == 'failed' %}km-pill-red{% else %}km-pill-gray{% endif %}">{{ rec.status_label }}</span>
         </td>
         <td class="km-td-nowrap">{{ rec.results_count }}</td>
       </tr>

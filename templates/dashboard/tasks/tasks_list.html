@@ -21,11 +21,11 @@
             <div class="card-body table-responsive">
               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
                 <span style="font-size:12px;color:#6c757d;">状态:</span>
-                <button type="button" class="btn btn-sm btn-primary tk-chip" data-st="all" onclick="setTaskFilter('all')">全部</button>
-                <button type="button" class="btn btn-sm btn-default tk-chip" data-st="2" onclick="setTaskFilter('2')">运行中 {% if st_running %}<span class="badge bg-warning text-dark ms-1">{{ st_running }}</span>{% endif %}</button>
-                <button type="button" class="btn btn-sm btn-default tk-chip" data-st="3" onclick="setTaskFilter('3')">队列中 {% if st_queued %}<span class="badge bg-info text-dark ms-1">{{ st_queued }}</span>{% endif %}</button>
-                <button type="button" class="btn btn-sm btn-default tk-chip" data-st="1" onclick="setTaskFilter('1')">成功</button>
-                <button type="button" class="btn btn-sm btn-default tk-chip" data-st="fail" onclick="setTaskFilter('fail')">失败 {% if st_failed %}<span class="badge bg-danger ms-1">{{ st_failed }}</span>{% endif %}</button>
+                <a class="btn btn-sm {% if not status_filter %}btn-primary{% else %}btn-default{% endif %} tk-chip" href="{% url 'dashboard:tasks_list' %}">全部</a>
+                <a class="btn btn-sm {% if status_filter == 'running' or status_filter == '2' %}btn-primary{% else %}btn-default{% endif %} tk-chip" href="{% url 'dashboard:tasks_list' %}?status=running{% if query_string %}&{{ query_string }}{% endif %}">运行中 {% if st_running %}<span class="badge bg-warning text-dark ms-1">{{ st_running }}</span>{% endif %}</a>
+                <a class="btn btn-sm {% if status_filter == 'queued' or status_filter == '3' or status_filter == 'pending' %}btn-primary{% else %}btn-default{% endif %} tk-chip" href="{% url 'dashboard:tasks_list' %}?status=queued{% if query_string %}&{{ query_string }}{% endif %}">队列中 {% if st_queued %}<span class="badge bg-info text-dark ms-1">{{ st_queued }}</span>{% endif %}</a>
+                <a class="btn btn-sm {% if status_filter == 'success' or status_filter == '1' %}btn-primary{% else %}btn-default{% endif %} tk-chip" href="{% url 'dashboard:tasks_list' %}?status=success{% if query_string %}&{{ query_string }}{% endif %}">成功</a>
+                <a class="btn btn-sm {% if status_filter == 'failed' or status_filter == 'fail' %}btn-primary{% else %}btn-default{% endif %} tk-chip" href="{% url 'dashboard:tasks_list' %}?status=failed{% if query_string %}&{{ query_string }}{% endif %}">失败 {% if st_failed %}<span class="badge bg-danger ms-1">{{ st_failed }}</span>{% endif %}</a>
                 <span style="font-size:11px;color:#9ca3af;" id="tkFilterHint"></span>
               </div>
               <table id="allTaskTable" class="table table-hover km-table">
@@ -46,10 +46,14 @@
                   <tr data-status="{% if task.is_finished == 0 or task.is_finished == -1 %}fail{% else %}{{ task.is_finished }}{% endif %}">
                       <td class="km-td-nowrap"><a href="{% url 'dashboard:task_detail' task.id %}">{{ task.id }}</a></td>
                       <td>
-                        <a class="km-link-strong" href="{% url 'dashboard:project_detail' task.project_id %}">
-                          <span class="km-td-nowrap">#{{ task.project_id }}</span>
+                        {% if task.display_project_id %}
+                        <a class="km-link-strong" href="{% url 'dashboard:project_detail' task.display_project_id %}">
+                          <span class="km-td-nowrap">#{{ task.display_project_id }}</span>
                           <span class="km-muted">{{ task.project_name }}</span>
                         </a>
+                        {% else %}
+                        <span class="km-muted">- {{ task.project_name }}</span>
+                        {% endif %}
                       </td>
                       <td>
                         <div class="km-cell-title">
@@ -95,11 +99,11 @@
 
             <div class="card-footer">
             <ul class="pagination pagination-sm m-0 float-right">
-                  <li class="page-item"><a class="page-link" href="{% url 'dashboard:tasks_list' %}">«</a></li>
+                  <li class="page-item"><a class="page-link" href="{% url 'dashboard:tasks_list' %}{% if query_string %}?{{ query_string }}{% endif %}">«</a></li>
                 {% for i in page_range %}
-                  <li class="page-item {% if page == i %}active{% endif %}"><a class="page-link" href="{% url 'dashboard:tasks_list' %}?p={{ i }}">{{ i }}</a></li>
+                  <li class="page-item {% if page == i %}active{% endif %}"><a class="page-link" href="{% url 'dashboard:tasks_list' %}{% if query_string %}?{{ query_string }}&{% else %}?{% endif %}p={{ i }}">{{ i }}</a></li>
                 {% endfor %}
-                  <li class="page-item"><a class="page-link" href="{% url 'dashboard:tasks_list' %}?p={{ max_page }}">»</a></li>
+                  <li class="page-item"><a class="page-link" href="{% url 'dashboard:tasks_list' %}{% if query_string %}?{{ query_string }}&{% else %}?{% endif %}p={{ max_page }}">»</a></li>
                 </ul>
             </div>
           </div>
@@ -111,20 +115,6 @@
 {% block script %}
 
 <script>
-function setTaskFilter(st) {
-  document.querySelectorAll('.tk-chip').forEach(function(b) {
-    var on = b.getAttribute('data-st') === st;
-    b.classList.toggle('btn-primary', on);
-    b.classList.toggle('btn-default', !on);
-  });
-  var n = 0;
-  document.querySelectorAll('#allTaskTable tbody tr').forEach(function(tr) {
-    var show = (st === 'all') || (tr.getAttribute('data-status') === st);
-    tr.style.display = show ? '' : 'none';
-    if (show) n++;
-  });
-  document.getElementById('tkFilterHint').textContent = st === 'all' ? '' : n + ' 条';
-}
       $(document).ready(function () {
           $("#dashboard").removeClass("active menu-open");
           $("#dashboard").find("ul li").removeClass("active");

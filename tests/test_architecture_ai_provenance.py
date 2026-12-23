@@ -1,7 +1,9 @@
 """自动分诊来源可追溯：相同证据继承、变化重判、历史任务保留自身判断与人工复核。"""
 from unittest.mock import patch
+from datetime import timedelta
 
 from django.test import TestCase
+from django.utils import timezone
 
 from Kunlun_M.const import VulnerabilityResult
 from web.ai_pipeline import _triage_project_inner
@@ -13,12 +15,16 @@ from web.task_results import task_rows
 class AiProvenanceTests(TestCase):
     def setUp(self):
         self.project = Project.objects.create(project_name='分诊项目')
+        base = timezone.now()
         self.first = ScanTask.objects.create(project_id=self.project.pk, task_name='八',
-                                             target_path='target', is_finished=1)
+                                             target_path='target', is_finished=1,
+                                             created_at=base - timedelta(minutes=3))
         self.second = ScanTask.objects.create(project_id=self.project.pk, task_name='九',
-                                              target_path='target', is_finished=1)
+                                              target_path='target', is_finished=1,
+                                              created_at=base - timedelta(minutes=2))
         self.third = ScanTask.objects.create(project_id=self.project.pk, task_name='十',
-                                             target_path='target', is_finished=1)
+                                             target_path='target', is_finished=1,
+                                             created_at=base - timedelta(minutes=1))
 
     def record(self, task, text):
         row = VulnerabilityResult.from_match(('普通.php', 7, 'echo $x;'), 1000, 'php')

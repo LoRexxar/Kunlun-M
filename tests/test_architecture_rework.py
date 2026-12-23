@@ -3,6 +3,7 @@ import json
 import os
 import tarfile
 import tempfile
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -185,12 +186,13 @@ class ArchiveTriageReworkTests(TestCase):
             os.makedirs(dst_ws)
             project = Project.objects.create(
                 project_name='归档返修', project_hash='archive-rework-hash')
+            base_time = timezone.now()
             first = ScanTask.objects.create(
                 project_id=project.pk, task_name='五', target_path='target',
-                is_finished=1)
+                is_finished=1, created_at=base_time - timedelta(minutes=2))
             second = ScanTask.objects.create(
                 project_id=project.pk, task_name='六', target_path='target',
-                is_finished=1)
+                is_finished=1, created_at=base_time - timedelta(minutes=1))
             original = check_update_or_new_scanresult(
                 first.pk, '1000', 'php', '普通.php:7', '普通文案', '说明甲')
             ScanResultTask.objects.filter(pk=original.pk).update(

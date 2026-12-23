@@ -38,6 +38,7 @@ from web.index.models import (
     ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version, task_run_time,
     resolve_tasks_project_ids_readonly, TaskResultStage,
+    compare_task_source_time,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
@@ -1575,6 +1576,47 @@ def import_project(archive_path, force=False):
                             int(old_scan_id) if old_scan_id else 0, 0)
                         source_analysis = fields.get('result_type') or ''
                         source_unconfirm = bool(fields.get('is_unconfirm'))
+                        if (mapped_scan
+                                and int(existing_result.scan_task_id or 0)
+                                != int(mapped_scan)):
+                            incoming_task = ScanTask.objects.filter(
+                                pk=int(mapped_scan)).only(
+                                'created_at', 'finished_at',
+                                'ordering_time_valid').first()
+                            owner_task = ScanTask.objects.filter(
+                                pk=int(existing_result.scan_task_id)).only(
+                                'created_at', 'finished_at',
+                                'ordering_time_valid').first()
+                            relation = compare_task_source_time(
+                                incoming_task, owner_task)
+                            if relation == 'newer':
+                                if not ResultAnalysis.objects.filter(
+                                        result=existing_result,
+                                        task_id=existing_result.scan_task_id
+                                        ).exists():
+                                    ResultAnalysis.objects.create(
+                                        result=existing_result,
+                                        task_id=existing_result.scan_task_id,
+                                        analysis=existing_result.result_type,
+                                        is_unconfirm=existing_result.is_unconfirm)
+                                new_type = (
+                                    source_analysis
+                                    if (source_analysis
+                                        and source_analysis != MULTIPLE_ANALYSES)
+                                    else existing_result.result_type)
+                                ScanResultTask.objects.filter(
+                                    pk=existing_result.pk).update(
+                                    scan_task_id=int(mapped_scan),
+                                    result_type=new_type,
+                                    is_active=fields.get('is_active', True))
+                                existing_result.scan_task_id = int(mapped_scan)
+                                existing_result.result_type = new_type
+                                existing_result.is_active = fields.get(
+                                    'is_active', True)
+                            elif relation in ('same', 'unknown'):
+                                warnings.append(
+                                    '结果 {} 与当前归属任务来源时间同刻或不可比，'
+                                    '保留当前归属并保留双方说明'.format(old_rid))
                         pair = (int(old_rid),
                                 int(old_scan_id) if old_scan_id else 0)
                         explicit_here = pair in explicit_analysis_pairs or any(
