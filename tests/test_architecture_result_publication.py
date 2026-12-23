@@ -71,6 +71,9 @@ class ResultPublicationTests(TestCase):
     def test_relation_failure_keeps_last_success(self):
         result = self.publish_ok()
         before = list(ScanResultTask.objects.values())
+        # 前一完整批次必须保留，随后中断的批次不得留下明细。
+        previous, = persist_results(self.bad.pk, '', [make_row('前一批')],
+                                    ChainWriter(self.bad.pk, None), batch_key='前一批')
         with patch('web.result_chains.ChainWriter.append',
                    side_effect=RuntimeError('关联写入失败')):
             with self.assertRaises(RuntimeError):
@@ -94,8 +97,11 @@ class ResultPublicationTests(TestCase):
         self.assertEqual(self.detail(self.bad, result.pk)['code'], 403)
         self.assertEqual(self.export(self.bad).status_code, 409)
         from web.index.models import TaskWriteBatch
-        self.assertEqual(TaskResultStage.objects.filter(task_id=self.bad.pk).count(), 0)
-        self.assertEqual(TaskWriteBatch.objects.get(task_id=self.bad.pk).state, 'FAILED')
+        self.assertEqual(TaskResultStage.objects.filter(task_id=self.bad.pk).count(), 1)
+        self.assertFalse(TaskResultStage.objects.get(task_id=self.bad.pk).published)
+        self.assertEqual(TaskResultStage.objects.get(task_id=self.bad.pk).pk, previous.pk)
+        failed = TaskWriteBatch.objects.get(task_id=self.bad.pk, state='FAILED')
+        self.assertEqual(TaskResultStage.objects.filter(batch=failed).count(), 0)
         self.assertEqual(TaintChain.objects.filter(scan_task=self.bad.pk).count(), 0)
 
     def test_publish_failure_rolls_back_whole_task(self):

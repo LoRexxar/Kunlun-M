@@ -870,7 +870,7 @@ def vendor_scope_issues(sections):
     def identity(row):
         return row.get('name'), row.get('language'), (row.get('source') or '').strip()
     snapshots = {(s.get('task_id'),identity(s)) for s in sections.get('task_vendor_snapshots.json') or []}
-    return [dict(vendor_id=v.get('id'),reason='来源缺少对应快照')
+    return [dict(vendor_id=v.get('id'),old_published_task_id=v['published_task_id'],reason='来源缺少对应快照')
             for v in sections.get('vendors.json') or []
             if v.get('published_task_id') and (v['published_task_id'],identity(v)) not in snapshots]
 
@@ -2276,8 +2276,6 @@ def import_project(archive_path, force=False):
             seen_vendor_ids = set()
             for v_data in vendors_data:
                 vendors_processed += 1
-                raw_vendor = v_data if isinstance(v_data, dict) else {}
-                source_has_published_field = 'published_task_id' in raw_vendor
                 fields = _dict_to_model_fields(v_data)
                 old_vid = fields.pop('id', None)
                 if old_vid is not None:
@@ -2334,7 +2332,7 @@ def import_project(archive_path, force=False):
                     if snap:
                         project_vendor_from_snapshot(snap)
                         continue
-                    missing_evidence.append({'vendor_id':old_vid,'reason':'来源缺少对应快照'})
+                    missing_evidence.append({'vendor_id':old_vid,'old_published_task_id':old_published,'reason':'来源缺少对应快照'})
                 if not existing_vendor:
                     fields.update(published_task_id=0,published_run_at=None)
                     ProjectVendors.objects.create(**fields)

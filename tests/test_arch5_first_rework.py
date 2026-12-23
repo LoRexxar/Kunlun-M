@@ -517,6 +517,29 @@ class TwoDatabaseIdentityTests(TestCase):
                                               ProjectVendors.objects.count()))
 
 
+    def test_legacy_vendor_without_snapshot_keeps_missing_source_evidence(self):
+        from core import import_export as ie
+        with TemporaryDirectory() as td, patch.object(ie, 'WORKSPACE_ROOT', td):
+            with transaction.atomic():
+                source = ScanTask.objects.create(
+                    pk=99999, task_name='旧包无快照', target_path='旧包无快照',
+                    parameter_config='[]', is_finished=1)
+                ProjectVendors.objects.create(
+                    project_id=source.project_id, name='book', language='txt',
+                    version='3', published_task_id=source.pk)
+                archive = ie.export_project(source.project_id, output_dir=td)
+                transaction.set_rollback(True)
+            preview = ie.preview_import_project(archive, force=True)
+            report = ie.import_project(archive, force=True)
+            pid = report['new_project_id']
+            self.assertFalse(report['complete'])
+            self.assertTrue(any(
+                item.get('old_published_task_id') == 99999
+                for item in report['missing_evidence']))
+            self.assertEqual(self.versions(pid), [['3', 0]])
+            self.assertIn(preview['missing_evidence'][0], report['missing_evidence'])
+
+
 class IndependentConnectionSlotTests(TransactionTestCase):
     def test_two_connections_compete_for_one_slot(self):
         tasks = [queued('连接一'), queued('连接二')]
