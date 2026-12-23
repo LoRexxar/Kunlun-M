@@ -262,6 +262,178 @@ class ArchiveAndHistoryTests(TestCase):
                 report = ie.import_project(duplicate, force=False)
                 self.assertFalse(report['complete'])
 
+    def test_terminal_conflict_keeps_local_state_and_skips_source_results(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    project = Project.objects.create(
+                        project_name='终态冲突', project_hash='terminal-gap')
+                    task = ScanTask.objects.create(
+                        project_id=project.pk, task_name='同源',
+                        target_path='book.txt', parameter_config='[]',
+                        is_finished=2)
+                    with transaction.atomic():
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt='fail-run')
+                        self.assertTrue(life.settle_failure(
+                            task.pk, 'fail-run', state=0, exit_code=12,
+                            error_message='F').ok)
+                        failure_raw = ie.export_project(
+                            project.pk, output_dir=td)
+                        failure_archive = os.path.join(td, 'failure.tar.gz')
+                        shutil.copyfile(failure_raw, failure_archive)
+                        transaction.set_rollback(True)
+                    with transaction.atomic():
+                        token = 'success-run'
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt=token)
+                        row = VulnerabilityResult.from_match(
+                            ('book.txt', 1, '书名'), '9000', 'php')
+                        row.analysis = '成功结果'
+                        row.chain = []
+                        set_execution_attempt(task.pk, token)
+                        persist_results(
+                            task.pk, 'demo', [row], ChainWriter(task.pk, None))
+                        clear_execution_attempt(task.pk, token)
+                        self.assertTrue(life.settle_success(
+                            task.pk, token).ok)
+                        success_raw = ie.export_project(
+                            project.pk, output_dir=td)
+                        success_archive = os.path.join(td, 'success.tar.gz')
+                        shutil.copyfile(success_raw, success_archive)
+                        transaction.set_rollback(True)
+                    transaction.set_rollback(True)
+                report = ie.import_project(failure_archive, force=True)
+                pid = report['new_project_id']
+                report2 = ie.import_project(success_archive, force=True)
+                self.assertEqual(report2['new_project_id'], pid)
+                self.assertFalse(report2['complete'])
+                local = ScanTask.objects.get(project_id=pid)
+                self.assertEqual((local.is_finished, local.archived_state,
+                                  local.exit_code, local.error_message),
+                                 (0, 0, 12, 'F'))
+                self.assertEqual(task_rows(local), [])
+                self.assertTrue(report2['missing_evidence'])
+
+    def test_archive_explicit_undo_does_not_enter_local_effective_stream(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    source_project = Project.objects.create(
+                        project_name='撤销', project_hash='undo-local')
+                    source_task = ScanTask.objects.create(
+                        project_id=source_project.pk, task_name='源',
+                        target_path='book.txt', parameter_config='[]',
+                        is_finished=2, execution_attempt='src')
+                    row = VulnerabilityResult.from_match(
+                        ('book.txt', 1, '书名'), '9000', 'php')
+                    row.analysis = '源文'
+                    row.chain = []
+                    set_execution_attempt(source_task.pk, 'src')
+                    persist_results(source_task.pk, 'demo', [row],
+                                    ChainWriter(source_task.pk, None))
+                    clear_execution_attempt(source_task.pk, 'src')
+                    self.assertTrue(life.settle_success(
+                        source_task.pk, 'src').ok)
+                    source_result = ScanResultTask.objects.get(
+                        scan_task_id=source_task.pk)
+                    m.VerdictEvent.objects.create(
+                        vul_id=source_result.pk, old_status='',
+                        new_status='tp', source='human', actor='甲')
+                    m.VerdictEvent.objects.create(
+                        vul_id=source_result.pk, old_status='tp',
+                        new_status='', source='undo', actor='甲')
+                    archive = ie.export_project(source_project.pk, output_dir=td)
+                    transaction.set_rollback(True)
+                local_project = Project.objects.create(
+                    project_name='撤销', project_hash='undo-local')
+                local_task = ScanTask.objects.create(
+                    project_id=local_project.pk, task_name='本地',
+                    target_path='book.txt', parameter_config='[]',
+                    is_finished=2, execution_attempt='loc')
+                row = VulnerabilityResult.from_match(
+                    ('book.txt', 1, '书名'), '9000', 'php')
+                row.analysis = '源文'
+                row.chain = []
+                set_execution_attempt(local_task.pk, 'loc')
+                persist_results(local_task.pk, 'demo', [row],
+                                ChainWriter(local_task.pk, None))
+                clear_execution_attempt(local_task.pk, 'loc')
+                self.assertTrue(life.settle_success(local_task.pk, 'loc').ok)
+                local_result = ScanResultTask.objects.get(
+                    scan_task_id=local_task.pk)
+                ScanResultTask.objects.filter(pk=local_result.pk).update(
+                    verification_status='tp', verified_by='乙')
+                m.VerdictEvent.objects.create(
+                    vul_id=local_result.pk, old_status='',
+                    new_status='tp', source='human', actor='乙')
+                report = ie.import_project(archive, force=True)
+                self.assertFalse(report['complete'])
+                self.assertTrue(report['missing_evidence'])
+                local_result.refresh_from_db()
+                self.assertEqual(local_result.verification_status, 'tp')
+                self.assertEqual(list(m.VerdictEvent.objects.filter(
+                    vul_id=local_result.pk).order_by('pk')
+                    .values_list('new_status', flat=True)), ['tp'])
+                ie.import_project(archive, force=True)
+                self.assertEqual(list(m.VerdictEvent.objects.filter(
+                    vul_id=local_result.pk).values_list('new_status',
+                                                        flat=True)), ['tp'])
+
+    def test_duplicate_primary_keys_in_vendor_and_chain_sections_are_incomplete(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    project = Project.objects.create(
+                        project_name='重复主键', project_hash='dup-pk')
+                    task = ScanTask.objects.create(
+                        project_id=project.pk, task_name='重复主键',
+                        target_path='book.txt', parameter_config='[]',
+                        is_finished=2, execution_attempt='src')
+                    rows = []
+                    for line in (1, 2):
+                        item = VulnerabilityResult.from_match(
+                            ('book.txt', line, '书名'), '9000', 'php')
+                        item.analysis = '说明%d' % line
+                        item.chain = [('note', '标题', 'book.txt', line)]
+                        rows.append(item)
+                    set_execution_attempt(task.pk, 'src')
+                    persist_results(task.pk, 'demo', rows,
+                                    ChainWriter(task.pk, None))
+                    clear_execution_attempt(task.pk, 'src')
+                    self.assertTrue(life.settle_success(task.pk, 'src').ok)
+                    update_and_new_project_vendor(
+                        project.pk, '甲', '1', 'txt', '出版')
+                    update_and_new_project_vendor(
+                        project.pk, '乙', '1', 'txt', '出版')
+                    archive = ie.export_project(project.pk, output_dir=td)
+                    transaction.set_rollback(True)
+                for section in ('vendors', 'taint_chains'):
+                    member = 'db/%s.json' % section
+                    broken = os.path.join(td, section + '.tar.gz')
+                    with tarfile.open(archive, 'r:gz') as src, \
+                            tarfile.open(broken, 'w:gz') as dst:
+                        for entry in src:
+                            if entry.name != member:
+                                dst.addfile(entry, src.extractfile(entry)
+                                            if entry.isfile() else None)
+                                continue
+                            data = json.load(src.extractfile(entry))
+                            data[-1] = data[0].copy()
+                            raw = json.dumps(data).encode('utf8')
+                            entry.size = len(raw)
+                            import io
+                            dst.addfile(entry, io.BytesIO(raw))
+                    report = ie.import_project(broken, force=False)
+                    self.assertFalse(report['complete'], section)
+                    self.assertTrue(report['missing_evidence'], section)
+
 
 class UpgradeRegressionTests(TransactionTestCase):
     def test_0035_upgrade_keeps_old_rows_and_new_tables(self):

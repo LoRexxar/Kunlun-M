@@ -581,6 +581,7 @@ def import_project(archive_path, force=False):
             reused_conflict_old_ids = set()
             reused_skip_verdict_old_ids = set()
             reused_adopt_verdicts = {}
+            conflict_task_old_ids = set()
 
             # 5a. 导入 scantasks
             for st_data in scantasks_data:
@@ -640,54 +641,49 @@ def import_project(archive_path, force=False):
                     source_state = fields.get('is_finished')
                     if has_task_mapping and source_state in (0, 1, -1):
                         local_state = reused_task.is_finished
+                        local_provisional = (
+                            local_state == 0
+                            and reused_task.archived_state in (2, 3))
                         history = reused_task.snapshot_history or ''
                         transition_reason = None
                         update_values = {}
-                        if source_state == 1 and local_state != 1:
-                            if local_state in (0, -1, 2, 3):
-                                transition_reason = '归档来源已证实成功终态，补齐历史快照'
-                                update_values = {
-                                    'is_finished': 1,
-                                    'archived_state': 1,
-                                    'archived_pid': fields.get('pid'),
-                                    'archived_execution_attempt': (
-                                        fields.get('execution_attempt') or ''),
-                                    'archived_started_at': fields.get('started_at'),
-                                    'finished_at': (fields.get('finished_at')
-                                                    or timezone.now()),
-                                    'exit_code': fields.get('exit_code', 0),
-                                    'error_message': fields.get('error_message'),
-                                    'pid': None,
-                                    'execution_attempt': '',
-                                    'dispatch_attempt': '',
-                                    'claim_expires_at': None,
-                                    'started_at': None,
-                                }
-                        elif source_state in (0, -1):
-                            if local_state in (0, -1):
-                                transition_reason = '归档来源终态更新历史快照'
-                                update_values = {
-                                    'is_finished': source_state,
-                                    'archived_state': source_state,
-                                    'archived_pid': fields.get('pid'),
-                                    'archived_execution_attempt': (
-                                        fields.get('execution_attempt') or ''),
-                                    'archived_started_at': fields.get('started_at'),
-                                    'finished_at': (fields.get('finished_at')
-                                                    or timezone.now()),
-                                    'exit_code': fields.get('exit_code'),
-                                    'error_message': fields.get('error_message'),
-                                    'pid': None,
-                                    'execution_attempt': '',
-                                    'dispatch_attempt': '',
-                                    'claim_expires_at': None,
-                                    'started_at': None,
-                                }
-                            elif local_state == 1:
+                        if local_provisional:
+                            transition_reason = '未完成归档副本补齐为来源终态'
+                            update_values = {
+                                'is_finished': source_state,
+                                'archived_state': source_state,
+                                'archived_pid': fields.get('pid'),
+                                'archived_execution_attempt': (
+                                    fields.get('execution_attempt') or ''),
+                                'archived_started_at': fields.get('started_at'),
+                                'finished_at': (fields.get('finished_at')
+                                                or timezone.now()),
+                                'exit_code': (fields.get('exit_code')
+                                              if source_state != 1 else
+                                              fields.get('exit_code', 0)),
+                                'error_message': fields.get('error_message'),
+                                'pid': None,
+                                'execution_attempt': '',
+                                'dispatch_attempt': '',
+                                'claim_expires_at': None,
+                                'started_at': None,
+                            }
+                        else:
+                            if local_state == 1 and source_state == 1:
+                                same_terminal = True
+                            else:
+                                same_terminal = (
+                                    local_state == source_state
+                                    and (reused_task.exit_code or None)
+                                    == (fields.get('exit_code') or None)
+                                    and (reused_task.error_message or '')
+                                    == (fields.get('error_message') or ''))
+                            if not same_terminal:
+                                conflict_task_old_ids.add(int(old_sid))
                                 missing_evidence.append({
                                     'old_task_id': old_sid,
                                     'new_task_id': reused_task.pk,
-                                    'reason': '归档终态与本地成功终态冲突，保留本地状态',
+                                    'reason': '归档终态与本地终态冲突，保留本地状态',
                                 })
                         if update_values:
                             entry = {
@@ -801,16 +797,25 @@ def import_project(archive_path, force=False):
                             missing_sections.append('ai_triages')
                     break
             archive_event_old_ids = set()
+            archive_undo_old_ids = set()
             for e_data in verdict_events_data:
                 if isinstance(e_data, dict) and e_data.get('vul_id') is not None:
                     try:
-                        archive_event_old_ids.add(int(e_data.get('vul_id')))
+                        event_vid = int(e_data.get('vul_id'))
+                        archive_event_old_ids.add(event_vid)
+                        if (e_data.get('source') == 'undo'
+                                or (not (e_data.get('new_status') or '')
+                                    and (e_data.get('old_status') or ''))):
+                            archive_undo_old_ids.add(event_vid)
                     except (TypeError, ValueError):
                         pass
             for r_data in results_data:
                 fields = _dict_to_model_fields(r_data)
                 old_rid = fields.pop('id', None)
                 old_scan_id = fields.pop('scan_task_id', None)
+                if (old_scan_id is not None
+                        and int(old_scan_id) in conflict_task_old_ids):
+                    continue
                 old_result_project = fields.get('scan_project_id') or old_project_id
                 old_hash = fields.get('vul_hash') or ''
                 stored_code = fields.get('source_code', '') or ''
@@ -850,7 +855,19 @@ def import_project(archive_path, force=False):
                         existing_result = matches[0]
                         archive_status = fields.get('verification_status') or ''
                         local_status = existing_result.verification_status or ''
-                        if (local_status and archive_status
+                        old_rid_int = int(old_rid)
+                        local_has_events = VerdictEvent.objects.filter(
+                            vul_id=existing_result.id).exists()
+                        archive_explicit_undo = (
+                            not archive_status
+                            and old_rid_int in archive_undo_old_ids)
+                        if archive_explicit_undo:
+                            reused_skip_verdict_old_ids.add(old_rid_int)
+                            missing_evidence.append({
+                                'result_id': existing_result.id,
+                                'reason': '归档来源已显式撤销，不并入本地有效判定事件流',
+                            })
+                        elif (local_status and archive_status
                                 and local_status != archive_status):
                             reused_conflict_old_ids.add(int(old_rid))
                             warnings.append(
@@ -863,10 +880,9 @@ def import_project(archive_path, force=False):
                         elif local_status and archive_status:
                             reused_skip_verdict_old_ids.add(int(old_rid))
                         elif (not local_status and archive_status
-                              and int(old_rid) in archive_event_old_ids
+                              and old_rid_int in archive_event_old_ids
                               and audit_history_included):
-                            if VerdictEvent.objects.filter(
-                                    vul_id=existing_result.id).exists():
+                            if local_has_events:
                                 reused_conflict_old_ids.add(int(old_rid))
                                 warnings.append(
                                     '结果 {} 本地已有判定历史或显式撤销，保留本地判定'.format(
@@ -885,11 +901,18 @@ def import_project(archive_path, force=False):
                                     'is_unconfirm': bool(fields.get('is_unconfirm')),
                                 }
                         elif (not local_status and archive_status
-                              and int(old_rid) not in archive_event_old_ids):
+                              and old_rid_int not in archive_event_old_ids):
                             reused_conflict_old_ids.add(int(old_rid))
                             missing_evidence.append({
                                 'result_id': existing_result.id,
                                 'reason': '归档判定缺少可回放历史证据，保留本地判定',
+                            })
+                        elif (local_status and not archive_status
+                              and old_rid_int in archive_event_old_ids):
+                            reused_conflict_old_ids.add(int(old_rid))
+                            missing_evidence.append({
+                                'result_id': existing_result.id,
+                                'reason': '归档判定历史与本地当前判定冲突，保留本地判定',
                             })
                         result_id_map[int(old_rid)] = existing_result.id
                         imported_results[int(old_rid)] = existing_result
@@ -1189,13 +1212,27 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} newevilfuncs".format(len(newevilfuncs_data)))
 
-        # 5d. 导入 vendors
+            # 5d. 导入 vendors
+            seen_vendor_ids = set()
             for v_data in vendors_data:
                 vendors_processed += 1
                 raw_vendor = v_data if isinstance(v_data, dict) else {}
                 source_has_published_field = 'published_task_id' in raw_vendor
                 fields = _dict_to_model_fields(v_data)
                 old_vid = fields.pop('id', None)
+                if old_vid is not None:
+                    try:
+                        old_vid_key = int(old_vid)
+                    except (TypeError, ValueError):
+                        old_vid_key = None
+                    if old_vid_key is not None:
+                        if old_vid_key in seen_vendor_ids:
+                            missing_evidence.append({
+                                'vendor_id': old_vid_key,
+                                'reason': '归档组件分节出现重复主键，未冒认为不同记录',
+                            })
+                            continue
+                        seen_vendor_ids.add(old_vid_key)
                 old_published = fields.pop('published_task_id', 0) or 0
                 fields['project_id'] = new_project_id
                 fields['hash'] = ''  # 让 save() 重新计算
@@ -1370,17 +1407,32 @@ def import_project(archive_path, force=False):
         missing_chain_refs = 0
         if taint_chains_data:
             step_counter = {}
+            seen_chain_ids = set()
             for tc_data in taint_chains_data:
                 fields = _dict_to_model_fields(tc_data)
+                old_tc_id = fields.pop('id', None)
                 old_scan_task = fields.pop('scan_task', None)
                 old_vul_result = fields.pop('vul_result', None)
+                tc_rows_processed += 1
+                if old_tc_id is not None:
+                    try:
+                        old_tc_key = int(old_tc_id)
+                    except (TypeError, ValueError):
+                        old_tc_key = None
+                    if old_tc_key is not None:
+                        if old_tc_key in seen_chain_ids:
+                            missing_evidence.append({
+                                'taint_chain_id': old_tc_key,
+                                'reason': '归档关联分节出现重复主键，未冒认为不同记录',
+                            })
+                            continue
+                        seen_chain_ids.add(old_tc_key)
                 # 映射到新 ID
                 new_scan_task = scan_id_map.get(int(old_scan_task) if old_scan_task else 0, 0)
                 new_vul_result = result_id_map.get(int(old_vul_result) if old_vul_result else 0, 0)
                 if not new_vul_result:
                     missing_chain_refs += 1
                     continue
-                tc_rows_processed += 1
                 if (old_vul_result is not None
                         and int(old_vul_result) in reused_result_old_ids
                         and TaintChain.objects.filter(
