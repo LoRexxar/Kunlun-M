@@ -40,42 +40,11 @@ def release_slot(task_id, claim=None):
     """任务结束、失败或取消后释放其槽位；仅清除仍由该任务持有的槽位。"""
     if not task_id or not _slots_ready():
         return
-    query = ScanSlot.objects.filter(task_id=int(task_id))
-    if claim is not None:
-        query = query.filter(claim=str(claim))
-    query.update(task_id=None, claim='')
-
-
-def _ensure_slots(max_concurrency):
-    for index in range(max_concurrency):
-        try:
-            ScanSlot.objects.get_or_create(slot=index)
-        except Exception:
-            pass
-
-
-def _release_stale_slots():
-    if not _slots_ready():
-        return
-    running = {task.pk: task for task in ScanTask.objects.filter(
-        is_finished=2, started_at__isnull=False)}
-    for slot in ScanSlot.objects.exclude(task_id__isnull=True):
-        task = running.get(slot.task_id)
-        if task is None or not owns_claim(task):
-            ScanSlot.objects.filter(pk=slot.pk, task_id=slot.task_id).update(
-                task_id=None, claim='')
-
-
-def _adopt_unslotted_runs(max_concurrency):
-    if not _slots_ready():
-        return
-    for task in ScanTask.objects.filter(is_finished=2, started_at__isnull=False):
-        if not owns_claim(task) or ScanSlot.objects.filter(task_id=task.pk).exists():
-            continue
-        for index in range(max_concurrency):
-            if ScanSlot.objects.filter(slot=index, task_id__isnull=True).update(
-                    task_id=task.pk, claim=str(task.started_at.timestamp())):
-                break
+    from web.index.task_lifecycle import lock_capacity, _release_slot_in_tx
+    from django.db import transaction
+    with transaction.atomic():
+        lock_capacity()
+        _release_slot_in_tx(task_id,claim)
 
 
 class _NoSlotAvailable(Exception):
@@ -139,20 +108,13 @@ def try_dispatch():
     _reap_dead_processes()
     if not _slots_ready():
         return 0
-    _release_stale_slots()
-
-    max_concurrency = int(getattr(settings, "WEB_SCAN_MAX_CONCURRENCY", 1) or 1)
-    max_concurrency = max(1, max_concurrency)
-    _ensure_slots(max_concurrency)
-    _adopt_unslotted_runs(max_concurrency)
-    slots = ScanSlot.objects.filter(slot__lt=max_concurrency, task_id__isnull=True).count()
-    if slots <= 0:
-        return 0
+    max_concurrency = max(1,int(getattr(settings,'WEB_SCAN_MAX_CONCURRENCY',1) or 1))
+    slots = max_concurrency
 
     started = 0
     queued = ScanTask.objects.filter(is_finished=3, started_at=None, pid=None).exclude(
         options_json__in=["", "{}"]).exclude(options_json=None).order_by("id")
-    for task in queued.iterator():
+    for task in list(queued):
         if started >= slots:
             break
         try:

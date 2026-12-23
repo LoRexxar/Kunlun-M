@@ -32,13 +32,38 @@ def _release_slot_in_tx(task_id, claim=None):
     return query.update(task_id=None, claim='')
 
 
-def _ensure_slots(max_concurrency):
-    for index in range(max(1, int(max_concurrency or 1))):
-        try:
-            with transaction.atomic():
-                ScanSlot.objects.get_or_create(slot=index)
-        except Exception:
-            pass
+def lock_capacity():
+    from django.db import connection
+    from django.db.models import F
+    if connection.vendor=='sqlite':
+        ScanSlot.objects.filter(slot=0).update(claim=F('claim'))
+    ScanSlot.objects.select_for_update().get_or_create(slot=0)
+
+
+def reconcile_slots(limit):
+    from web.index.scan_dispatcher import owns_claim
+    for n in range(1,limit):
+        ScanSlot.objects.get_or_create(slot=n)
+    active = {t.pk:t for t in ScanTask.objects.filter(
+        is_finished=2,started_at__isnull=False).order_by('pk') if owns_claim(t)}
+    occupied = set()
+    for slot in ScanSlot.objects.exclude(task_id=None).order_by('slot'):
+        task = active.get(slot.task_id)
+        if task and slot.claim==_claim_marker(task.started_at):
+            occupied.add(task.pk)
+        elif not task and ScanTask.objects.filter(pk=slot.task_id,is_finished=2,
+                                                  dispatch_attempt__gt='').exists():
+            occupied.add(slot.task_id)
+        else:
+            ScanSlot.objects.filter(pk=slot.pk,task_id=slot.task_id,claim=slot.claim).update(
+                task_id=None,claim='')
+    for pk in active.keys()-occupied:
+        free = ScanSlot.objects.filter(slot__lt=limit,task_id=None).order_by('slot').first()
+        if not free:
+            break
+        ScanSlot.objects.filter(pk=free.pk,task_id=None).update(
+            task_id=pk,claim=_claim_marker(active[pk].started_at))
+    return len(occupied | active.keys())
 
 
 def _claim_marker(started_at):
@@ -87,6 +112,9 @@ def _claim_task_once(task_id, started_at=None, options=None, max_concurrency=1):
     marker = _claim_marker(started_at)
     try:
         with transaction.atomic():
+            lock_capacity()
+            if reconcile_slots(max_concurrency)>=max_concurrency:
+                return LifecycleResult(False,'no_slot',task.pk)
             updated = ScanTask.objects.filter(
                 pk=task.pk, is_finished=3, started_at__isnull=True,
                 pid__isnull=True, options_json=task.options_json,
@@ -98,7 +126,6 @@ def _claim_task_once(task_id, started_at=None, options=None, max_concurrency=1):
             )
             if not updated:
                 return LifecycleResult(False, 'conflict', task.pk)
-            _ensure_slots(max_concurrency)
             try:
                 claimed = False
                 for index in range(max_concurrency):
@@ -219,6 +246,7 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
     task_id = int(task_id)
     now = timezone.now()
     with transaction.atomic():
+        lock_capacity()
         task = ScanTask.objects.select_for_update().filter(pk=task_id).first()
         if task is None:
             return LifecycleResult(False, 'not_found', task_id)
@@ -294,6 +322,7 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
     task_id = int(task_id)
     now = timezone.now()
     with transaction.atomic():
+        lock_capacity()
         task = ScanTask.objects.select_for_update().filter(pk=task_id).first()
         if task is None:
             return LifecycleResult(False, 'not_found', task_id)
@@ -390,6 +419,7 @@ def recover_task(task_id, *, now=None):
     now = now or timezone.now()
     timeout = int(getattr(settings, 'WEB_SCAN_CLAIM_TIMEOUT_SECONDS', 600) or 600)
     with transaction.atomic():
+        lock_capacity()
         task = ScanTask.objects.select_for_update().filter(pk=task_id).first()
         if task is None or task.is_finished != 2 or not owns_claim(task):
             return LifecycleResult(False, 'not_recoverable', task_id)
