@@ -60,14 +60,17 @@ def task_row(task, result_id):
     return _decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
 
 
-def task_result_counts(task_ids):
+def task_result_counts(task_ids, tasks=None):
     """批量计算任务列表计数，口径与 task_rows 证据归属、项目范围和活跃筛选一致。"""
     ids = [int(x) for x in task_ids]
     if not ids:
         return {}
     from web.index.models import ScanTask, ScanResultTask, get_scantask_project_id_readonly
-    tasks = {t.pk: t for t in ScanTask.objects.filter(pk__in=ids).only(
-        'pk', 'project_id')}
+    if tasks is not None:
+        task_map = {t.pk: t for t in tasks}
+    else:
+        task_map = {t.pk: t for t in ScanTask.objects.filter(pk__in=ids).only(
+            'pk', 'project_id')}
     receipts = defaultdict(set)
     for tid, rid in ResultAnalysis.objects.filter(
             task_id__in=ids).values_list('task_id', 'result_id'):
@@ -86,7 +89,7 @@ def task_result_counts(task_ids):
     ).values('id', 'scan_task_id', 'scan_project_id', 'verification_status'))
     result = {}
     for tid in ids:
-        task = tasks.get(tid)
+        task = task_map.get(tid)
         if task is None:
             result[tid] = (0, 0)
             continue

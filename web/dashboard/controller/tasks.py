@@ -28,7 +28,10 @@ from web.index.controller import login_or_token_required
 from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, VendorVulns, Rules, FrameworkTamper, NewEvilFunc, Project, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id, get_and_check_evil_func, check_and_new_project_id
+from web.index.models import (get_and_check_scantask_project_id,
+                              get_scantask_project_id_readonly,
+                              get_and_check_evil_func, check_and_new_project_id,
+                              resolve_tasks_project_ids_readonly)
 from web.task_results import SCOPE_NOTE, task_result_counts, task_rows
 
 
@@ -49,12 +52,16 @@ class TaskListView(TemplateView):
         if page*50 > task_count:
             page = 1
 
-        rows = ScanTask.objects.all().order_by('-id')[(page-1)*50: page*50]
+        rows = list(ScanTask.objects.all().order_by('-id')[(page-1)*50: page*50])
 
         # 批量获取每个任务的扫描结果：总数 + 已确认数
         task_ids = [t.id for t in rows]
         from django.db.models import Count, Q
-        counts = task_result_counts(task_ids)
+        counts = task_result_counts(task_ids, tasks=rows)
+        project_ids = resolve_tasks_project_ids_readonly(rows)
+        project_names = dict(Project.objects.filter(
+            pk__in={pid for pid in project_ids.values() if pid}).values_list(
+            'id', 'project_name'))
 
         # 状态计数（快速过滤 chips 用）
         from django.db.models import Value, IntegerField
@@ -76,10 +83,8 @@ class TaskListView(TemplateView):
             task.parameter_config = del_sensitive_for_config(task.parameter_config)
             task.result_count, task.verified_count = counts.get(task.id, (0, 0))
 
-            project_id = get_and_check_scantask_project_id(task.id)
-            project = Project.objects.filter(id=project_id).first()
-
-            task.project_name = project.project_name if project else '-'
+            project_id = project_ids.get(task.id, 0)
+            task.project_name = project_names.get(project_id, '-')
 
             # 预计算耗时（秒）与是否运行中（模板无减法）
             task.is_running = (task.is_finished == 2)
@@ -316,7 +321,7 @@ class TaskDetailView(View):
         if 'token' in request.GET:
             visit_token = request.GET['token']
 
-        project_id = get_and_check_scantask_project_id(task.id)
+        project_id = get_scantask_project_id_readonly(task)
         project = Project.objects.filter(id=project_id).first()
 
         taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 else []
