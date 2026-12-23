@@ -26,6 +26,7 @@ import uuid
 from datetime import datetime
 
 from django.db import connection, transaction
+from django.db.models import Q
 from django.db.models.fields import DateTimeField
 from django.utils import timezone
 
@@ -522,6 +523,7 @@ def import_project(archive_path, force=False):
             reuse_existing = bool(
                 force and existing
                 and old_project_hash == existing.project_hash)
+            force_merge_origin = bool(force)
             reused_result_old_ids = set()
             reused_conflict_old_ids = set()
 
@@ -572,7 +574,7 @@ def import_project(archive_path, force=False):
                 fields['project_id'] = new_project_id
                 fields['visit_token'] = str(uuid.uuid4())
                 fields['source_run_id'] = (
-                    origin_key if (reuse_existing and origin_key)
+                    origin_key if ((reuse_existing or force_merge_origin) and origin_key)
                     else uuid.uuid4().hex)
                 if reused_task is not None:
                     scan_id_map[int(old_sid)] = reused_task.id
@@ -586,7 +588,7 @@ def import_project(archive_path, force=False):
                                 'old_task_id': old_sid,
                             })
                     continue
-                if reuse_existing and not origin_key:
+                if (reuse_existing or force_merge_origin) and not origin_key:
                     warnings.append(
                         '任务 {} 缺少可验证的来源运行身份，已安全创建独立任务'.format(
                             old_sid))
@@ -625,7 +627,8 @@ def import_project(archive_path, force=False):
                 new_st = ScanTask.objects.create(**fields)
                 if old_sid is not None:
                     scan_id_map[int(old_sid)] = new_st.id
-                if reuse_existing and old_sid is not None and origin_key:
+                if ((reuse_existing or force_merge_origin)
+                        and old_sid is not None and origin_key):
                     ImportTaskMap.objects.update_or_create(
                         project_id=new_project_id,
                         source_run_key=origin_key,
@@ -999,14 +1002,65 @@ def import_project(archive_path, force=False):
 
             # 5d. 导入 vendors
             for v_data in vendors_data:
+                raw_vendor = v_data if isinstance(v_data, dict) else {}
+                source_has_published_field = 'published_task_id' in raw_vendor
                 fields = _dict_to_model_fields(v_data)
                 old_vid = fields.pop('id', None)
+                old_published = fields.pop('published_task_id', 0) or 0
                 fields['project_id'] = new_project_id
                 fields['hash'] = ''  # 让 save() 重新计算
-                if (reuse_existing and ProjectVendors.objects.filter(
-                        project_id=new_project_id, name=fields.get('name'),
-                        language=fields.get('language'),
-                        source=fields.get('source')).exists()):
+                mapped_published = 0
+                if old_published:
+                    try:
+                        old_published_int = int(old_published)
+                    except (TypeError, ValueError):
+                        old_published_int = 0
+                    if old_published_int:
+                        mapped_task = scan_id_map.get(old_published_int)
+                        if mapped_task:
+                            mapped_published = int(mapped_task)
+                        else:
+                            missing_evidence.append({
+                                'vendor': fields.get('name'),
+                                'old_published_task_id': old_published_int,
+                                'reason': '归档组件发布任务缺少本地映射，未冒认同号任务',
+                            })
+                fields['published_task_id'] = mapped_published
+                vendor_query = ProjectVendors.objects.filter(
+                    project_id=new_project_id, name=fields.get('name'),
+                    language=fields.get('language'))
+                source_value = fields.get('source')
+                if source_value:
+                    vendor_query = vendor_query.filter(source=source_value)
+                else:
+                    vendor_query = vendor_query.filter(
+                        Q(source__isnull=True) | Q(source=''))
+                existing_vendor = vendor_query.first()
+                if existing_vendor is not None:
+                    # 旧包没有发布来源字段时，不覆盖本地可能更新的现有声明。
+                    if not source_has_published_field or not mapped_published:
+                        continue
+                    existing_published = int(
+                        existing_vendor.published_task_id or 0)
+                    if existing_published and mapped_published <= existing_published:
+                        # 晚到旧包或同一来源运行不得回退目标库较新声明。
+                        continue
+                    changed = False
+                    version = fields.get('version')
+                    if version != 'unknown' and existing_vendor.version != version:
+                        existing_vendor.version = version
+                        changed = True
+                    if fields.get('ext') and not existing_vendor.ext:
+                        existing_vendor.ext = fields.get('ext')
+                        changed = True
+                    if (existing_vendor.published_task_id != mapped_published):
+                        existing_vendor.published_task_id = mapped_published
+                        changed = True
+                    if changed:
+                        try:
+                            existing_vendor.save()
+                        except Exception as e:
+                            logger.debug("[IMPORT] Skip vendor update: {}".format(e))
                     continue
                 try:
                     ProjectVendors.objects.create(**fields)
