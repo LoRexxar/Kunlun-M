@@ -272,7 +272,9 @@ class TaskVendorsApiView(View):
                         item['language'], source_value)),
                     'published_task_id': task_id,
                 })
-            history_status = 'available'
+            history_status = (
+                'available' if scantask.vendor_snapshot_valid is True
+                else 'partial')
         else:
             pvs = []
             history_status = (

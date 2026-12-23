@@ -434,6 +434,96 @@ class ArchiveAndHistoryTests(TestCase):
                     self.assertFalse(report['complete'], section)
                     self.assertTrue(report['missing_evidence'], section)
 
+    def test_single_task_two_vendors_snapshot_unique_and_partial_api(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+
+            def build(project_hash):
+                with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                    with transaction.atomic():
+                        project = Project.objects.create(
+                            project_name='多组件', project_hash=project_hash)
+                        task = ScanTask.objects.create(
+                            project_id=project.pk, task_name='多组件任务',
+                            target_path='multi-vendor', parameter_config='[]',
+                            is_finished=2)
+                        token = 'exec-multi'
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt=token)
+                        set_execution_attempt(task.pk, token)
+                        ctx = set_active_execution_task(task.pk)
+                        try:
+                            update_and_new_project_vendor(
+                                project.pk, '书库', '1', 'txt', '目录')
+                            update_and_new_project_vendor(
+                                project.pk, '封面', '1', 'txt', '目录')
+                        finally:
+                            reset_active_execution_task(ctx)
+                            clear_execution_attempt(task.pk, token)
+                        self.assertTrue(life.settle_success(task.pk, token).ok)
+                        raw = ie.export_project(project.pk, output_dir=td)
+                        copy_path = os.path.join(td, project_hash + '.tar.gz')
+                        shutil.copyfile(raw, copy_path)
+                        transaction.set_rollback(True)
+                return copy_path
+
+            def tamper(archive, mode, name):
+                out = os.path.join(td, name + '.tar.gz')
+                member = 'db/task_vendor_snapshots.json'
+                with tarfile.open(archive, 'r:gz') as src, \
+                        tarfile.open(out, 'w:gz') as dst:
+                    for entry in src:
+                        if entry.name != member:
+                            dst.addfile(entry, src.extractfile(entry)
+                                        if entry.isfile() else None)
+                            continue
+                        rows = json.load(src.extractfile(entry))
+                        if mode == 'duplicate':
+                            rows[1] = rows[0].copy()
+                        else:
+                            rows = rows[:1]
+                        data = json.dumps(rows).encode('utf8')
+                        entry.size = len(data)
+                        import io
+                        dst.addfile(entry, io.BytesIO(data))
+                return out
+
+            def api_state(task):
+                request = RequestFactory().get('/?apitoken=local-test')
+                request.user = SimpleNamespace(is_authenticated=True)
+                with patch('web.index.controller.API_TOKEN', 'local-test'):
+                    payload = json.loads(TaskVendorsApiView.get(
+                        request, task.pk).content)
+                return payload['history_status'], len(payload['message'])
+
+            for mode, hash_name in (
+                    ('duplicate', 'multi-dup'), ('short', 'multi-short')):
+                archive = build(hash_name)
+                broken = tamper(archive, mode, hash_name + '-broken')
+                report = ie.import_project(broken, force=False)
+                self.assertFalse(report['complete'], mode)
+                task = ScanTask.objects.get(project_id=report['new_project_id'])
+                self.assertIsNot(task.vendor_snapshot_valid, True)
+                status, count = api_state(task)
+                self.assertEqual((status, count), ('partial', 1), mode)
+
+            full = build('multi-full')
+            short = tamper(full, 'short', 'multi-full-short')
+            report = ie.import_project(full, force=True)
+            pid = report['new_project_id']
+            self.assertTrue(report['complete'])
+            task = ScanTask.objects.get(project_id=pid)
+            self.assertEqual(api_state(task), ('available', 2))
+            report2 = ie.import_project(short, force=True)
+            self.assertEqual(report2['new_project_id'], pid)
+            self.assertFalse(report2['complete'])
+            task.refresh_from_db()
+            self.assertIs(task.vendor_snapshot_valid, True)
+            self.assertEqual(api_state(task), ('available', 2))
+            self.assertEqual(TaskVendorSnapshot.objects.filter(
+                task_id=task.pk).count(), 2)
+
 
 class UpgradeRegressionTests(TransactionTestCase):
     def test_0035_upgrade_keeps_old_rows_and_new_tables(self):

@@ -1319,6 +1319,8 @@ def import_project(archive_path, force=False):
             logger.info("[IMPORT]   Imported {} vendors".format(len(vendors_data)))
 
             raw_snapshot_counts = {}
+            seen_snapshot_ids = set()
+            seen_snapshot_identities = set()
             for s_data in vendor_snapshots_data:
                 if isinstance(s_data, dict) and s_data.get('task_id') is not None:
                     try:
@@ -1327,6 +1329,31 @@ def import_project(archive_path, force=False):
                         continue
                     raw_snapshot_counts[old_tid] = (
                         raw_snapshot_counts.get(old_tid, 0) + 1)
+                    old_snapshot_id = s_data.get('id')
+                    if old_snapshot_id is not None:
+                        try:
+                            old_snapshot_id = int(old_snapshot_id)
+                        except (TypeError, ValueError):
+                            old_snapshot_id = None
+                    if old_snapshot_id is not None:
+                        if old_snapshot_id in seen_snapshot_ids:
+                            missing_evidence.append({
+                                'vendor_snapshot_id': old_snapshot_id,
+                                'old_task_id': old_tid,
+                                'reason': '历史组件快照重复主键，未冒认为不同明细',
+                            })
+                        seen_snapshot_ids.add(old_snapshot_id)
+                    identity = (
+                        old_tid, s_data.get('name'),
+                        s_data.get('language') or '',
+                        (s_data.get('source') or '').strip())
+                    if identity in seen_snapshot_identities:
+                        missing_evidence.append({
+                            'old_task_id': old_tid,
+                            'name': s_data.get('name'),
+                            'reason': '历史组件快照唯一身份重复，未冒认为不同明细',
+                        })
+                    seen_snapshot_identities.add(identity)
             imported_snapshot_tasks = set()
             for s_data in vendor_snapshots_data:
                 fields = _dict_to_model_fields(s_data)
@@ -1382,6 +1409,17 @@ def import_project(archive_path, force=False):
                             'expected': expected_count,
                             'actual': raw_count,
                             'reason': '历史组件快照数量与清单不一致',
+                        })
+                        continue
+                    local_snapshot_count = TaskVendorSnapshot.objects.filter(
+                        task_id=mapped_task).count()
+                    if local_snapshot_count != expected_count:
+                        missing_evidence.append({
+                            'old_task_id': old_tid,
+                            'new_task_id': mapped_task,
+                            'expected': expected_count,
+                            'actual': local_snapshot_count,
+                            'reason': '历史组件快照本地唯一身份数量与清单不一致',
                         })
                         continue
                     ScanTask.objects.filter(pk=mapped_task).update(
