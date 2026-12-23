@@ -294,6 +294,13 @@ def export_project(project_id_or_name, output_dir=None):
 
     # 4. 构造 manifest
     now = datetime.utcnow()
+    vendor_snapshot_counts = {}
+    for snapshot in vendor_snapshots:
+        key = str(snapshot.task_id)
+        vendor_snapshot_counts[key] = vendor_snapshot_counts.get(key, 0) + 1
+    for st in scantasks:
+        if st.vendor_snapshot_valid is True:
+            vendor_snapshot_counts.setdefault(str(st.id), 0)
     manifest = {
         "version": EXPORT_VERSION,
         "exported_at": now.isoformat(),
@@ -312,6 +319,7 @@ def export_project(project_id_or_name, output_dir=None):
         "newevilfunc_count": len(newevilfuncs),
         "vendor_count": len(vendors),
         "vendor_snapshot_count": len(vendor_snapshots),
+        "vendor_snapshot_counts": vendor_snapshot_counts,
         "taint_chain_rows": len(taint_chains),
         "verdict_events_count": len(verdict_events),
         "graph_files": len(workspace_files),
@@ -717,6 +725,7 @@ def import_project(archive_path, force=False):
                         'old_task_id': old_sid,
                         'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
                     })
+                fields['vendor_snapshot_valid'] = None
                 source_state = fields.get('is_finished')
                 fields['archived_state'] = source_state
                 fields['archived_pid'] = fields.get('pid')
@@ -1180,7 +1189,7 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} newevilfuncs".format(len(newevilfuncs_data)))
 
-            # 5d. 导入 vendors
+        # 5d. 导入 vendors
             for v_data in vendors_data:
                 vendors_processed += 1
                 raw_vendor = v_data if isinstance(v_data, dict) else {}
@@ -1272,6 +1281,16 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} vendors".format(len(vendors_data)))
 
+            raw_snapshot_counts = {}
+            for s_data in vendor_snapshots_data:
+                if isinstance(s_data, dict) and s_data.get('task_id') is not None:
+                    try:
+                        old_tid = int(s_data.get('task_id'))
+                    except (TypeError, ValueError):
+                        continue
+                    raw_snapshot_counts[old_tid] = (
+                        raw_snapshot_counts.get(old_tid, 0) + 1)
+            imported_snapshot_tasks = set()
             for s_data in vendor_snapshots_data:
                 fields = _dict_to_model_fields(s_data)
                 old_id = fields.pop('id', None)
@@ -1300,6 +1319,48 @@ def import_project(archive_path, force=False):
                     TaskVendorSnapshot.objects.filter(pk=snapshot.pk).update(
                         created_at=created_at)
                 vendor_snapshots_imported += 1
+                imported_snapshot_tasks.add(mapped_task)
+
+            snapshot_manifest_counts = manifest.get("vendor_snapshot_counts")
+            if isinstance(snapshot_manifest_counts, dict):
+                expected_snapshot_tasks = {}
+                for key, count in snapshot_manifest_counts.items():
+                    try:
+                        expected_snapshot_tasks[int(key)] = int(count)
+                    except (TypeError, ValueError):
+                        continue
+                for old_tid, expected_count in expected_snapshot_tasks.items():
+                    mapped_task = scan_id_map.get(old_tid)
+                    raw_count = raw_snapshot_counts.get(old_tid, 0)
+                    if not mapped_task:
+                        missing_evidence.append({
+                            'old_task_id': old_tid,
+                            'reason': '历史组件快照清单任务缺少本地映射',
+                        })
+                        continue
+                    if raw_count != expected_count:
+                        missing_evidence.append({
+                            'old_task_id': old_tid,
+                            'new_task_id': mapped_task,
+                            'expected': expected_count,
+                            'actual': raw_count,
+                            'reason': '历史组件快照数量与清单不一致',
+                        })
+                        continue
+                    ScanTask.objects.filter(pk=mapped_task).update(
+                        vendor_snapshot_valid=True)
+                for old_tid, raw_count in raw_snapshot_counts.items():
+                    if old_tid in expected_snapshot_tasks:
+                        continue
+                    if raw_count:
+                        missing_evidence.append({
+                            'old_task_id': old_tid,
+                            'reason': '历史组件快照清单未声明该任务',
+                        })
+            elif imported_snapshot_tasks:
+                ScanTask.objects.filter(
+                    pk__in=list(imported_snapshot_tasks)).update(
+                    vendor_snapshot_valid=True)
 
         # 事务结束，以下 TaintChain 和 workspace 操作不在 Django 事务中
 

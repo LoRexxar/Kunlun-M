@@ -198,6 +198,70 @@ class ArchiveAndHistoryTests(TestCase):
         self.assertEqual(ScanSlot.objects.filter(task_id=task.pk).count(), 0)
         self.assertEqual(ScanTask.objects.get(pk=task.pk).is_finished, 0)
 
+    def test_vendor_snapshot_missing_or_duplicate_rows_are_incomplete(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    project = Project.objects.create(
+                        project_name='组件缺证', project_hash='vendor-gap')
+                    for version in ('1', '2'):
+                        task = ScanTask.objects.create(
+                            project_id=project.pk, task_name='组件' + version,
+                            target_path='vendor-gap', parameter_config='[]',
+                            is_finished=2)
+                        token = 'exec-' + version
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt=token)
+                        set_execution_attempt(task.pk, token)
+                        ctx = set_active_execution_task(task.pk)
+                        try:
+                            update_and_new_project_vendor(
+                                project.pk, 'book', version, 'txt', 'lib')
+                        finally:
+                            reset_active_execution_task(ctx)
+                            clear_execution_attempt(task.pk, token)
+                        self.assertTrue(life.settle_success(task.pk, token).ok)
+                    source = ie.export_project(project.pk, output_dir=td)
+                    transaction.set_rollback(True)
+                missing = os.path.join(td, 'missing.tar.gz')
+                with tarfile.open(source, 'r:gz') as src, \
+                        tarfile.open(missing, 'w:gz') as dst:
+                    for entry in src:
+                        if entry.name == 'db/task_vendor_snapshots.json':
+                            continue
+                        dst.addfile(entry, src.extractfile(entry)
+                                    if entry.isfile() else None)
+                report = ie.import_project(missing, force=False)
+                self.assertFalse(report['complete'])
+                tasks = list(ScanTask.objects.filter(
+                    project_id=report['new_project_id']))
+                self.assertEqual(len(tasks), 2)
+                for task in tasks:
+                    request = RequestFactory().get('/?apitoken=local-test')
+                    request.user = SimpleNamespace(is_authenticated=True)
+                    with patch('web.index.controller.API_TOKEN', 'local-test'):
+                        payload = json.loads(TaskVendorsApiView.get(
+                            request, task.pk).content)
+                    self.assertNotEqual(payload['history_status'], 'empty')
+                duplicate = os.path.join(td, 'duplicate.tar.gz')
+                with tarfile.open(source, 'r:gz') as src, \
+                        tarfile.open(duplicate, 'w:gz') as dst:
+                    for entry in src:
+                        if entry.name == 'db/task_vendor_snapshots.json':
+                            rows = json.load(src.extractfile(entry))
+                            rows[1] = rows[0].copy()
+                            raw = json.dumps(rows).encode('utf8')
+                            entry.size = len(raw)
+                            import io
+                            dst.addfile(entry, io.BytesIO(raw))
+                            continue
+                        dst.addfile(entry, src.extractfile(entry)
+                                    if entry.isfile() else None)
+                report = ie.import_project(duplicate, force=False)
+                self.assertFalse(report['complete'])
+
 
 class UpgradeRegressionTests(TransactionTestCase):
     def test_0035_upgrade_keeps_old_rows_and_new_tables(self):
