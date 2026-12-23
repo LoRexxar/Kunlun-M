@@ -448,6 +448,8 @@ def test_R01_R07_assignment():
                     ScanResultTask.objects.filter(pk=r.pk).update(is_active=False)
             before = obj(t)
             t.project_id = other.project_id
+            if kind == "同时名称":
+                t.task_name = "混入名称"
             fields = ["project_id"] + (
                 {"同时名称": ["task_name"], "同时状态": ["is_finished"]}.get(kind, [])
             )
@@ -456,6 +458,12 @@ def test_R01_R07_assignment():
             if kind == "已有暂存":
                 settle(t)
             after = obj(t)
+            assert t.task_name == "甲"
+            if kind == "已停用":
+                assert not ScanResultTask.objects.get(pk=r.pk).is_active
+            elif kind != "空草稿":
+                assert len(after["可见"]) == 1 and after["审计冲突"] == 0
+                assert ScanResultTask.objects.get().scan_project_id == before["项目"]
             check(
                 "改属-" + kind,
                 t.project_id == (other.project_id if kind == "空草稿" else before["项目"]),
@@ -524,6 +532,8 @@ def test_R08_R10_batch():
             writer.append(stage.pk, [("note", "新说明", "book.txt", 1)])
         except RuntimeError:
             pass
+        else:
+            raise AssertionError("已发布暂存补写没有明确拒绝")
         stage.refresh_from_db()
         check(
             "已发布暂存不可变",
@@ -2175,6 +2185,25 @@ def test_console():
 
 
 def test_supplement():
+    keyed = task("有键补录", 1)
+
+    def record(key, text):
+        return put(keyed.pk, "9000", "php", "页:1", "书签", text, batch_key=key)
+
+    first = record("一", "首次")
+    assert record("一", "首次").pk == first.pk
+    refusal = response(lambda: record("一", "冲突"))
+    assert refusal.startswith("RuntimeError/") and record("二", "合法并列").pk == first.pk
+    notes = list(
+        ResultAnalysis.objects.filter(task_id=keyed.pk).order_by("pk").values_list("analysis", flat=True)
+    )
+    assert notes == ["首次", "合法并列"]
+    assert (
+        TaskResultStage.objects.filter(
+            task_id=keyed.pk, published=True, published_result_id=first.pk
+        ).count()
+        == 2
+    )
     row = task("成功补录", 1)
     result = add(row)
     saved = list(
@@ -2182,7 +2211,7 @@ def test_supplement():
             "published_result_id", flat=True
         )
     )
-    check("X02.直接补录", saved == [result.pk], 映射=saved)
+    check("X02.直接补录", saved == [result.pk], 映射=saved, 同键冲突=refusal, 异键说明=notes)
     active = task("生产者退出", 3)
     token = "已结束"
     assert life.start_task(active.pk, execution_attempt=token).ok
@@ -2215,6 +2244,53 @@ def test_supplement():
     check("X02.结算后生产者与显式补录", len(set(ids)) == len(ids) == 2, 迟到=late, 映射=ids)
 
 
+def test_Y05_manifest_task_ids():
+    row = task("清单与任务表", 1)
+    add(row)
+    original = pack(row, "清单原包")
+    cases = {
+        "替换": {"scan_ids": [row.pk + 999]},
+        "重复": {"scan_ids": [row.pk, row.pk]},
+        "缺项": {"scan_ids": []},
+        "数量不符": {"scan_count": 2},
+        "旧格式": {},
+    }
+    for label, changes in cases.items():
+        path = d / ("清单" + label + ".tar.gz")
+        with tarfile.open(original, "r:gz") as source, tarfile.open(path, "x:gz") as dest:
+            for member in source:
+                data = source.extractfile(member).read()
+                if member.name == "manifest.json":
+                    meta = json.loads(data)
+                    if label == "旧格式":
+                        del meta["scan_ids"]
+                    meta.update(changes)
+                    data = json.dumps(meta).encode()
+                    member.size = len(data)
+                dest.addfile(member, io.BytesIO(data))
+        if label == "旧格式":
+            preview = ie.preview_import_project(str(path), force=True)
+            report = take(str(path))
+            check(
+                "Y05." + label,
+                preview["project_id"] == report["new_project_id"] == row.project_id
+                and report["complete"],
+                恢复=summary(report),
+            )
+            continue
+        with CaptureQueriesContext(connection) as queries:
+            answers = [
+                response(lambda: action(str(path), force=True))[:100]
+                for action in (ie.preview_import_project, take)
+            ]
+        check(
+            "Y05." + label,
+            all(x.startswith("ValueError/归档引用越界") for x in answers) and not writes(queries),
+            结果=answers,
+            业务写=writes(queries),
+        )
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and name != "test_upgrade_0040":
@@ -2224,4 +2300,4 @@ if __name__ == "__main__":
     print("检查", len(evidence), "未通过", failed)
     assert set(cases.values()) <= evidence.keys()
     assert {f"H{n:02d}" for n in range(1, 10)} <= evidence.keys()
-    assert len(evidence) == 120 and not failed
+    assert len(evidence) == 125 and not failed

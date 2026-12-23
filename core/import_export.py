@@ -832,6 +832,11 @@ def validate_package_scope(meta, sections):
     def require(ok, section):
         if not ok:
             raise ValueError('归档引用越界 '+section)
+    if 'scan_ids' in meta:
+        ids = meta['scan_ids']
+        require(isinstance(ids,list) and all(type(x) is int for x in ids)
+                and len(ids)==len(tasks)==len(rows('scantasks'))
+                and set(ids)==tasks and meta.get('scan_count',len(ids))==len(ids),'清单任务')
     for r in rows('project'):
         require(r['id']==pid,'项目')
     for r in rows('scantasks'):
@@ -861,6 +866,15 @@ def validate_package_scope(meta, sections):
         require(int(r['scan_id']) in tasks,'工作区')
 
 
+def vendor_scope_issues(sections):
+    def identity(row):
+        return row.get('name'), row.get('language'), (row.get('source') or '').strip()
+    snapshots = {(s.get('task_id'),identity(s)) for s in sections.get('task_vendor_snapshots.json') or []}
+    return [dict(vendor_id=v.get('id'),reason='来源缺少对应快照')
+            for v in sections.get('vendors.json') or []
+            if v.get('published_task_id') and (v['published_task_id'],identity(v)) not in snapshots]
+
+
 def validate_tar_scope(tar):
     names = tar.getnames()
     if len(names)!=len(set(names)):
@@ -869,6 +883,10 @@ def validate_tar_scope(tar):
     sections = {k[3:]:json.load(tar.extractfile(k)) for k in names
                 if k.startswith('db/') and k.endswith('.json')}
     validate_package_scope(meta, sections)
+    tasks = {str(r['id']) for r in sections.get('scantasks.json',[])}
+    for entry in tar.getmembers():
+        if entry.name.startswith('workspace/') and entry.isfile() and entry.name.split('/')[1] not in tasks:
+            raise ValueError('归档引用越界 工作区成员')
     return meta, sections
 
 
@@ -892,6 +910,14 @@ def _verify_archive(path,manifest,sections):
     with tarfile.open(path,'r:gz') as tar:
         meta, data = validate_tar_scope(tar)
         names = {'manifest.json'} | {'db/'+k for k in sections}
+        for section,key in [('scantasks','scan_count'), ('results','result_count'),
+                ('analyses','analyses_count'), ('ai_triages','ai_triages_count'),
+                ('verdict_events','verdict_events_count'), ('newevilfuncs','newevilfunc_count'),
+                ('vendors','vendor_count'), ('task_vendor_snapshots','vendor_snapshot_count'),
+                ('taint_chains','taint_chain_rows')]:
+            rows = data.get(section+'.json', [] if section=='taint_chains' else None)
+            if not isinstance(rows,list) or len(rows)!=meta[key]:
+                raise ValueError('归档节计数错误 '+section)
         if meta!=manifest or data!=sections:
             raise ValueError('归档数据复读不一致')
         for item in meta['workspace_files']:
@@ -974,9 +1000,9 @@ def export_project(project_id_or_name, output_dir=None):
             results.append(result)
         result_ids = [r.id for r in results]
         analyses = list(ResultAnalysis.objects.filter(
-            result_id__in=result_ids).order_by('id'))
+            Q(result_id__in=result_ids)|Q(task_id__in=scan_ids)).order_by('id'))
         ai_triages = list(ResultAiTriage.objects.filter(
-            result_id__in=result_ids).order_by('id'))
+            Q(result_id__in=result_ids)|Q(task_id__in=scan_ids)|Q(source_task_id__in=scan_ids)).order_by('id'))
         def keep(rows, test, label):
             valid = []
             for x in rows:
@@ -991,7 +1017,7 @@ def export_project(project_id_or_name, output_dir=None):
                     published_result_id__in=result_ids).values_list('task_id','published_result_id').distinct()]
         pairs = {(r.scan_task_id,r.id) for r in results}
         pairs.update((r['task_id'],r['result_id']) for r in receipts)
-        analyses = keep(analyses,lambda x:x.task_id in scan_ids,'analyses')
+        analyses = keep(analyses,lambda x:x.task_id in scan_ids and x.result_id in seen_result_ids,'analyses')
         pairs.update((a.task_id,a.result_id) for a in analyses)
         taint_chains = keep(list(TaintChain.objects.filter(
             Q(scan_task__in=scan_ids)|Q(vul_result__in=result_ids)).order_by(
@@ -1818,6 +1844,10 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} results".format(results_imported))
 
+            if ScanTask.objects.filter(pk__in=list(scan_id_map.values())).exclude(
+                    project_id=new_project_id).exists() or ScanResultTask.objects.filter(
+                    pk__in=list(result_id_map.values())).exclude(scan_project_id=new_project_id).exists():
+                raise ValueError('本地归档映射项目冲突')
             # 5b2. 导入并列说明与逐条待确认状态
             analyses_imported = 0
             mapped_analyses = []
@@ -2674,9 +2704,8 @@ def preview_import_project(archive_path, force=False):
         raise ValueError("Archive not found: {}".format(archive_path))
     archive_digest = _file_digest(archive_path)
     with tarfile.open(archive_path, mode="r:gz") as tar:
-        manifest, _ = validate_tar_scope(tar)
-        scantasks_raw = tar.extractfile('db/scantasks.json')
-        scantasks_data = json.load(scantasks_raw) if scantasks_raw else []
+        manifest, sections = validate_tar_scope(tar)
+        scantasks_data = sections.get('scantasks.json',[])
     old_project_id = manifest.get('project_id')
     old_project_hash = manifest.get('project_hash')
     existing = Project.objects.filter(
@@ -2698,6 +2727,8 @@ def preview_import_project(archive_path, force=False):
     tasks = [summary for _decision, summary in plans]
     return {
         'preview': True,
+        'scope_issues': manifest.get('scope_issues',[]),
+        'missing_evidence': vendor_scope_issues(sections),
         'business_writes': 0,
         'archive_digest': archive_digest,
         'project_id': existing.id if existing else None,
