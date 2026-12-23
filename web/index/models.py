@@ -509,14 +509,20 @@ class ScanTask(models.Model):
 
     def save(self, *args, **kwargs):
         args = list(args)
-        explicit_update_fields = ('update_fields' in kwargs
-                                  or len(args) >= 4)
-        update_fields = kwargs.get('update_fields')
         if len(args) >= 4:
             update_fields = args[3]
             args = args[:3]
-            kwargs['update_fields'] = update_fields
-        if explicit_update_fields and update_fields is not None:
+            if update_fields is None:
+                kwargs.pop('update_fields', None)
+            else:
+                kwargs['update_fields'] = update_fields
+        else:
+            update_fields = kwargs.get('update_fields')
+            if 'update_fields' in kwargs and update_fields is None:
+                kwargs.pop('update_fields', None)
+        update_fields = kwargs.get('update_fields')
+        explicit_update_fields = update_fields is not None
+        if explicit_update_fields:
             update_fields = list(update_fields)
             if not update_fields:
                 return None
