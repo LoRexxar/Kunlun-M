@@ -469,6 +469,33 @@ class ScanTask(models.Model):
         if self.pk:
             old_state = ScanTask.objects.filter(pk=self.pk).values_list(
                 'is_finished', flat=True).first()
+        if self.pk and old_state in (-1, 0, 1) and self.is_finished != old_state:
+            logger.warning(
+                "[INIT] Task %s save ignored: terminal state %s cannot change to %s.",
+                self.pk, old_state, self.is_finished)
+            return None
+        if self.pk and old_state == 1 and self.is_finished == 1:
+            protected = {
+                'is_finished', 'execution_attempt', 'settled_execution_attempt',
+                'dispatch_attempt', 'claim_expires_at', 'started_at',
+                'finished_at', 'exit_code', 'error_message', 'pid',
+                'vendor_declarations', 'vendor_declaration_attempt',
+                'export_status', 'export_path', 'export_pending_path',
+                'export_digest', 'export_error', 'export_attempt',
+                'export_delivered_at',
+            }
+            update_fields = kwargs.get('update_fields')
+            if update_fields is None:
+                candidate = [f.name for f in self._meta.concrete_fields
+                             if not f.primary_key and f.name not in protected]
+            else:
+                candidate = [name for name in update_fields
+                             if name not in protected]
+            if not candidate:
+                return None
+            kwargs['update_fields'] = candidate
+            self._save_fields(*args, **kwargs)
+            return None
         if (self.pk and self.is_finished == 1 and old_state is not None
                 and old_state != 1):
             from web.index.task_lifecycle import settle_success

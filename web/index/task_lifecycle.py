@@ -3,11 +3,12 @@
 import json
 import os
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.utils import timezone
 
 from web.index.models import (ScanSlot, ScanTask, current_execution_attempt,
@@ -31,11 +32,42 @@ def _release_slot_in_tx(task_id, claim=None):
     return query.update(task_id=None, claim='')
 
 
+def _ensure_slots(max_concurrency):
+    for index in range(max(1, int(max_concurrency or 1))):
+        try:
+            with transaction.atomic():
+                ScanSlot.objects.get_or_create(slot=index)
+        except Exception:
+            pass
+
+
 def _claim_marker(started_at):
     return str(started_at.timestamp()) if started_at else ''
 
 
-def claim_task(task_id, started_at=None, options=None, max_concurrency=1):
+def _claim_matches(task, claim):
+    if claim is None or task.started_at is None:
+        return False
+    marker = task.started_at.timestamp()
+    if isinstance(claim, (int, float)):
+        return abs(float(claim) - marker) <= 1e-6
+    try:
+        return abs(float(claim) - marker) <= 1e-6
+    except (TypeError, ValueError):
+        return claim == task.started_at
+
+
+def _has_dispatch_claim(task):
+    if task.dispatch_attempt or task.claim_expires_at:
+        return True
+    try:
+        options = json.loads(task.options_json or '{}')
+    except (TypeError, ValueError):
+        return False
+    return isinstance(options, dict) and options.get('_dispatch_claim') is not None
+
+
+def _claim_task_once(task_id, started_at=None, options=None, max_concurrency=1):
     from Kunlun_M import settings
     task = ScanTask.objects.filter(pk=int(task_id)).first()
     if task is None:
@@ -66,8 +98,8 @@ def claim_task(task_id, started_at=None, options=None, max_concurrency=1):
             )
             if not updated:
                 return LifecycleResult(False, 'conflict', task.pk)
+            _ensure_slots(max_concurrency)
             try:
-                ScanSlot.objects.get_or_create(slot=0)
                 claimed = False
                 for index in range(max_concurrency):
                     if ScanSlot.objects.filter(
@@ -92,6 +124,19 @@ def claim_task(task_id, started_at=None, options=None, max_concurrency=1):
 
 class _NoSlot(Exception):
     pass
+
+
+def claim_task(task_id, started_at=None, options=None, max_concurrency=1):
+    for attempt in range(20):
+        try:
+            return _claim_task_once(
+                task_id, started_at=started_at, options=options,
+                max_concurrency=max_concurrency)
+        except OperationalError as exc:
+            if 'locked' in str(exc).lower() and attempt < 19:
+                time.sleep(0.02)
+                continue
+            raise
 
 
 def start_task(task_id, *, claim=None, execution_attempt=None, pid=None,
@@ -194,6 +239,8 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
         else:
             if effective:
                 return LifecycleResult(False, 'stale_execution', task_id)
+            if _has_dispatch_claim(task):
+                return LifecycleResult(False, 'not_started', task_id)
             publish_attempt = ''
         update_fields = dict(
             is_finished=1, pid=None, finished_at=now, exit_code=0,
@@ -216,13 +263,26 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
         started = task.started_at
         if task.dispatch_attempt or task.claim_expires_at:
             _release_slot_in_tx(task_id, _claim_marker(started))
-    delivered = deliver_task_export(task_id, publish_attempt or None)
+    delivered_state = {'ok': None}
+
+    def _deliver_after_commit():
+        ok = deliver_task_export(task_id, publish_attempt or None)
+        if not ok:
+            ScanTask.objects.filter(pk=task_id).update(
+                error_message='任务结果已保存，但导出文件交付失败，可重试导出')
+        delivered_state['ok'] = ok
+
+    transaction.on_commit(_deliver_after_commit)
+    delivered = delivered_state['ok']
+    if delivered is None:
+        return LifecycleResult(True, 'settled', task_id,
+                               _claim_marker(task.started_at), publish_attempt, '')
     if not delivered:
-        ScanTask.objects.filter(pk=task_id).update(
-            error_message='任务结果已保存，但导出文件交付失败，可重试导出')
+        return LifecycleResult(True, 'settled', task_id,
+                               _claim_marker(task.started_at), publish_attempt,
+                               'export_pending')
     return LifecycleResult(True, 'settled', task_id,
-                           _claim_marker(task.started_at), publish_attempt,
-                           '' if delivered else 'export_pending')
+                           _claim_marker(task.started_at), publish_attempt, '')
 
 
 def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
@@ -237,6 +297,12 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
         if task.is_finished in (-1, 0, 1, 4):
             return LifecycleResult(False, 'already_terminal', task_id)
         db_attempt = task.execution_attempt or ''
+        has_claim = _has_dispatch_claim(task)
+        if claim is not None:
+            if not has_claim or not _claim_matches(task, claim):
+                return LifecycleResult(False, 'stale_claim', task_id)
+        elif not db_attempt and has_claim:
+            return LifecycleResult(False, 'stale_claim', task_id)
         effective = execution_attempt
         if effective is None:
             effective = current_execution_attempt(task_id)
@@ -245,9 +311,9 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
         if not db_attempt and effective:
             return LifecycleResult(False, 'stale_execution', task_id)
         query = ScanTask.objects.filter(
-            pk=task_id, is_finished=2, execution_attempt=db_attempt)
-        if claim is not None:
-            query = query.filter(options_json=task.options_json)
+            pk=task_id, is_finished=2, started_at=task.started_at,
+            options_json=task.options_json, dispatch_attempt=task.dispatch_attempt,
+            pid=task.pid, execution_attempt=db_attempt)
         updated = query.update(
             is_finished=state, pid=None, finished_at=now, exit_code=exit_code,
             error_message=(error_message or '')[:2000],
@@ -265,25 +331,27 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
 def cancel_task(task_id, *, reason='Cancelled by user.', signal_pid=True):
     from web.index.scan_dispatcher import owns_claim
     task_id = int(task_id)
-    task = ScanTask.objects.filter(pk=task_id).first()
-    if task is None:
-        return LifecycleResult(False, 'not_found', task_id)
-    if task.is_finished != 2:
-        return LifecycleResult(False, 'not_running', task_id)
-    if not owns_claim(task):
-        return LifecycleResult(False, 'stale_claim', task_id)
-    pid = task.pid
-    if signal_pid and pid and pid > 0:
-        try:
-            os.kill(pid, 9)
-        except OSError as exc:
-            return LifecycleResult(False, 'signal_failed', task_id,
-                                   error=str(exc))
     now = timezone.now()
     with transaction.atomic():
+        task = (ScanTask.objects.select_for_update()
+                .filter(pk=task_id).first())
+        if task is None:
+            return LifecycleResult(False, 'not_found', task_id)
+        if task.is_finished != 2:
+            return LifecycleResult(False, 'not_running', task_id)
+        if not owns_claim(task):
+            return LifecycleResult(False, 'stale_claim', task_id)
+        pid = task.pid
+        if signal_pid and pid and pid > 0:
+            try:
+                os.kill(pid, 9)
+            except OSError as exc:
+                return LifecycleResult(False, 'signal_failed', task_id,
+                                       error=str(exc))
         updated = ScanTask.objects.filter(
             pk=task_id, is_finished=2, started_at=task.started_at,
             options_json=task.options_json, dispatch_attempt=task.dispatch_attempt,
+            pid=pid, execution_attempt=task.execution_attempt,
         ).update(
             is_finished=0, finished_at=now, exit_code=-1,
             error_message=reason, pid=None, execution_attempt='',
@@ -331,6 +399,7 @@ def recover_task(task_id, *, now=None):
         updated = ScanTask.objects.filter(
             pk=task_id, is_finished=2, started_at=task.started_at,
             options_json=task.options_json, dispatch_attempt=task.dispatch_attempt,
+            pid=task.pid, execution_attempt=task.execution_attempt,
         ).update(
             is_finished=0, finished_at=now, exit_code=-1,
             error_message=error_message,
