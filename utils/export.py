@@ -961,6 +961,20 @@ def deliver_task_export(task_id, attempt=None):
     pending = task.export_pending_path
     final_path = task.export_path
     if not pending or not final_path or not os.path.isfile(pending):
+        # 替换已成功但确认写库中断时，候选可能已被原子移动；核对成品摘要与占用顺序。
+        other_delivered = (ScanTask.objects.filter(
+            export_path=final_path, export_status='delivered')
+            .exclude(pk=task.pk))
+        if (final_path and os.path.isfile(final_path) and task.export_digest
+                and _file_sha256(final_path) == task.export_digest
+                and not other_delivered.filter(pk__gt=task.pk).exists()):
+            updates = dict(export_status='delivered', export_pending_path='',
+                           export_error='', export_delivered_at=timezone.now())
+            if task.error_message and ('导出' in task.error_message
+                                       or '交付' in task.error_message):
+                updates['error_message'] = ''
+            ScanTask.objects.filter(pk=task.pk).update(**updates)
+            return True
         ScanTask.objects.filter(pk=task.pk).update(
             export_status='failed', export_error='候选导出文件不存在或已清理')
         return False
