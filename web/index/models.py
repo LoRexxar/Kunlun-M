@@ -217,6 +217,7 @@ class ProjectVendors(models.Model):
     ext = models.CharField(max_length=100, null=True, default=None)
     hash = models.CharField(max_length=32)
     published_task_id = models.IntegerField(default=0, db_index=True)
+    published_run_at = models.DateTimeField(null=True, blank=True)
 
     def save(self, *args, **kwargs):
         source = self.source or ""
@@ -263,6 +264,20 @@ def update_and_new_project_vendor(project_id, name, version, language, source=No
     return _upsert_project_vendor(project_id, name, version, language, source, ext)
 
 
+def task_run_time(task):
+    """可用于比较先后的任务运行时刻；时间缺失或不可比时返回 None。"""
+    if task is None or not getattr(task, 'ordering_time_valid', True):
+        return None
+    for value in (getattr(task, 'created_at', None),
+                  getattr(task, 'finished_at', None)):
+        if value is None:
+            continue
+        if timezone.is_naive(value):
+            return None
+        return value
+    return None
+
+
 def _upsert_project_vendor(project_id, name, version, language, source=None,
                            ext=None, source_task_id=0):
     source = source or ""
@@ -280,11 +295,25 @@ def _upsert_project_vendor(project_id, name, version, language, source=None,
     if vendor:
         changed = False
         if source_task_id:
-            published_task_id = int(vendor.published_task_id or 0)
-            if published_task_id and int(source_task_id) < published_task_id:
-                return True
+            existing_published = int(vendor.published_task_id or 0)
+            incoming_task = ScanTask.objects.filter(
+                pk=int(source_task_id)).first()
+            incoming_at = task_run_time(incoming_task)
+            if existing_published and existing_published != int(source_task_id):
+                existing_at = vendor.published_run_at
+                if existing_at is None:
+                    existing_task = ScanTask.objects.filter(
+                        pk=existing_published).first()
+                    existing_at = task_run_time(existing_task)
+                if incoming_at is None or existing_at is None:
+                    return True
+                if incoming_at <= existing_at:
+                    return True
             if vendor.published_task_id != int(source_task_id):
                 vendor.published_task_id = int(source_task_id)
+                changed = True
+            if incoming_at is not None and vendor.published_run_at != incoming_at:
+                vendor.published_run_at = incoming_at
                 changed = True
         if vendor.version != version and version != 'unknown':
             logger.debug("[Vendors] Component {} update to version {}".format(name, version))
@@ -304,7 +333,11 @@ def _upsert_project_vendor(project_id, name, version, language, source=None,
     else:
         v = ProjectVendors(project_id=project_id, name=name, version=version,
                            language=language, source=source or None, ext=ext,
-                           published_task_id=int(source_task_id or 0))
+                           published_task_id=int(source_task_id or 0),
+                           published_run_at=task_run_time(
+                               ScanTask.objects.filter(
+                                   pk=int(source_task_id)).first()
+                               if source_task_id else None))
         v.save()
     return True
 
@@ -431,6 +464,7 @@ class ScanTask(models.Model):
     export_delivered_at = models.DateTimeField(null=True, blank=True)
     vendor_declarations = models.TextField(default='[]', blank=True)
     vendor_declaration_attempt = models.CharField(max_length=64, default='', blank=True)
+    ordering_time_valid = models.BooleanField(default=True)
     archived_state = models.IntegerField(null=True, blank=True)
     archived_pid = models.IntegerField(null=True, blank=True)
     archived_execution_attempt = models.CharField(max_length=64, default='', blank=True)

@@ -36,7 +36,7 @@ from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
     ImportTaskMap, MULTIPLE_ANALYSES, md5, display_source,
-    result_identity, result_ai_evidence_version,
+    result_identity, result_ai_evidence_version, task_run_time,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
@@ -531,6 +531,9 @@ def import_project(archive_path, force=False):
             for st_data in scantasks_data:
                 fields = _dict_to_model_fields(st_data)
                 old_sid = fields.pop('id', None)
+                if not isinstance(st_data, dict) or 'ordering_time_valid' not in st_data:
+                    fields['ordering_time_valid'] = bool(
+                        isinstance(st_data, dict) and st_data.get('created_at'))
                 origin_key = _origin_task_key(
                     dict(fields, id=old_sid), manifest)
                 reused_task = None
@@ -1026,6 +1029,11 @@ def import_project(archive_path, force=False):
                                 'reason': '归档组件发布任务缺少本地映射，未冒认同号任务',
                             })
                 fields['published_task_id'] = mapped_published
+                incoming_run_at = None
+                if mapped_published:
+                    incoming_run_at = task_run_time(ScanTask.objects.filter(
+                        pk=mapped_published).first())
+                fields['published_run_at'] = incoming_run_at
                 vendor_query = ProjectVendors.objects.filter(
                     project_id=new_project_id, name=fields.get('name'),
                     language=fields.get('language'))
@@ -1042,9 +1050,22 @@ def import_project(archive_path, force=False):
                         continue
                     existing_published = int(
                         existing_vendor.published_task_id or 0)
-                    if existing_published and mapped_published <= existing_published:
-                        # 晚到旧包或同一来源运行不得回退目标库较新声明。
-                        continue
+                    if existing_published:
+                        if existing_published == mapped_published:
+                            continue
+                        existing_at = existing_vendor.published_run_at
+                        if existing_at is None:
+                            existing_at = task_run_time(
+                                ScanTask.objects.filter(
+                                    pk=existing_published).first())
+                        if (incoming_run_at is None or existing_at is None
+                                or incoming_run_at <= existing_at):
+                            # 时间不可比、同时间或晚到旧包不得回退当前声明。
+                            continue
+                    else:
+                        # 旧记录无发布来源时，仅在时间有依据时允许首次接管。
+                        if incoming_run_at is None:
+                            continue
                     changed = False
                     version = fields.get('version')
                     if version != 'unknown' and existing_vendor.version != version:
@@ -1055,6 +1076,10 @@ def import_project(archive_path, force=False):
                         changed = True
                     if (existing_vendor.published_task_id != mapped_published):
                         existing_vendor.published_task_id = mapped_published
+                        changed = True
+                    if incoming_run_at is not None and (
+                            existing_vendor.published_run_at != incoming_run_at):
+                        existing_vendor.published_run_at = incoming_run_at
                         changed = True
                     if changed:
                         try:
