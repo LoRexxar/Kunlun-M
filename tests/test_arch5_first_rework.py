@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import tarfile
 import threading
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -324,6 +325,107 @@ class ConsoleAndConcurrencyTests(TestCase):
         task.refresh_from_db()
         self.assertEqual(task.is_finished, 1)
         self.assertEqual(publish.call_count, 1)
+
+
+class TwoDatabaseIdentityTests(TestCase):
+    def create_task(self, name, version, project_id=0):
+        task = ScanTask.objects.create(
+            project_id=project_id, task_name=name, target_path='外库',
+            parameter_config='[]', is_finished=2)
+        token = '执行' + str(task.pk)
+        ScanTask.objects.filter(pk=task.pk).update(execution_attempt=token)
+        m.set_execution_attempt(task.pk, token)
+        ctx = m.set_active_execution_task(task.pk)
+        try:
+            m.update_and_new_project_vendor(
+                task.project_id, 'book', version, 'txt', 'lib')
+        finally:
+            m.reset_active_execution_task(ctx)
+            m.clear_execution_attempt(task.pk, token)
+        self.assertTrue(life.settle_success(task.pk, token).ok)
+        task.refresh_from_db()
+        return task
+
+    def versions(self, pid):
+        return [list(x) for x in ProjectVendors.objects.filter(
+            project_id=pid).values_list('version', 'published_task_id')]
+
+    def test_first_force_import_maps_source_runs_and_vendor_order(self):
+        from core import import_export as ie
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    ScanTask.objects.create(
+                        pk=98, task_name='填充', target_path='填充',
+                        parameter_config='[]', is_finished=1)
+                    a = self.create_task('外库', '7')
+                    pack_raw = ie.export_project(a.project_id, output_dir=td)
+                    pack = os.path.join(td, '甲.tar.gz')
+                    shutil.copyfile(pack_raw, pack)
+                    b = self.create_task('外库', '5', a.project_id)
+                    allpkg_raw = ie.export_project(a.project_id, output_dir=td)
+                    allpkg = os.path.join(td, '甲乙.tar.gz')
+                    shutil.copyfile(allpkg_raw, allpkg)
+                    transaction.set_rollback(True)
+                report = ie.import_project(pack, force=True)
+                pid = report['new_project_id']
+                tasks = list(ScanTask.objects.filter(project_id=pid)
+                             .values_list('pk', flat=True))
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(self.versions(pid), [['7', tasks[0]]])
+                seq = []
+                for archive in (pack, allpkg, allpkg):
+                    result = ie.import_project(archive, force=True)
+                    seq.append((result['new_project_id'],
+                                ScanTask.objects.filter(
+                                    project_id=result['new_project_id']).count()))
+                self.assertEqual(seq, [(pid, 1), (pid, 2), (pid, 2)])
+                local = self.create_task('外库', '2', pid)
+                self.assertEqual(self.versions(pid), [['2', local.pk]])
+                # 晚到旧包不得把目标库较新声明回退。
+                from web.index.models import ImportBatch
+                ImportBatch.objects.filter(
+                    archive_digest=ie._file_digest(pack),
+                    target_project_id=pid).delete()
+                ie.import_project(pack, force=True)
+                self.assertEqual(self.versions(pid), [['2', local.pk]])
+                self.assertEqual(ScanTask.objects.filter(
+                    project_id=pid).count(), 3)
+
+    def test_vendor_without_source_task_mapping_is_reported_not_adopted(self):
+        from core import import_export as ie
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    source = self.create_task('缺证外库', '3')
+                    archive_raw = ie.export_project(
+                        source.project_id, output_dir=td)
+                    transaction.set_rollback(True)
+                extracted = os.path.join(td, 'extracted')
+                os.makedirs(extracted)
+                with tarfile.open(archive_raw, 'r:gz') as tar:
+                    tar.extractall(extracted)
+                vendors_path = os.path.join(extracted, 'db', 'vendors.json')
+                with open(vendors_path, encoding='utf8') as fh:
+                    vendors_data = json.load(fh)
+                vendors_data[0]['published_task_id'] = 99999
+                with open(vendors_path, 'w', encoding='utf8') as fh:
+                    json.dump(vendors_data, fh, ensure_ascii=False)
+                tampered = os.path.join(td, 'tampered.tar.gz')
+                with tarfile.open(tampered, 'w:gz') as tar:
+                    for entry in os.listdir(extracted):
+                        tar.add(os.path.join(extracted, entry), arcname=entry)
+                report = ie.import_project(tampered, force=True)
+                pid = report['new_project_id']
+                self.assertFalse(report['complete'])
+                self.assertTrue(any(
+                    item.get('old_published_task_id') == 99999
+                    for item in report['missing_evidence']))
+                self.assertEqual(self.versions(pid), [['3', 0]])
 
 
 class IndependentConnectionSlotTests(TransactionTestCase):
