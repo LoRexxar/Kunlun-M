@@ -419,40 +419,38 @@ def recover_task(task_id, *, now=None):
     task_id = int(task_id)
     now = now or timezone.now()
     timeout = int(getattr(settings, 'WEB_SCAN_CLAIM_TIMEOUT_SECONDS', 600) or 600)
+    observed = ScanTask.objects.filter(pk=task_id).first()
+    if observed is None or not owns_claim(observed):
+        return LifecycleResult(False, 'not_recoverable', task_id)
+
+    # 文件系统探测可能阻塞。只在确有失联证据时进入容量事务。
+    if observed.pid is not None and observed.pid > 0:
+        if not sys.platform.startswith('linux') or not os.path.isdir('/proc'):
+            return LifecycleResult(False, 'not_recoverable', task_id)
+        try:
+            os.stat('/proc/%s' % observed.pid)
+        except FileNotFoundError:
+            error_message = 'Scan process exited unexpectedly (no exit code captured).'
+        except OSError:
+            return LifecycleResult(False, 'not_recoverable', task_id)
+        else:
+            return LifecycleResult(False, 'alive', task_id)
+    else:
+        expires = observed.claim_expires_at or observed.started_at + timedelta(seconds=timeout)
+        if expires > now:
+            return LifecycleResult(False, 'alive', task_id)
+        error_message = 'Scan process did not start before claim expired.'
+
+    identity = {field: getattr(observed, field) for field in (
+        'pk', 'source_run_id', 'is_finished', 'started_at', 'claim_expires_at',
+        'dispatch_attempt', 'execution_attempt', 'pid', 'options_json', 'export_attempt',
+    )}
     with transaction.atomic():
         lock_capacity()
         task = ScanTask.objects.select_for_update().filter(pk=task_id).first()
-        if task is None or task.is_finished != 2 or not owns_claim(task):
-            return LifecycleResult(False, 'not_recoverable', task_id)
-        if task.pid is not None and task.pid > 0:
-            if not (sys.platform.startswith('linux')
-                    and os.path.isdir('/proc')):
-                return LifecycleResult(False, 'not_recoverable', task_id)
-            try:
-                os.stat('/proc/%s' % task.pid)
-            except FileNotFoundError:
-                pass
-            except OSError:
-                return LifecycleResult(False, 'not_recoverable', task_id)
-            else:
-                return LifecycleResult(False, 'alive', task_id)
-        elif task.claim_expires_at is not None or task.started_at is not None:
-            expires = (task.claim_expires_at
-                       or task.started_at + timedelta(seconds=timeout))
-            if expires > now:
-                return LifecycleResult(False, 'alive', task_id)
-            error_message = 'Scan process did not start before claim expired.'
-        else:
-            return LifecycleResult(False, 'not_recoverable', task_id)
-        if task.pid is None or task.pid <= 0:
-            error_message = 'Scan process did not start before claim expired.'
-        else:
-            error_message = 'Scan process exited unexpectedly (no exit code captured).'
-        updated = ScanTask.objects.filter(
-            pk=task_id, is_finished=2, started_at=task.started_at,
-            options_json=task.options_json, dispatch_attempt=task.dispatch_attempt,
-            pid=task.pid, execution_attempt=task.execution_attempt,
-        ).update(
+        if task is None or any(getattr(task, key) != value for key, value in identity.items()):
+            return LifecycleResult(False, 'conflict', task_id)
+        updated = ScanTask.objects.filter(**identity).update(
             is_finished=0, finished_at=now, exit_code=-1,
             error_message=error_message,
             pid=None, execution_attempt='',
