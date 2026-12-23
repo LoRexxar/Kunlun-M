@@ -94,7 +94,7 @@ from utils.status import get_scan_id
 from Kunlun_M.settings import RUNNING_PATH
 from web.index.models import ScanResultTask, NewEvilFunc
 from web.result_chains import ChainWriter
-from web.write_batches import producing
+from web.write_batches import graph_batch_key, producing
 from web.result_occurrences import persist_results
 from web.index.models import check_update_or_new_scanresult, TaskResultStage
 
@@ -829,7 +829,7 @@ def _persist_graph_results(a_sid, target_directory, language, find_vulnerabiliti
                            quiet_context, occurrence_vertices, source_files):
     """单个语种分片的持久化入口。"""
     persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
-                    vertices=occurrence_vertices, source_files=source_files, batch_key='graph:0',
+                    vertices=occurrence_vertices, source_files=source_files, batch_key=graph_batch_key(language),
                     save_result=check_update_or_new_scanresult)
 
 

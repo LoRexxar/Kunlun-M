@@ -76,21 +76,28 @@ class GraphShardBatchTests(TestCase):
         self.assertEqual(TaskResultStage.objects.filter(published=True).count(), len(expected))
         self.assertEqual(TaintChain.objects.count(), len(expected))
         self.assertFalse(ResultAnalysis.objects.exists())
+        self.assertEqual(TaskWriteBatch.objects.filter(
+            producer='start', state='PUBLISHED').count(), 1)
+        keys_by_producer = []
         for producer in ('scan', 'ordinary'):
             keys = TaskWriteBatch.objects.filter(producer=producer, state='PUBLISHED')
             self.assertEqual(keys.count(), len(data))
             self.assertEqual(keys.values('batch_key').distinct().count(), len(data))
+            keys_by_producer.append(set(keys.values_list('batch_key', flat=True)))
+        self.assertEqual(*keys_by_producer)
 
     def test_different_lengths(self):
         data = {'甲': ['一'], '乙': ['二', '三']}
-        self.run_languages(data)
+        self.run_languages(data, probe=True)
+        self.assertEqual(self.between, ['batch_pending', 'batch_pending'])
         self.assert_published(data)
 
     def test_same_length_reverse_order_and_retry(self):
         data = {'甲': ['一'], '乙': ['二']}
         self.run_languages(data)
         before = list(TaskResultStage.objects.values())
-        self.run_languages(dict(reversed(list(data.items()))))
+        self.run_languages(dict(reversed(list(data.items()))), probe=True)
+        self.assertEqual(self.between, ['batch_pending', 'batch_pending'])
         self.assertEqual(before, list(TaskResultStage.objects.values()))
         self.assert_published(data)
 

@@ -3,7 +3,8 @@
 import hashlib
 import json
 import uuid
-from functools import wraps
+from functools import partial, wraps
+from inspect import signature
 from django.db import transaction
 from django.db.models import Max
 from web.index.models import (
@@ -58,14 +59,14 @@ def pending(pk, attempt):
 
 
 @transaction.atomic
-def begin_batch(pk, producer, key, size):
+def begin_batch(pk, producer, key, size, *, marker=False):
     task = lock_task(pk)
     _assert_stage_owner(pk, task)
     attempt = task.execution_attempt or task.settled_execution_attempt or ""
     qs = TaskWriteBatch.objects.filter(task_id=pk, execution_attempt=attempt, producer=producer)
     if task.is_finished == 1 and producer not in ("single", "supplement"):
         # 已结束的生产入口只能核对旧批次。显式补录使用独立命名空间。
-        if producer == "scan" or (attempt and not qs.filter(batch_key=key, state="PUBLISHED").exists()):
+        if marker or producer == "scan" or (attempt and not qs.filter(batch_key=key, state="PUBLISHED").exists()):
             raise RuntimeError("执行已结算，需显式补录")
     if key is None:
         failed = qs.filter(state="FAILED").first()
@@ -85,7 +86,8 @@ def begin_batch(pk, producer, key, size):
         not created and batch.state in ("OPEN", "CANCELLED")
     ):
         raise RuntimeError("批次冲突")
-    if batch.state == "FAILED":
+    # 重试只重新认领生产标记，已有结果仍须通过完整载荷比对。
+    if batch.state == "FAILED" or (marker and batch.state == "READY"):
         batch.state, batch.owner = "OPEN", uuid.uuid4().hex
         batch.save(update_fields=["state", "owner"])
     return batch
@@ -138,24 +140,44 @@ def write_batch(pk, producer, key, size, prepare):
         rows = [(_normalize_stage_params(p), chain) for p, chain in prepare()]
         return commit_batch(batch, rows)
     except BaseException:
-        TaskWriteBatch.objects.filter(pk=batch.pk, owner=batch.owner, state="OPEN").update(state="FAILED")
+        _mark_failed(batch)
         raise
 
 
-def producing(fn):
+def graph_batch_key(language):
+    """同一执行中以逻辑语种区分分片，顺序与回执临时编号不参与。"""
+    languages = language if isinstance(language, (list, tuple)) else [language]
+    names = sorted(str(name).strip().casefold() for name in languages if name)
+    return "graph:" + json.dumps(names, ensure_ascii=False, separators=(",", ":"))
+
+
+def producing(fn=None, *, group=False):
+    """总调用覆盖分片间隙与回执汇总，每个语种另有独立生产标记。"""
+    if fn is None:
+        return partial(producing, group=group)
+    params = signature(fn)
+
     @wraps(fn)
-    def run(target_directory, a_sid=None, *args, **kwargs):
-        if not a_sid:
-            return fn(target_directory, a_sid, *args, **kwargs)
-        batch = begin_batch(a_sid, fn.__name__, "producer", 0)
+    def run(*args, **kwargs):
+        bound = params.bind(*args, **kwargs)
+        task_id = bound.arguments.get("a_sid", kwargs.get("a_sid"))
+        if not task_id:
+            return fn(*args, **kwargs)
+        key = "all" if group else graph_batch_key(bound.arguments.get("language", kwargs.get("language")))
+        batch = begin_batch(task_id, fn.__name__, key, 0, marker=True)
         try:
-            result = fn(target_directory, a_sid, *args, **kwargs)
-            commit_batch(batch, [])
-            return result
+            result = fn(*args, **kwargs)
+            if result is not False:
+                commit_batch(batch, [])
+                return result
         except BaseException:
-            TaskWriteBatch.objects.filter(pk=batch.pk, owner=batch.owner, state="OPEN").update(
-                state="FAILED"
-            )
+            _mark_failed(batch)
             raise
+        _mark_failed(batch)
+        return False
 
     return run
+
+
+def _mark_failed(batch):
+    TaskWriteBatch.objects.filter(pk=batch.pk, owner=batch.owner, state="OPEN").update(state="FAILED")

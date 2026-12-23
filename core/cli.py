@@ -24,6 +24,7 @@ from prettytable import PrettyTable
 
 from .detection import Detection
 from .engine import scan, Running
+from web.write_batches import producing
 from .vendors import Vendors
 
 from core.pretreatment import ast_object
@@ -228,6 +229,7 @@ def display_result(scan_id, is_ask=False):
         logger.info("[MainThread] Scan id {} has no Result.".format(scan_id))
 
 
+@producing(group=True)
 def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False, php_entry_file=None, skip_display=False):
     """
     Start CLI
