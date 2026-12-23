@@ -377,6 +377,7 @@ def cancel_task(task_id, *, reason='Cancelled by user.', signal_pid=True):
     task_id = int(task_id)
     now = timezone.now()
     with transaction.atomic():
+        lock_capacity()
         task = (ScanTask.objects.select_for_update()
                 .filter(pk=task_id).first())
         if task is None:

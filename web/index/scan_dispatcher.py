@@ -36,6 +36,15 @@ def _slots_ready():
         return False
 
 
+def _ensure_slots(max_concurrency):
+    from django.db import transaction
+    from web.index.task_lifecycle import lock_capacity
+    with transaction.atomic():
+        lock_capacity()
+        for slot in range(1,max_concurrency):
+            ScanSlot.objects.get_or_create(slot=slot)
+
+
 def release_slot(task_id, claim=None):
     """任务结束、失败或取消后释放其槽位；仅清除仍由该任务持有的槽位。"""
     if not task_id or not _slots_ready():
