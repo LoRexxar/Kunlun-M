@@ -303,6 +303,15 @@ class TaskConfigView(View):
         }
 
         with transaction.atomic():
+            from web.index.models import lock_task, decide_project_change
+            current = lock_task(task.pk)
+            target = current.project_id if project_id is None else project_id
+            projects = list(Project.objects.select_for_update().filter(
+                pk__in=[current.project_id,target]).order_by('pk').values_list('pk',flat=True))
+            if (current.project_id!=task.project_id or current.project_id not in projects
+                    or target not in projects or (current.project_id!=target and
+                    decide_project_change(current,target,['project_id']))):
+                return redirect("dashboard:task_detail",task_id=task.pk)
             updates = dict(task_name=task_name, options_json=json.dumps(options, ensure_ascii=False),
                            last_scan_time=timezone.now(), is_finished=3)
             if project_id is not None:
@@ -314,7 +323,9 @@ class TaskConfigView(View):
             if not updated:
                 return redirect("dashboard:task_detail", task_id=task.pk)
             origin_label = {"upload": "Upload", "path": "Local"}.get(task.source_type, "Unknown")
-            check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des)
+            if not check_and_new_project_id(task.id, task_name, origin_label, project_des=project_des):
+                transaction.set_rollback(True)
+                return redirect("dashboard:task_detail",task_id=task.pk)
 
         from web.index.scan_dispatcher import try_dispatch
         try_dispatch()

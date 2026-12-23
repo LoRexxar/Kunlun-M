@@ -245,6 +245,11 @@ class OwnershipMigrationTests(TransactionTestCase):
             verification_status='fp', verified_by='甲')
         task.project_id = project.pk
         task.save(update_fields=['project_id'])
+        task.refresh_from_db()
+        self.assertEqual(task.project_id, 0)
+        # 直接构造历史冲突，不允许普通保存绕过归属校验。
+        ScanTask.objects.filter(pk=task.pk).update(project_id=project.pk)
+        task.refresh_from_db()
         preview = m.migrate_result_project_ownership(task.pk, apply=False)
         self.assertEqual(preview['applied'], 0)
         result.refresh_from_db()
@@ -320,6 +325,11 @@ class OwnershipMigrationTests(TransactionTestCase):
             project.pk, '9000', 'php', '页码', '书名')
         task.project_id = project.pk
         task.save(update_fields=['project_id'])
+        task.refresh_from_db()
+        self.assertEqual(task.project_id, 0)
+        # 直接构造历史冲突，不允许普通保存绕过归属校验。
+        ScanTask.objects.filter(pk=task.pk).update(project_id=project.pk)
+        task.refresh_from_db()
         # 停用目标冲突也阻止迁移
         peer_task = ScanTask.objects.create(
             project_id=project.pk, task_name='对端', target_path='对端',
