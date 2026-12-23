@@ -253,11 +253,10 @@ def update_and_new_project_vendor(project_id, name, version, language, source=No
                         (old.get('source') or '').strip()) != key
                 ]
                 declarations.append(item)
-                locked.vendor_declarations = json.dumps(
-                    declarations, ensure_ascii=False, default=str)
-                locked.vendor_declaration_attempt = context_attempt
-                locked.save(update_fields=['vendor_declarations',
-                                           'vendor_declaration_attempt'])
+                ScanTask.objects.filter(pk=locked.pk).update(
+                    vendor_declarations=json.dumps(
+                        declarations, ensure_ascii=False, default=str),
+                    vendor_declaration_attempt=context_attempt)
                 return True
         # 处于失效执行上下文的回调不得绕过暂存直接修改项目清单。
         return False
@@ -369,10 +368,16 @@ def apply_task_vendor_declarations(task_id, execution_attempt=None,
     for item in declarations:
         if not isinstance(item, dict) or not item.get('name'):
             continue
+        source_norm = (item.get('source') or '').strip() or None
         _upsert_project_vendor(
             task.project_id, item.get('name'), item.get('version'),
-            item.get('language') or '', item.get('source'), item.get('ext'),
+            item.get('language') or '', source_norm, item.get('ext'),
             source_task_id=task.pk)
+        TaskVendorSnapshot.objects.update_or_create(
+            task_id=task.pk, project_id=task.project_id,
+            name=item.get('name'), language=item.get('language') or '',
+            source=source_norm,
+            defaults={'version': item.get('version'), 'ext': item.get('ext')})
         applied += 1
     if applied:
         ScanTask.objects.filter(pk=task.pk).update(
@@ -457,6 +462,7 @@ class ScanTask(models.Model):
     settled_execution_attempt = models.CharField(max_length=64, default='', blank=True)
     export_status = models.CharField(max_length=20, default='', blank=True)
     export_path = models.TextField(default='', blank=True)
+    export_target_key = models.CharField(max_length=1000, default='', blank=True, db_index=True)
     export_pending_path = models.TextField(default='', blank=True)
     export_digest = models.CharField(max_length=64, default='', blank=True)
     export_error = models.TextField(default='', blank=True)
@@ -464,15 +470,17 @@ class ScanTask(models.Model):
     export_delivered_at = models.DateTimeField(null=True, blank=True)
     vendor_declarations = models.TextField(default='[]', blank=True)
     vendor_declaration_attempt = models.CharField(max_length=64, default='', blank=True)
+    vendor_snapshot_valid = models.BooleanField(null=True, blank=True, default=None)
     ordering_time_valid = models.BooleanField(default=True)
     archived_state = models.IntegerField(null=True, blank=True)
     archived_pid = models.IntegerField(null=True, blank=True)
     archived_execution_attempt = models.CharField(max_length=64, default='', blank=True)
     archived_started_at = models.DateTimeField(null=True, blank=True)
     source_run_id = models.CharField(max_length=80, default='', blank=True, db_index=True)
+    snapshot_history = models.TextField(default='', blank=True)
 
     def _save_fields(self, *args, **kwargs):
-        if not self.source_run_id:
+        if self._state.adding and not self.source_run_id:
             self.source_run_id = uuid.uuid4().hex
         # 检查project存不存在，如果不存在，那么新建一个
         project = Project.objects.filter(id=self.project_id).first()
@@ -499,47 +507,69 @@ class ScanTask(models.Model):
         super().save(*args, **kwargs)
 
     def save(self, *args, **kwargs):
-        old_state = None
-        if self.pk:
-            old_state = ScanTask.objects.filter(pk=self.pk).values_list(
-                'is_finished', flat=True).first()
+        if not self.pk or not ScanTask.objects.filter(pk=self.pk).exists():
+            self._save_fields(*args, **kwargs)
+            return None
+        row = ScanTask.objects.filter(pk=self.pk).values(
+            'is_finished', 'execution_attempt', 'dispatch_attempt',
+            'claim_expires_at', 'started_at', 'pid').first()
+        old_state = row['is_finished'] if row else None
+        db_attempt = (row['execution_attempt'] or '') if row else ''
         if self.pk and old_state in (-1, 0, 1) and self.is_finished != old_state:
             logger.warning(
                 "[INIT] Task %s save ignored: terminal state %s cannot change to %s.",
                 self.pk, old_state, self.is_finished)
             return None
-        if self.pk and old_state == 1 and self.is_finished == 1:
-            protected = {
-                'is_finished', 'execution_attempt', 'settled_execution_attempt',
-                'dispatch_attempt', 'claim_expires_at', 'started_at',
-                'finished_at', 'exit_code', 'error_message', 'pid',
-                'vendor_declarations', 'vendor_declaration_attempt',
-                'export_status', 'export_path', 'export_pending_path',
-                'export_digest', 'export_error', 'export_attempt',
-                'export_delivered_at',
-            }
-            update_fields = kwargs.get('update_fields')
-            if update_fields is None:
-                candidate = [f.name for f in self._meta.concrete_fields
-                             if not f.primary_key and f.name not in protected]
-            else:
-                candidate = [name for name in update_fields
-                             if name not in protected]
-            if not candidate:
-                return None
-            kwargs['update_fields'] = candidate
-            self._save_fields(*args, **kwargs)
-            return None
-        if (self.pk and self.is_finished == 1 and old_state is not None
-                and old_state != 1):
+        if self.is_finished == 1 and old_state in (2, 3):
             from web.index.task_lifecycle import settle_success
+            updates = {}
+            for key in ('task_name', 'target_path', 'parameter_config',
+                        'last_scan_time'):
+                updates[key] = getattr(self, key)
             result = settle_success(
-                self.pk, object_attempt=getattr(self, 'execution_attempt', '') or '')
+                self.pk, object_attempt=getattr(self, 'execution_attempt', '') or '',
+                updates=updates)
             if not result.ok:
                 logger.warning(
                     "[INIT] Task %s settlement ignored: %s.",
                     self.pk, result.outcome)
             return None
+        if old_state == 2 and self.is_finished in (0, -1):
+            from web.index.task_lifecycle import settle_failure
+            result = settle_failure(
+                self.pk, getattr(self, 'execution_attempt', '') or '',
+                state=self.is_finished,
+                exit_code=getattr(self, 'exit_code', None) or -1,
+                error_message=getattr(self, 'error_message', '') or '')
+            if not result.ok:
+                logger.warning(
+                    "[INIT] Task %s failure save ignored: %s.",
+                    self.pk, result.outcome)
+            return None
+        no_active = not (db_attempt or row['dispatch_attempt']
+                         or row['claim_expires_at'] or row['started_at'])
+        allowed = {
+            'task_name', 'target_path', 'parameter_config', 'source_type',
+            'source_archive', 'source_dir', 'last_scan_time', 'created_at',
+        }
+        if no_active and old_state in (3, 4):
+            allowed.add('options_json')
+        if no_active and old_state in (3, 4) and self.is_finished in (0, 3, 4, -1):
+            allowed.update({'is_finished', 'finished_at', 'exit_code',
+                            'error_message', 'pid'})
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'project_id' in update_fields:
+            allowed.add('project_id')
+        if update_fields is None:
+            candidate = [f.name for f in self._meta.concrete_fields
+                         if not f.primary_key and f.name in allowed]
+        else:
+            candidate = [name for name in update_fields if name in allowed]
+        if not candidate:
+            logger.warning(
+                "[INIT] Task %s save ignored: no permitted fields.", self.pk)
+            return None
+        kwargs['update_fields'] = candidate
         self._save_fields(*args, **kwargs)
 
 
@@ -571,16 +601,51 @@ def get_and_check_scantask_project_id(scantask_id):
     return p.id
 
 
+def _stable_task_identity(task):
+    identity = task_project_identity(task)
+    return '' if (identity or '').startswith('name:') else identity
+
+
+def resolve_tasks_project_ids_readonly(tasks):
+    """批量只读解析任务项目号：不写项目、不写任务，名称或歧义返回 0。"""
+    tasks = list(tasks)
+    result = {task.pk: (task.project_id or 0) for task in tasks}
+    pending = {}
+    for task in tasks:
+        if task.project_id:
+            continue
+        identity = _stable_task_identity(task)
+        if identity:
+            pending.setdefault(md5(identity), []).append(task.pk)
+    if pending:
+        hashes = {}
+        for pid, phash in Project.objects.filter(
+                project_hash__in=list(pending)).values_list('id', 'project_hash'):
+            hashes.setdefault(phash, []).append(pid)
+        for phash, task_pks in pending.items():
+            matches = hashes.get(phash, [])
+            if len(matches) == 1:
+                for task_pk in task_pks:
+                    result[task_pk] = matches[0]
+    return result
+
+
 def get_scantask_project_id_readonly(scantask_id):
     """只读解析任务所属项目，不创建项目也不回写任务。"""
-    st = ScanTask.objects.filter(id=scantask_id).first()
+    if isinstance(scantask_id, ScanTask):
+        st = scantask_id
+    else:
+        st = ScanTask.objects.filter(id=scantask_id).first()
     if not st:
         return 0
     if st.project_id:
         return st.project_id
-    identity = task_project_identity(st)
-    project = Project.objects.filter(project_hash=md5(identity)).first()
-    return project.id if project else 0
+    identity = _stable_task_identity(st)
+    if not identity:
+        return 0
+    matches = list(Project.objects.filter(
+        project_hash=md5(identity)).values_list('id', flat=True)[:2])
+    return matches[0] if len(matches) == 1 else 0
 
 
 def check_and_new_project_id(scantask_id, task_name, project_origin, project_des=""):
@@ -1422,6 +1487,8 @@ def publish_task_results(scan_task_id, execution_attempt=None):
             expected_attempt=execution_attempt):
         ScanTask.objects.filter(pk=int(scan_task_id)).update(
             vendor_declarations='[]', vendor_declaration_attempt='')
+    ScanTask.objects.filter(pk=int(scan_task_id)).update(
+        vendor_snapshot_valid=True)
     if not stages:
         return 0
     chain_payloads = []
@@ -1907,6 +1974,22 @@ class ImportTaskMap(models.Model):
 
     class Meta:
         unique_together = (('project_id', 'source_run_key'),)
+
+
+class TaskVendorSnapshot(models.Model):
+    """成功结算任务实际发布的组件声明证据，供历史任务接口独立读取。"""
+    id = models.AutoField(primary_key=True)
+    project_id = models.IntegerField(db_index=True)
+    task_id = models.IntegerField(db_index=True)
+    name = models.CharField(max_length=200)
+    version = models.CharField(max_length=50, null=True)
+    language = models.CharField(max_length=20)
+    source = models.CharField(max_length=100, null=True, default=None)
+    ext = models.CharField(max_length=100, null=True, default=None)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (('task_id', 'name', 'language', 'source'),)
 
 
 class AiConfig(models.Model):

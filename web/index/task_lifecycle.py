@@ -322,7 +322,7 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         if task.dispatch_attempt or task.claim_expires_at:
-            _release_slot_in_tx(task_id, claim or _claim_marker(task.started_at))
+            _release_slot_in_tx(task_id, _claim_marker(task.started_at))
         if db_attempt:
             discard_task_export(task_id, db_attempt)
     return LifecycleResult(True, 'failed', task_id, '', db_attempt)
@@ -330,6 +330,7 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
 
 def cancel_task(task_id, *, reason='Cancelled by user.', signal_pid=True):
     from web.index.scan_dispatcher import owns_claim
+    from utils.export import discard_task_export
     task_id = int(task_id)
     now = timezone.now()
     with transaction.atomic():
@@ -359,12 +360,16 @@ def cancel_task(task_id, *, reason='Cancelled by user.', signal_pid=True):
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         _release_slot_in_tx(task_id, _claim_marker(task.started_at))
+        discard_task_export(
+            task_id, task.export_attempt or task.execution_attempt,
+            reason='任务已取消，导出文件未交付')
     return LifecycleResult(True, 'cancelled', task_id)
 
 
 def recover_task(task_id, *, now=None):
     from web.index.scan_dispatcher import owns_claim
     from Kunlun_M import settings
+    from utils.export import discard_task_export
     task_id = int(task_id)
     now = now or timezone.now()
     timeout = int(getattr(settings, 'WEB_SCAN_CLAIM_TIMEOUT_SECONDS', 600) or 600)
@@ -408,6 +413,9 @@ def recover_task(task_id, *, now=None):
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         _release_slot_in_tx(task_id, _claim_marker(task.started_at))
+        discard_task_export(
+            task_id, task.export_attempt or task.execution_attempt,
+            reason='任务失联回收，导出文件未交付')
     return LifecycleResult(True, 'recovered', task_id)
 
 
