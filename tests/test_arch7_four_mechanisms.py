@@ -3,11 +3,12 @@ import json
 import os
 import shutil
 import tarfile
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from django.db import connection
-from django.test import RequestFactory, TestCase
+from django.db import connection, transaction
+from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 
 from Kunlun_M.const import VulnerabilityResult
@@ -24,9 +25,10 @@ from web.index.models import (Project, ProjectVendors, ScanResultTask,
 from web.result_chains import ChainWriter
 from web.result_occurrences import persist_results
 from web.task_results import task_rows
+from utils import export
 
 
-class FourMechanismTests(TestCase):
+class FourMechanismTests(TransactionTestCase):
     def make_task(self, name, state=2, project=None):
         return ScanTask.objects.create(
             project_id=(project.pk if project else 0), task_name=name,
@@ -191,3 +193,129 @@ class FourMechanismTests(TestCase):
         self.assertEqual((task.is_finished, task.task_name), (1, '改名'))
         self.assertEqual(ScanResultTask.objects.filter(
             scan_task_id=task.pk).count(), 1)
+
+    def test_delivery_retry_interrupt_and_multi_successor_cleanup(self):
+        with TemporaryDirectory() as td:
+            def pending(name, text, path=None):
+                path = path or os.path.join(td, name + '.csv')
+                task = ScanTask.objects.create(
+                    task_name=name, target_path=name,
+                    parameter_config='[]', is_finished=2,
+                    execution_attempt='e' + name)
+                token = task.execution_attempt
+                self.assertTrue(export.stage_task_export(
+                    '书', 'sid', 'csv', path, None, task.pk, token,
+                    writer=lambda **kw: open(
+                        kw['filename'], 'w', encoding='utf8').write(text)))
+                task.refresh_from_db()
+                return task, token, path
+
+            task, token, path = pending('单件', '甲')
+            native_replace = os.replace
+            calls = []
+
+            def confirm_interrupt(execute, sql, params, many, context):
+                if (os.path.exists(path)
+                        and sql.lstrip().upper().startswith('UPDATE')
+                        and 'export_status' in sql and 'delivered' in str(params)):
+                    raise RuntimeError('确认中断')
+                return execute(sql, params, many, context)
+
+            with connection.execute_wrapper(confirm_interrupt):
+                try:
+                    life.settle_success(task.pk, token)
+                except RuntimeError:
+                    pass
+                else:
+                    self.fail('expected confirmation interruption')
+            task.refresh_from_db()
+            self.assertNotEqual(task.export_status, 'delivered')
+            self.assertTrue(export.retry_task_export(task.pk))
+            task.refresh_from_db()
+            self.assertEqual(task.export_status, 'delivered')
+            os.remove(path)
+            self.assertFalse(export.retry_task_export(task.pk))
+            task.refresh_from_db()
+            self.assertNotEqual(task.export_status, 'delivered')
+
+            first, first_token, shared = pending('同锁甲', '一')
+            second, second_token, _ = pending('同锁乙', '二', shared)
+            third, third_token, _ = pending('同锁丙', '三', shared)
+            calls = []
+
+            def hook(src_path, dst_path):
+                if not calls:
+                    calls.append('spawn')
+                    self.assertTrue(life.settle_success(
+                        second.pk, second_token).ok)
+                    self.assertTrue(life.settle_success(
+                        third.pk, third_token).ok)
+                return native_replace(src_path, dst_path)
+
+            with patch.object(export, 'os', SimpleNamespace(
+                    path=os.path, makedirs=os.makedirs, replace=hook)):
+                self.assertTrue(life.settle_success(
+                    first.pk, first_token).ok)
+            states = []
+            for item in (first, second, third):
+                item.refresh_from_db()
+                states.append((item.export_status,
+                               item.export_digest == export._file_sha256(shared)))
+            self.assertEqual(states, [
+                ('failed', False), ('failed', False), ('delivered', True)])
+            self.assertEqual(open(shared, encoding='utf8').read(), '三')
+
+    def test_conflict_task_does_not_write_vendor_or_snapshot(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    project = Project.objects.create(
+                        project_name='冲突组件', project_hash='conflict-vendor')
+                    task = ScanTask.objects.create(
+                        project_id=project.pk, task_name='同源',
+                        target_path='conflict-vendor',
+                        parameter_config='[]', is_finished=2)
+                    with transaction.atomic():
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt='fail')
+                        self.assertTrue(life.settle_failure(
+                            task.pk, 'fail', state=0, exit_code=12,
+                            error_message='F').ok)
+                        raw = ie.export_project(project.pk, output_dir=td)
+                        failure = os.path.join(td, 'failure.tar.gz')
+                        shutil.copyfile(raw, failure)
+                        transaction.set_rollback(True)
+                    with transaction.atomic():
+                        token = 'success'
+                        ScanTask.objects.filter(pk=task.pk).update(
+                            execution_attempt=token)
+                        set_execution_attempt(task.pk, token)
+                        ctx = set_active_execution_task(task.pk)
+                        try:
+                            update_and_new_project_vendor(
+                                project.pk, '书库', '1', 'txt', '目录')
+                            update_and_new_project_vendor(
+                                project.pk, '图例', '1', 'txt', '目录')
+                        finally:
+                            reset_active_execution_task(ctx)
+                            clear_execution_attempt(task.pk, token)
+                        self.assertTrue(life.settle_success(task.pk, token).ok)
+                        raw = ie.export_project(project.pk, output_dir=td)
+                        success = os.path.join(td, 'success.tar.gz')
+                        shutil.copyfile(raw, success)
+                        transaction.set_rollback(True)
+                    transaction.set_rollback(True)
+                report = ie.import_project(failure, force=True)
+                pid = report['new_project_id']
+                report2 = ie.import_project(success, force=True)
+                self.assertFalse(report2['complete'])
+                local = ScanTask.objects.get(project_id=pid)
+                self.assertEqual((local.is_finished, local.exit_code,
+                                  local.error_message), (0, 12, 'F'))
+                self.assertIsNot(local.vendor_snapshot_valid, True)
+                self.assertEqual(ProjectVendors.objects.filter(
+                    project_id=pid).count(), 0)
+                self.assertEqual(TaskVendorSnapshot.objects.filter(
+                    project_id=pid).count(), 0)
