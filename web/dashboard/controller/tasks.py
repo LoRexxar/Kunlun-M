@@ -57,8 +57,9 @@ class TaskListView(TemplateView):
         # 批量获取每个任务的扫描结果：总数 + 已确认数
         task_ids = [t.id for t in rows]
         from django.db.models import Count, Q
-        counts = task_result_counts(task_ids, tasks=rows)
         project_ids = resolve_tasks_project_ids_readonly(rows)
+        counts = task_result_counts(task_ids, tasks=rows,
+                                    project_ids=project_ids)
         project_names = dict(Project.objects.filter(
             pk__in={pid for pid in project_ids.values() if pid}).values_list(
             'id', 'project_name'))

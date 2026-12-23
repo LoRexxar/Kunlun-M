@@ -29,7 +29,7 @@ def analysis_fields(summary, values):
 
 
 def task_queryset(task):
-    project = task.project_id or get_scantask_project_id_readonly(task.pk)
+    project = task.project_id or get_scantask_project_id_readonly(task)
     receipts = ResultAnalysis.objects.filter(task_id=task.pk).values('result_id')
     chains = TaintChain.objects.filter(scan_task=task.pk).order_by().values('vul_result')
     queryset = get_and_check_scanresult(task.pk).objects.filter(
@@ -60,7 +60,7 @@ def task_row(task, result_id):
     return _decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
 
 
-def task_result_counts(task_ids, tasks=None):
+def task_result_counts(task_ids, tasks=None, project_ids=None):
     """批量计算任务列表计数，口径与 task_rows 证据归属、项目范围和活跃筛选一致。"""
     ids = [int(x) for x in task_ids]
     if not ids:
@@ -93,7 +93,10 @@ def task_result_counts(task_ids, tasks=None):
         if task is None:
             result[tid] = (0, 0)
             continue
-        project = task.project_id or get_scantask_project_id_readonly(tid)
+        if project_ids is not None:
+            project = project_ids.get(tid, 0)
+        else:
+            project = task.project_id or get_scantask_project_id_readonly(task)
         task_receipts = receipts.get(tid, set())
         task_chains = chains.get(tid, set())
         matched = set()
