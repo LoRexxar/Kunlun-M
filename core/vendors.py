@@ -151,40 +151,16 @@ def check_and_save_result(task_id, language, vendor_name, vendor_version):
         if not vendor_version or vendor_version in vv_affect_version:
 
             if task_id:
-                sr = check_update_or_new_scanresult(
-                    scan_task_id=task_id,
-                    cvi_id=VENDOR_CVIID,
-                    language=language,
-                    vulfile_path="VendorVul:{}".format(vv.id),
-                    source_code="{}".format(vv.reference[:180]),
-                    result_type=vendor_source_match,
-                    is_unconfirm=False,
-                    is_active=True
-                )
-                # save TaintChain for vendor vuln
-                if sr:
-                    if isinstance(sr, TaskResultStage):
-                        append_stage_chain(int(task_id), sr.pk, [{
-                            'node_label': 'sca_scan',
-                            'node_name': vv.title,
-                            'file_path': vv.reference[:280] if vv.reference else '',
-                            'lineno': 0,
-                            'vid': None,
-                            'source_code': vv.description or '',
-                        }])
-                    else:
-                        tc = TaintChain(
-                            scan_task=int(task_id),
-                            vul_result=sr.id,
-                            chain_index=0,
-                            step_order=0,
-                            node_label='sca_scan',
-                            node_name=vv.title,
-                            file_path=vv.reference[:280] if vv.reference else '',
-                            lineno=0,
-                            source_code=vv.description or '',
-                        )
-                        tc.save()
+                from web.write_batches import write_batch
+                def prepare():
+                    params = dict(cvi_id=VENDOR_CVIID, language=language,
+                                  vulfile_path="VendorVul:{}".format(vv.id),
+                                  source_code=vv.reference[:180], result_type=vendor_source_match,
+                                  is_unconfirm=False, is_active=True)
+                    return [(params, [dict(node_label='sca_scan', node_name=vv.title,
+                            file_path=vv.reference[:280], lineno=0, vid=None,
+                            source_code=vv.description or '')])]
+                write_batch(task_id,'vendor',None,1,prepare)
 
             else:
                 result_list.append(vv)

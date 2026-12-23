@@ -242,6 +242,9 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
             if _has_dispatch_claim(task):
                 return LifecycleResult(False, 'not_started', task_id)
             publish_attempt = ''
+        from web.write_batches import pending
+        if pending(task_id, publish_attempt):
+            return LifecycleResult(False, 'batch_pending', task_id)
         update_fields = dict(
             is_finished=1, pid=None, finished_at=now, exit_code=0,
             execution_attempt='',
@@ -332,6 +335,8 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
             return LifecycleResult(False, 'conflict', task_id)
         if task.dispatch_attempt or task.claim_expires_at:
             _release_slot_in_tx(task_id, _claim_marker(task.started_at))
+        from web.write_batches import invalidate
+        invalidate(task_id)
         if db_attempt:
             discard_task_export(task_id, db_attempt)
     return LifecycleResult(True, 'failed', task_id, '', db_attempt)
@@ -369,6 +374,8 @@ def cancel_task(task_id, *, reason='Cancelled by user.', signal_pid=True):
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         _release_slot_in_tx(task_id, _claim_marker(task.started_at))
+        from web.write_batches import invalidate
+        invalidate(task_id)
         discard_task_export(
             task_id, task.export_attempt or task.execution_attempt,
             reason='任务已取消，导出文件未交付')
@@ -422,6 +429,8 @@ def recover_task(task_id, *, now=None):
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         _release_slot_in_tx(task_id, _claim_marker(task.started_at))
+        from web.write_batches import invalidate
+        invalidate(task_id)
         discard_task_export(
             task_id, task.export_attempt or task.execution_attempt,
             reason='任务失联回收，导出文件未交付')

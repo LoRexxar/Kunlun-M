@@ -39,7 +39,7 @@ def _read_lines(path, numbers):
 
 
 def persist_results(task_id, target, findings, chain_writer, *, vertices=None, source_files=None,
-                    save_result=check_update_or_new_scanresult):
+                    save_result=check_update_or_new_scanresult, producer='ordinary', batch_key='0'):
     """同一节点的不同说明共用结果。图编号只用于在本行内部排序。"""
     groups = defaultdict(list)
     for row in findings:
@@ -80,23 +80,22 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
             if result and chain_writer is not None:
                 chain_writer.append(result.id, row.chain)
         return
-    if chain_writer is not None:
-        chain_writer.staged = True
-    try:
-        prepared = []
-        for row in findings:
-            params = row.to_db_params(target_directory=target)
-            if row in positions:
-                params['occurrence'] = positions[row]
-            prepared.append((row, params))
-        stages = _stage_scan_results(task_id, [params for _, params in prepared])
-        for (row, _params), stage in zip(prepared, stages):
-            if row.chain and chain_writer is not None:
-                chain_writer.append(stage.pk, row.chain)
-    finally:
-        if chain_writer is not None and previous_staged is not None:
-            chain_writer.staged = previous_staged
+    from web.write_batches import write_batch
 
-    task = ScanTask.objects.filter(pk=int(task_id)).only('is_finished').first()
-    if task is not None and task.is_finished == 1:
-        publish_task_results(int(task_id))
+    def prepare():
+        if chain_writer is not None:
+            chain_writer.buffer = {}
+        try:
+            for n,row in enumerate(findings):
+                params = row.to_db_params(target_directory=target)
+                if row in positions:
+                    params['occurrence'] = positions[row]
+                nodes = []
+                if row.chain and chain_writer is not None:
+                    chain_writer.append(n,row.chain)
+                    nodes = chain_writer.buffer.pop(n)
+                yield params, nodes
+        finally:
+            if chain_writer is not None:
+                chain_writer.buffer = None
+    return write_batch(task_id, producer, batch_key, len(findings), prepare)

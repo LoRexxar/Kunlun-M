@@ -746,7 +746,7 @@ def decide_project_change(task, pid, fields, *, binding=False):
         return '非空草稿'
     if task.vendor_declaration_attempt or task.vendor_declarations not in (None, '', '[]'):
         return '组件声明'
-    for model, field in ((ScanResultTask,'scan_task_id'), (TaskResultStage,'task_id'),
+    for model, field in ((ScanResultTask,'scan_task_id'), (TaskResultStage,'task_id'), (TaskWriteBatch,'task_id'),
                          (ResultAnalysis,'task_id'), (TaintChain,'scan_task'),
                          (ResultAiTriage,'task_id'), (ResultAiTriage,'source_task_id'),
                          (NewEvilFunc,'scan_task_id'), (TaskVendorSnapshot,'task_id'),
@@ -1020,7 +1020,24 @@ class ResultAiTriage(models.Model):
         indexes = [models.Index(fields=['task_id', 'result'], name='result_ai_task_idx')]
 
 
+class TaskWriteBatch(models.Model):
+    id = models.AutoField(primary_key=True)
+    task_id = models.IntegerField()
+    execution_attempt = models.CharField(max_length=64, default='')
+    producer = models.CharField(max_length=64)
+    batch_key = models.CharField(max_length=160)
+    state = models.CharField(max_length=16, default='OPEN')
+    owner = models.CharField(max_length=32)
+    expected_rows = models.IntegerField()
+    payload_digest = models.CharField(max_length=64, default='')
+
+    class Meta:
+        unique_together = (('task_id','execution_attempt','producer','batch_key'),)
+
+
 class TaskResultStage(models.Model):
+    batch = models.ForeignKey(TaskWriteBatch, null=True, on_delete=models.PROTECT)
+    ordinal = models.IntegerField(null=True)
     """按任务暂存的原始回执与关联，成功结算时再发布到项目主表。"""
     task_id = models.IntegerField(db_index=True)
     sequence = models.IntegerField(default=0)
@@ -1032,6 +1049,7 @@ class TaskResultStage(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        unique_together = (('batch','ordinal'),)
         ordering = ('task_id', 'sequence', 'id')
         indexes = [
             models.Index(fields=['task_id', 'published'], name='task_stage_task_pub_idx'),
@@ -1336,53 +1354,13 @@ def _assert_stage_owner(scan_task_id):
 
 
 def _stage_scan_result(scan_task_id, params):
-    with transaction.atomic():
-        task = ScanTask.objects.select_for_update().filter(
-            pk=int(scan_task_id)).only(
-            'is_finished', 'execution_attempt').first()
-        if task is None:
-            raise RuntimeError('task does not exist')
-        allowed, _decision = task_write_eligibility(task, 'stage')
-        if not allowed:
-            raise RuntimeError('task is not writable')
-        _assert_stage_owner(scan_task_id)
-        params = _normalize_stage_params(params)
-        attempt = current_execution_attempt(scan_task_id)
-        next_sequence = (
-            TaskResultStage.objects.filter(task_id=int(scan_task_id))
-            .aggregate(last=Max('sequence'))['last'] or 0) + 1
-        return TaskResultStage.objects.create(
-            task_id=int(scan_task_id), sequence=next_sequence,
-            params_json=json.dumps(
-                params, ensure_ascii=False, default=str),
-            chain_json='[]', execution_attempt=attempt)
+    return _stage_scan_results(scan_task_id, [params])[0]
 
 
 def _stage_scan_results(scan_task_id, params_list):
-    """按批次分配序号并一次写入暂存，保持成功结算与发布事务边界。"""
-    with transaction.atomic():
-        task = ScanTask.objects.select_for_update().filter(
-            pk=int(scan_task_id)).only(
-            'is_finished', 'execution_attempt').first()
-        if task is None:
-            return []
-        allowed, _decision = task_write_eligibility(task, 'stage')
-        if not allowed:
-            return []
-        _assert_stage_owner(scan_task_id)
-        objects = []
-        attempt = current_execution_attempt(scan_task_id)
-        last = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
-                .aggregate(last=Max('sequence'))['last'] or 0)
-        for offset, params in enumerate(params_list, 1):
-            params = _normalize_stage_params(params)
-            objects.append(TaskResultStage(
-                task_id=int(scan_task_id), sequence=last + offset,
-                params_json=json.dumps(params, ensure_ascii=False, default=str),
-                chain_json='[]', execution_attempt=attempt))
-        if objects:
-            TaskResultStage.objects.bulk_create(objects, batch_size=100)
-        return objects
+    from web.write_batches import write_batch
+    return write_batch(scan_task_id, 'single', None, len(params_list),
+                       lambda: [(params, []) for params in params_list])
 
 
 def _chain_evidence_rows(result, task_id, chain_rows=None):
@@ -1875,7 +1853,12 @@ def publish_task_results(scan_task_id, execution_attempt=None):
         stage_query = TaskResultStage.objects.select_for_update().filter(
             task_id=int(scan_task_id), published=False,
             execution_attempt=execution_attempt)
+        from web.write_batches import pending
+        if pending(task.pk, execution_attempt):
+            raise RuntimeError('batch_pending')
         stages = list(stage_query.order_by('sequence', 'id'))
+        TaskWriteBatch.objects.filter(task_id=task.pk, execution_attempt=execution_attempt,
+                                      state='READY').update(state='PUBLISHED')
     except OperationalError as exc:
         # 仅当 schema 确实未安装暂存表（极简旧库）时视为无暂存；已安装表的读取错误必须上抛。
         try:

@@ -94,6 +94,7 @@ from utils.status import get_scan_id
 from Kunlun_M.settings import RUNNING_PATH
 from web.index.models import ScanResultTask, NewEvilFunc
 from web.result_chains import ChainWriter
+from web.write_batches import producing
 from web.result_occurrences import persist_results
 from web.index.models import check_update_or_new_scanresult, TaskResultStage
 
@@ -824,6 +825,7 @@ def _select_cached_graph(graph, info, auto_yes):
     return graph
 
 
+@producing
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
          extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
          php_entry_file=None):
@@ -4158,6 +4160,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     return complete
 
 
+@producing
 def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
             extension_count=0, files=None, tamper_name=None, is_unconfirm=False):
     raise RuntimeError(
@@ -4268,6 +4271,8 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
     data2 = []
     trigger_rules = []
     chain_writer = ChainWriter(a_sid, quiet_context)
+    if a_sid:
+        persist_results(a_sid,target_directory,find_vulnerabilities,chain_writer,producer='replay')
     for idx, x in enumerate(find_vulnerabilities):
 
         db_params = x.to_db_params(target_directory=target_directory)
@@ -4278,12 +4283,10 @@ def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, langua
                code_content, x.analysis]
         row2 = [idx + 1, x.chain]
 
-        # save to database
-        sr = check_update_or_new_scanresult(scan_task_id=a_sid, is_active=True, **db_params)
-
-        if sr:
-            chain_writer.staged = isinstance(sr, TaskResultStage)
-            chain_writer.append(sr.id, x.chain)
+        if not a_sid:
+            sr = check_update_or_new_scanresult(scan_task_id=a_sid,is_active=True,**db_params)
+            if sr:
+                chain_writer.append(sr.id,x.chain)
 
         data.append(row)
         data2.append(row2)

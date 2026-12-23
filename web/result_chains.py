@@ -12,9 +12,7 @@ from web.index.models import (ScanTask, current_execution_attempt,
 
 
 def append_stage_chain(task_id, stage_id, rows):
-    TaskResultStage.objects.filter(
-        pk=int(stage_id), task_id=int(task_id)
-    ).update(chain_json=json.dumps(rows, ensure_ascii=False))
+    raise RuntimeError('暂存只接受完整批次')
 
 
 class ChainWriter:
@@ -28,6 +26,18 @@ class ChainWriter:
 
     def append(self, result_id, chain):
         nodes = [c for c in chain if type(c) is tuple]
+        if getattr(self,'buffer',None) is not None:
+            rows = [{
+                'node_label': node[0], 'node_name': node[1],
+                'file_path': node[2],
+                'lineno': int(float(node[3])) if node[3] else 0,
+                'vid': node[4] if len(node) >= 5 else None,
+                'source_code': (
+                    self.context(node[2], node[3])
+                    if self.context else ''),
+            } for node in nodes]
+            self.buffer[result_id] = rows
+            return
         if not nodes:
             return
         with transaction.atomic():
@@ -46,17 +56,7 @@ class ChainWriter:
                 if not owner and context_attempt:
                     raise RuntimeError('execution no longer owns task')
             if self.staged:
-                rows = [{
-                    'node_label': node[0], 'node_name': node[1],
-                    'file_path': node[2],
-                    'lineno': int(float(node[3])) if node[3] else 0,
-                    'vid': node[4] if len(node) >= 5 else None,
-                    'source_code': (
-                        self.context(node[2], node[3])
-                        if self.context else ''),
-                } for node in nodes]
-                append_stage_chain(self.task_id, result_id, rows)
-                return
+                raise RuntimeError('禁止补写暂存')
             if self.next_group is None:
                 existing = (
                     TaintChain.objects.filter(scan_task=int(self.task_id))

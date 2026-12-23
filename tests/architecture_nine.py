@@ -559,11 +559,11 @@ def test_group_5():
             return z.is_finished
         def step(num,chain):
             if mode=='写链前结算':
-                assert other(complete)==1
+                assert other(complete)==2
             append(num,chain)
         with patch.object(w,'append',side_effect=step):
             persist_results(t.pk,'demo',[book('甲',1,True)],w)
-        if mode=='顺序对照':assert other(complete)==1
+        assert other(complete)==1
         t.refresh_from_db()
         stage=TaskResultStage.objects.get(task_id=t.pk)
         n=TaintChain.objects.filter(scan_task=t.pk).count()
