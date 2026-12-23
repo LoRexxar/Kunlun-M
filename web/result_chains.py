@@ -40,7 +40,7 @@ class ChainWriter:
 
     def append(self, result_id, chain):
         nodes = [c for c in chain if type(c) is tuple]
-        if self.staged or self.buffer is not None:
+        if nodes:
             rows = [{
                 'node_label': node[0], 'node_name': node[1],
                 'file_path': node[2],
@@ -50,11 +50,14 @@ class ChainWriter:
                     self.context(node[2], node[3])
                     if self.context else ''),
             } for node in nodes]
-            if self.buffer is None:
-                return append_stage_chain(self.task_id,result_id,rows)
+        else:
+            rows = []
+        if self.buffer is not None:
             self.buffer[result_id] = rows
             return
-        if not nodes:
+        if self.staged:
+            return append_stage_chain(self.task_id,result_id,rows)
+        if not rows:
             return
         with transaction.atomic():
             from web.index.models import lock_task, ScanResultTask
@@ -70,8 +73,6 @@ class ChainWriter:
                         'stale execution attempt cannot write chain')
                 if not owner and context_attempt:
                     raise RuntimeError('execution no longer owns task')
-            if self.staged:
-                raise RuntimeError('禁止补写暂存')
             result = ScanResultTask.objects.select_for_update().filter(
                 pk=result_id, scan_project_id=task.project_id).first()
             if not result or task.is_finished != 1:
@@ -87,12 +88,8 @@ class ChainWriter:
                 TaintChain(
                     scan_task=int(self.task_id), vul_result=result_id,
                     chain_index=index, step_order=step,
-                    node_label=node[0], node_name=node[1],
-                    file_path=node[2],
-                    lineno=int(float(node[3])) if node[3] else 0,
-                    vid=node[4] if len(node) >= 5 else None,
-                    source_code=self.context(node[2], node[3]))
-                for step, node in enumerate(nodes)
+                    **row)
+                for step,row in enumerate(rows)
             ])
             return True
 

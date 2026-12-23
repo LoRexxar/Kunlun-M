@@ -620,7 +620,7 @@ class ScanTask(models.Model):
                     self._save_fields(*args, update_fields=list(fields))
                     return None
             if explicit_update_fields:
-                update_fields.remove('project_id')
+                update_fields = [name for name in update_fields if name != 'project_id']
         old_state = row['is_finished'] if row else None
         db_attempt = (row['execution_attempt'] or '') if row else ''
         metadata_fields = {
@@ -636,8 +636,6 @@ class ScanTask(models.Model):
             or (update_fields is not None and 'is_finished' in update_fields))
         if (not state_requested):
             allowed = set(metadata_fields)
-            if 'project_id' in (update_fields or []):
-                allowed.add('project_id')
             candidate = [name for name in (update_fields or [])
                          if name in allowed]
             if not candidate:
@@ -693,8 +691,6 @@ class ScanTask(models.Model):
         if no_active and old_state in (3, 4) and self.is_finished in (0, 3, 4, -1):
             allowed.update({'is_finished', 'finished_at', 'exit_code',
                             'error_message', 'pid'})
-        if explicit_update_fields and update_fields is not None and 'project_id' in update_fields:
-            allowed.add('project_id')
         if not explicit_update_fields:
             candidate = [f.name for f in self._meta.concrete_fields
                          if not f.primary_key and f.name in allowed]

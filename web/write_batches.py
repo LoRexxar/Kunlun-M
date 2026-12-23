@@ -47,9 +47,9 @@ def pending(pk, attempt):
         if n != len(rows):
             return True
         nodes = json.loads(chain)
-        if not isinstance(nodes,list) or not all(isinstance(node,dict) for node in nodes):
-            raise ValueError('暂存关联格式无效')
-        rows.append((json.loads(params),nodes))
+        if not isinstance(nodes, list) or not all(isinstance(node, dict) for node in nodes):
+            raise ValueError("暂存关联格式无效")
+        rows.append((json.loads(params), nodes))
     for batch in batches.filter(state="READY"):
         rows = grouped.get(batch.pk, [])
         if len(rows) != batch.expected_rows or digest(rows) != batch.payload_digest:
@@ -73,8 +73,14 @@ def begin_batch(pk, producer, key, size):
     batch = qs.filter(batch_key=str(key)).first()
     created = batch is None
     if created:
-        batch = TaskWriteBatch.objects.create(task_id=pk, execution_attempt=attempt,
-            producer=producer,batch_key=str(key),expected_rows=size,owner=uuid.uuid4().hex)
+        batch = TaskWriteBatch.objects.create(
+            task_id=pk,
+            execution_attempt=attempt,
+            producer=producer,
+            batch_key=str(key),
+            expected_rows=size,
+            owner=uuid.uuid4().hex,
+        )
     if (size >= 0 and batch.expected_rows != size) or (
         not created and batch.state in ("OPEN", "CANCELLED")
     ):
@@ -114,7 +120,7 @@ def commit_batch(batch, rows):
         )
         for n, (params, chain) in enumerate(rows)
     ]
-    if cur.producer=='single' and len(items)==1:
+    if cur.producer == "single" and len(items) == 1:
         items[0].save(force_insert=True)
     else:
         TaskResultStage.objects.bulk_create(items, batch_size=100)
