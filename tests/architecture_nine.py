@@ -297,23 +297,23 @@ def test_group_2():
         folder=d/'工作区'/str(t.pk)
         folder.mkdir(parents=True,exist_ok=True)
         file=folder/'book.txt'
-        real=ie._file_digest
+        real=ie._add_workspace
         for change in [False,True]:
             file.write_bytes(b'one')
             changed=[]
-            def swap(path):
-                saved=real(path)
+            def swap(tar,path,name,item):
+                saved=real(tar,path,name,item)
                 if change and Path(path).samefile(file) and not changed:
                     file.write_bytes(b'two')
                     changed.append(1)
                 return saved
-            with patch.object(ie,'_file_digest',side_effect=swap):out=pack(t,'替换'+str(change))
+            with patch.object(ie,'_add_workspace',side_effect=swap):out=pack(t,'替换'+str(change))
             with tarfile.open(out,'r:gz') as tar:
                 manifest=json.load(tar.extractfile('manifest.json'))
                 rec=manifest['workspace_files'][0]
                 content=tar.extractfile(f'workspace/{t.pk}/book.txt').read()
                 ok=hashlib.sha256(content).hexdigest()==rec['sha256']
-            check('清单对照-'+str(change),not manifest['complete'] or ok,导出自报完整=manifest['complete'],长度相同=rec['size']==len(content),清单摘要匹配=ok,变化次数=len(changed))
+            check('清单对照-'+str(change),len(changed)==int(change) and ok and rec['size']==len(content),导出自报完整=manifest['complete'],长度相同=rec['size']==len(content),清单摘要匹配=ok,变化次数=len(changed))
     with isolated():
         t=task('同秒任务',1)
         add(t)

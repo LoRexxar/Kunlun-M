@@ -872,6 +872,53 @@ def validate_tar_scope(tar):
     return meta, sections
 
 
+def _add_workspace(tar,path,name,item):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path,'rb') as source:
+        class Reader:
+            def read(self,n):
+                block = source.read(n)
+                digest.update(block)
+                return block
+        info = tarfile.TarInfo(name)
+        info.size = os.fstat(source.fileno()).st_size
+        tar.addfile(info,Reader())
+        item.update(size=info.size,sha256=digest.hexdigest())
+
+
+def _verify_archive(path,manifest,sections):
+    import hashlib
+    with tarfile.open(path,'r:gz') as tar:
+        meta, data = validate_tar_scope(tar)
+        names = {'manifest.json'} | {'db/'+k for k in sections}
+        if meta!=manifest or data!=sections:
+            raise ValueError('归档数据复读不一致')
+        for item in meta['workspace_files']:
+            name = 'workspace/{}/{}'.format(item['scan_id'],item['path'])
+            names.add(name)
+            digest = hashlib.sha256()
+            with tar.extractfile(name) as stream:
+                for block in iter(lambda:stream.read(65536),b''):
+                    digest.update(block)
+            if tar.getmember(name).size!=item['size'] or digest.hexdigest()!=item['sha256']:
+                raise ValueError('归档工作区摘要错误')
+        if names!=set(tar.getnames()):
+            raise ValueError('归档成员不一致')
+
+
+def _publish_archive(path,prefix):
+    import uuid
+    for _ in range(8):
+        name = prefix+'-'+uuid.uuid4().hex+'.tar.gz'
+        try:
+            (os.rename if os.name=='nt' else os.link)(path,name)
+            return name
+        except FileExistsError:
+            continue
+    raise FileExistsError('归档名称冲突')
+
+
 def export_project(project_id_or_name, output_dir=None):
     """
     导出项目为 tar.gz 归档文件。
@@ -1011,7 +1058,7 @@ def export_project(project_id_or_name, output_dir=None):
                     'scan_id': str(sid),
                     'path': rel,
                     'size': os.path.getsize(fpath),
-                    'sha256': _file_digest(fpath),
+                    'sha256': None,
                 }
                 workspace_files.append(item)
                 files_here.append((rel, fpath))
@@ -1106,23 +1153,18 @@ def export_project(project_id_or_name, output_dir=None):
 
     ts = now.strftime("%Y%m%d_%H%M%S")
     safe_name = "".join(c if c.isalnum() or c in ('_', '-') else '_' for c in project.project_name)
-    archive_name = "kunlun-export-{}-{}.tar.gz".format(safe_name, ts)
-    archive_path = os.path.join(output_dir, archive_name)
-
-    logger.info("[EXPORT]   Packing to {} ...".format(archive_path))
-
-    with tarfile.open(archive_path, mode="w:gz") as tar:
-        # manifest
-        _add_to_tar(tar, manifest, "manifest.json")
-
-        # db/
-        for fname, data in db_data.items():
-            _add_to_tar(tar, data, "db/" + fname)
-
-        # workspace/
-        for sid, rel, fpath in graph_files_to_copy:
-            tar.add(fpath, arcname="workspace/{}/{}".format(sid, rel))
-
+    prefix = os.path.join(output_dir,"kunlun-export-{}-{}".format(safe_name,ts))
+    with tempfile.NamedTemporaryFile(dir=output_dir,suffix='.pending',delete=False) as output:
+        with tarfile.open(fileobj=output,mode='w:gz') as tar:
+            for (sid,rel,fpath), item in zip(graph_files_to_copy,workspace_files):
+                _add_workspace(tar,fpath,"workspace/{}/{}".format(sid,rel),item)
+            _add_to_tar(tar, manifest, "manifest.json")
+            for fname,data in db_data.items():
+                _add_to_tar(tar,data,"db/"+fname)
+        output.flush()
+        os.fsync(output.fileno())
+    _verify_archive(output.name,manifest,db_data)
+    archive_path = _publish_archive(output.name,prefix)
     size_mb = os.path.getsize(archive_path) / 1024.0 / 1024.0
     logger.info("[EXPORT] Done. Archive: {} ({:.2f} MB)".format(archive_path, size_mb))
     return os.path.abspath(archive_path)
