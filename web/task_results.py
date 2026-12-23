@@ -60,6 +60,55 @@ def task_row(task, result_id):
     return _decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
 
 
+def task_result_counts(task_ids):
+    """批量计算任务列表计数，口径与 task_rows 证据归属、项目范围和活跃筛选一致。"""
+    ids = [int(x) for x in task_ids]
+    if not ids:
+        return {}
+    from web.index.models import ScanTask, ScanResultTask, get_scantask_project_id_readonly
+    tasks = {t.pk: t for t in ScanTask.objects.filter(pk__in=ids).only(
+        'pk', 'project_id')}
+    receipts = defaultdict(set)
+    for tid, rid in ResultAnalysis.objects.filter(
+            task_id__in=ids).values_list('task_id', 'result_id'):
+        receipts[tid].add(rid)
+    chains = defaultdict(set)
+    for tid, rid in TaintChain.objects.filter(
+            scan_task__in=ids).values_list('scan_task', 'vul_result'):
+        chains[tid].add(rid)
+    evidence_ids = set()
+    for values in (receipts, chains):
+        for rids in values.values():
+            evidence_ids.update(rids)
+    rows = list(ScanResultTask.objects.filter(
+        Q(scan_task_id__in=ids) | Q(pk__in=evidence_ids),
+        is_active=True,
+    ).values('id', 'scan_task_id', 'scan_project_id', 'verification_status'))
+    result = {}
+    for tid in ids:
+        task = tasks.get(tid)
+        if task is None:
+            result[tid] = (0, 0)
+            continue
+        project = task.project_id or get_scantask_project_id_readonly(tid)
+        task_receipts = receipts.get(tid, set())
+        task_chains = chains.get(tid, set())
+        matched = set()
+        verified = set()
+        for row in rows:
+            rid = row['id']
+            if not (row['scan_task_id'] == tid or rid in task_receipts
+                    or rid in task_chains):
+                continue
+            if project and row['scan_project_id'] not in (project, 0, None):
+                continue
+            matched.add(rid)
+            if row['verification_status'] in ('tp', 'fp'):
+                verified.add(rid)
+        result[tid] = (len(matched), len(verified))
+    return result
+
+
 def _task_evidence(task):
     evidence = defaultdict(set)
     pending = set()

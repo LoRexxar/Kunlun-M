@@ -960,14 +960,29 @@ def deliver_task_export(task_id, attempt=None):
         return False
     pending = task.export_pending_path
     final_path = task.export_path
+    def _newer_export_owns_final(current_final_digest=''):
+        other = (ScanTask.objects.filter(export_path=final_path)
+                 .exclude(pk=task.pk).filter(pk__gt=task.pk))
+        if other.filter(export_status='delivered').exists():
+            return True
+        if current_final_digest:
+            for candidate in other.filter(
+                    export_status__in=('pending', 'failed')).exclude(
+                        export_digest=''):
+                if candidate.export_digest != current_final_digest:
+                    continue
+                candidate_pending = candidate.export_pending_path
+                if not candidate_pending or not os.path.isfile(candidate_pending):
+                    return True
+        return False
+
     if not pending or not final_path or not os.path.isfile(pending):
         # 替换已成功但确认写库中断时，候选可能已被原子移动；核对成品摘要与占用顺序。
-        other_delivered = (ScanTask.objects.filter(
-            export_path=final_path, export_status='delivered')
-            .exclude(pk=task.pk))
+        current_digest = (_file_sha256(final_path)
+                          if final_path and os.path.isfile(final_path) else '')
         if (final_path and os.path.isfile(final_path) and task.export_digest
-                and _file_sha256(final_path) == task.export_digest
-                and not other_delivered.filter(pk__gt=task.pk).exists()):
+                and current_digest == task.export_digest
+                and not _newer_export_owns_final(current_digest)):
             updates = dict(export_status='delivered', export_pending_path='',
                            export_error='', export_delivered_at=timezone.now())
             if task.error_message and ('导出' in task.error_message
@@ -987,14 +1002,11 @@ def deliver_task_export(task_id, attempt=None):
         if parent:
             os.makedirs(parent, exist_ok=True)
         if os.path.exists(final_path):
-            other_delivered = ScanTask.objects.filter(
-                export_path=final_path, export_status='delivered'
-            ).exclude(pk=task.pk).exists()
-            if (other_delivered
-                    and os.path.getmtime(final_path) > os.path.getmtime(pending)):
+            final_digest = _file_sha256(final_path)
+            if _newer_export_owns_final(final_digest):
                 ScanTask.objects.filter(pk=task.pk).update(
                     export_status='failed',
-                    export_error='目标路径已有更新的成功导出，拒绝覆盖')
+                    export_error='目标路径已有更新的成功导出或待确认交付，拒绝覆盖')
                 return False
         os.replace(pending, final_path)
     except Exception as exc:

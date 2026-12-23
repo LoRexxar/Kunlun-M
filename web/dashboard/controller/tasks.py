@@ -29,7 +29,7 @@ from utils.utils import del_sensitive_for_config
 
 from web.index.models import ScanTask, VendorVulns, Rules, FrameworkTamper, NewEvilFunc, Project, ScanResultTask
 from web.index.models import get_and_check_scantask_project_id, get_and_check_evil_func, check_and_new_project_id
-from web.task_results import SCOPE_NOTE, task_rows
+from web.task_results import SCOPE_NOTE, task_result_counts, task_rows
 
 
 class TaskListView(TemplateView):
@@ -54,18 +54,7 @@ class TaskListView(TemplateView):
         # 批量获取每个任务的扫描结果：总数 + 已确认数
         task_ids = [t.id for t in rows]
         from django.db.models import Count, Q
-        result_totals = dict(
-            ScanResultTask.objects.filter(scan_task_id__in=task_ids)
-            .values('scan_task_id')
-            .annotate(cnt=Count('id'))
-            .values_list('scan_task_id', 'cnt')
-        )
-        verified_counts = dict(
-            ScanResultTask.objects.filter(scan_task_id__in=task_ids, verification_status__in=['tp', 'fp'])
-            .values('scan_task_id')
-            .annotate(cnt=Count('id'))
-            .values_list('scan_task_id', 'cnt')
-        )
+        counts = task_result_counts(task_ids)
 
         # 状态计数（快速过滤 chips 用）
         from django.db.models import Value, IntegerField
@@ -85,8 +74,7 @@ class TaskListView(TemplateView):
         for task in context['tasks']:
             task.is_finished = int(task.is_finished)
             task.parameter_config = del_sensitive_for_config(task.parameter_config)
-            task.result_count = result_totals.get(task.id, 0)
-            task.verified_count = verified_counts.get(task.id, 0)
+            task.result_count, task.verified_count = counts.get(task.id, (0, 0))
 
             project_id = get_and_check_scantask_project_id(task.id)
             project = Project.objects.filter(id=project_id).first()

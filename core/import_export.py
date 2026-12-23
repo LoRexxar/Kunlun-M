@@ -790,6 +790,8 @@ def import_project(archive_path, force=False):
 
             # 5b2. 导入并列说明与逐条待确认状态
             analyses_imported = 0
+            mapped_analyses = []
+            archive_counts = {}
             for a_data in analyses_data:
                 fields = _dict_to_model_fields(a_data)
                 old_aid = fields.pop('id', None)
@@ -802,17 +804,28 @@ def import_project(archive_path, force=False):
                 if not new_rid:
                     warnings.append('analysis {} 缺少对应结果 {}'.format(old_aid, old_rid))
                     continue
-                if (old_rid is not None and int(old_rid) in reused_result_old_ids
-                        and ResultAnalysis.objects.filter(
-                            result_id=new_rid, task_id=new_tid,
-                            analysis=fields.get('analysis', ''),
-                            is_unconfirm=fields.get('is_unconfirm', False)).exists()):
+                key = (new_rid, new_tid, fields.get('analysis', ''),
+                       bool(fields.get('is_unconfirm', False)))
+                archive_counts[key] = archive_counts.get(key, 0) + 1
+                mapped_analyses.append(key)
+            existing_analysis_counts = {
+                key: ResultAnalysis.objects.filter(
+                    result_id=key[0], task_id=key[1],
+                    analysis=key[2], is_unconfirm=key[3]).count()
+                for key in archive_counts
+            }
+            remaining_to_add = {
+                key: max(0, total - existing_analysis_counts.get(key, 0))
+                for key, total in archive_counts.items()
+            }
+            for key in mapped_analyses:
+                if remaining_to_add.get(key, 0) <= 0:
                     analyses_imported += 1
                     continue
                 ResultAnalysis.objects.create(
-                    result_id=new_rid, task_id=new_tid,
-                    analysis=fields.get('analysis', ''),
-                    is_unconfirm=fields.get('is_unconfirm', False))
+                    result_id=key[0], task_id=key[1],
+                    analysis=key[2], is_unconfirm=key[3])
+                remaining_to_add[key] -= 1
                 analyses_imported += 1
 
             logger.info("[IMPORT]   Imported {} result analyses".format(analyses_imported))
