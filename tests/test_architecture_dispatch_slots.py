@@ -44,13 +44,41 @@ class DispatchSlotTests(TestCase):
                 patch.object(dispatcher, '_check_target_too_large', return_value=None), \
                 patch.object(dispatcher.subprocess, 'Popen', return_value=Mock(pid=81001)) as popen:
             self.assertEqual(dispatcher.try_dispatch(), 1)
-            self.assertEqual(dispatcher.try_dispatch(), 0)
+            # 进程由替身启动，存活性也须由替身提供，不能读取宿主的 PID。
+            with patch.object(life, 'sys', platform='linux'), patch.object(life, 'os') as system:
+                system.path.isdir.return_value = True
+                system.stat.return_value = object()
+                self.assertEqual(dispatcher.try_dispatch(), 0)
+                system.stat.assert_called_once_with('/proc/81001')
             self.assertEqual(popen.call_count, 1)
         first.refresh_from_db()
         second.refresh_from_db()
         self.assertEqual((first.is_finished, second.is_finished), (2, 3))
         self.assertEqual(ScanSlot.objects.filter(task_id=first.pk).count(), 1)
         self.assertEqual(ScanSlot.objects.filter(task_id=second.pk).count(), 0)
+
+    def test_seq_dead_pid_releases_only_one_slot(self):
+        first = self.queued('一')
+        second = self.queued('二')
+        with patch.object(dispatcher, 'cleanup_packages'), \
+                patch.object(dispatcher, '_check_target_too_large', return_value=None), \
+                patch.object(dispatcher.settings, 'WEB_SCAN_MAX_CONCURRENCY', 1, create=True), \
+                patch.object(dispatcher.subprocess, 'Popen',
+                             side_effect=[Mock(pid=81001), Mock(pid=81002)]) as popen, \
+                patch.object(life, 'sys', platform='linux'), patch.object(life, 'os') as system:
+            system.path.isdir.return_value = True
+            system.stat.side_effect = FileNotFoundError
+            self.assertEqual(dispatcher.try_dispatch(), 1)
+            self.assertEqual(dispatcher.try_dispatch(), 1)
+            system.stat.assert_called_once_with('/proc/81001')
+            self.assertEqual(popen.call_count, 2)
+            system.kill.assert_not_called()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertEqual((first.is_finished, first.pid, first.exit_code), (0, None, -1))
+        self.assertEqual((second.is_finished, second.pid), (2, 81002))
+        self.assertEqual(list(ScanSlot.objects.exclude(task_id=None).values_list(
+            'task_id', flat=True)), [second.pk])
 
     def test_interleaved_dispatch_during_target_check_starts_one(self):
         self.queued('一')
