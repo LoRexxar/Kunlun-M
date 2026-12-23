@@ -5,11 +5,13 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from django.test import RequestFactory, TestCase
+from concurrent.futures import ThreadPoolExecutor
+from django.db import connection, connections
+from django.test import RequestFactory, TestCase, TransactionTestCase
 from django.utils import timezone
 
 from web.api import views
-from web.index import scan_dispatcher as dispatcher
+from web.index import scan_dispatcher as dispatcher, task_lifecycle as life
 from web.index.models import ScanSlot, ScanTask
 
 
@@ -130,3 +132,82 @@ class DispatchSlotTests(TestCase):
         task.refresh_from_db()
         self.assertEqual((task.is_finished, task.pid), (0, None))
         self.assertEqual(ScanSlot.objects.filter(task_id=task.pk).count(), 0)
+
+
+class RecoveryBoundaryTests(TransactionTestCase):
+    """真实回收入口，进程与信号只用替身。"""
+
+    def setUp(self):
+        self.task = ScanTask.objects.create(
+            task_name='回收', target_path='书库', parameter_config='[]',
+            options_json='{"language":"txt"}', is_finished=3)
+        self.assertTrue(life.claim_task(self.task.pk, max_concurrency=1).ok)
+        ScanTask.objects.filter(pk=self.task.pk).update(pid=456, execution_attempt='原执行')
+        self.task.refresh_from_db()
+        self.slot = ScanSlot.objects.get(slot=0)
+
+    def probe(self, effect):
+        events = []
+        lock = life.lock_capacity
+
+        def acquire():
+            self.assertTrue(connection.in_atomic_block)
+            events.append('容量锁')
+            lock()
+
+        def check_proc(path):
+            events.append((path, connection.get_autocommit(), connection.in_atomic_block))
+            return True
+
+        def stat(path):
+            check_proc(path)
+            return effect()
+
+        with patch.object(life, 'sys', platform='linux'), patch.object(life, 'os') as system, \
+                patch.object(life, 'lock_capacity', side_effect=acquire):
+            system.path.isdir.side_effect = check_proc
+            system.stat.side_effect = stat
+            dispatcher._reap_dead_processes()
+            system.kill.assert_not_called()
+        self.assertEqual(events[:2], [('/proc', True, False), ('/proc/456', True, False)])
+        return events[2:]
+
+    def assert_retained(self):
+        self.task.refresh_from_db()
+        slot = ScanSlot.objects.get(slot=0)
+        self.assertEqual((slot.task_id, slot.claim), (self.task.pk, self.slot.claim))
+        self.assertEqual((self.task.is_finished, self.task.pid), (2, 456))
+
+    def test_dead_pid_probe_precedes_capacity_lock(self):
+        self.assertEqual(self.probe(Mock(side_effect=FileNotFoundError)), ['容量锁'])
+        self.task.refresh_from_db()
+        self.assertEqual((self.task.is_finished, self.task.pid, self.task.exit_code), (0, None, -1))
+        self.assertFalse(ScanSlot.objects.filter(task_id=self.task.pk).exists())
+
+    def test_inaccessible_or_live_pid_keeps_claim(self):
+        for effect in (Mock(side_effect=PermissionError), Mock(return_value=object())):
+            self.assertEqual(self.probe(effect), [])
+            self.assert_retained()
+
+    def test_replaced_claim_with_same_pid_survives_old_probe(self):
+        def replace():
+            db = connections['default']
+            try:
+                db.ensure_connection()
+                self.assertIsNot(db.connection, parent)
+                self.assertTrue(db.get_autocommit())
+                return ScanTask.objects.filter(pk=self.task.pk).update(
+                    dispatch_attempt='新调度', execution_attempt='新执行')
+            finally:
+                db.close()
+
+        def gone():
+            self.assertTrue(connection.get_autocommit())
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertEqual(pool.submit(replace).result(timeout=10), 1)
+            raise FileNotFoundError
+
+        parent = connection.connection
+        self.assertEqual(self.probe(gone), ['容量锁'])
+        self.assert_retained()
+        self.assertEqual((self.task.dispatch_attempt, self.task.execution_attempt), ('新调度', '新执行'))
