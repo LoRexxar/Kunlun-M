@@ -1311,8 +1311,10 @@ def _assert_stage_owner(scan_task_id):
                .values_list('execution_attempt', 'is_finished').first())
     if current is None:
         raise RuntimeError('task does not exist')
-    owner, _state = current
-    if _state not in (1, 2):
+    owner, state = current
+    allowed, _decision = task_write_eligibility(
+        ScanTask(is_finished=state), 'stage')
+    if not allowed:
         raise RuntimeError('task is not writable')
     owner = owner or ''
     context_attempt = current_execution_attempt(scan_task_id)
@@ -1323,27 +1325,42 @@ def _assert_stage_owner(scan_task_id):
 
 
 def _stage_scan_result(scan_task_id, params):
-    _assert_stage_owner(scan_task_id)
-    params = _normalize_stage_params(params)
-    attempt = current_execution_attempt(scan_task_id)
-    next_sequence = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
-                     .aggregate(last=Max('sequence'))['last'] or 0) + 1
-    return TaskResultStage.objects.create(
-        task_id=int(scan_task_id), sequence=next_sequence,
-        params_json=json.dumps(params, ensure_ascii=False, default=str), chain_json='[]',
-        execution_attempt=attempt)
+    with transaction.atomic():
+        task = ScanTask.objects.select_for_update().filter(
+            pk=int(scan_task_id)).only(
+            'is_finished', 'execution_attempt').first()
+        if task is None:
+            raise RuntimeError('task does not exist')
+        allowed, _decision = task_write_eligibility(task, 'stage')
+        if not allowed:
+            raise RuntimeError('task is not writable')
+        _assert_stage_owner(scan_task_id)
+        params = _normalize_stage_params(params)
+        attempt = current_execution_attempt(scan_task_id)
+        next_sequence = (
+            TaskResultStage.objects.filter(task_id=int(scan_task_id))
+            .aggregate(last=Max('sequence'))['last'] or 0) + 1
+        return TaskResultStage.objects.create(
+            task_id=int(scan_task_id), sequence=next_sequence,
+            params_json=json.dumps(
+                params, ensure_ascii=False, default=str),
+            chain_json='[]', execution_attempt=attempt)
 
 
 def _stage_scan_results(scan_task_id, params_list):
     """按批次分配序号并一次写入暂存，保持成功结算与发布事务边界。"""
-    task_state = ScanTask.objects.filter(
-        pk=int(scan_task_id)).values_list('is_finished', flat=True).first()
-    if task_state not in (1, 2):
-        return []
-    _assert_stage_owner(scan_task_id)
-    objects = []
-    attempt = current_execution_attempt(scan_task_id)
     with transaction.atomic():
+        task = ScanTask.objects.select_for_update().filter(
+            pk=int(scan_task_id)).only(
+            'is_finished', 'execution_attempt').first()
+        if task is None:
+            return []
+        allowed, _decision = task_write_eligibility(task, 'stage')
+        if not allowed:
+            return []
+        _assert_stage_owner(scan_task_id)
+        objects = []
+        attempt = current_execution_attempt(scan_task_id)
         last = (TaskResultStage.objects.filter(task_id=int(scan_task_id))
                 .aggregate(last=Max('sequence'))['last'] or 0)
         for offset, params in enumerate(params_list, 1):
@@ -1354,7 +1371,7 @@ def _stage_scan_results(scan_task_id, params_list):
                 chain_json='[]', execution_attempt=attempt))
         if objects:
             TaskResultStage.objects.bulk_create(objects, batch_size=100)
-    return objects
+        return objects
 
 
 def _chain_evidence_rows(result, task_id, chain_rows=None):
@@ -1820,7 +1837,10 @@ def _publish_simple_stages(task, stages):
 def publish_task_results(scan_task_id, execution_attempt=None):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
-    if not task or task.is_finished != 1:
+    if task is None:
+        return 0
+    allowed, _decision = task_write_eligibility(task, 'publish')
+    if not allowed:
         return 0
     explicit_attempt = execution_attempt is not None
     try:
@@ -1833,13 +1853,11 @@ def publish_task_results(scan_task_id, execution_attempt=None):
             if (task.settled_execution_attempt
                     and task.settled_execution_attempt != execution_attempt):
                 return 0
-            if (task.is_finished == 1
-                    and TaskResultStage.objects.filter(
+            if (TaskResultStage.objects.filter(
                         task_id=int(scan_task_id), published=True)
                     .exclude(execution_attempt=execution_attempt).exists()):
                 return 0
-        if (task.is_finished == 1 and explicit_attempt
-                and not task.settled_execution_attempt):
+        if explicit_attempt and not task.settled_execution_attempt:
             task.settled_execution_attempt = execution_attempt or ''
             ScanTask.objects.filter(pk=task.pk).update(
                 settled_execution_attempt=task.settled_execution_attempt)
@@ -1937,7 +1955,11 @@ def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path,
                     task.is_finished == 1
                     and settled_attempt == context_attempt):
                 return None
-    if task is not None and task.is_finished == 2:
+    if task is not None:
+        allowed, decision = task_write_eligibility(task, 'stage')
+        if not allowed:
+            return None
+    if task is not None and decision == 'running':
         # 运行中任务只能写入任务暂存，不改动项目已发布结果；结构异常必须上抛回滚。
         return _stage_scan_result(scan_task_id, dict(
             cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,

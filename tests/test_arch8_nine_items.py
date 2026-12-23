@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -182,6 +183,51 @@ class HistoryReadonlyAndEligibilityTests(TestCase):
         self.assertEqual(VerdictEvent.objects.count(), current_events)
         master.refresh_from_db()
         self.assertEqual(master.scan_task_id, task.pk)
+
+    def test_staging_chain_and_publish_use_shared_eligibility_in_transaction(self):
+        project = Project.objects.create(project_name='资格单点', project_hash='q1')
+        queued = ScanTask.objects.create(
+            project_id=project.pk, task_name='排队', target_path='资格单点',
+            parameter_config='[]', is_finished=3)
+        failed = ScanTask.objects.create(
+            project_id=project.pk, task_name='失败', target_path='资格单点',
+            parameter_config='[]', is_finished=0)
+        with patch.object(m, 'task_write_eligibility',
+                          wraps=m.task_write_eligibility) as shared:
+            self.assertEqual(m._stage_scan_results(
+                queued.pk, [{'cvi_id': '9000'}]), [])
+            with self.assertRaises(RuntimeError):
+                ChainWriter(failed.pk, None).append(
+                    1, [('sink', '节点', 'a.php', 1)])
+            self.assertEqual(m.publish_task_results(queued.pk), 0)
+        self.assertTrue(shared.called)
+        self.assertEqual(TaskResultStage.objects.filter(
+            task_id__in=[queued.pk, failed.pk]).count(), 0)
+        self.assertEqual(TaintChain.objects.filter(
+            scan_task=failed.pk).count(), 0)
+        running = ScanTask.objects.create(
+            project_id=project.pk, task_name='运行', target_path='资格单点',
+            parameter_config='[]', is_finished=2)
+        token = 'shared-token'
+        ScanTask.objects.filter(pk=running.pk).update(
+            execution_attempt=token)
+        m.set_execution_attempt(running.pk, token)
+        try:
+            stages = m._stage_scan_results(
+                running.pk, [{'cvi_id': '9000', 'language': 'php',
+                              'vulfile_path': 'a.php:1',
+                              'source_code': '正文',
+                              'result_type': '说明'}])
+            self.assertEqual(len(stages), 1)
+            writer = ChainWriter(running.pk, None)
+            writer.staged = True
+            writer.append(
+                stages[0].pk, [('sink', '节点', 'a.php', 1)])
+            stages[0].refresh_from_db()
+            self.assertIn('节点', stages[0].chain_json)
+            self.assertEqual(m.publish_task_results(running.pk), 0)
+        finally:
+            m.clear_execution_attempt(running.pk, token)
 
 
 class OwnershipMigrationTests(TransactionTestCase):
@@ -407,6 +453,106 @@ class SourceOrderAndScopeTests(TestCase):
 
 
 class DisplayPaginationAggregateTests(TestCase):
+    def test_shared_level_across_entries_filters_and_stats(self):
+        Rules.objects.create(svid='9000', rule_name='规则', level=5,
+                             language='php')
+        project = Project.objects.create(project_name='等级', project_hash='lv1')
+        task = ScanTask.objects.create(
+            project_id=project.pk, task_name='等级', target_path='等级',
+            parameter_config='[]', is_finished=1)
+        normal = ScanResultTask.objects.create(
+            scan_project_id=project.pk, scan_task_id=task.pk,
+            cvi_id='9000', language='php', vulfile_path='book.php:1',
+            source_code='正文', result_type='普通', is_active=True)
+        vendor = VendorVulns.objects.create(
+            vuln_id='V8', vendor_name='书库', title='高危组件',
+            description='描述', severity=8, cves='[]',
+            affected_versions='1', reference='')
+        component = ScanResultTask.objects.create(
+            scan_project_id=project.pk, scan_task_id=task.pk,
+            cvi_id='9999', language='txt',
+            vulfile_path='标识:%d' % vendor.pk, source_code='书签',
+            result_type='组件', is_active=True)
+        with patch('web.dashboard.controller.project.render',
+                   side_effect=lambda request, name, data: data):
+            detail_data = ProjectDetailView.get(_req(), project.pk)
+        detail_levels = {row.pk: row.level
+                         for row in detail_data['taskresults']}
+        global_levels = {
+            row['id']: row['level']
+            for row in VulListView.as_view()(_req()).context_data['results']}
+        self.assertEqual(detail_levels, global_levels)
+        self.assertEqual(detail_levels[normal.pk], 'medium')
+        self.assertEqual(detail_levels[component.pk], 'high')
+        medium_ids = [
+            row['id'] for row in VulListView.as_view()(
+                _req(level='medium')).context_data['results']]
+        high_ids = [
+            row['id'] for row in VulListView.as_view()(
+                _req(level='high')).context_data['results']]
+        critical_ids = [
+            row['id'] for row in VulListView.as_view()(
+                _req(level='critical')).context_data['results']]
+        self.assertEqual((medium_ids, high_ids, critical_ids),
+                         ([normal.pk], [component.pk], []))
+        with patch('web.api.views.login_required', lambda fn: fn):
+            stats = json.loads(StatsApiView.get(_req()).content)
+        self.assertEqual(stats['level_dist']['中危'], 1)
+        self.assertEqual(stats['level_dist']['高危'], 1)
+        # 负下标规则不能归入最高级
+        Rules.objects.filter(svid='9000').update(level=-1)
+        self.assertEqual([
+            row['id'] for row in VulListView.as_view()(
+                _req(level='critical')).context_data['results']], [])
+
+    def test_first_occurrence_unknown_failure_and_template_rendering(self):
+        tpl = [{
+            'BACKEND': 'django.template.backends.django.DjangoTemplates',
+            'DIRS': [Path(__file__).resolve().parents[1] / 'templates'],
+            'OPTIONS': {'loaders': [
+                ('django.template.loaders.locmem.Loader', {
+                    'dashboard/base.html':
+                    '{% block body %}{% endblock %}'}),
+                'django.template.loaders.filesystem.Loader',
+            ]},
+        }]
+        now = timezone.now()
+        for mode in ('same', 'incomparable', 'failed'):
+            project = Project.objects.create(
+                project_name='首次-' + mode,
+                project_hash='first-' + mode)
+            old = ScanTask.objects.create(
+                project_id=project.pk, task_name='旧', target_path='旧',
+                parameter_config='[]',
+                is_finished=(0 if mode == 'failed' else 1),
+                created_at=(now if mode == 'same'
+                            else now - timedelta(days=2)))
+            new = ScanTask.objects.create(
+                project_id=project.pk, task_name='新', target_path='新',
+                parameter_config='[]', is_finished=1,
+                created_at=now)
+            if mode == 'incomparable':
+                ScanTask.objects.filter(pk=old.pk).update(
+                    ordering_time_valid=False)
+            result = ScanResultTask.objects.create(
+                scan_project_id=project.pk, scan_task_id=new.pk,
+                cvi_id='9000', language='php', vulfile_path='f.php:1',
+                source_code='正文', result_type='当前', is_active=True)
+            TaintChain.objects.create(
+                scan_task=old.pk, vul_result=result.pk, node_label='历史',
+                node_name='旧', file_path='f.php', lineno=1)
+            with override_settings(TEMPLATES=tpl):
+                response = ProjectDetailView.get(_req(), project.pk)
+            html = response.content.decode('utf8')
+            section = html.split('id="scanRecordsBody"')[-1].split(
+                '</table>')[0]
+            compact = re.sub(r'\s+', '', section)
+            if mode == 'failed':
+                # 失败旧任务不计新增，新成功任务为 1
+                self.assertIn('>1<', compact)
+                self.assertNotIn('未知', compact)
+            else:
+                self.assertIn('未知', section)
     def test_status_level_daily_and_unconfirmed_contract(self):
         Rules.objects.create(svid='9000', rule_name='规则', level=5,
                              language='php')

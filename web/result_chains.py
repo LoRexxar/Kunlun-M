@@ -4,8 +4,11 @@ from itertools import groupby
 import json
 
 from django.db.models import Max, Q
+from django.db import transaction
 
 from web.index.models import TaintChain, TaskResultStage
+from web.index.models import (ScanTask, current_execution_attempt,
+                              task_write_eligibility)
 
 
 def append_stage_chain(task_id, stage_id, rows):
@@ -27,31 +30,54 @@ class ChainWriter:
         nodes = [c for c in chain if type(c) is tuple]
         if not nodes:
             return
-        if self.staged:
-            rows = [{
-                'node_label': node[0], 'node_name': node[1], 'file_path': node[2],
-                'lineno': int(float(node[3])) if node[3] else 0,
-                'vid': node[4] if len(node) >= 5 else None,
-                'source_code': self.context(node[2], node[3]) if self.context else '',
-            } for node in nodes]
-            append_stage_chain(self.task_id, result_id, rows)
-            return
-        if self.next_group is None:
-            existing = (TaintChain.objects.filter(scan_task=int(self.task_id)).order_by()
-                        .values('vul_result').annotate(last=Max('chain_index')))
-            self.next_group = {r['vul_result']: r['last'] + 1 for r in existing}
+        with transaction.atomic():
+            task = ScanTask.objects.select_for_update().filter(
+                pk=int(self.task_id)).only(
+                'is_finished', 'execution_attempt').first()
+            if task is not None:
+                allowed, _decision = task_write_eligibility(task, 'stage')
+                if not allowed:
+                    raise RuntimeError('task is not writable for chain')
+                owner = task.execution_attempt or ''
+                context_attempt = current_execution_attempt(self.task_id)
+                if owner and context_attempt != owner:
+                    raise RuntimeError(
+                        'stale execution attempt cannot write chain')
+                if not owner and context_attempt:
+                    raise RuntimeError('execution no longer owns task')
+            if self.staged:
+                rows = [{
+                    'node_label': node[0], 'node_name': node[1],
+                    'file_path': node[2],
+                    'lineno': int(float(node[3])) if node[3] else 0,
+                    'vid': node[4] if len(node) >= 5 else None,
+                    'source_code': (
+                        self.context(node[2], node[3])
+                        if self.context else ''),
+                } for node in nodes]
+                append_stage_chain(self.task_id, result_id, rows)
+                return
+            if self.next_group is None:
+                existing = (
+                    TaintChain.objects.filter(scan_task=int(self.task_id))
+                    .order_by().values('vul_result').annotate(
+                        last=Max('chain_index')))
+                self.next_group = {
+                    r['vul_result']: r['last'] + 1 for r in existing}
 
-        index = self.next_group.get(result_id, 0)
-        TaintChain.objects.bulk_create([
-            TaintChain(scan_task=int(self.task_id), vul_result=result_id,
-                       chain_index=index, step_order=step,
-                       node_label=node[0], node_name=node[1], file_path=node[2],
-                       lineno=int(float(node[3])) if node[3] else 0,
-                       vid=node[4] if len(node) >= 5 else None,
-                       source_code=self.context(node[2], node[3]))
-            for step, node in enumerate(nodes)
-        ])
-        self.next_group[result_id] = index + 1
+            index = self.next_group.get(result_id, 0)
+            TaintChain.objects.bulk_create([
+                TaintChain(
+                    scan_task=int(self.task_id), vul_result=result_id,
+                    chain_index=index, step_order=step,
+                    node_label=node[0], node_name=node[1],
+                    file_path=node[2],
+                    lineno=int(float(node[3])) if node[3] else 0,
+                    vid=node[4] if len(node) >= 5 else None,
+                    source_code=self.context(node[2], node[3]))
+                for step, node in enumerate(nodes)
+            ])
+            self.next_group[result_id] = index + 1
 
 
 def chain_map(rows, *, list_view=False):
