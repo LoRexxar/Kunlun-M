@@ -35,7 +35,9 @@ from web.index.models import (ScanTask, ScanResultTask, Rules, NewEvilFunc,
                               ResultAnalysis, search_project_by_name,
                               tasks_for_project_readonly,
                               resolve_tasks_project_ids_readonly,
-                              task_run_time)
+                              task_run_time, TaintChain,
+                              results_for_project_readonly,
+                              canonical_result_project_map)
 from web.status_contract import (task_status_key, task_status_label,
                                  unconfirmed_q)
 
@@ -97,24 +99,49 @@ class ProjectListView(TemplateView):
             ProjectVendors.objects.filter(project_id__in=ids)
             .values('project_id').annotate(c=Count('id'))
             .values_list('project_id', 'c'))
-        result_agg = {
-            row['scan_project_id']: row
-            for row in ScanResultTask.objects.filter(
-                scan_project_id__in=ids, is_active=1)
-            .values('scan_project_id').annotate(
-                results_count=Count('id'),
-                tp_count=Count('id', filter=Q(verification_status='tp')),
-                fp_count=Count('id', filter=Q(verification_status='fp')),
-                unconfirmed_count=Count(
-                    'id', filter=unconfirmed_q('verification_status')))
-        }
+        page_task_map = {}
+        for pid, task_list in tasks_by_project.items():
+            for task in task_list:
+                page_task_map[task.pk] = task
+        page_task_ids = set(page_task_map)
+        candidate_results = list(ScanResultTask.objects.filter(
+            is_active=1).filter(
+            Q(scan_project_id__in=ids)
+            | Q(scan_task_id__in=page_task_ids)).only(
+            'id', 'scan_project_id', 'scan_task_id', 'verification_status',
+            'language'))
+        extra_task_ids = {row.scan_task_id for row in candidate_results
+                          if row.scan_task_id not in page_task_map}
+        if extra_task_ids:
+            for task in ScanTask.objects.filter(
+                    pk__in=extra_task_ids).only(
+                    'id', 'project_id', 'target_path', 'source_archive',
+                    'task_name'):
+                page_task_map[task.pk] = task
+        result_scope = canonical_result_project_map(
+            candidate_results, page_task_map)
+        result_agg = {}
         langs_by_project = defaultdict(list)
-        for pid, language in ScanResultTask.objects.filter(
-                scan_project_id__in=ids, is_active=1).values_list(
-                'scan_project_id', 'language').distinct().order_by(
-                'scan_project_id', 'language'):
-            if language:
-                langs_by_project[pid].append(language)
+        lang_sets = defaultdict(set)
+        for row in candidate_results:
+            pid = result_scope.get(row.pk, 0)
+            if pid not in ids:
+                continue
+            agg = result_agg.setdefault(pid, {
+                'results_count': 0, 'tp_count': 0,
+                'fp_count': 0, 'unconfirmed_count': 0})
+            agg['results_count'] += 1
+            if row.verification_status == 'tp':
+                agg['tp_count'] += 1
+            elif row.verification_status == 'fp':
+                agg['fp_count'] += 1
+            if (row.verification_status or '') in (
+                    '', 'pending', 'unknown'):
+                agg['unconfirmed_count'] += 1
+            if row.language:
+                lang_sets[pid].add(row.language)
+        langs_by_project = {
+            pid: sorted(values) for pid, values in lang_sets.items()}
 
         for project in projects:
             tasks = tasks_by_project.get(project.id, [])
@@ -158,8 +185,7 @@ class ProjectDetailView(View):
 
         all_tasks = tasks_for_project_readonly(project.id)
         tasks = all_tasks[:20]
-        taskresults = list(ScanResultTask.objects.filter(
-            scan_project_id=project.id, is_active=1).all())
+        taskresults = results_for_project_readonly(project.id)
         newevilfuncs = NewEvilFunc.objects.filter(project_id=project.id).all()
         pvs = ProjectVendors.objects.filter(project_id=project.id)
 
@@ -188,15 +214,22 @@ class ProjectDetailView(View):
         # 扫描记录摘要：结果按最早可靠出现证据计数，不拿当前归属倒推新增。
         task_by_id = {task.id: task for task in all_tasks}
         receipts = defaultdict(set)
+        chain_tasks = defaultdict(set)
         if result_ids:
             for rid, tid in ResultAnalysis.objects.filter(
                     result_id__in=result_ids).values_list(
                     'result_id', 'task_id'):
                 if tid in task_by_id:
                     receipts[rid].add(tid)
+            for rid, tid in TaintChain.objects.filter(
+                    vul_result__in=result_ids).values_list(
+                    'vul_result', 'scan_task'):
+                if tid in task_by_id:
+                    chain_tasks[rid].add(tid)
         first_counts = defaultdict(int)
         for result in taskresults:
-            candidates = set(receipts.get(result.id, set()))
+            candidates = (set(receipts.get(result.id, set()))
+                          | set(chain_tasks.get(result.id, set())))
             if result.scan_task_id in task_by_id:
                 candidates.add(result.scan_task_id)
             if not candidates:
@@ -252,29 +285,53 @@ class ProjectDetailView(View):
         rules_map = {rule.svid: rule for rule in Rules.objects.filter(
             svid__in={item.cvi_id for item in taskresults}).only(
             'svid', 'level', 'rule_name')}
+        vendor_vul_ids = []
+        for item in taskresults:
+            if item.cvi_id == '9999':
+                raw_id = (item.vulfile_path or '').split(':')[-1]
+                try:
+                    vendor_vul_ids.append(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+        vendor_vul_map = {
+            vuln.id: vuln for vuln in VendorVulns.objects.filter(
+                id__in=set(vendor_vul_ids))}
         for taskresult in taskresults:
 
             if taskresult.cvi_id == '9999':
                 taskresult.rule_name = 'Vendor Vuln'
                 vender_vul_id = taskresult.vulfile_path.split(":")[-1]
+                vv = None
                 if vender_vul_id:
-                    vv = VendorVulns.objects.filter(id=vender_vul_id).first()
-
-                    if vv:
-                        taskresult.vulfile_path = "[{}]{}".format(vv.vendor_name, vv.title)
-                        taskresult.level = VENDOR_VUL_LEVEL[vv.severity]
-                        taskresult.vid = vv.id
-
-                    # 处理多个refer的显示问题
-                    references = []
-                    if re.search(r'"http[^"]+"', taskresult.source_code, re.I):
-                        rs = re.findall(r'"http[^"]+"', taskresult.source_code, re.I)
-                        for r in rs:
-                            references.append(r.strip('"'))
+                    try:
+                        vv = vendor_vul_map.get(int(vender_vul_id))
+                    except (TypeError, ValueError):
+                        vv = None
+                if vv:
+                    taskresult.vulfile_path = "[{}]{}".format(
+                        vv.vendor_name, vv.title)
+                    try:
+                        severity = int(vv.severity)
+                    except (TypeError, ValueError):
+                        severity = -1
+                    if 0 <= severity < len(VENDOR_VUL_LEVEL):
+                        taskresult.level = VENDOR_VUL_LEVEL[severity]
                     else:
-                        references = [taskresult.source_code.strip('"')]
-
-                    taskresult.source_code = references
+                        taskresult.level = '未知'
+                    taskresult.vid = vv.id
+                else:
+                    taskresult.level = '未知'
+                    taskresult.vid = 0
+                # 处理多个refer的显示问题
+                references = []
+                source_text = taskresult.source_code or ''
+                if re.search(r'"http[^"]+"', source_text, re.I):
+                    rs = re.findall(r'"http[^"]+"', source_text, re.I)
+                    for r in rs:
+                        references.append(r.strip('"'))
+                else:
+                    references = [source_text.strip('"')]
+                taskresult.source_code = references
 
             else:
                 r = rules_map.get(taskresult.cvi_id)

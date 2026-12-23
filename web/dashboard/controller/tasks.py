@@ -363,6 +363,17 @@ class TaskDetailView(View):
         source_root = task.source_dir or task.target_path or ''
         rules = {r.svid: r for r in Rules.objects.filter(
             svid__in={item.cvi_id for item in taskresults}).only('svid', 'level', 'rule_name')}
+        vendor_vul_ids = []
+        for item in taskresults:
+            if item.cvi_id == '9999':
+                raw_id = (item.vulfile_path or '').split(':')[-1]
+                try:
+                    vendor_vul_ids.append(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+        vendor_vul_map = {
+            vuln.id: vuln for vuln in VendorVulns.objects.filter(
+                id__in=set(vendor_vul_ids))}
 
         for taskresult in taskresults:
             taskresult.level = 0
@@ -372,25 +383,36 @@ class TaskDetailView(View):
             if taskresult.cvi_id == '9999':
                 taskresult.rule_name = 'Vendor Vuln'
                 vender_vul_id = taskresult.vulfile_path.split(":")[-1]
-
+                vv = None
                 if vender_vul_id:
-                    vv = VendorVulns.objects.filter(id=vender_vul_id).first()
-
-                    if vv:
-                        taskresult.vulfile_path = "[{}]{}".format(vv.vendor_name, vv.title)
-                        taskresult.level = VENDOR_VUL_LEVEL[vv.severity]
-                        taskresult.vid = vv.id
-
-                    # 处理多个refer的显示问题
-                    references = []
-                    if re.search(r'"http[^"]+"', taskresult.source_code, re.I):
-                        rs = re.findall(r'"http[^"]+"', taskresult.source_code, re.I)
-                        for r in rs:
-                            references.append(r.strip('"'))
+                    try:
+                        vv = vendor_vul_map.get(int(vender_vul_id))
+                    except (TypeError, ValueError):
+                        vv = None
+                if vv:
+                    taskresult.vulfile_path = "[{}]{}".format(
+                        vv.vendor_name, vv.title)
+                    try:
+                        severity = int(vv.severity)
+                    except (TypeError, ValueError):
+                        severity = -1
+                    if 0 <= severity < len(VENDOR_VUL_LEVEL):
+                        taskresult.level = VENDOR_VUL_LEVEL[severity]
                     else:
-                        references = [taskresult.source_code.strip('"')]
-
-                    taskresult.source_code = references
+                        taskresult.level = '未知'
+                    taskresult.vid = vv.id
+                else:
+                    taskresult.level = '未知'
+                    taskresult.vid = 0
+                references = []
+                source_text = taskresult.source_code or ''
+                if re.search(r'"http[^"]+"', source_text, re.I):
+                    rs = re.findall(r'"http[^"]+"', source_text, re.I)
+                    for r in rs:
+                        references.append(r.strip('"'))
+                else:
+                    references = [source_text.strip('"')]
+                taskresult.source_code = references
 
             else:
                 r = rules.get(taskresult.cvi_id)

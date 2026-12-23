@@ -26,7 +26,8 @@ from web.dashboard.controller.vuls import VulListView
 from web.index import models as m
 from web.index.models import (Project, ProjectVendors, Rules, ScanResultTask,
                               ScanTask, TaskResultStage, VerdictEvent,
-                              NewEvilFunc, ResultAnalysis)
+                              NewEvilFunc, ResultAnalysis, TaintChain,
+                              VendorVulns)
 from web.result_chains import ChainWriter
 from web.result_occurrences import persist_results
 from web.task_results import task_rows
@@ -138,6 +139,50 @@ class HistoryReadonlyAndEligibilityTests(TestCase):
         self.assertEqual(queued_result.verification_status, '')
         self.assertEqual(VerdictEvent.objects.count(), 0)
 
+    def test_batch_review_query_budget_scope_and_events(self):
+        project = Project.objects.create(project_name='批复核', project_hash='b1')
+        task = ScanTask.objects.create(
+            project_id=project.pk, task_name='当前', target_path='批复核',
+            parameter_config='[]', is_finished=1)
+        rows = [ScanResultTask.objects.create(
+            scan_project_id=project.pk, scan_task_id=task.pk,
+            cvi_id='9000', language='php',
+            vulfile_path='book.php:%d' % i, source_code='正文',
+            result_type='说明', is_active=True) for i in range(50)]
+        with patch('web.index.controller.API_TOKEN', 'local-test'):
+            with CaptureQueriesContext(connection) as queries:
+                response = TaskVerifyBatchApiView.as_view()(
+                    _api_request(), task_id=task.pk)
+        self.assertEqual(response.status_code, 200)
+        data = json.loads(response.content)['data']
+        self.assertEqual((data['count'], data['writable']), (50, 50))
+        task_reads = sum(
+            1 for q in queries.captured_queries
+            if q['sql'].lstrip().upper().startswith('SELECT')
+            and 'index_scantask' in q['sql'])
+        self.assertLessEqual(task_reads, 4)
+        self.assertEqual(VerdictEvent.objects.filter(
+            vul_id__in=[row.pk for row in rows]).count(), 50)
+        master = ScanResultTask.objects.get(pk=rows[0].pk)
+        self.assertEqual((master.verification_status, master.verified_by),
+                         ('fp', '复核员'))
+        # 历史任务不能借批量提交改写当前任务持有的同一结果
+        old = ScanTask.objects.create(
+            project_id=project.pk, task_name='历史', target_path='批复核',
+            parameter_config='[]', is_finished=1,
+            created_at=task.created_at - timedelta(minutes=5))
+        ResultAnalysis.objects.create(
+            result=master, task_id=old.pk, analysis='历史说明')
+        current_events = VerdictEvent.objects.count()
+        with patch('web.index.controller.API_TOKEN', 'local-test'):
+            historical = TaskVerifyBatchApiView.as_view()(
+                _api_request(), task_id=old.pk)
+        self.assertEqual(historical.status_code, 200)
+        self.assertEqual(json.loads(historical.content)['data']['count'], 0)
+        self.assertEqual(VerdictEvent.objects.count(), current_events)
+        master.refresh_from_db()
+        self.assertEqual(master.scan_task_id, task.pk)
+
 
 class OwnershipMigrationTests(TransactionTestCase):
     def test_identity_rebuild_reuse_and_atomic_rollback(self):
@@ -213,6 +258,74 @@ class OwnershipMigrationTests(TransactionTestCase):
             scan_task_id=task.pk).order_by('id').values_list(
             'scan_project_id', flat=True)), [0, 0])
         self.assertEqual(len(calls), 2)
+
+    def test_migration_rejects_missing_target_inactive_dup_and_changed_plan(self):
+        project = Project.objects.create(project_name='拒绝', project_hash='r1')
+        task = ScanTask.objects.create(
+            project_id=project.pk, task_name='拒绝', target_path='页码',
+            parameter_config='[]', is_finished=1)
+        ScanTask.objects.filter(pk=task.pk).update(project_id=0)
+        task.refresh_from_db()
+        row = ScanResultTask.objects.create(
+            scan_task_id=task.pk, scan_project_id=0, cvi_id='9000',
+            language='php', vulfile_path='页码', source_code='书名',
+            result_type='说明', is_active=True)
+        expected = m.result_identity(
+            project.pk, '9000', 'php', '页码', '书名')
+        task.project_id = project.pk
+        task.save(update_fields=['project_id'])
+        # 停用目标冲突也阻止迁移
+        peer_task = ScanTask.objects.create(
+            project_id=project.pk, task_name='对端', target_path='对端',
+            parameter_config='[]', is_finished=1)
+        ScanResultTask.objects.create(
+            scan_task_id=peer_task.pk, scan_project_id=project.pk,
+            cvi_id='9000', language='php', vulfile_path='页码',
+            source_code='书名', result_type='共用', is_active=False)
+        audit = m.audit_result_project_ownership(task.pk)
+        self.assertEqual(audit['conflict'], 1)
+        self.assertEqual(m.migrate_result_project_ownership(
+            task.pk, apply=True)['applied'], 0)
+        ScanResultTask.objects.exclude(pk__in=[row.pk]).delete()
+        # 当前项目号一致但可证摘要来自项目0 -> 冲突跳过
+        ScanResultTask.objects.filter(pk=row.pk).update(
+            scan_project_id=project.pk)
+        self.assertEqual(m.audit_result_project_ownership(task.pk)['ok'], 0)
+        self.assertEqual(m.migrate_result_project_ownership(
+            task.pk, apply=True)['applied'], 0)
+        ScanResultTask.objects.filter(pk=row.pk).update(
+            scan_project_id=0, vul_hash=expected)
+        # 目标项目不存在 -> 待核且0应用
+        ScanTask.objects.filter(pk=task.pk).update(project_id=9999999)
+        preview = m.migrate_result_project_ownership(task.pk, apply=False)
+        self.assertEqual(preview['unresolved'], 1)
+        self.assertEqual(m.migrate_result_project_ownership(
+            task.pk, apply=True)['applied'], 0)
+        # 计划后结果转移 -> 执行跳过并在报告说明
+        ScanTask.objects.filter(pk=task.pk).update(project_id=project.pk)
+        other = ScanTask.objects.create(
+            project_id=project.pk, task_name='转移', target_path='转移',
+            parameter_config='[]', is_finished=1)
+        original_audit = m.audit_result_project_ownership
+        changed = []
+
+        def simulate(*args, **kwargs):
+            plan = original_audit(*args, **kwargs)
+            if not changed:
+                ScanResultTask.objects.filter(pk=row.pk).update(
+                    scan_task_id=other.pk)
+                changed.append(1)
+            return plan
+
+        with patch.object(
+                m, 'audit_result_project_ownership', side_effect=simulate):
+            applied = m.migrate_result_project_ownership(
+                task.pk, apply=True)
+        self.assertEqual(applied['applied'], 0)
+        self.assertTrue(applied['skipped'])
+        row.refresh_from_db()
+        self.assertEqual((row.scan_task_id, row.scan_project_id),
+                         (other.pk, 0))
 
 
 class SourceOrderAndScopeTests(TestCase):
@@ -397,6 +510,100 @@ class DisplayPaginationAggregateTests(TestCase):
         row = data['taskresults'][0]
         self.assertEqual(row.level, '未知')
 
+    def test_project_detail_vendor_batch_chain_history_and_conflict_scope(self):
+        project = Project.objects.create(project_name='组件批量', project_hash='v1')
+        task = ScanTask.objects.create(
+            project_id=project.pk, task_name='组件批量', target_path='组件批量',
+            parameter_config='[]', is_finished=1)
+        vulns = [VendorVulns.objects.create(
+            vuln_id='V%d' % i, vendor_name='书库', title='漏洞%d' % i,
+            description='描述', severity=1, cves='[]',
+            affected_versions='1', reference='') for i in range(10)]
+        bad = VendorVulns.objects.create(
+            vuln_id='Vbad', vendor_name='书库', title='越界',
+            description='描述', severity=999, cves='[]',
+            affected_versions='1', reference='')
+        result_paths = ['vendor:%d' % v.pk for v in vulns + [bad]]
+        result_paths += ['vendor:bad', 'vendor:9999999']
+        for i, path in enumerate(result_paths):
+            ScanResultTask.objects.create(
+                scan_project_id=project.pk, scan_task_id=task.pk,
+                cvi_id='9999', language='php', vulfile_path=path,
+                source_code='ref', result_type='组件', is_active=True)
+        with patch('web.dashboard.controller.project.render',
+                   side_effect=lambda request, name, data: data):
+            with CaptureQueriesContext(connection) as first_queries:
+                first = ProjectDetailView.get(_req(), project.pk)
+            # 增加更多合法组件后详情查询次数不随结果行线性增长
+            more = [VendorVulns.objects.create(
+                vuln_id='M%d' % i, vendor_name='书库', title='更多%d' % i,
+                description='描述', severity=1, cves='[]',
+                affected_versions='1', reference='') for i in range(20)]
+            for v in more:
+                ScanResultTask.objects.create(
+                    scan_project_id=project.pk, scan_task_id=task.pk,
+                    cvi_id='9999', language='php',
+                    vulfile_path='vendor:%d' % v.pk, source_code='ref',
+                    result_type='组件', is_active=True)
+            with CaptureQueriesContext(connection) as second_queries:
+                second = ProjectDetailView.get(_req(), project.pk)
+        self.assertEqual(len(first['taskresults']), len(result_paths))
+        self.assertEqual(sum(
+            1 for item in first['taskresults']
+            if item.level == '未知'), 3)
+        self.assertEqual(len(second['taskresults']), len(result_paths) + 20)
+        self.assertLessEqual(len(first_queries.captured_queries), 18)
+        self.assertEqual(len(first_queries.captured_queries),
+                         len(second_queries.captured_queries))
+        # 仅旧任务 TaintChain 证据时，最早出现计数与 task_rows 一致
+        now = timezone.now()
+        old = ScanTask.objects.create(
+            project_id=project.pk, task_name='旧链', target_path='旧链',
+            parameter_config='[]', is_finished=1,
+            created_at=now - timedelta(days=2))
+        new = ScanTask.objects.create(
+            project_id=project.pk, task_name='新主', target_path='旧链',
+            parameter_config='[]', is_finished=1,
+            created_at=now - timedelta(days=1))
+        chain_result = ScanResultTask.objects.create(
+            scan_project_id=project.pk, scan_task_id=new.pk,
+            cvi_id='9000', language='php', vulfile_path='chain.php:1',
+            source_code='正文', result_type='新说明', is_active=True)
+        TaintChain.objects.create(
+            scan_task=old.pk, vul_result=chain_result.pk, chain_index=0,
+            step_order=0, node_label='source', node_name='源',
+            file_path='chain.php', lineno=1, source_code='正文')
+        with patch('web.dashboard.controller.project.render',
+                   side_effect=lambda request, name, data: data):
+            chain_data = ProjectDetailView.get(_req(), project.pk)
+        counts = {row['id']: row['results_count']
+                  for row in chain_data['scan_records']}
+        self.assertEqual(counts[old.pk], 1)
+        self.assertEqual(counts[new.pk], 0)
+        self.assertEqual(len(task_rows(old)), 1)
+        # 任务项目与主行明确冲突的结果不进入两个项目
+        conflict_proj = Project.objects.create(
+            project_name='冲突乙', project_hash='conflict-b')
+        conflict_task = ScanTask.objects.create(
+            project_id=project.pk, task_name='冲突', target_path='冲突',
+            parameter_config='[]', is_finished=1)
+        conflict_result = ScanResultTask.objects.create(
+            scan_project_id=conflict_proj.pk, scan_task_id=conflict_task.pk,
+            cvi_id='7777', language='php', vulfile_path='conflict.php:1',
+            source_code='冲突', result_type='冲突说明', is_active=True)
+        with patch('web.dashboard.controller.project.render',
+                   side_effect=lambda request, name, data: data):
+            left = ProjectDetailView.get(_req(), project.pk)
+            right = ProjectDetailView.get(_req(), conflict_proj.pk)
+        self.assertNotIn(conflict_result.pk, [r.pk for r in left['taskresults']])
+        self.assertNotIn(conflict_result.pk, [r.pk for r in right['taskresults']])
+        filtered_left = VulListView.as_view()(
+            _req(project_id=project.pk)).context_data['results']
+        filtered_right = VulListView.as_view()(
+            _req(project_id=conflict_proj.pk)).context_data['results']
+        self.assertNotIn(conflict_result.pk, [r['id'] for r in filtered_left])
+        self.assertNotIn(conflict_result.pk, [r['id'] for r in filtered_right])
+
 
 class ArchitectureAutomationTests(TestCase):
     def test_independent_workflow_and_failure_propagation(self):
@@ -412,6 +619,9 @@ class ArchitectureAutomationTests(TestCase):
             encoding='utf8')
         self.assertIn('九项架构整改', docs)
         runner = importlib.import_module('tools.architecture_acceptance')
+        self.assertIn('tests.test_architecture_readonly_queries',
+                      runner.MODULES)
+        self.assertIn('tests.test_arch8_nine_items', runner.MODULES)
         with patch.object(runner.subprocess, 'call', return_value=7):
             self.assertEqual(runner.main(), 7)
         with patch.object(runner.subprocess, 'call', return_value=0):

@@ -10,7 +10,9 @@ from django.db.models import Count, Exists, F, OuterRef, Q
 
 from web.index.models import (ResultAnalysis, ScanResultTask, ScanTask, Rules,
                               Project, tasks_for_project_readonly,
-                              resolve_tasks_project_ids_readonly)
+                              resolve_tasks_project_ids_readonly,
+                              canonical_result_project_map,
+                              results_for_project_readonly)
 from web.task_results import analysis_fields, current_analyses
 from web.result_chains import chain_map, chain_summary
 from web.index.models import get_and_check_scantask_project_id
@@ -93,11 +95,9 @@ class VulListView(TemplateView):
             except (TypeError, ValueError):
                 qs = qs.none()
             else:
-                matching = [task.pk for task in
-                            tasks_for_project_readonly(pid_value)]
-                qs = qs.filter(
-                    Q(scan_project_id=pid_value)
-                    | Q(scan_task_id__in=matching))
+                project_result_ids = [
+                    row.pk for row in results_for_project_readonly(pid_value)]
+                qs = qs.filter(pk__in=project_result_ids)
         if search:
             qs = qs.filter(
                 Q(vulfile_path__icontains=search)
@@ -168,6 +168,7 @@ class VulListView(TemplateView):
             if any(not task.project_id for task in page_tasks) else {})
         for t in page_tasks:
             task_project_map[t.id] = t
+        canonical_scope = canonical_result_project_map(rows, task_project_map)
 
         project_cache = {}
         def get_project_name(pid):
@@ -189,16 +190,11 @@ class VulListView(TemplateView):
             chains = by_result.get((r.scan_task_id, r.id), [])
 
             task_info = task_project_map.get(r.scan_task_id)
-            project_id_val = (
-                (task_info.project_id
-                 or resolved_projects.get(task_info.id, 0))
-                if task_info else 0)
+            project_id_val = canonical_scope.get(r.id, 0)
             project_name = (
                 get_project_name(project_id_val)
                 if project_id_val else '-')
             task_name = task_info.task_name if task_info else '-'
-            if task_info and task_info.project_id:
-                project_id_val = task_info.project_id
             results.append({
                 'id': r.id,
                 'scan_task_id': r.scan_task_id,
