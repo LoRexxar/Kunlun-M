@@ -37,12 +37,13 @@ from web.index.models import (
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
     ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version, task_run_time,
-    resolve_tasks_project_ids_readonly,
+    resolve_tasks_project_ids_readonly, TaskResultStage,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
 
 EXPORT_VERSION = "2.2"
+ARCHIVE_VALIDATION_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +188,561 @@ def _archive_source_state(fields):
     if state == 0 and archived in (2, 3):
         return archived
     return state
+
+
+def _legacy_package_shape(fields):
+    """旧版中转包把来源未完成写成本地 0 + archived_state 2/3。"""
+    return (fields.get('is_finished') == 0
+            and fields.get('archived_state') in (2, 3))
+
+
+def _legacy_batch_proof(batch, project_id, old_project_hash,
+                        archive_digest, old_project_id=None):
+    if batch is None:
+        return False, None, '缺少旧批次证明'
+    if batch.archive_digest != archive_digest:
+        return False, None, '旧批次归档摘要不匹配'
+    if batch.target_project_id != project_id:
+        return False, None, '旧批次目标项目不匹配'
+    if batch.old_project_hash != old_project_hash:
+        return False, None, '旧批次来源项目摘要不匹配'
+    try:
+        cached = json.loads(batch.report_json or '')
+    except (TypeError, ValueError):
+        return False, None, '旧批次报告损坏'
+    if not isinstance(cached, dict):
+        return False, None, '旧批次报告格式无效'
+    try:
+        version = int(cached.get('validation_version', 0) or 0)
+    except (TypeError, ValueError):
+        version = 0
+    if not (0 < version < ARCHIVE_VALIDATION_VERSION):
+        return False, cached, '旧批次校验版本不是可核验的旧版报告'
+    if cached.get('complete') is not True:
+        return False, cached, '旧批次报告不是完整旧证明'
+    if cached.get('new_project_id') not in (None, project_id):
+        return False, cached, '旧批次报告目标项目不匹配'
+    if (old_project_id is not None
+            and cached.get('old_project_id') not in (None, old_project_id)):
+        return False, cached, '旧批次报告来源项目不匹配'
+    if (cached.get('archive_digest') is not None
+            and cached.get('archive_digest') != archive_digest):
+        return False, cached, '旧批次报告摘要不匹配'
+    return True, cached, ''
+
+
+def _legacy_target_is_temporary(task, package_fields=None):
+    if task is None:
+        return False, '目标本地任务不存在'
+    if task.is_finished != 0:
+        return False, '目标不是本地停用状态'
+    if task.archived_state not in (0, None):
+        return False, '目标来源状态不是旧版临时停用形态'
+    if (task.execution_attempt or task.dispatch_attempt
+            or task.claim_expires_at or task.pid is not None
+            or task.started_at is not None
+            or task.settled_execution_attempt
+            or task.archived_pid is not None
+            or task.archived_execution_attempt
+            or task.archived_started_at is not None):
+        return False, '目标存在真实本机执行或领取凭据'
+    if (task.export_status or task.export_attempt
+            or task.export_pending_path or task.export_delivered_at
+            or task.export_target_key):
+        return False, '目标存在交付或待交付证据'
+    if ScanResultTask.objects.filter(scan_task_id=task.pk).exists():
+        return False, '目标存在已发布业务结果'
+    if TaskResultStage.objects.filter(task_id=task.pk).exists():
+        return False, '目标存在暂存结算回执'
+    if TaskVendorSnapshot.objects.filter(task_id=task.pk).exists():
+        return False, '目标存在组件历史快照'
+    if package_fields is not None:
+        for key in ('task_name', 'target_path', 'parameter_config',
+                    'source_type', 'source_archive', 'source_dir'):
+            if (getattr(task, key, None) or '') != (
+                    package_fields.get(key) or ''):
+                return False, '目标任务元数据与原中转包不符'
+        if (task.exit_code != package_fields.get('exit_code')
+                or task.finished_at != package_fields.get('finished_at')
+                or (task.error_message or '')
+                != (package_fields.get('error_message') or '')):
+            return False, '目标任务终态字段与原中转包不符'
+    return True, ''
+
+
+def _evaluate_legacy_correction(fields, old_sid, origin_key, project_id,
+                                old_project_id, old_project_hash, mapping_found,
+                                mapping, local_task, old_batch,
+                                archive_digest):
+    """共同旧中转纠正判定：只读预览与实际导入共用，不依据错误文案。"""
+    source_state = _archive_source_state(fields)
+    if not _legacy_package_shape(fields):
+        return {'legacy_shape': False, 'action': 'not_legacy',
+                'source_state': source_state,
+                'allowed_dependencies': True}
+    if (local_task is not None and local_task.is_finished == 0
+            and local_task.archived_state == source_state
+            and source_state in (2, 3)):
+        # 已完成校正或新版已正确保存来源未完成，重复重放不再追加历史。
+        if (mapping_found and mapping is not None
+                and mapping.task_id == local_task.pk
+                and local_task.project_id == project_id
+                and (not origin_key or not local_task.source_run_id
+                     or local_task.source_run_id == origin_key)):
+            return {'legacy_shape': True, 'action': 'already_provisional',
+                    'source_state': source_state,
+                    'local_task_id': local_task.pk,
+                    'old_archived_state': local_task.archived_state,
+                    'new_archived_state': source_state,
+                    'allowed_dependencies': True,
+                    'reason': '来源未完成形态已正确，无需重复校正'}
+    reasons = []
+    if not origin_key:
+        reasons.append('缺少稳定来源键')
+    if not mapping_found or mapping is None:
+        reasons.append('缺少唯一来源运行映射')
+        mapping_count = 0
+    else:
+        if origin_key:
+            mapping_count = ImportTaskMap.objects.filter(
+                project_id=project_id, source_run_key=origin_key).count()
+            if mapping_count != 1:
+                reasons.append('来源运行映射不唯一')
+        if mapping.project_id != project_id:
+            reasons.append('映射指向其他项目')
+        if local_task is not None and mapping.task_id != local_task.pk:
+            reasons.append('映射目标任务不匹配')
+    if local_task is None:
+        reasons.append('目标本地任务不存在')
+    else:
+        if local_task.project_id != project_id:
+            reasons.append('目标本地任务属于其他项目')
+        if origin_key and local_task.source_run_id and (
+                local_task.source_run_id != origin_key):
+            reasons.append('目标任务稳定来源键与映射不一致')
+        shape_ok, shape_reason = _legacy_target_is_temporary(
+            local_task, fields)
+        if not shape_ok:
+            reasons.append(shape_reason)
+    proof_ok, old_report, proof_reason = _legacy_batch_proof(
+        old_batch, project_id, old_project_hash, archive_digest,
+        old_project_id)
+    if not proof_ok:
+        reasons.append(proof_reason)
+    if reasons:
+        return {
+            'legacy_shape': True,
+            'action': 'legacy_refuse',
+            'source_state': source_state,
+            'old_task_id': old_sid,
+            'local_task_id': (local_task.pk if local_task else None),
+            'source_run_key': origin_key,
+            'old_archived_state': (
+                local_task.archived_state if local_task else None),
+            'new_archived_state': source_state,
+            'allowed_dependencies': False,
+            'reason': '；'.join(dict.fromkeys(reasons)),
+        }
+    return {
+        'legacy_shape': True,
+        'action': 'legacy_correct',
+        'source_state': source_state,
+        'old_task_id': old_sid,
+        'local_task_id': local_task.pk,
+        'source_run_key': origin_key,
+        'old_archived_state': local_task.archived_state,
+        'new_archived_state': source_state,
+        'allowed_dependencies': True,
+        'old_report_version': old_report.get('validation_version'),
+        'old_report_complete': old_report.get('complete'),
+        'archive_digest': archive_digest,
+        'reason': '原中转包来源未完成、旧批次证明与本地临时停用形态一致',
+    }
+
+
+def _append_snapshot_history(task, entry):
+    history = task.snapshot_history or ''
+    try:
+        lines = json.loads(history) if history else []
+    except (TypeError, ValueError):
+        lines = [history] if history else []
+    lines.append(entry)
+    return json.dumps(lines, ensure_ascii=False)
+
+
+def _terminal_update_values(fields, source_state):
+    return {
+        'is_finished': source_state,
+        'archived_state': source_state,
+        'archived_pid': fields.get('pid'),
+        'archived_execution_attempt': (
+            fields.get('execution_attempt') or ''),
+        'archived_started_at': fields.get('started_at'),
+        'finished_at': (fields.get('finished_at')
+                        or timezone.now()),
+        'exit_code': (fields.get('exit_code')
+                      if source_state != 1 else
+                      fields.get('exit_code', 0)),
+        'error_message': fields.get('error_message'),
+        'pid': None,
+        'execution_attempt': '',
+        'dispatch_attempt': '',
+        'claim_expires_at': None,
+        'started_at': None,
+    }
+
+
+def _decision_summary(decision, old_sid, origin_key):
+    local_task = decision.get('local_task')
+    old_local = (local_task.is_finished
+                 if local_task is not None else None)
+    old_archived = (local_task.archived_state
+                    if local_task is not None else None)
+    return {
+        'old_task_id': old_sid,
+        'task_id': local_task.pk if local_task is not None else None,
+        'local_task_id': local_task.pk if local_task is not None else None,
+        'source_run_key': origin_key,
+        'old_local_state': old_local,
+        'old_archived_state': old_archived,
+        'old_value': ([old_local, old_archived]
+                      if local_task is not None else None),
+        'new_local_state': decision.get('new_local_state'),
+        'new_archived_state': decision.get('new_archived_state'),
+        'source_state': decision.get('source_state'),
+        'action': decision.get('action'),
+        'allowed_dependencies': bool(
+            decision.get('allowed_dependencies', False)),
+        'reason': decision.get('reason', ''),
+    }
+
+
+def resolve_task_import_decision(
+        fields, old_sid, origin_key, manifest, project_id, old_project_id,
+        old_project_hash, reuse_existing, force_merge_origin, old_batch,
+        archive_digest):
+    """统一的逐任务来源解析与决策；preview 与 import 必须共用本函数。"""
+    source_state = _archive_source_state(fields)
+    legacy_shape = _legacy_package_shape(fields)
+    local_task = None
+    mapping = None
+    mapping_found = False
+    direct_source_matches = False
+    pending_mapping_adopt = False
+
+    def _decision(action, **kwargs):
+        local = kwargs.pop('local_task', local_task)
+        old_local = local.is_finished if local is not None else None
+        old_archived = local.archived_state if local is not None else None
+        updates = kwargs.pop('updates', {})
+        new_local = kwargs.pop(
+            'new_local_state',
+            updates.get('is_finished', old_local))
+        new_archived = kwargs.pop(
+            'new_archived_state',
+            updates.get('archived_state', old_archived))
+        if action == 'create':
+            new_local = (source_state if source_state in (0, 1, -1)
+                         else 0)
+            new_archived = source_state
+        result = {
+            'action': action,
+            'local_task': local,
+            'mapping': kwargs.pop('mapping', mapping),
+            'mapping_found': kwargs.pop(
+                'mapping_found', mapping_found),
+            'source_state': source_state,
+            'updates': updates,
+            'new_local_state': new_local,
+            'new_archived_state': new_archived,
+            'allowed_dependencies': True,
+            'blocked': False,
+            'warnings': [],
+            'missing_evidence': [],
+            'unfinished_entry': None,
+            'legacy_correction': None,
+            'create_mapping': pending_mapping_adopt,
+            'reason': '',
+        }
+        result.update(kwargs)
+        return result
+
+    if not reuse_existing:
+        warnings = []
+        missing = []
+        if (reuse_existing or force_merge_origin) and not origin_key:
+            warnings.append(
+                '任务 {} 缺少可验证的来源运行身份，已安全创建独立任务'.format(
+                    old_sid))
+            missing.append({
+                'old_task_id': old_sid,
+                'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
+            })
+        unfinished = None
+        if source_state in (2, 3):
+            unfinished = {
+                'old_task_id': old_sid,
+                'source_state': source_state,
+                'reason': '归档中未完成的执行快照不可直接调度，需创建本机新任务',
+            }
+            warnings.append(
+                '任务 {} 归档时为{}状态，已标记为历史未完成，需人工重跑'.format(
+                    old_sid,
+                    '运行中' if source_state == 2 else '排队中'))
+        return _decision(
+            'create', warnings=warnings, missing_evidence=missing,
+            unfinished_entry=unfinished,
+            create_mapping=bool(
+                (reuse_existing or force_merge_origin)
+                and old_sid is not None and origin_key),
+            reason='新来源任务')
+
+    if origin_key:
+        mapping = ImportTaskMap.objects.filter(
+            project_id=project_id, source_run_key=origin_key).first()
+    if mapping is not None:
+        mapped_task = ScanTask.objects.filter(
+            pk=mapping.task_id, project_id=project_id).first()
+        mapping_conflict_reason = ''
+        if mapped_task is None:
+            mapping_conflict_reason = '来源映射指向不存在或其他项目任务'
+        elif (origin_key and mapped_task.source_run_id
+              and mapped_task.source_run_id != origin_key):
+            mapping_conflict_reason = '来源映射指向同项目另一运行'
+        if mapping_conflict_reason:
+            return _decision(
+                'mapping_conflict', local_task=mapped_task,
+                allowed_dependencies=False, blocked=True,
+                reason=mapping_conflict_reason,
+                warnings=[
+                    '任务来源映射{}，未修改本地任务或映射'.format(
+                        mapping_conflict_reason)],
+                missing_evidence=[{
+                    'old_task_id': old_sid,
+                    'new_task_id': (mapped_task.pk
+                                    if mapped_task is not None else None),
+                    'source_run_key': origin_key,
+                    'reason': mapping_conflict_reason,
+                }])
+        local_task = mapped_task
+        mapping_found = True
+    elif old_sid is not None and reuse_existing:
+        existing_task = ScanTask.objects.filter(
+            pk=int(old_sid), project_id=project_id).first()
+        identity_keys = (
+            'task_name', 'target_path', 'parameter_config',
+            'source_type', 'source_archive', 'source_dir',
+            'created_at', 'visit_token')
+        explicit_source = (fields.get('source_run_id') or '').strip()
+        source_matches = bool(
+            existing_task is not None and explicit_source
+            and existing_task.source_run_id == explicit_source)
+        if (existing_task is not None
+                and (source_matches or all(
+                    (getattr(existing_task, key, None) or '')
+                    == (fields.get(key, None) or '')
+                    for key in identity_keys))):
+            local_task = existing_task
+            direct_source_matches = source_matches
+
+    if legacy_shape:
+        if local_task is not None or old_batch is not None:
+            legacy = _evaluate_legacy_correction(
+                fields, old_sid, origin_key, project_id, old_project_id,
+                old_project_hash, mapping_found,
+                mapping if mapping_found else None, local_task,
+                old_batch, archive_digest)
+            action = legacy.get('action')
+            if action == 'legacy_correct':
+                entry = {
+                    'type': 'legacy_source_state_correction',
+                    'old_local_state': local_task.is_finished,
+                    'old_archived_state': local_task.archived_state,
+                    'new_archived_state': source_state,
+                    'new_local_state': local_task.is_finished,
+                    'source_run_key': origin_key,
+                    'archive_digest': archive_digest,
+                    'old_report_version': legacy.get(
+                        'old_report_version'),
+                    'reason': legacy.get('reason'),
+                }
+                updated_history = _append_snapshot_history(
+                    local_task, entry)
+                correction_info = dict(
+                    entry, old_task_id=old_sid,
+                    task_id=local_task.pk, source_state=source_state)
+                return _decision(
+                    'legacy_correct',
+                    local_task=local_task,
+                    updates={
+                        'archived_state': source_state,
+                        'snapshot_history': updated_history,
+                    },
+                    allowed_dependencies=True,
+                    warnings=[
+                        '任务 {} 的旧版临时停用记录已按原始中转包证据'
+                        '校正为来源{}未完成，本机继续保持停用'.format(
+                            old_sid, '运行中' if source_state == 2
+                            else '排队中')],
+                    unfinished_entry={
+                        'old_task_id': old_sid,
+                        'new_task_id': local_task.pk,
+                        'source_state': source_state,
+                        'reason': '旧版临时停用已校正为来源未完成，本机保持停用',
+                    },
+                    legacy_correction=correction_info,
+                    reason=legacy.get('reason', ''))
+            if action == 'legacy_refuse':
+                return _decision(
+                    'legacy_refuse', local_task=local_task,
+                    allowed_dependencies=False, blocked=True,
+                    reason=legacy.get('reason', ''),
+                    missing_evidence=[{
+                        'old_task_id': old_sid,
+                        'new_task_id': (local_task.pk
+                                        if local_task is not None else None),
+                        'source_run_key': origin_key,
+                        'reason': '旧中转来源校正缺证或不一致，保留本地状态：{}'.format(
+                            legacy.get('reason')),
+                    }])
+            if action == 'already_provisional':
+                return _decision(
+                    'preserve_unfinished', local_task=local_task,
+                    allowed_dependencies=True,
+                    warnings=[
+                        '任务 {} 归档仍为未完成快照，保留历史未完成状态'.format(
+                            old_sid)],
+                    reason=legacy.get('reason', ''))
+        else:
+            # 新项目或尚无历史证明的旧格式来源，按新来源创建未完成快照。
+            pass
+
+    if local_task is None:
+        if reuse_existing and old_batch is not None:
+            return _decision(
+                'missing_mapping', allowed_dependencies=False,
+                blocked=True,
+                reason='缺少唯一来源运行映射与本地目标，未创建重复任务或映射',
+                missing_evidence=[{
+                    'old_task_id': old_sid,
+                    'source_run_key': origin_key,
+                    'reason': '旧归档已有批次但缺少唯一目标映射，需人工复核',
+                }])
+        warnings = []
+        missing = []
+        if (reuse_existing or force_merge_origin) and not origin_key:
+            warnings.append(
+                '任务 {} 缺少可验证的来源运行身份，已安全创建独立任务'.format(
+                    old_sid))
+            missing.append({
+                'old_task_id': old_sid,
+                'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
+            })
+        unfinished = None
+        if source_state in (2, 3):
+            unfinished = {
+                'old_task_id': old_sid,
+                'source_state': source_state,
+                'reason': '归档中未完成的执行快照不可直接调度，需创建本机新任务',
+            }
+            warnings.append(
+                '任务 {} 归档时为{}状态，已标记为历史未完成，需人工重跑'.format(
+                    old_sid,
+                    '运行中' if source_state == 2 else '排队中'))
+        return _decision(
+            'create', warnings=warnings, missing_evidence=missing,
+            unfinished_entry=unfinished,
+            create_mapping=bool(
+                (reuse_existing or force_merge_origin)
+                and old_sid is not None and origin_key),
+            reason='新来源任务')
+
+    if not mapping_found:
+        if legacy_shape:
+            return _decision(
+                'legacy_refuse', local_task=local_task,
+                allowed_dependencies=False, blocked=True,
+                reason='缺少唯一来源运行映射',
+                missing_evidence=[{
+                    'old_task_id': old_sid,
+                    'new_task_id': local_task.pk,
+                    'source_run_key': origin_key,
+                    'reason': '旧中转来源校正缺证或不一致，保留本地状态：缺少唯一来源运行映射',
+                }])
+        if old_batch is not None or not direct_source_matches:
+            return _decision(
+                'missing_mapping', local_task=local_task,
+                allowed_dependencies=False, blocked=True,
+                reason='缺少唯一来源运行映射，未修改本地任务和映射',
+                missing_evidence=[{
+                    'old_task_id': old_sid,
+                    'new_task_id': local_task.pk,
+                    'source_run_key': origin_key,
+                    'reason': '缺少唯一来源运行映射，保留本地任务和映射',
+                }])
+        # 首次合并同项目、同项目编号且稳定来源运行标识完全一致的旧本地任务：
+        # 这是既有归档第一次采用来源映射，补建映射但不改任务内容。
+        pending_mapping_adopt = True
+        mapping_found = True
+
+    local_state = local_task.is_finished
+    if source_state in (0, 1, -1):
+        local_provisional = (
+            local_state == 0
+            and local_task.archived_state in (2, 3))
+        if local_provisional:
+            entry = {
+                'old_state': local_state,
+                'new_state': source_state,
+                'reason': '未完成归档副本补齐为来源终态',
+            }
+            updates = _terminal_update_values(fields, source_state)
+            updates['snapshot_history'] = _append_snapshot_history(
+                local_task, entry)
+            return _decision(
+                'complete_terminal', local_task=local_task,
+                updates=updates, allowed_dependencies=True,
+                reason='来源终态补齐未完成副本')
+        if local_state == 1 and source_state == 1:
+            same_terminal = True
+        else:
+            same_terminal = (
+                local_state == source_state
+                and (local_task.exit_code or None)
+                == (fields.get('exit_code') or None)
+                and (local_task.error_message or '')
+                == (fields.get('error_message') or ''))
+        if same_terminal:
+            return _decision(
+                'same_terminal', local_task=local_task,
+                allowed_dependencies=True,
+                reason='相同来源终态重复导入')
+        return _decision(
+            'conflict', local_task=local_task,
+            allowed_dependencies=False, blocked=True,
+            reason='归档终态与本地终态冲突，保留本地状态',
+            missing_evidence=[{
+                'old_task_id': old_sid,
+                'new_task_id': local_task.pk,
+                'reason': '归档终态与本地终态冲突，保留本地状态',
+            }])
+    if source_state in (2, 3):
+        if local_state == 0 and local_task.archived_state in (2, 3):
+            return _decision(
+                'preserve_unfinished', local_task=local_task,
+                allowed_dependencies=True,
+                warnings=[
+                    '任务 {} 归档仍为未完成快照，保留历史未完成状态'.format(
+                        old_sid)],
+                reason='来源仍未完成，保留历史未完成状态')
+        return _decision(
+            'preserve_local', local_task=local_task,
+            allowed_dependencies=True,
+            reason='未完成旧包不覆盖本地终态')
+    return _decision(
+        'preserve_local', local_task=local_task,
+        allowed_dependencies=True,
+        reason='来源状态未知，保留本地状态')
 
 
 def _indexed_parts(ws_dir):
@@ -553,6 +1109,7 @@ def import_project(archive_path, force=False):
         warnings = []
         graph_unreadable = []
         missing_evidence = []
+        legacy_corrections = []
         for issue in manifest.get('scope_issues') or []:
             if isinstance(issue, dict):
                 missing_evidence.append(dict(issue))
@@ -575,14 +1132,30 @@ def import_project(archive_path, force=False):
 
         # 4. 处理 Project
         existing = Project.objects.filter(project_hash=old_project_hash).first()
+        old_batch = None
+        old_batch_report = None
         if force and existing:
-            batch = ImportBatch.objects.filter(
+            old_batch = ImportBatch.objects.filter(
                 archive_digest=archive_digest,
                 target_project_id=existing.id).first()
-            if batch:
-                cached = json.loads(batch.report_json)
-                if int(cached.get('validation_version', 0) or 0) >= 2:
-                    return cached
+            if old_batch:
+                try:
+                    old_batch_report = json.loads(
+                        old_batch.report_json or '')
+                except (TypeError, ValueError):
+                    old_batch_report = None
+                if isinstance(old_batch_report, dict):
+                    try:
+                        cached_version = int(
+                            old_batch_report.get('validation_version', 0) or 0)
+                    except (TypeError, ValueError):
+                        cached_version = 0
+                    if (cached_version == ARCHIVE_VALIDATION_VERSION
+                            and old_batch_report.get('complete') is True
+                            and old_batch_report.get('archive_digest')
+                            == archive_digest
+                            and old_batch.old_project_hash == old_project_hash):
+                        return old_batch_report
         import_atomic = transaction.atomic()
         import_atomic.__enter__()
         if existing:
@@ -645,6 +1218,7 @@ def import_project(archive_path, force=False):
             reused_skip_verdict_old_ids = set()
             reused_adopt_verdicts = {}
             conflict_task_old_ids = set()
+            task_decisions = []
 
             # 5a. 导入 scantasks
             for st_data in scantasks_data:
@@ -655,124 +1229,69 @@ def import_project(archive_path, force=False):
                         isinstance(st_data, dict) and st_data.get('created_at'))
                 origin_key = _origin_task_key(
                     dict(fields, id=old_sid), manifest)
-                reused_task = None
-                has_task_mapping = False
-                if reuse_existing and old_sid is not None:
-                    if origin_key:
-                        mapping = ImportTaskMap.objects.filter(
-                            project_id=new_project_id,
-                            source_run_key=origin_key).first()
-                        if mapping is not None:
-                            mapped_task = ScanTask.objects.filter(
-                                pk=mapping.task_id,
-                                project_id=new_project_id).first()
-                            if mapped_task is not None:
-                                reused_task = mapped_task
-                                has_task_mapping = True
-                            else:
-                                warnings.append(
-                                    '任务来源映射指向不存在或错误项目的本地任务 {}'.format(
-                                        mapping.task_id))
-                                missing_evidence.append({
-                                    'old_task_id': old_sid,
-                                    'reason': '来源任务映射失效，需人工核对',
-                                })
-                    if reused_task is None:
-                        existing_task = ScanTask.objects.filter(
-                            pk=int(old_sid), project_id=new_project_id).first()
-                        identity_keys = (
-                            'task_name', 'target_path', 'parameter_config',
-                            'source_type', 'source_archive', 'source_dir',
-                            'created_at', 'visit_token')
-                        explicit_source = (fields.get('source_run_id') or '').strip()
-                        source_matches = bool(
-                            existing_task is not None and explicit_source
-                            and existing_task.source_run_id == explicit_source)
-                        if (existing_task is not None
-                                and (source_matches or all(
-                                    (getattr(existing_task, key, None) or '')
-                                    == (fields.get(key, None) or '')
-                                    for key in identity_keys))):
-                            reused_task = existing_task
-                # 设置新的 project_id，生成新的 visit_token
-                fields['project_id'] = new_project_id
-                fields['visit_token'] = str(uuid.uuid4())
-                fields['source_run_id'] = (
-                    origin_key if ((reuse_existing or force_merge_origin) and origin_key)
-                    else uuid.uuid4().hex)
+                decision = resolve_task_import_decision(
+                    fields, old_sid, origin_key, manifest, new_project_id,
+                    old_project_id, old_project_hash, reuse_existing,
+                    force_merge_origin, old_batch, archive_digest)
+                task_decisions.append(
+                    _decision_summary(decision, old_sid, origin_key))
+                action = decision['action']
+                reused_task = decision['local_task']
+                if action == 'legacy_correct':
+                    update_values = decision['updates']
+                    updated_correction = ScanTask.objects.filter(
+                        pk=reused_task.pk, is_finished=0,
+                        archived_state=reused_task.archived_state,
+                        execution_attempt='', dispatch_attempt='',
+                        claim_expires_at__isnull=True, pid__isnull=True,
+                        started_at__isnull=True,
+                        settled_execution_attempt='',
+                        export_status__in=('', None),
+                        export_pending_path='').update(**update_values)
+                    if not updated_correction:
+                        conflict_task_old_ids.add(int(old_sid))
+                        missing_evidence.append({
+                            'old_task_id': old_sid,
+                            'new_task_id': reused_task.pk,
+                            'source_run_key': origin_key,
+                            'reason': '导入事务内复核目标前置条件已变化，保留本地状态',
+                        })
+                        task_decisions[-1]['action'] = 'legacy_refuse'
+                        task_decisions[-1]['reason'] = (
+                            '导入事务内复核目标前置条件已变化，保留本地状态')
+                        if old_sid is not None:
+                            scan_id_map[int(old_sid)] = reused_task.id
+                        continue
+                    warnings.extend(decision['warnings'])
+                    missing_evidence.extend(decision['missing_evidence'])
+                    for key, value in update_values.items():
+                        setattr(reused_task, key, value)
+                    if decision.get('legacy_correction'):
+                        legacy_corrections.append(
+                            decision['legacy_correction'])
+                    if decision.get('unfinished_entry'):
+                        unfinished_tasks.append(decision['unfinished_entry'])
+                    if old_sid is not None:
+                        scan_id_map[int(old_sid)] = reused_task.id
+                    continue
+                warnings.extend(decision['warnings'])
+                missing_evidence.extend(decision['missing_evidence'])
+                if decision['blocked']:
+                    if old_sid is not None:
+                        conflict_task_old_ids.add(int(old_sid))
+                    if reused_task is not None and old_sid is not None:
+                        scan_id_map[int(old_sid)] = reused_task.id
+                    continue
                 if reused_task is not None:
-                    source_state = _archive_source_state(fields)
-                    local_state = reused_task.is_finished
-                    history = reused_task.snapshot_history or ''
-                    transition_reason = None
-                    update_values = {}
-                    if has_task_mapping and source_state in (0, 1, -1):
-                        local_provisional = (
-                            local_state == 0
-                            and reused_task.archived_state in (2, 3))
-                        if local_provisional:
-                            transition_reason = '未完成归档副本补齐为来源终态'
-                            update_values = {
-                                'is_finished': source_state,
-                                'archived_state': source_state,
-                                'archived_pid': fields.get('pid'),
-                                'archived_execution_attempt': (
-                                    fields.get('execution_attempt') or ''),
-                                'archived_started_at': fields.get('started_at'),
-                                'finished_at': (fields.get('finished_at')
-                                                or timezone.now()),
-                                'exit_code': (fields.get('exit_code')
-                                              if source_state != 1 else
-                                              fields.get('exit_code', 0)),
-                                'error_message': fields.get('error_message'),
-                                'pid': None,
-                                'execution_attempt': '',
-                                'dispatch_attempt': '',
-                                'claim_expires_at': None,
-                                'started_at': None,
-                            }
-                        else:
-                            if local_state == 1 and source_state == 1:
-                                same_terminal = True
-                            else:
-                                same_terminal = (
-                                    local_state == source_state
-                                    and (reused_task.exit_code or None)
-                                    == (fields.get('exit_code') or None)
-                                    and (reused_task.error_message or '')
-                                    == (fields.get('error_message') or ''))
-                            if not same_terminal:
-                                conflict_task_old_ids.add(int(old_sid))
-                                missing_evidence.append({
-                                    'old_task_id': old_sid,
-                                    'new_task_id': reused_task.pk,
-                                    'reason': '归档终态与本地终态冲突，保留本地状态',
-                                })
-                    elif (has_task_mapping and source_state in (2, 3)
-                          and reused_task.is_finished == 0
-                          and reused_task.archived_state in (2, 3)):
-                        warnings.append(
-                            '任务 {} 归档仍为未完成快照，保留历史未完成状态'.format(
-                                old_sid))
+                    update_values = decision['updates']
                     if update_values:
-                        entry = {
-                            'old_state': local_state,
-                            'new_state': source_state,
-                            'reason': transition_reason,
-                        }
-                        try:
-                            lines = json.loads(history) if history else []
-                        except (TypeError, ValueError):
-                            lines = [history] if history else []
-                        lines.append(entry)
-                        update_values['snapshot_history'] = json.dumps(
-                            lines, ensure_ascii=False)
-                        ScanTask.objects.filter(pk=reused_task.pk).update(
-                            **update_values)
+                        ScanTask.objects.filter(
+                            pk=reused_task.pk).update(**update_values)
                         for key, value in update_values.items():
                             setattr(reused_task, key, value)
-                    scan_id_map[int(old_sid)] = reused_task.id
-                    if origin_key:
+                    if old_sid is not None:
+                        scan_id_map[int(old_sid)] = reused_task.id
+                    if decision.get('create_mapping') and origin_key:
                         ImportTaskMap.objects.update_or_create(
                             project_id=new_project_id,
                             source_run_key=origin_key,
@@ -782,17 +1301,15 @@ def import_project(archive_path, force=False):
                                 'old_task_id': old_sid,
                             })
                     continue
-                if (reuse_existing or force_merge_origin) and not origin_key:
-                    warnings.append(
-                        '任务 {} 缺少可验证的来源运行身份，已安全创建独立任务'.format(
-                            old_sid))
-                    missing_evidence.append({
-                        'old_task_id': old_sid,
-                        'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
-                    })
+                # 创建新来源任务
+                fields['project_id'] = new_project_id
+                fields['visit_token'] = str(uuid.uuid4())
+                fields['source_run_id'] = (
+                    origin_key if ((reuse_existing or force_merge_origin) and origin_key)
+                    else uuid.uuid4().hex)
+                source_state = decision['source_state']
                 fields['vendor_snapshot_valid'] = None
                 fields['vendor_snapshot_expected'] = None
-                source_state = _archive_source_state(fields)
                 fields['archived_state'] = source_state
                 fields['archived_pid'] = fields.get('pid')
                 fields['archived_execution_attempt'] = (
@@ -823,7 +1340,7 @@ def import_project(archive_path, force=False):
                 new_st = ScanTask.objects.create(**fields)
                 if old_sid is not None:
                     scan_id_map[int(old_sid)] = new_st.id
-                if ((reuse_existing or force_merge_origin)
+                if (decision.get('create_mapping')
                         and old_sid is not None and origin_key):
                     ImportTaskMap.objects.update_or_create(
                         project_id=new_project_id,
@@ -833,16 +1350,10 @@ def import_project(archive_path, force=False):
                             'old_project_id': old_project_id,
                             'old_task_id': old_sid,
                         })
-                if source_state in (2, 3):
-                    unfinished_tasks.append({
-                        'old_task_id': old_sid,
-                        'new_task_id': new_st.id,
-                        'source_state': source_state,
-                        'reason': '归档中未完成的执行快照不可直接调度，需创建本机新任务',
-                    })
-                    warnings.append(
-                        '任务 {} 归档时为{}状态，已标记为历史未完成，需人工重跑'.format(
-                            old_sid, '运行中' if source_state == 2 else '排队中'))
+                if decision.get('unfinished_entry'):
+                    entry = dict(decision['unfinished_entry'])
+                    entry['new_task_id'] = new_st.id
+                    unfinished_tasks.append(entry)
 
             logger.info("[IMPORT]   Imported {} scan tasks".format(len(scantasks_data)))
             conflict_task_new_ids = {
@@ -1935,7 +2446,10 @@ def import_project(archive_path, force=False):
             "warnings": warnings if 'warnings' in dir() else [],
             "complete": complete,
             "incomplete": not complete,
-            "validation_version": 2,
+            "archive_digest": archive_digest,
+            "legacy_corrections": legacy_corrections,
+            "task_decisions": task_decisions,
+            "validation_version": ARCHIVE_VALIDATION_VERSION,
         }
 
         ImportBatch.objects.update_or_create(
@@ -1963,3 +2477,57 @@ def import_project(archive_path, force=False):
     logger.info("[IMPORT] Done. Summary: {}".format(
         json.dumps(report, ensure_ascii=False)))
     return report
+
+
+def preview_import_project(archive_path, force=False):
+    """只读预览归档导入决定；与 import_project 共用同一任务解析/决策函数。"""
+    if not os.path.isfile(archive_path):
+        raise ValueError("Archive not found: {}".format(archive_path))
+    archive_digest = _file_digest(archive_path)
+    with tarfile.open(archive_path, mode="r:gz") as tar:
+        manifest = json.load(tar.extractfile('manifest.json'))
+        scantasks_raw = tar.extractfile('db/scantasks.json')
+        scantasks_data = json.load(scantasks_raw) if scantasks_raw else []
+    old_project_id = manifest.get('project_id')
+    old_project_hash = manifest.get('project_hash')
+    existing = Project.objects.filter(
+        project_hash=old_project_hash).first()
+    old_batch = None
+    if force and existing:
+        old_batch = ImportBatch.objects.filter(
+            archive_digest=archive_digest,
+            target_project_id=existing.id).first()
+    reuse_existing = bool(
+        force and existing
+        and old_project_hash == existing.project_hash)
+    force_merge_origin = bool(force)
+    project_id = existing.id if existing else 0
+    tasks = []
+    legacy_corrections = []
+    for st_data in scantasks_data:
+        fields = _dict_to_model_fields(st_data)
+        old_sid = fields.pop('id', None)
+        origin_key = _origin_task_key(dict(fields, id=old_sid), manifest)
+        decision = resolve_task_import_decision(
+            fields, old_sid, origin_key, manifest, project_id,
+            old_project_id, old_project_hash, reuse_existing,
+            force_merge_origin, old_batch, archive_digest)
+        summary = _decision_summary(decision, old_sid, origin_key)
+        tasks.append(summary)
+        if decision.get('legacy_correction'):
+            legacy_corrections.append(dict(
+                decision['legacy_correction']))
+    return {
+        'preview': True,
+        'business_writes': 0,
+        'archive_digest': archive_digest,
+        'project_id': existing.id if existing else None,
+        'tasks': tasks,
+        'decisions': tasks,
+        'task_decisions': tasks,
+        'legacy_corrections': legacy_corrections,
+    }
+
+preview_import = preview_import_project
+preview_legacy_correction = preview_import_project
+preview_legacy_import = preview_import_project
