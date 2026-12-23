@@ -1151,13 +1151,21 @@ def deliver_task_export(task_id, attempt=None):
             current_digest = (_file_sha256(final_path)
                               if os.path.isfile(final_path) else '')
             if not task.export_digest or current_digest != task.export_digest:
-                _mark_failed('历史交付记录与当前成品摘要不一致')
+                ScanTask.objects.filter(
+                    pk=task.pk, export_status='delivered',
+                    export_attempt=task.export_attempt).update(
+                    export_status='failed',
+                    export_error='历史交付记录与当前成品摘要不一致')
                 return False
             newer = [peer for peer in peers
                      if peer.pk > task.pk
                      and peer.export_status == 'delivered']
             if newer:
-                _mark_failed('已由较新任务接管交付')
+                ScanTask.objects.filter(
+                    pk=task.pk, export_status='delivered',
+                    export_attempt=task.export_attempt).update(
+                    export_status='failed',
+                    export_error='已由较新任务接管交付')
                 return False
             return True
         if task.export_status not in ('pending', 'failed'):
