@@ -9,7 +9,8 @@ from django.http import JsonResponse
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 from django.utils.decorators import method_decorator
-from web.index.models import ScanResultTask, ScanTask
+from web.index.models import (ScanResultTask, ScanTask,
+                              result_review_eligibility)
 from web.index.controller import login_or_token_required
 from web.index.controller import api_token_required
 from web.review_service import review_results
@@ -80,8 +81,12 @@ class TaskVerifyBatchApiView(View):
             return JsonResponse({"code": 404, "error": "Task not found"})
         snapshot = task_queryset(task)
         snapshot_ids = set(snapshot.values_list('id', flat=True))
-        writable = snapshot.filter(scan_task_id=task.pk)
-        writable_ids = set(writable.values_list('id', flat=True))
+        writable_ids = set()
+        for row in snapshot.select_for_update():
+            eligible, _reason = result_review_eligibility(row, task)
+            if eligible:
+                writable_ids.add(row.id)
+        writable = snapshot.filter(pk__in=writable_ids)
         skipped = len(snapshot_ids - writable_ids)
         rows = review_results(
             writable, status, actor=verified_by, notes='', source='bulk', mode='api',

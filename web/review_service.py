@@ -3,7 +3,7 @@
 from django.db import transaction
 from django.utils import timezone
 
-from web.index.models import ScanResultTask
+from web.index.models import ScanResultTask, ScanTask, result_review_eligibility
 from web.verdict_ledger import audit_ledger_conflicts, record_event  # noqa: F401
 from web.review_semantics import unconfirm_for_status
 
@@ -12,7 +12,13 @@ from web.review_semantics import unconfirm_for_status
 def review_results(queryset, status, *, actor='', notes='', source='human',
                    mode='api', event_notes=None, update_notes=True):
     """单条、批量、API 与页面共用；事件写入失败时状态更新一并回滚。"""
-    rows = list(queryset.select_for_update().order_by('pk'))
+    candidates = list(queryset.select_for_update().order_by('pk'))
+    rows = []
+    for row in candidates:
+        task = ScanTask.objects.filter(pk=row.scan_task_id).first()
+        eligible, _reason = result_review_eligibility(row, task)
+        if eligible:
+            rows.append(row)
     now = timezone.now()
     handled = []
     for row in rows:

@@ -3,6 +3,7 @@ import csv
 import io
 import json
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.test import RequestFactory, TestCase, TransactionTestCase, override_settings
+from django.utils import timezone
 
 from Kunlun_M.const import VulnerabilityResult
 from utils.export import _export_csv
@@ -34,9 +36,14 @@ def record(task, text, code='第一句。第二句。', pending=False):
 class TaskAnalysisTests(TestCase):
     def setUp(self):
         project = Project.objects.create(project_name='合成')
+        base = timezone.now()
+        # 来源时序以任务可信时间比较；显式设置不同来源时刻，避免机器
+        # 时钟粒度导致同刻，同时保持甲→乙→丙的顺序语义。
         self.a, self.b, self.c = [
-            ScanTask.objects.create(project_id=project.pk, task_name=name, is_finished=1)
-            for name in '甲乙丙']
+            ScanTask.objects.create(
+                project_id=project.pk, task_name=name, is_finished=1,
+                created_at=base - timedelta(minutes=minutes))
+            for name, minutes in zip('甲乙丙', (3, 2, 1))]
         self.factory = RequestFactory()
 
     def request(self, fmt='json'):
@@ -356,7 +363,10 @@ class AnalysisMigrationTests(TransactionTestCase):
             MigrationExecutor(connection).migrate(latest)
         self.assertFalse(ResultAnalysis.objects.exists())
         self.assertEqual(task_rows(task)[0]['result_type'], '早期说明')
-        new = ScanTask.objects.create(project_id=Project.objects.create(pk=9).pk)
+        # 写入资格新规禁止排队任务(默认3)补录主记录；本用例验证成功任务的
+        # 合法历史补录仍复用旧主键并保留人工判定，故显式创建成功任务。
+        new = ScanTask.objects.create(
+            project_id=Project.objects.create(pk=9).pk, is_finished=1)
         moved = record(new, '新说明', pending=True)
         self.assertEqual(moved.pk, row.pk)
         self.assertEqual(task_rows(task)[0]['result_type'], '早期说明')
