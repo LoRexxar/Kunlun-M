@@ -35,7 +35,7 @@ from utils.log import logger
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
-    ImportTaskMap, MULTIPLE_ANALYSES, md5, display_source,
+    ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version, task_run_time,
 )
 from core.graph.workspace import WORKSPACE_ROOT
@@ -215,42 +215,54 @@ def export_project(project_id_or_name, output_dir=None):
 
     logger.info("[EXPORT] Exporting project '{}' (id={}) ...".format(project.project_name, pid))
 
-    # 1. 查询关联数据
-    scantasks = list(ScanTask.objects.filter(project_id=pid))
-    scan_ids = [st.id for st in scantasks]
+    if connection.vendor == 'sqlite' and not connection.in_atomic_block:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute('PRAGMA journal_mode=WAL')
+        except Exception:
+            pass
 
-    results = list(ScanResultTask.objects.filter(scan_project_id=pid))
-    result_ids = [r.id for r in results]
-    analyses = list(ResultAnalysis.objects.filter(result_id__in=result_ids).order_by('id'))
-    ai_triages = list(ResultAiTriage.objects.filter(
-        result_id__in=result_ids).order_by('id'))
-    recorded_ai = {(t.result_id, int(t.task_id)) for t in ai_triages}
-    for r in results:
-        if r.ai_verdict and (r.id, int(r.scan_task_id)) not in recorded_ai:
-            ai_triages.append({
-                'id': None,
-                'result_id': r.id,
-                'task_id': int(r.scan_task_id),
-                'ai_verdict': r.ai_verdict,
-                'ai_confidence': r.ai_confidence,
-                'ai_reasoning': r.ai_reasoning,
-                'ai_fix': r.ai_fix,
-                'ai_severity_adjust': r.ai_severity_adjust,
-                'ai_analyzed_at': (r.ai_analyzed_at.isoformat()
-                                   if r.ai_analyzed_at else None),
-                'source_task_id': r.ai_source_task_id or int(r.scan_task_id),
-                'evidence_version': (r.ai_evidence_version or
-                                     result_ai_evidence_version(r, r.scan_task_id)),
-                'inherited': bool(r.ai_inherited),
-                'needs_review': bool(r.ai_needs_review),
-            })
-    newevilfuncs = list(NewEvilFunc.objects.filter(project_id=pid))
-    vendors = list(ProjectVendors.objects.filter(project_id=pid))
-
-    # 2. TaintChain
-    taint_chains = list(TaintChain.objects.filter(scan_task__in=scan_ids).order_by('vul_result', 'chain_index', 'step_order'))
-    verdict_events = list(VerdictEvent.objects.filter(
-        vul_id__in=result_ids).order_by('created_at', 'id'))
+    # 1-2. 在同一数据库快照内读取全部关系数据，再在事务外打包。
+    with transaction.atomic():
+        project = Project.objects.filter(pk=pid).first() or project
+        pid = project.id
+        scantasks = list(ScanTask.objects.filter(project_id=pid))
+        scan_ids = [st.id for st in scantasks]
+        results = list(ScanResultTask.objects.filter(scan_project_id=pid))
+        result_ids = [r.id for r in results]
+        analyses = list(ResultAnalysis.objects.filter(
+            result_id__in=result_ids).order_by('id'))
+        ai_triages = list(ResultAiTriage.objects.filter(
+            result_id__in=result_ids).order_by('id'))
+        recorded_ai = {(t.result_id, int(t.task_id)) for t in ai_triages}
+        for r in results:
+            if r.ai_verdict and (r.id, int(r.scan_task_id)) not in recorded_ai:
+                ai_triages.append({
+                    'id': None,
+                    'result_id': r.id,
+                    'task_id': int(r.scan_task_id),
+                    'ai_verdict': r.ai_verdict,
+                    'ai_confidence': r.ai_confidence,
+                    'ai_reasoning': r.ai_reasoning,
+                    'ai_fix': r.ai_fix,
+                    'ai_severity_adjust': r.ai_severity_adjust,
+                    'ai_analyzed_at': (r.ai_analyzed_at.isoformat()
+                                       if r.ai_analyzed_at else None),
+                    'source_task_id': r.ai_source_task_id or int(r.scan_task_id),
+                    'evidence_version': (r.ai_evidence_version or
+                                         result_ai_evidence_version(r, r.scan_task_id)),
+                    'inherited': bool(r.ai_inherited),
+                    'needs_review': bool(r.ai_needs_review),
+                })
+        newevilfuncs = list(NewEvilFunc.objects.filter(project_id=pid))
+        vendors = list(ProjectVendors.objects.filter(project_id=pid))
+        vendor_snapshots = list(TaskVendorSnapshot.objects.filter(
+            project_id=pid).order_by('id'))
+        taint_chains = list(TaintChain.objects.filter(
+            scan_task__in=scan_ids).order_by(
+            'vul_result', 'chain_index', 'step_order'))
+        verdict_events = list(VerdictEvent.objects.filter(
+            vul_id__in=result_ids).order_by('created_at', 'id'))
 
     # 3. Workspace 图文件（递归包含分片与索引，并按索引检查缺件）
     workspace_files = []
@@ -299,6 +311,7 @@ def export_project(project_id_or_name, output_dir=None):
         "ai_triages_count": len(ai_triages),
         "newevilfunc_count": len(newevilfuncs),
         "vendor_count": len(vendors),
+        "vendor_snapshot_count": len(vendor_snapshots),
         "taint_chain_rows": len(taint_chains),
         "verdict_events_count": len(verdict_events),
         "graph_files": len(workspace_files),
@@ -328,6 +341,8 @@ def export_project(project_id_or_name, output_dir=None):
         "verdict_events.json": [_model_to_dict(e) for e in verdict_events],
         "newevilfuncs.json": [_model_to_dict(n) for n in newevilfuncs],
         "vendors.json": [_model_to_dict(v) for v in vendors],
+        "task_vendor_snapshots.json": [
+            _model_to_dict(s) for s in vendor_snapshots],
     }
 
     if taint_chains:
@@ -417,19 +432,29 @@ def import_project(archive_path, force=False):
         old_project_hash = manifest["project_hash"]
 
         # 3. 加载 DB 数据
+        section_presence = {}
         def _load_json(name):
             p = os.path.join(tmpdir, "db", name)
             if not os.path.isfile(p):
+                section_presence[name] = False
                 return None
+            section_presence[name] = True
             with open(p, 'r', encoding='utf-8') as f:
                 return json.load(f)
 
         project_data = _load_json("project.json")
-        scantasks_data = _load_json("scantasks.json") or []
-        results_data = _load_json("results.json") or []
-        newevilfuncs_data = _load_json("newevilfuncs.json") or []
-        vendors_data = _load_json("vendors.json") or []
-        taint_chains_data = _load_json("taint_chains.json") or []
+        scantasks_raw = _load_json("scantasks.json")
+        results_raw = _load_json("results.json")
+        newevilfuncs_raw = _load_json("newevilfuncs.json")
+        vendors_raw = _load_json("vendors.json")
+        taint_chains_raw = _load_json("taint_chains.json")
+        vendor_snapshots_raw = _load_json("task_vendor_snapshots.json")
+        scantasks_data = scantasks_raw or []
+        results_data = results_raw or []
+        newevilfuncs_data = newevilfuncs_raw or []
+        vendors_data = vendors_raw or []
+        taint_chains_data = taint_chains_raw or []
+        vendor_snapshots_data = vendor_snapshots_raw or []
         analyses_data = _load_json("analyses.json")
         missing_sections = []
         if analyses_data is None:
@@ -444,6 +469,21 @@ def import_project(archive_path, force=False):
         if verdict_events_data is None:
             verdict_events_data = []
             missing_sections.append("verdict_events")
+        if (not section_presence.get("results.json")
+                and manifest.get("result_count") not in (None, 0)):
+            missing_sections.append("results")
+        if (not section_presence.get("taint_chains.json")
+                and manifest.get("taint_chain_rows") not in (None, 0)):
+            missing_sections.append("taint_chains")
+        if (not section_presence.get("vendors.json")
+                and manifest.get("vendor_count") not in (None, 0)):
+            missing_sections.append("vendors")
+        if (not section_presence.get("newevilfuncs.json")
+                and manifest.get("newevilfunc_count") not in (None, 0)):
+            missing_sections.append("newevilfuncs")
+        if (not section_presence.get("task_vendor_snapshots.json")
+                and manifest.get("vendor_snapshot_count") not in (None, 0)):
+            missing_sections.append("task_vendor_snapshots")
         missing_files = list(manifest.get("missing_graph_files") or [])
         warnings = []
         graph_unreadable = []
@@ -452,6 +492,9 @@ def import_project(archive_path, force=False):
         verdict_events_imported = 0
         missing_history_refs = 0
         unfinished_tasks = []
+        vendors_processed = 0
+        vendor_snapshots_processed = 0
+        vendor_snapshots_imported = 0
 
 
         if not project_data or not scantasks_data:
@@ -466,7 +509,9 @@ def import_project(archive_path, force=False):
                 archive_digest=archive_digest,
                 target_project_id=existing.id).first()
             if batch:
-                return json.loads(batch.report_json)
+                cached = json.loads(batch.report_json)
+                if int(cached.get('validation_version', 0) or 0) >= 2:
+                    return cached
         import_atomic = transaction.atomic()
         import_atomic.__enter__()
         if existing:
@@ -526,6 +571,8 @@ def import_project(archive_path, force=False):
             force_merge_origin = bool(force)
             reused_result_old_ids = set()
             reused_conflict_old_ids = set()
+            reused_skip_verdict_old_ids = set()
+            reused_adopt_verdicts = {}
 
             # 5a. 导入 scantasks
             for st_data in scantasks_data:
@@ -537,6 +584,7 @@ def import_project(archive_path, force=False):
                 origin_key = _origin_task_key(
                     dict(fields, id=old_sid), manifest)
                 reused_task = None
+                has_task_mapping = False
                 if reuse_existing and old_sid is not None:
                     if origin_key:
                         mapping = ImportTaskMap.objects.filter(
@@ -548,6 +596,7 @@ def import_project(archive_path, force=False):
                                 project_id=new_project_id).first()
                             if mapped_task is not None:
                                 reused_task = mapped_task
+                                has_task_mapping = True
                             else:
                                 warnings.append(
                                     '任务来源映射指向不存在或错误项目的本地任务 {}'.format(
@@ -580,6 +629,75 @@ def import_project(archive_path, force=False):
                     origin_key if ((reuse_existing or force_merge_origin) and origin_key)
                     else uuid.uuid4().hex)
                 if reused_task is not None:
+                    source_state = fields.get('is_finished')
+                    if has_task_mapping and source_state in (0, 1, -1):
+                        local_state = reused_task.is_finished
+                        history = reused_task.snapshot_history or ''
+                        transition_reason = None
+                        update_values = {}
+                        if source_state == 1 and local_state != 1:
+                            if local_state in (0, -1, 2, 3):
+                                transition_reason = '归档来源已证实成功终态，补齐历史快照'
+                                update_values = {
+                                    'is_finished': 1,
+                                    'archived_state': 1,
+                                    'archived_pid': fields.get('pid'),
+                                    'archived_execution_attempt': (
+                                        fields.get('execution_attempt') or ''),
+                                    'archived_started_at': fields.get('started_at'),
+                                    'finished_at': (fields.get('finished_at')
+                                                    or timezone.now()),
+                                    'exit_code': fields.get('exit_code', 0),
+                                    'error_message': fields.get('error_message'),
+                                    'pid': None,
+                                    'execution_attempt': '',
+                                    'dispatch_attempt': '',
+                                    'claim_expires_at': None,
+                                    'started_at': None,
+                                }
+                        elif source_state in (0, -1):
+                            if local_state in (0, -1):
+                                transition_reason = '归档来源终态更新历史快照'
+                                update_values = {
+                                    'is_finished': source_state,
+                                    'archived_state': source_state,
+                                    'archived_pid': fields.get('pid'),
+                                    'archived_execution_attempt': (
+                                        fields.get('execution_attempt') or ''),
+                                    'archived_started_at': fields.get('started_at'),
+                                    'finished_at': (fields.get('finished_at')
+                                                    or timezone.now()),
+                                    'exit_code': fields.get('exit_code'),
+                                    'error_message': fields.get('error_message'),
+                                    'pid': None,
+                                    'execution_attempt': '',
+                                    'dispatch_attempt': '',
+                                    'claim_expires_at': None,
+                                    'started_at': None,
+                                }
+                            elif local_state == 1:
+                                missing_evidence.append({
+                                    'old_task_id': old_sid,
+                                    'new_task_id': reused_task.pk,
+                                    'reason': '归档终态与本地成功终态冲突，保留本地状态',
+                                })
+                        if update_values:
+                            entry = {
+                                'old_state': local_state,
+                                'new_state': source_state,
+                                'reason': transition_reason,
+                            }
+                            try:
+                                lines = json.loads(history) if history else []
+                            except (TypeError, ValueError):
+                                lines = [history] if history else []
+                            lines.append(entry)
+                            update_values['snapshot_history'] = json.dumps(
+                                lines, ensure_ascii=False)
+                            ScanTask.objects.filter(pk=reused_task.pk).update(
+                                **update_values)
+                            for key, value in update_values.items():
+                                setattr(reused_task, key, value)
                     scan_id_map[int(old_sid)] = reused_task.id
                     if origin_key:
                         ImportTaskMap.objects.update_or_create(
@@ -673,6 +791,13 @@ def import_project(archive_path, force=False):
                         if 'ai_triages' not in missing_sections:
                             missing_sections.append('ai_triages')
                     break
+            archive_event_old_ids = set()
+            for e_data in verdict_events_data:
+                if isinstance(e_data, dict) and e_data.get('vul_id') is not None:
+                    try:
+                        archive_event_old_ids.add(int(e_data.get('vul_id')))
+                    except (TypeError, ValueError):
+                        pass
             for r_data in results_data:
                 fields = _dict_to_model_fields(r_data)
                 old_rid = fields.pop('id', None)
@@ -725,6 +850,37 @@ def import_project(archive_path, force=False):
                             missing_evidence.append({
                                 'result_id': existing_result.id,
                                 'reason': '归档人工判定与本地冲突，保留原判断',
+                            })
+                        elif local_status and archive_status:
+                            reused_skip_verdict_old_ids.add(int(old_rid))
+                        elif (not local_status and archive_status
+                              and int(old_rid) in archive_event_old_ids
+                              and audit_history_included):
+                            if VerdictEvent.objects.filter(
+                                    vul_id=existing_result.id).exists():
+                                reused_conflict_old_ids.add(int(old_rid))
+                                warnings.append(
+                                    '结果 {} 本地已有判定历史或显式撤销，保留本地判定'.format(
+                                        old_rid))
+                                missing_evidence.append({
+                                    'result_id': existing_result.id,
+                                    'reason': '本地已有判定历史或显式撤销，保留原判定',
+                                })
+                            else:
+                                reused_adopt_verdicts[int(old_rid)] = {
+                                    'verification_status': archive_status,
+                                    'verification_notes': fields.get(
+                                        'verification_notes', '') or '',
+                                    'verified_by': fields.get('verified_by', '') or '',
+                                    'verified_at': fields.get('verified_at'),
+                                    'is_unconfirm': bool(fields.get('is_unconfirm')),
+                                }
+                        elif (not local_status and archive_status
+                              and int(old_rid) not in archive_event_old_ids):
+                            reused_conflict_old_ids.add(int(old_rid))
+                            missing_evidence.append({
+                                'result_id': existing_result.id,
+                                'reason': '归档判定缺少可回放历史证据，保留本地判定',
                             })
                         result_id_map[int(old_rid)] = existing_result.id
                         imported_results[int(old_rid)] = existing_result
@@ -955,7 +1111,8 @@ def import_project(archive_path, force=False):
                 old_eid = fields.pop('id', None)
                 old_vid = fields.pop('vul_id', None)
                 if (old_vid is not None
-                        and int(old_vid) in reused_conflict_old_ids):
+                        and (int(old_vid) in reused_conflict_old_ids
+                             or int(old_vid) in reused_skip_verdict_old_ids)):
                     verdict_events_imported += 1
                     continue
                 new_vid = result_id_map.get(int(old_vid) if old_vid else 0)
@@ -988,6 +1145,26 @@ def import_project(archive_path, force=False):
                         created_at=created_at)
                 verdict_events_imported += 1
 
+            if reused_adopt_verdicts:
+                from web.verdict_ledger import fold_status
+                for old_rid, info in reused_adopt_verdicts.items():
+                    new_vid = result_id_map.get(int(old_rid))
+                    if not new_vid:
+                        continue
+                    replay = fold_status(new_vid)
+                    if replay != info['verification_status']:
+                        missing_evidence.append({
+                            'result_id': new_vid,
+                            'reason': '归档判定事件回放与归档主表不一致',
+                        })
+                    target_status = replay
+                    ScanResultTask.objects.filter(pk=new_vid).update(
+                        verification_status=target_status or '',
+                        verification_notes=info['verification_notes'],
+                        verified_by=info['verified_by'],
+                        verified_at=info['verified_at'],
+                        is_unconfirm=info['is_unconfirm'])
+
             # 5c. 导入 newevilfuncs
             for nef_data in newevilfuncs_data:
                 fields = _dict_to_model_fields(nef_data)
@@ -1005,6 +1182,7 @@ def import_project(archive_path, force=False):
 
             # 5d. 导入 vendors
             for v_data in vendors_data:
+                vendors_processed += 1
                 raw_vendor = v_data if isinstance(v_data, dict) else {}
                 source_has_published_field = 'published_task_id' in raw_vendor
                 fields = _dict_to_model_fields(v_data)
@@ -1094,10 +1272,40 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} vendors".format(len(vendors_data)))
 
+            for s_data in vendor_snapshots_data:
+                fields = _dict_to_model_fields(s_data)
+                old_id = fields.pop('id', None)
+                old_task_id = fields.pop('task_id', None)
+                fields.pop('project_id', None)
+                created_at = fields.pop('created_at', None)
+                vendor_snapshots_processed += 1
+                mapped_task = scan_id_map.get(
+                    int(old_task_id) if old_task_id else 0, 0)
+                if not mapped_task:
+                    missing_evidence.append({
+                        'vendor_snapshot_id': old_id,
+                        'old_task_id': old_task_id,
+                        'reason': '历史组件快照缺少本地任务映射',
+                    })
+                    continue
+                source_value = (fields.get('source') or '').strip() or None
+                snapshot, _ = TaskVendorSnapshot.objects.update_or_create(
+                    task_id=mapped_task, project_id=new_project_id,
+                    name=fields.get('name'),
+                    language=fields.get('language') or '',
+                    source=source_value,
+                    defaults={'version': fields.get('version'),
+                              'ext': fields.get('ext')})
+                if created_at:
+                    TaskVendorSnapshot.objects.filter(pk=snapshot.pk).update(
+                        created_at=created_at)
+                vendor_snapshots_imported += 1
+
         # 事务结束，以下 TaintChain 和 workspace 操作不在 Django 事务中
 
         # 5e. 导入 TaintChain
         tc_rows_imported = 0
+        tc_rows_processed = 0
         missing_chain_refs = 0
         if taint_chains_data:
             step_counter = {}
@@ -1111,6 +1319,7 @@ def import_project(archive_path, force=False):
                 if not new_vul_result:
                     missing_chain_refs += 1
                     continue
+                tc_rows_processed += 1
                 if (old_vul_result is not None
                         and int(old_vul_result) in reused_result_old_ids
                         and TaintChain.objects.filter(
@@ -1243,12 +1452,26 @@ def import_project(archive_path, force=False):
             results_imported == len(results_data)
             and analyses_imported == len(analyses_data)
             and ai_triages_imported == len(ai_triages_data)
+            and len(scan_id_map) == len(scantasks_data)
+            and (manifest.get("scan_count") is None
+                 or int(manifest.get("scan_count", 0)) == len(scantasks_data))
             and (manifest.get("result_count") is None
                  or int(manifest.get("result_count", 0)) == results_imported)
             and (manifest.get("analyses_count") is None
                  or int(manifest.get("analyses_count", 0)) == analyses_imported)
             and (manifest.get("ai_triages_count") is None
                  or int(manifest.get("ai_triages_count", 0)) == ai_triages_imported)
+            and (manifest.get("newevilfunc_count") is None
+                 or int(manifest.get("newevilfunc_count", 0)) == len(newevilfuncs_data))
+            and (manifest.get("vendor_count") is None
+                 or int(manifest.get("vendor_count", 0))
+                 == len(vendors_data) == vendors_processed)
+            and (manifest.get("taint_chain_rows") is None
+                 or int(manifest.get("taint_chain_rows", 0))
+                 == len(taint_chains_data) == tc_rows_processed)
+            and (manifest.get("vendor_snapshot_count") is None
+                 or int(manifest.get("vendor_snapshot_count", 0))
+                 == len(vendor_snapshots_data) == vendor_snapshots_processed)
         )
         events_counts_match = (
             verdict_events_imported == len(verdict_events_data)
@@ -1300,6 +1523,7 @@ def import_project(archive_path, force=False):
             "warnings": warnings if 'warnings' in dir() else [],
             "complete": complete,
             "incomplete": not complete,
+            "validation_version": 2,
         }
 
         ImportBatch.objects.update_or_create(
