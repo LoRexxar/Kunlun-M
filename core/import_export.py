@@ -37,6 +37,7 @@ from web.index.models import (
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
     ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version, task_run_time,
+    resolve_tasks_project_ids_readonly,
 )
 from core.graph.workspace import WORKSPACE_ROOT
 
@@ -170,6 +171,24 @@ def _origin_task_key(fields, manifest):
     return 'legacy:' + hashlib.sha256(raw.encode('utf8')).hexdigest()
 
 
+def _effective_source_task_state(task):
+    archived = getattr(task, 'archived_state', None)
+    if archived in (0, 1, 2, 3, -1):
+        if archived in (2, 3) and task.is_finished == 0:
+            return archived
+        if archived in (0, 1, -1):
+            return archived
+    return task.is_finished
+
+
+def _archive_source_state(fields):
+    state = fields.get('is_finished')
+    archived = fields.get('archived_state')
+    if state == 0 and archived in (2, 3):
+        return archived
+    return state
+
+
 def _indexed_parts(ws_dir):
     index_path = os.path.join(ws_dir, 'graphs.sqlite3')
     if not os.path.isfile(index_path):
@@ -215,20 +234,44 @@ def export_project(project_id_or_name, output_dir=None):
 
     logger.info("[EXPORT] Exporting project '{}' (id={}) ...".format(project.project_name, pid))
 
-    if connection.vendor == 'sqlite' and not connection.in_atomic_block:
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute('PRAGMA journal_mode=WAL')
-        except Exception:
-            pass
-
     # 1-2. 在同一数据库快照内读取全部关系数据，再在事务外打包。
     with transaction.atomic():
         project = Project.objects.filter(pk=pid).first() or project
         pid = project.id
-        scantasks = list(ScanTask.objects.filter(project_id=pid))
+        scope_issues = []
+        explicit_tasks = list(ScanTask.objects.filter(
+            project_id=pid).order_by('id'))
+        unassigned = list(ScanTask.objects.filter(
+            project_id=0).order_by('id'))
+        resolved_unassigned = resolve_tasks_project_ids_readonly(
+            unassigned) if unassigned else {}
+        historical_tasks = [
+            task for task in unassigned
+            if resolved_unassigned.get(task.pk) == pid]
+        scantasks = sorted(explicit_tasks + historical_tasks,
+                           key=lambda task: task.pk)
         scan_ids = [st.id for st in scantasks]
-        results = list(ScanResultTask.objects.filter(scan_project_id=pid))
+        from django.db.models import Q
+        candidate_results = list(ScanResultTask.objects.filter(
+            Q(scan_task_id__in=scan_ids) | Q(scan_project_id=pid)))
+        results = []
+        seen_result_ids = set()
+        for result in candidate_results:
+            if result.id in seen_result_ids:
+                continue
+            if result.scan_task_id not in scan_ids:
+                scope_issues.append({
+                    'result_id': result.id,
+                    'reason': '结果宿主任务不在导出项目唯一归属范围内',
+                })
+                continue
+            if (result.scan_project_id not in (pid, 0, None)):
+                scope_issues.append({
+                    'result_id': result.id,
+                    'reason': '结果项目编号与宿主任务归属冲突',
+                })
+            seen_result_ids.add(result.id)
+            results.append(result)
         result_ids = [r.id for r in results]
         analyses = list(ResultAnalysis.objects.filter(
             result_id__in=result_ids).order_by('id'))
@@ -254,12 +297,13 @@ def export_project(project_id_or_name, output_dir=None):
                     'inherited': bool(r.ai_inherited),
                     'needs_review': bool(r.ai_needs_review),
                 })
-        newevilfuncs = list(NewEvilFunc.objects.filter(project_id=pid))
+        newevilfuncs = list(NewEvilFunc.objects.filter(
+            Q(project_id=pid) | Q(scan_task_id__in=scan_ids)))
         vendors = list(ProjectVendors.objects.filter(project_id=pid))
         vendor_snapshots = list(TaskVendorSnapshot.objects.filter(
-            project_id=pid).order_by('id'))
+            task_id__in=scan_ids).order_by('id'))
         taint_chains = list(TaintChain.objects.filter(
-            scan_task__in=scan_ids).order_by(
+            scan_task__in=scan_ids, vul_result__in=result_ids).order_by(
             'vul_result', 'chain_index', 'step_order'))
         verdict_events = list(VerdictEvent.objects.filter(
             vul_id__in=result_ids).order_by('created_at', 'id'))
@@ -294,13 +338,21 @@ def export_project(project_id_or_name, output_dir=None):
 
     # 4. 构造 manifest
     now = datetime.utcnow()
-    vendor_snapshot_counts = {}
+    actual_snapshot_counts = {}
     for snapshot in vendor_snapshots:
-        key = str(snapshot.task_id)
-        vendor_snapshot_counts[key] = vendor_snapshot_counts.get(key, 0) + 1
+        actual_snapshot_counts[snapshot.task_id] = (
+            actual_snapshot_counts.get(snapshot.task_id, 0) + 1)
+    vendor_snapshot_counts = {}
     for st in scantasks:
         if st.vendor_snapshot_valid is True:
-            vendor_snapshot_counts.setdefault(str(st.id), 0)
+            expected = (st.vendor_snapshot_expected
+                        if st.vendor_snapshot_expected is not None
+                        else actual_snapshot_counts.get(st.id, 0))
+            vendor_snapshot_counts[str(st.id)] = expected
+        elif st.vendor_snapshot_expected is not None:
+            vendor_snapshot_counts[str(st.id)] = st.vendor_snapshot_expected
+        elif actual_snapshot_counts.get(st.id, 0):
+            vendor_snapshot_counts[str(st.id)] = actual_snapshot_counts[st.id]
     manifest = {
         "version": EXPORT_VERSION,
         "exported_at": now.isoformat(),
@@ -327,7 +379,8 @@ def export_project(project_id_or_name, output_dir=None):
         "workspace_files": workspace_files,
         "missing_graph_files": missing_graph_files,
         "audit_history_included": True,
-        "complete": not missing_graph_files,
+        "scope_issues": scope_issues,
+        "complete": not missing_graph_files and not scope_issues,
     }
 
     logger.info("[EXPORT]   scans={}, results={}, analyses={}, ai_triages={}, newevilfuncs={}, vendors={}, "
@@ -338,10 +391,15 @@ def export_project(project_id_or_name, output_dir=None):
                     manifest["taint_chain_rows"], manifest["verdict_events_count"],
                     manifest["graph_files"], len(missing_graph_files)))
 
-    # 5. 序列化 DB 数据
+    # 5. 序列化 DB 数据；来源状态与本地可执行状态分开。
+    scantask_dicts = []
+    for st in scantasks:
+        item = _model_to_dict(st)
+        item['is_finished'] = _effective_source_task_state(st)
+        scantask_dicts.append(item)
     db_data = {
         "project.json": [_model_to_dict(project)],
-        "scantasks.json": [_model_to_dict(st) for st in scantasks],
+        "scantasks.json": scantask_dicts,
         "results.json": [_model_to_dict(r) for r in results],
         "analyses.json": [_model_to_dict(a) for a in analyses],
         "ai_triages.json": [
@@ -496,6 +554,12 @@ def import_project(archive_path, force=False):
         warnings = []
         graph_unreadable = []
         missing_evidence = []
+        for issue in manifest.get('scope_issues') or []:
+            if isinstance(issue, dict):
+                missing_evidence.append(dict(issue))
+            else:
+                missing_evidence.append({
+                    'reason': str(issue)})
         isolated_results = []
         verdict_events_imported = 0
         missing_history_refs = 0
@@ -638,15 +702,15 @@ def import_project(archive_path, force=False):
                     origin_key if ((reuse_existing or force_merge_origin) and origin_key)
                     else uuid.uuid4().hex)
                 if reused_task is not None:
-                    source_state = fields.get('is_finished')
+                    source_state = _archive_source_state(fields)
+                    local_state = reused_task.is_finished
+                    history = reused_task.snapshot_history or ''
+                    transition_reason = None
+                    update_values = {}
                     if has_task_mapping and source_state in (0, 1, -1):
-                        local_state = reused_task.is_finished
                         local_provisional = (
                             local_state == 0
                             and reused_task.archived_state in (2, 3))
-                        history = reused_task.snapshot_history or ''
-                        transition_reason = None
-                        update_values = {}
                         if local_provisional:
                             transition_reason = '未完成归档副本补齐为来源终态'
                             update_values = {
@@ -685,23 +749,29 @@ def import_project(archive_path, force=False):
                                     'new_task_id': reused_task.pk,
                                     'reason': '归档终态与本地终态冲突，保留本地状态',
                                 })
-                        if update_values:
-                            entry = {
-                                'old_state': local_state,
-                                'new_state': source_state,
-                                'reason': transition_reason,
-                            }
-                            try:
-                                lines = json.loads(history) if history else []
-                            except (TypeError, ValueError):
-                                lines = [history] if history else []
-                            lines.append(entry)
-                            update_values['snapshot_history'] = json.dumps(
-                                lines, ensure_ascii=False)
-                            ScanTask.objects.filter(pk=reused_task.pk).update(
-                                **update_values)
-                            for key, value in update_values.items():
-                                setattr(reused_task, key, value)
+                    elif (has_task_mapping and source_state in (2, 3)
+                          and reused_task.is_finished == 0
+                          and reused_task.archived_state in (2, 3)):
+                        warnings.append(
+                            '任务 {} 归档仍为未完成快照，保留历史未完成状态'.format(
+                                old_sid))
+                    if update_values:
+                        entry = {
+                            'old_state': local_state,
+                            'new_state': source_state,
+                            'reason': transition_reason,
+                        }
+                        try:
+                            lines = json.loads(history) if history else []
+                        except (TypeError, ValueError):
+                            lines = [history] if history else []
+                        lines.append(entry)
+                        update_values['snapshot_history'] = json.dumps(
+                            lines, ensure_ascii=False)
+                        ScanTask.objects.filter(pk=reused_task.pk).update(
+                            **update_values)
+                        for key, value in update_values.items():
+                            setattr(reused_task, key, value)
                     scan_id_map[int(old_sid)] = reused_task.id
                     if origin_key:
                         ImportTaskMap.objects.update_or_create(
@@ -722,7 +792,8 @@ def import_project(archive_path, force=False):
                         'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
                     })
                 fields['vendor_snapshot_valid'] = None
-                source_state = fields.get('is_finished')
+                fields['vendor_snapshot_expected'] = None
+                source_state = _archive_source_state(fields)
                 fields['archived_state'] = source_state
                 fields['archived_pid'] = fields.get('pid')
                 fields['archived_execution_attempt'] = (
@@ -775,6 +846,9 @@ def import_project(archive_path, force=False):
                             old_sid, '运行中' if source_state == 2 else '排队中'))
 
             logger.info("[IMPORT]   Imported {} scan tasks".format(len(scantasks_data)))
+            conflict_task_new_ids = {
+                scan_id_map[old_tid] for old_tid in conflict_task_old_ids
+                if old_tid in scan_id_map}
 
             # 5b. 导入 results
             result_fields = {f.name for f in ScanResultTask._meta.fields}
@@ -1021,6 +1095,12 @@ def import_project(archive_path, force=False):
                             })
                             continue
                         seen_analysis_ids.add(old_aid_key)
+                if old_tid is not None:
+                    try:
+                        if int(old_tid) in conflict_task_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 new_rid = result_id_map.get(int(old_rid) if old_rid else 0)
                 new_tid = scan_id_map.get(int(old_tid) if old_tid else 0, 0)
                 if not new_rid:
@@ -1081,6 +1161,12 @@ def import_project(archive_path, force=False):
                     warnings.append('ai_triage {} 缺少对应结果/任务 {}:{}'.format(
                         old_tid, old_rid, old_task))
                     continue
+                if old_task is not None:
+                    try:
+                        if int(old_task) in conflict_task_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 if (old_rid is not None and int(old_rid) in reused_result_old_ids
                         and ResultAiTriage.objects.filter(
                             result_id=new_rid, task_id=new_task).exists()):
@@ -1243,6 +1329,12 @@ def import_project(archive_path, force=False):
                 fields = _dict_to_model_fields(nef_data)
                 old_nid = fields.pop('id', None)
                 old_scan_id = fields.pop('scan_task_id', None)
+                if old_scan_id is not None:
+                    try:
+                        if int(old_scan_id) in conflict_task_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 fields['project_id'] = new_project_id
                 mapped_scan_id = scan_id_map.get(
                     int(old_scan_id) if old_scan_id else 0, 0)
@@ -1301,6 +1393,13 @@ def import_project(archive_path, force=False):
                         mapped_task = scan_id_map.get(old_published_int)
                         if mapped_task:
                             mapped_published = int(mapped_task)
+                            if mapped_task in conflict_task_new_ids:
+                                missing_evidence.append({
+                                    'vendor': fields.get('name'),
+                                    'new_task_id': mapped_task,
+                                    'reason': '组件发布来源任务处于终态冲突，未修改本地组件',
+                                })
+                                continue
                         else:
                             missing_evidence.append({
                                 'vendor': fields.get('name'),
@@ -1382,6 +1481,8 @@ def import_project(archive_path, force=False):
                         old_tid = int(s_data.get('task_id'))
                     except (TypeError, ValueError):
                         continue
+                    if old_tid in conflict_task_old_ids:
+                        continue
                     raw_snapshot_counts[old_tid] = (
                         raw_snapshot_counts.get(old_tid, 0) + 1)
                     old_snapshot_id = s_data.get('id')
@@ -1417,6 +1518,12 @@ def import_project(archive_path, force=False):
                 fields.pop('project_id', None)
                 created_at = fields.pop('created_at', None)
                 vendor_snapshots_processed += 1
+                if old_task_id is not None:
+                    try:
+                        if int(old_task_id) in conflict_task_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 mapped_task = scan_id_map.get(
                     int(old_task_id) if old_task_id else 0, 0)
                 if not mapped_task:
@@ -1449,6 +1556,8 @@ def import_project(archive_path, force=False):
                     except (TypeError, ValueError):
                         continue
                 for old_tid, expected_count in expected_snapshot_tasks.items():
+                    if old_tid in conflict_task_old_ids:
+                        continue
                     mapped_task = scan_id_map.get(old_tid)
                     raw_count = raw_snapshot_counts.get(old_tid, 0)
                     if not mapped_task:
@@ -1457,6 +1566,8 @@ def import_project(archive_path, force=False):
                             'reason': '历史组件快照清单任务缺少本地映射',
                         })
                         continue
+                    ScanTask.objects.filter(pk=mapped_task).update(
+                        vendor_snapshot_expected=expected_count)
                     if raw_count != expected_count:
                         missing_evidence.append({
                             'old_task_id': old_tid,
@@ -1480,6 +1591,8 @@ def import_project(archive_path, force=False):
                     ScanTask.objects.filter(pk=mapped_task).update(
                         vendor_snapshot_valid=True)
                 for old_tid, raw_count in raw_snapshot_counts.items():
+                    if old_tid in conflict_task_old_ids:
+                        continue
                     if old_tid in expected_snapshot_tasks:
                         continue
                     if raw_count:
@@ -1488,8 +1601,11 @@ def import_project(archive_path, force=False):
                             'reason': '历史组件快照清单未声明该任务',
                         })
             elif imported_snapshot_tasks:
+                non_conflict_tasks = [
+                    pk for pk in imported_snapshot_tasks
+                    if pk not in conflict_task_new_ids]
                 ScanTask.objects.filter(
-                    pk__in=list(imported_snapshot_tasks)).update(
+                    pk__in=non_conflict_tasks).update(
                     vendor_snapshot_valid=True)
 
         # 事务结束，以下 TaintChain 和 workspace 操作不在 Django 事务中
@@ -1507,6 +1623,12 @@ def import_project(archive_path, force=False):
                 old_scan_task = fields.pop('scan_task', None)
                 old_vul_result = fields.pop('vul_result', None)
                 tc_rows_processed += 1
+                if old_scan_task is not None:
+                    try:
+                        if int(old_scan_task) in conflict_task_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 if old_tc_id is not None:
                     try:
                         old_tc_key = int(old_tc_id)
@@ -1575,6 +1697,12 @@ def import_project(archive_path, force=False):
         copied_workspace = set()
         workspace_manifest = manifest.get("workspace_files")
         for old_sid in scan_id_map:
+            try:
+                old_sid_int = int(old_sid)
+            except (TypeError, ValueError):
+                old_sid_int = None
+            if old_sid_int in conflict_task_old_ids:
+                continue
             new_sid = scan_id_map[old_sid]
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
@@ -1602,6 +1730,8 @@ def import_project(archive_path, force=False):
                     old_sid_key = int(old_sid)
                 except (TypeError, ValueError):
                     old_sid_key = old_sid
+                if old_sid_key in conflict_task_old_ids:
+                    continue
                 if old_sid_key not in scan_id_map or not rel:
                     missing_files.append('workspace/{}/{}'.format(old_sid, rel))
                     missing_by_scan.add(str(old_sid))
@@ -1640,6 +1770,8 @@ def import_project(archive_path, force=False):
         from core.graph.graph_io import AstGraphIO
         graph_readable = {}
         for old_sid, new_sid in scan_id_map.items():
+            if old_sid in conflict_task_old_ids:
+                continue
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
             index_path = os.path.join(dst_dir, 'graphs.sqlite3')
             expected_here = isinstance(workspace_manifest, list) and any(

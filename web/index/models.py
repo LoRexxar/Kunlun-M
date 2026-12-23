@@ -471,6 +471,7 @@ class ScanTask(models.Model):
     vendor_declarations = models.TextField(default='[]', blank=True)
     vendor_declaration_attempt = models.CharField(max_length=64, default='', blank=True)
     vendor_snapshot_valid = models.BooleanField(null=True, blank=True, default=None)
+    vendor_snapshot_expected = models.IntegerField(null=True, blank=True, default=None)
     ordering_time_valid = models.BooleanField(default=True)
     archived_state = models.IntegerField(null=True, blank=True)
     archived_pid = models.IntegerField(null=True, blank=True)
@@ -507,6 +508,19 @@ class ScanTask(models.Model):
         super().save(*args, **kwargs)
 
     def save(self, *args, **kwargs):
+        args = list(args)
+        explicit_update_fields = ('update_fields' in kwargs
+                                  or len(args) >= 4)
+        update_fields = kwargs.get('update_fields')
+        if len(args) >= 4:
+            update_fields = args[3]
+            args = args[:3]
+            kwargs['update_fields'] = update_fields
+        if explicit_update_fields and update_fields is not None:
+            update_fields = list(update_fields)
+            if not update_fields:
+                return None
+            kwargs['update_fields'] = update_fields
         if not self.pk or not ScanTask.objects.filter(pk=self.pk).exists():
             self._save_fields(*args, **kwargs)
             return None
@@ -515,17 +529,43 @@ class ScanTask(models.Model):
             'claim_expires_at', 'started_at', 'pid').first()
         old_state = row['is_finished'] if row else None
         db_attempt = (row['execution_attempt'] or '') if row else ''
-        if self.pk and old_state in (-1, 0, 1) and self.is_finished != old_state:
+        metadata_fields = {
+            'task_name', 'target_path', 'parameter_config', 'source_type',
+            'source_archive', 'source_dir', 'last_scan_time', 'created_at',
+        }
+        no_active = not (db_attempt or row['dispatch_attempt']
+                         or row['claim_expires_at'] or row['started_at'])
+        if no_active and old_state in (3, 4):
+            metadata_fields.add('options_json')
+        state_requested = (
+            not explicit_update_fields
+            or (update_fields is not None and 'is_finished' in update_fields))
+        if (not state_requested):
+            allowed = set(metadata_fields)
+            if 'project_id' in (update_fields or []):
+                allowed.add('project_id')
+            candidate = [name for name in (update_fields or [])
+                         if name in allowed]
+            if not candidate:
+                return None
+            kwargs['update_fields'] = candidate
+            self._save_fields(*args, **kwargs)
+            return None
+        if old_state in (-1, 0, 1) and self.is_finished != old_state:
             logger.warning(
                 "[INIT] Task %s save ignored: terminal state %s cannot change to %s.",
                 self.pk, old_state, self.is_finished)
             return None
         if self.is_finished == 1 and old_state in (2, 3):
             from web.index.task_lifecycle import settle_success
+            requested_keys = (set(update_fields) if explicit_update_fields
+                              else {'task_name', 'target_path',
+                                    'parameter_config', 'last_scan_time'})
             updates = {}
             for key in ('task_name', 'target_path', 'parameter_config',
                         'last_scan_time'):
-                updates[key] = getattr(self, key)
+                if key in requested_keys:
+                    updates[key] = getattr(self, key)
             result = settle_success(
                 self.pk, object_attempt=getattr(self, 'execution_attempt', '') or '',
                 updates=updates)
@@ -536,31 +576,32 @@ class ScanTask(models.Model):
             return None
         if old_state == 2 and self.is_finished in (0, -1):
             from web.index.task_lifecycle import settle_failure
+            requested_keys = (set(update_fields) if explicit_update_fields
+                              else {'task_name', 'target_path',
+                                    'parameter_config', 'last_scan_time'})
+            updates = {}
+            for key in ('task_name', 'target_path', 'parameter_config',
+                        'last_scan_time'):
+                if key in requested_keys:
+                    updates[key] = getattr(self, key)
             result = settle_failure(
                 self.pk, getattr(self, 'execution_attempt', '') or '',
                 state=self.is_finished,
                 exit_code=getattr(self, 'exit_code', None) or -1,
-                error_message=getattr(self, 'error_message', '') or '')
+                error_message=getattr(self, 'error_message', '') or '',
+                updates=updates)
             if not result.ok:
                 logger.warning(
                     "[INIT] Task %s failure save ignored: %s.",
                     self.pk, result.outcome)
             return None
-        no_active = not (db_attempt or row['dispatch_attempt']
-                         or row['claim_expires_at'] or row['started_at'])
-        allowed = {
-            'task_name', 'target_path', 'parameter_config', 'source_type',
-            'source_archive', 'source_dir', 'last_scan_time', 'created_at',
-        }
-        if no_active and old_state in (3, 4):
-            allowed.add('options_json')
+        allowed = set(metadata_fields)
         if no_active and old_state in (3, 4) and self.is_finished in (0, 3, 4, -1):
             allowed.update({'is_finished', 'finished_at', 'exit_code',
                             'error_message', 'pid'})
-        update_fields = kwargs.get('update_fields')
-        if update_fields is not None and 'project_id' in update_fields:
+        if explicit_update_fields and update_fields is not None and 'project_id' in update_fields:
             allowed.add('project_id')
-        if update_fields is None:
+        if not explicit_update_fields:
             candidate = [f.name for f in self._meta.concrete_fields
                          if not f.primary_key and f.name in allowed]
         else:
