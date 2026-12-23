@@ -822,6 +822,56 @@ def _missing_indexed_graph_files(ws_dir):
 # 导出
 # ---------------------------------------------------------------------------
 
+def validate_package_scope(meta, sections):
+    def rows(name):
+        return sections.get(name+'.json') or []
+    pid = meta['project_id']
+    tasks = {r['id'] for r in rows('scantasks')}
+    results = {r['id'] for r in rows('results')}
+    pairs = set()
+    def require(ok, section):
+        if not ok:
+            raise ValueError('归档引用越界 '+section)
+    for r in rows('project'):
+        require(r['id']==pid,'项目')
+    for r in rows('scantasks'):
+        require(r.get('project_id') in (pid,0,None),'任务')
+    for r in rows('results'):
+        require(r['scan_task_id'] in tasks and r.get('scan_project_id') in (pid,None,0)
+                and (not r.get('ai_source_task_id') or r['ai_source_task_id'] in tasks),'结果')
+        pairs.add((r['scan_task_id'],r['id']))
+    for name,tk,rk in [('analyses','task_id','result_id'),('taint_chains','scan_task','vul_result'),
+                       ('receipts','task_id','result_id')]:
+        for r in rows(name):
+            require(r[tk] in tasks and r[rk] in results,name)
+            pairs.add((r[tk],r[rk]))
+    for r in rows('ai_triages'):
+        require((r['task_id'],r['result_id']) in pairs and
+                (not r.get('source_task_id') or r['source_task_id'] in tasks),'自动分诊')
+    for r in rows('verdict_events'):
+        require(r['vul_id'] in results,'判定')
+    for r in rows('newevilfuncs'):
+        require(r['scan_task_id'] in tasks and r.get('project_id') in (pid,0,None),'函数')
+    for r in rows('task_vendor_snapshots'):
+        require(r['task_id'] in tasks and r.get('project_id',pid)==pid,'快照')
+    for r in rows('vendors'):
+        require(r.get('project_id',pid)==pid and (not r.get('published_task_id')
+                or r['published_task_id'] in tasks),'组件')
+    for r in meta.get('workspace_files') or []:
+        require(int(r['scan_id']) in tasks,'工作区')
+
+
+def validate_tar_scope(tar):
+    names = tar.getnames()
+    if len(names)!=len(set(names)):
+        raise ValueError('重复成员')
+    meta = json.load(tar.extractfile('manifest.json'))
+    sections = {k[3:]:json.load(tar.extractfile(k)) for k in names
+                if k.startswith('db/') and k.endswith('.json')}
+    validate_package_scope(meta, sections)
+    return meta, sections
+
+
 def export_project(project_id_or_name, output_dir=None):
     """
     导出项目为 tar.gz 归档文件。
@@ -880,8 +930,39 @@ def export_project(project_id_or_name, output_dir=None):
             result_id__in=result_ids).order_by('id'))
         ai_triages = list(ResultAiTriage.objects.filter(
             result_id__in=result_ids).order_by('id'))
+        def keep(rows, test, label):
+            valid = []
+            for x in rows:
+                if test(x):
+                    valid.append(x)
+                else:
+                    scope_issues.append(dict(section=label,id=x.pk,reason='归属或引用冲突'))
+            return valid
+        from web.index.models import TaskResultStage
+        receipts = [dict(task_id=tk,result_id=rk) for tk,rk in
+                    TaskResultStage.objects.filter(task_id__in=scan_ids,published=True,
+                    published_result_id__in=result_ids).values_list('task_id','published_result_id').distinct()]
+        pairs = {(r.scan_task_id,r.id) for r in results}
+        pairs.update((r['task_id'],r['result_id']) for r in receipts)
+        analyses = keep(analyses,lambda x:x.task_id in scan_ids,'analyses')
+        pairs.update((a.task_id,a.result_id) for a in analyses)
+        taint_chains = keep(list(TaintChain.objects.filter(
+            Q(scan_task__in=scan_ids)|Q(vul_result__in=result_ids)).order_by(
+            'vul_result','chain_index','step_order')),lambda x:x.scan_task in scan_ids
+            and x.vul_result in seen_result_ids,'taint_chains')
+        pairs.update((x.scan_task,x.vul_result) for x in taint_chains)
         recorded_ai = {(t.result_id, int(t.task_id)) for t in ai_triages}
+        ai_triages = keep(ai_triages, lambda x:(x.task_id,x.result_id) in pairs and
+                          (not x.source_task_id or x.source_task_id in scan_ids),'ai_triages')
+        valid_ai = {(x.result_id,x.task_id) for x in ai_triages}
         for r in results:
+            if ((r.ai_source_task_id and r.ai_source_task_id not in scan_ids) or
+                    (r.id,r.scan_task_id) in recorded_ai-valid_ai):
+                scope_issues.append(dict(section='results',id=r.pk,reason='自动判定来源冲突'))
+                for field in r._meta.fields:
+                    if field.name.startswith('ai_'):
+                        setattr(r,field.name,field.get_default())
+                continue
             if r.ai_verdict and (r.id, int(r.scan_task_id)) not in recorded_ai:
                 ai_triages.append({
                     'id': None,
@@ -905,9 +986,10 @@ def export_project(project_id_or_name, output_dir=None):
         vendors = list(ProjectVendors.objects.filter(project_id=pid))
         vendor_snapshots = list(TaskVendorSnapshot.objects.filter(
             task_id__in=scan_ids).order_by('id'))
-        taint_chains = list(TaintChain.objects.filter(
-            scan_task__in=scan_ids, vul_result__in=result_ids).order_by(
-            'vul_result', 'chain_index', 'step_order'))
+        newevilfuncs = keep(newevilfuncs,lambda x:x.scan_task_id in scan_ids and
+                            x.project_id in (pid,None,0),'newevilfuncs')
+        vendors = keep(vendors,lambda x:not x.published_task_id or x.published_task_id in scan_ids,'vendors')
+        vendor_snapshots = keep(vendor_snapshots,lambda x:x.project_id==pid,'task_vendor_snapshots')
         verdict_events = list(VerdictEvent.objects.filter(
             vul_id__in=result_ids).order_by('created_at', 'id'))
 
@@ -1000,6 +1082,7 @@ def export_project(project_id_or_name, output_dir=None):
         scantask_dicts.append(item)
     db_data = {
         "project.json": [_model_to_dict(project)],
+        "receipts.json": receipts,
         "scantasks.json": scantask_dicts,
         "results.json": [_model_to_dict(r) for r in results],
         "analyses.json": [_model_to_dict(a) for a in analyses],
@@ -1015,6 +1098,7 @@ def export_project(project_id_or_name, output_dir=None):
     if taint_chains:
         db_data["taint_chains.json"] = [_model_to_dict(tc) for tc in taint_chains]
 
+    validate_package_scope(manifest,db_data)
     # 6. 打包
     if output_dir is None:
         from Kunlun_M.settings import BASE_DIR
@@ -1080,6 +1164,7 @@ def import_project(archive_path, force=False):
     missing_by_scan = set()
     try:
         with tarfile.open(archive_path, mode="r:gz") as tar:
+            validate_tar_scope(tar)
             tar.extractall(tmpdir)
 
         # 2. 读取 manifest
@@ -2547,7 +2632,7 @@ def preview_import_project(archive_path, force=False):
         raise ValueError("Archive not found: {}".format(archive_path))
     archive_digest = _file_digest(archive_path)
     with tarfile.open(archive_path, mode="r:gz") as tar:
-        manifest = json.load(tar.extractfile('manifest.json'))
+        manifest, _ = validate_tar_scope(tar)
         scantasks_raw = tar.extractfile('db/scantasks.json')
         scantasks_data = json.load(scantasks_raw) if scantasks_raw else []
     old_project_id = manifest.get('project_id')
