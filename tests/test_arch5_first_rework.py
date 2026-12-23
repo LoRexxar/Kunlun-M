@@ -509,13 +509,12 @@ class TwoDatabaseIdentityTests(TestCase):
                 with tarfile.open(tampered, 'w:gz') as tar:
                     for entry in os.listdir(extracted):
                         tar.add(os.path.join(extracted, entry), arcname=entry)
-                report = ie.import_project(tampered, force=True)
-                pid = report['new_project_id']
-                self.assertFalse(report['complete'])
-                self.assertTrue(any(
-                    item.get('old_published_task_id') == 99999
-                    for item in report['missing_evidence']))
-                self.assertEqual(self.versions(pid), [['3', 0]])
+                before = (Project.objects.count(), ScanTask.objects.count(), ProjectVendors.objects.count())
+                for action in (ie.preview_import_project, ie.import_project):
+                    with self.assertRaisesRegex(ValueError, '归档引用越界'):
+                        action(tampered, force=True)
+                    self.assertEqual(before, (Project.objects.count(), ScanTask.objects.count(),
+                                              ProjectVendors.objects.count()))
 
 
 class IndependentConnectionSlotTests(TransactionTestCase):

@@ -576,6 +576,14 @@ class ArchiveAndHistoryTests(TestCase):
                             entry.size = len(raw)
                             import io
                             dst.addfile(entry, io.BytesIO(raw))
+                    if mode == 'unmapped':
+                        before = (Project.objects.count(), ScanTask.objects.count(), m.ResultAnalysis.objects.count())
+                        for action in (ie.preview_import_project, ie.import_project):
+                            with self.assertRaisesRegex(ValueError, '归档引用越界'):
+                                action(out, force=False)
+                            self.assertEqual(before, (Project.objects.count(), ScanTask.objects.count(),
+                                                      m.ResultAnalysis.objects.count()))
+                        continue
                     report = ie.import_project(out, force=False)
                     self.assertEqual(report['complete'], expect_complete, mode)
                     mapped = ScanTask.objects.get(
