@@ -22,6 +22,7 @@ MODULES = [
     'tests.test_arch3_issue3_execution_lifecycle',
     'tests.test_result_analysis',
     'tests.test_architecture_project_archive',
+    'tests.test_arch8_nine_items',
 ]
 
 

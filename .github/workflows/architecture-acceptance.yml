@@ -1,0 +1,21 @@
+name: architecture-acceptance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  architecture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install system dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y default-libmysqlclient-dev build-essential pkg-config
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run synthetic architecture acceptance
+        run: python tools/architecture_acceptance.py
