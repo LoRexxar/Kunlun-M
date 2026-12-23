@@ -270,6 +270,7 @@ def export_project(project_id_or_name, output_dir=None):
                     'result_id': result.id,
                     'reason': '结果项目编号与宿主任务归属冲突',
                 })
+                continue
             seen_result_ids.add(result.id)
             results.append(result)
         result_ids = [r.id for r in results]
@@ -351,8 +352,6 @@ def export_project(project_id_or_name, output_dir=None):
             vendor_snapshot_counts[str(st.id)] = expected
         elif st.vendor_snapshot_expected is not None:
             vendor_snapshot_counts[str(st.id)] = st.vendor_snapshot_expected
-        elif actual_snapshot_counts.get(st.id, 0):
-            vendor_snapshot_counts[str(st.id)] = actual_snapshot_counts[st.id]
     manifest = {
         "version": EXPORT_VERSION,
         "exported_at": now.isoformat(),
@@ -891,6 +890,14 @@ def import_project(archive_path, force=False):
                         and int(old_scan_id) in conflict_task_old_ids):
                     continue
                 old_result_project = fields.get('scan_project_id') or old_project_id
+                if (fields.get('scan_project_id') not in (None, 0, old_project_id)):
+                    missing_evidence.append({
+                        'old_result_id': old_rid,
+                        'old_project_id': old_project_id,
+                        'result_project_id': fields.get('scan_project_id'),
+                        'reason': '归档结果明确属于其他项目，未改挂到当前项目',
+                    })
+                    continue
                 old_hash = fields.get('vul_hash') or ''
                 stored_code = fields.get('source_code', '') or ''
                 stored_path = fields.get('vulfile_path', '') or ''
@@ -1475,6 +1482,8 @@ def import_project(archive_path, force=False):
             raw_snapshot_counts = {}
             seen_snapshot_ids = set()
             seen_snapshot_identities = set()
+            raw_snapshot_rows = {}
+            raw_snapshot_dup_tasks = set()
             for s_data in vendor_snapshots_data:
                 if isinstance(s_data, dict) and s_data.get('task_id') is not None:
                     try:
@@ -1485,6 +1494,7 @@ def import_project(archive_path, force=False):
                         continue
                     raw_snapshot_counts[old_tid] = (
                         raw_snapshot_counts.get(old_tid, 0) + 1)
+                    raw_snapshot_rows.setdefault(old_tid, []).append(s_data)
                     old_snapshot_id = s_data.get('id')
                     if old_snapshot_id is not None:
                         try:
@@ -1493,6 +1503,7 @@ def import_project(archive_path, force=False):
                             old_snapshot_id = None
                     if old_snapshot_id is not None:
                         if old_snapshot_id in seen_snapshot_ids:
+                            raw_snapshot_dup_tasks.add(old_tid)
                             missing_evidence.append({
                                 'vendor_snapshot_id': old_snapshot_id,
                                 'old_task_id': old_tid,
@@ -1510,6 +1521,53 @@ def import_project(archive_path, force=False):
                             'reason': '历史组件快照唯一身份重复，未冒认为不同明细',
                         })
                     seen_snapshot_identities.add(identity)
+            snapshot_manifest_counts = manifest.get("vendor_snapshot_counts")
+            expected_snapshot_tasks = {}
+            if isinstance(snapshot_manifest_counts, dict):
+                for key, count in snapshot_manifest_counts.items():
+                    try:
+                        expected_snapshot_tasks[int(key)] = int(count)
+                    except (TypeError, ValueError):
+                        continue
+            protected_snapshot_old_ids = set()
+            for old_tid, local_task_id in scan_id_map.items():
+                local_task = ScanTask.objects.filter(pk=local_task_id).first()
+                if (local_task is None
+                        or local_task.vendor_snapshot_valid is not True
+                        or old_tid in conflict_task_old_ids):
+                    continue
+                existing_rows = list(TaskVendorSnapshot.objects.filter(
+                    task_id=local_task_id).values(
+                    'name', 'version', 'language', 'source', 'ext'))
+                existing_set = sorted(
+                    (item['name'], item['version'] or '',
+                     item['language'] or '', item['source'] or '',
+                     item['ext'] or '') for item in existing_rows)
+                incoming_rows = raw_snapshot_rows.get(old_tid, [])
+                incoming_set = sorted(
+                    (item.get('name'), item.get('version') or '',
+                     item.get('language') or '',
+                     (item.get('source') or '').strip(),
+                     item.get('ext') or '') for item in incoming_rows)
+                expected_for_task = expected_snapshot_tasks.get(
+                    old_tid, len(existing_rows))
+                unique_incoming = {
+                    (item.get('name'), item.get('language') or '',
+                     (item.get('source') or '').strip())
+                    for item in incoming_rows}
+                complete = (
+                    len(incoming_rows) == expected_for_task
+                    and len(unique_incoming) == expected_for_task
+                    and old_tid not in raw_snapshot_dup_tasks)
+                if not complete or incoming_set != existing_set:
+                    protected_snapshot_old_ids.add(old_tid)
+                    missing_evidence.append({
+                        'old_task_id': old_tid,
+                        'new_task_id': local_task_id,
+                        'expected': expected_for_task,
+                        'actual': len(incoming_rows),
+                        'reason': '不完整或冲突的历史组件快照未改写既有完整历史',
+                    })
             imported_snapshot_tasks = set()
             for s_data in vendor_snapshots_data:
                 fields = _dict_to_model_fields(s_data)
@@ -1518,6 +1576,12 @@ def import_project(archive_path, force=False):
                 fields.pop('project_id', None)
                 created_at = fields.pop('created_at', None)
                 vendor_snapshots_processed += 1
+                if old_task_id is not None:
+                    try:
+                        if int(old_task_id) in protected_snapshot_old_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 if old_task_id is not None:
                     try:
                         if int(old_task_id) in conflict_task_old_ids:
@@ -1547,16 +1611,11 @@ def import_project(archive_path, force=False):
                 vendor_snapshots_imported += 1
                 imported_snapshot_tasks.add(mapped_task)
 
-            snapshot_manifest_counts = manifest.get("vendor_snapshot_counts")
             if isinstance(snapshot_manifest_counts, dict):
-                expected_snapshot_tasks = {}
-                for key, count in snapshot_manifest_counts.items():
-                    try:
-                        expected_snapshot_tasks[int(key)] = int(count)
-                    except (TypeError, ValueError):
-                        continue
                 for old_tid, expected_count in expected_snapshot_tasks.items():
                     if old_tid in conflict_task_old_ids:
+                        continue
+                    if old_tid in protected_snapshot_old_ids:
                         continue
                     mapped_task = scan_id_map.get(old_tid)
                     raw_count = raw_snapshot_counts.get(old_tid, 0)
@@ -1592,6 +1651,8 @@ def import_project(archive_path, force=False):
                         vendor_snapshot_valid=True)
                 for old_tid, raw_count in raw_snapshot_counts.items():
                     if old_tid in conflict_task_old_ids:
+                        continue
+                    if old_tid in protected_snapshot_old_ids:
                         continue
                     if old_tid in expected_snapshot_tasks:
                         continue
