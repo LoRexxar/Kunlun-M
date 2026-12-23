@@ -272,7 +272,9 @@ class TaskAnalysisTests(TestCase):
             self.assertEqual(row.result_type, long_text)
         self.assertEqual(self.search('末尾全文')['total'], 3)
         self.assertEqual(self.api(row, TaskResultDetailApiView)[0]['result_type'], long_text)
-        with self.assertNumQueries(3):
+        # 普通读取不再执行 get_and_check_scanresult 的多余首行查询，
+        # 查询从旧的3条降为2条；判据更严格且保持全程只读。
+        with self.assertNumQueries(2):
             rows = task_rows(self.a)
         self.assertEqual([r['result_type'] for r in rows], [long_text] * 3)
 

@@ -10,12 +10,28 @@ from web.review_semantics import unconfirm_for_status
 
 @transaction.atomic
 def review_results(queryset, status, *, actor='', notes='', source='human',
-                   mode='api', event_notes=None, update_notes=True):
+                   mode='api', event_notes=None, update_notes=True,
+                   task_scope=None):
     """单条、批量、API 与页面共用；事件写入失败时状态更新一并回滚。"""
     candidates = list(queryset.select_for_update().order_by('pk'))
+    scoped_task = None
+    explicit_scope = task_scope is not None
+    if explicit_scope:
+        scope_id = getattr(task_scope, 'pk', task_scope)
+        scoped_task = ScanTask.objects.select_for_update().filter(
+            pk=int(scope_id)).first()
+    task_cache = {}
+    if not explicit_scope:
+        task_ids = {row.scan_task_id for row in candidates}
+        if task_ids:
+            task_cache = {
+                task.pk: task for task in
+                ScanTask.objects.select_for_update().filter(
+                    pk__in=task_ids)}
     rows = []
     for row in candidates:
-        task = ScanTask.objects.filter(pk=row.scan_task_id).first()
+        task = scoped_task if explicit_scope else task_cache.get(
+            row.scan_task_id)
         eligible, _reason = result_review_eligibility(row, task)
         if eligible:
             rows.append(row)

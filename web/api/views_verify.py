@@ -5,6 +5,7 @@
 # @Desc    : 验证 API 视图
 
 import json
+from django.db import transaction
 from django.http import JsonResponse
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
@@ -76,22 +77,25 @@ class TaskVerifyBatchApiView(View):
         if status not in valid_statuses:
             return JsonResponse({"code": 400, "error": f"Invalid status. Must be one of: {valid_statuses}"})
 
-        task = ScanTask.objects.filter(pk=task_id).first()
-        if not task:
-            return JsonResponse({"code": 404, "error": "Task not found"})
-        snapshot = task_queryset(task)
-        snapshot_ids = set(snapshot.values_list('id', flat=True))
-        writable_ids = set()
-        for row in snapshot.select_for_update():
-            eligible, _reason = result_review_eligibility(row, task)
-            if eligible:
-                writable_ids.add(row.id)
-        writable = snapshot.filter(pk__in=writable_ids)
-        skipped = len(snapshot_ids - writable_ids)
-        rows = review_results(
-            writable, status, actor=verified_by, notes='', source='bulk', mode='api',
-            event_notes='batch verify task %s' % task_id, update_notes=False)
-        count = len(rows)
+        with transaction.atomic():
+            task = ScanTask.objects.select_for_update().filter(
+                pk=task_id).first()
+            if not task:
+                return JsonResponse({"code": 404, "error": "Task not found"})
+            snapshot = task_queryset(task)
+            snapshot_ids = set(snapshot.values_list('id', flat=True))
+            writable_ids = set()
+            for row in snapshot.select_for_update():
+                eligible, _reason = result_review_eligibility(row, task)
+                if eligible:
+                    writable_ids.add(row.id)
+            writable = snapshot.filter(pk__in=writable_ids)
+            skipped = len(snapshot_ids - writable_ids)
+            rows = review_results(
+                writable, status, actor=verified_by, notes='', source='bulk',
+                mode='api', event_notes='batch verify task %s' % task_id,
+                update_notes=False, task_scope=task.pk)
+            count = len(rows)
 
         return JsonResponse({
             "code": 200,

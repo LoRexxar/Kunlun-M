@@ -334,15 +334,20 @@ def task_write_eligibility(task, operation='stage'):
     return False, 'unknown_operation'
 
 
-def result_review_eligibility(result, task=None):
+_UNSET_TASK = object()
+
+
+def result_review_eligibility(result, task=_UNSET_TASK):
     """人工复核统一规则：已成功任务、活跃已发布且归属明确的任务结果。"""
     if result is None or not result.is_active:
         return False, 'inactive_or_missing'
-    if task is None:
+    if task is _UNSET_TASK:
         task = ScanTask.objects.filter(pk=result.scan_task_id).only(
             'project_id', 'target_path', 'source_archive', 'task_name',
             'is_finished').first()
-    if task is None or task.pk != result.scan_task_id:
+    if task is None:
+        return False, 'task_missing'
+    if task.pk != result.scan_task_id:
         return False, 'task_owner_mismatch'
     allowed, reason = task_write_eligibility(task, 'review')
     if not allowed:
@@ -353,6 +358,7 @@ def result_review_eligibility(result, task=None):
     return True, 'eligible'
 
 
+@transaction.atomic
 def _upsert_project_vendor(project_id, name, version, language, source=None,
                            ext=None, source_task_id=0):
     source = source or ""
@@ -915,6 +921,62 @@ class ScanResultTask(models.Model):
         super().save(*args, **kwargs)
 
 
+def canonical_result_project_map(results, task_map=None):
+    """结果当前项目范围：任务归属与主行项目明确一致才属于该项目。"""
+    rows = list(results)
+    if not rows:
+        return {}
+    if task_map is None:
+        task_ids = {row.scan_task_id for row in rows}
+        task_map = {
+            task.pk: task for task in ScanTask.objects.filter(
+                pk__in=task_ids).only(
+                'id', 'project_id', 'target_path', 'source_archive',
+                'task_name')}
+    missing_tasks = [task for task in task_map.values()
+                     if not task.project_id]
+    resolved = (
+        resolve_tasks_project_ids_readonly(missing_tasks)
+        if missing_tasks else {})
+    project_by_task = {
+        pk: (task.project_id or resolved.get(pk, 0))
+        for pk, task in task_map.items()}
+    scope = {}
+    for row in rows:
+        task_project = project_by_task.get(row.scan_task_id, 0)
+        stored = row.scan_project_id or 0
+        if task_project:
+            scope[row.pk] = (
+                task_project if stored in (0, task_project) else 0)
+        else:
+            scope[row.pk] = stored if stored else 0
+    return scope
+
+
+def results_for_project_readonly(project_id):
+    """项目详情/筛选共用的结果集合，排除任务与主行冲突的重复归属。"""
+    tasks = tasks_for_project_readonly(project_id)
+    task_ids = [task.pk for task in tasks]
+    candidates = list(ScanResultTask.objects.filter(
+        is_active=1).filter(
+        models.Q(scan_project_id=project_id)
+        | models.Q(scan_task_id__in=task_ids)).order_by('pk'))
+    if not candidates:
+        return []
+    task_map = {task.pk: task for task in tasks}
+    missing_task_ids = {row.scan_task_id for row in candidates
+                        if row.scan_task_id not in task_map}
+    if missing_task_ids:
+        for task in ScanTask.objects.filter(
+                pk__in=missing_task_ids).only(
+                'id', 'project_id', 'target_path', 'source_archive',
+                'task_name'):
+            task_map[task.pk] = task
+    scope = canonical_result_project_map(candidates, task_map)
+    return [row for row in candidates
+            if scope.get(row.pk) == int(project_id)]
+
+
 class ResultAnalysis(models.Model):
     """仅在主表无法完整表示回执时增量记录，按主键保留顺序。"""
     id = models.AutoField(primary_key=True)
@@ -988,13 +1050,10 @@ class TaintChain(models.Model):
 
 
 def get_and_check_scanresult(scan_task_id, repair=False):
-    """返回结果模型；普通读取不修复历史归属，显式 repair 才写库。"""
-    first = ScanResultTask.objects.filter(scan_task_id=scan_task_id).first()
-    if repair and first and not first.scan_project_id:
-        project_id = get_and_check_scantask_project_id(scan_task_id)
-        ScanResultTask.objects.filter(
-            scan_task_id=scan_task_id, scan_project_id=0).update(
-            scan_project_id=project_id)
+    """返回结果模型；普通读取全程只读，显式 repair 只复用统一迁移入口。"""
+    if repair and scan_task_id is not None:
+        migrate_result_project_ownership(
+            scan_task_id=scan_task_id, apply=True)
     return ScanResultTask
 
 
@@ -1012,14 +1071,23 @@ def audit_result_project_ownership(scan_task_id=None):
     task_map = {
         pk: (task.project_id or resolved.get(pk, 0))
         for pk, task in task_objs.items()}
+    expected_ids = {pid for pid in task_map.values() if pid}
+    existing_project_ids = set()
+    if expected_ids:
+        existing_project_ids = set(Project.objects.filter(
+            pk__in=expected_ids).values_list('pk', flat=True))
     report = {'total': 0, 'ok': 0, 'missing': 0, 'conflict': 0,
               'unresolved': 0, 'rows': [], 'plan': []}
+    planned_targets = set()
     for row in rows.order_by('pk'):
         expected = task_map.get(row.scan_task_id) or 0
         new_hash = None
         action = None
         reason = ''
-        if not row.scan_project_id:
+        if expected and expected not in existing_project_ids:
+            status = 'unresolved'
+            reason = '目标任务项目不存在'
+        elif not row.scan_project_id:
             status = 'missing'
             if expected:
                 new_hash, mode = _ownership_identity_plan(row, expected)
@@ -1028,10 +1096,14 @@ def audit_result_project_ownership(scan_task_id=None):
                     reason = '缺少可重建的原身份证据（截断正文、位置或摘要不匹配）'
                 elif ScanResultTask.objects.filter(
                         scan_project_id=expected, vul_hash=new_hash,
-                        is_active=True).exclude(pk=row.pk).exists():
+                    ).exclude(pk=row.pk).exists():
                     status = 'conflict'
-                    reason = '目标项目已存在相同身份的活跃结果'
+                    reason = '目标项目已存在相同身份结果（含停用记录）'
+                elif (expected, new_hash) in planned_targets:
+                    status = 'conflict'
+                    reason = '同批申请目标身份重复，未占用未决目标'
                 else:
+                    planned_targets.add((expected, new_hash))
                     action = ('update_project_and_hash'
                               if new_hash != row.vul_hash
                               else 'update_project_only')
@@ -1045,7 +1117,17 @@ def audit_result_project_ownership(scan_task_id=None):
             status = 'conflict'
             reason = '结果项目与任务项目不一致'
         else:
-            status = 'ok'
+            current_hash = result_identity(
+                expected, row.cvi_id, row.language,
+                row.vulfile_path, row.source_code)
+            old_hash = _ownership_old_project_hash(row)
+            if (row.vul_hash != current_hash and old_hash
+                    and row.vul_hash == old_hash):
+                status = 'conflict'
+                reason = '结果摘要可证来自项目0，与当前项目号不一致'
+                new_hash = current_hash
+            else:
+                status = 'ok'
         report['total'] += 1
         report[status] += 1
         plan_item = {
@@ -1066,6 +1148,8 @@ def audit_result_project_ownership(scan_task_id=None):
                 'result_id': row.pk,
                 'scan_task_id': row.scan_task_id,
                 'scan_project_id': row.scan_project_id,
+                'old_project_id': row.scan_project_id,
+                'old_vul_hash': row.vul_hash,
                 'expected_project_id': expected,
                 'status': status,
                 'action': action,
@@ -1082,18 +1166,22 @@ def _ownership_identity_plan(row, expected_project_id):
         row.vulfile_path, row.source_code)
     if row.vul_hash == new_hash:
         return new_hash, 'project_only'
+    old_hash = _ownership_old_project_hash(row)
+    if old_hash and row.vul_hash == old_hash:
+        return new_hash, 'project_and_hash'
+    return None, 'unresolved'
+
+
+def _ownership_old_project_hash(row):
+    """仅完整短单值可确证项目0旧摘要；occurrence/截断未知不改写。"""
     code = row.source_code or ''
     path = row.vulfile_path or ''
     short_exact = (
         len(code) < 50 and code == display_source(code)
         and len(path) <= 200)
     if not short_exact:
-        return None, 'unresolved'
-    old_hash = result_identity(
-        0, row.cvi_id, row.language, path, code)
-    if row.vul_hash == old_hash:
-        return new_hash, 'project_and_hash'
-    return None, 'unresolved'
+        return None
+    return result_identity(0, row.cvi_id, row.language, path, code)
 
 
 def migrate_result_project_ownership(scan_task_id=None, apply=False):
@@ -1102,40 +1190,84 @@ def migrate_result_project_ownership(scan_task_id=None, apply=False):
     report['preview'] = not apply
     report['applied'] = 0
     report['changes'] = []
+    report['skipped'] = []
     if apply:
         with transaction.atomic():
+            claimed_targets = set()
             for item in report['rows']:
                 if item['status'] != 'missing' or not item['expected_project_id']:
                     continue
-                task = ScanTask.objects.filter(
+                task = ScanTask.objects.select_for_update().filter(
                     pk=item['scan_task_id']).only(
                     'project_id', 'target_path', 'source_archive',
                     'task_name').first()
                 if task is None:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '计划任务不存在',
+                    })
+                    continue
+                expected_project = Project.objects.filter(
+                    pk=item['expected_project_id']).first()
+                if expected_project is None:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '计划目标项目不存在',
+                    })
                     continue
                 expected = task.project_id
                 if not expected:
                     expected = get_scantask_project_id_readonly(task)
                 if not expected or expected != item['expected_project_id']:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '执行时任务归属已变化',
+                        'planned_task_id': item['scan_task_id'],
+                        'current_task_id': task.pk,
+                    })
                     continue
                 row = ScanResultTask.objects.select_for_update().filter(
                     pk=item['result_id']).first()
-                if row is None or row.scan_project_id != 0:
+                if (row is None or row.scan_task_id != item['scan_task_id']
+                        or row.scan_task_id != task.pk
+                        or row.scan_project_id != item['old_project_id']
+                        or row.scan_project_id != 0
+                        or row.vul_hash != item['old_vul_hash']):
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '执行时结果归属、任务或原摘要已变化',
+                    })
                     continue
                 new_hash, _mode = _ownership_identity_plan(row, expected)
-                if new_hash is None:
+                if new_hash is None or new_hash != item['new_vul_hash']:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '执行时身份计划已变化',
+                    })
+                    continue
+                if (expected, new_hash) in claimed_targets:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '同批目标身份重复',
+                    })
                     continue
                 if ScanResultTask.objects.filter(
                         scan_project_id=expected, vul_hash=new_hash,
-                        is_active=True).exclude(pk=row.pk).exists():
+                    ).exclude(pk=row.pk).exists():
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '执行时目标项目已有相同身份结果',
+                    })
                     continue
                 values = {'scan_project_id': expected}
                 if new_hash != row.vul_hash:
                     values['vul_hash'] = new_hash
                 updated = ScanResultTask.objects.filter(
-                    pk=row.pk, scan_project_id=0,
-                    vul_hash=row.vul_hash).update(**values)
+                    pk=row.pk, scan_task_id=item['scan_task_id'],
+                    scan_project_id=0, vul_hash=item['old_vul_hash']).update(
+                    **values)
                 if updated:
+                    claimed_targets.add((expected, new_hash))
                     report['applied'] += 1
                     report['changes'].append({
                         'result_id': row.pk,
@@ -1146,6 +1278,11 @@ def migrate_result_project_ownership(scan_task_id=None, apply=False):
                         "[OWNERSHIP] result %s project 0 -> %s%s",
                         row.pk, expected,
                         '' if new_hash == row.vul_hash else ' (identity rebuilt)')
+                else:
+                    report['skipped'].append({
+                        'result_id': item['result_id'],
+                        'reason': '条件更新未命中，执行时状态已变化',
+                    })
     return report
 
 
