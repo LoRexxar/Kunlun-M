@@ -21,8 +21,11 @@ from django.db.models import Count
 from django.urls import reverse
 from django.utils import timezone
 
-from web.index.models import ScanTask, VendorVulns, Rules, Project, ProjectVendors, ScanResultTask
-from web.index.models import get_and_check_scantask_project_id
+from web.index.models import (ScanTask, VendorVulns, Rules, Project,
+                              ProjectVendors, ScanResultTask,
+                              TaskVendorSnapshot, md5)
+from web.index.models import (get_and_check_scantask_project_id,
+                              get_scantask_project_id_readonly)
 from web.task_results import SCOPE_NOTE, analysis_fields, current_analyses, task_queryset, task_row, task_rows
 from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
@@ -251,11 +254,33 @@ class TaskVendorsApiView(View):
         if not scantask or scantask.is_finished != 1:
             return _unavailable(scantask)
 
-        project_id = get_and_check_scantask_project_id(task_id)
-        pvs = list(ProjectVendors.objects.filter(project_id=project_id).values())
-
+        snapshots = list(TaskVendorSnapshot.objects.filter(
+            task_id=task_id).order_by('pk').values())
+        if snapshots:
+            pvs = []
+            for item in snapshots:
+                source_value = item.get('source') or ''
+                pvs.append({
+                    'project_id': item['project_id'],
+                    'name': item['name'],
+                    'version': item['version'],
+                    'language': item['language'],
+                    'source': item['source'],
+                    'ext': item['ext'],
+                    'hash': md5('{},{},{},{}'.format(
+                        item['project_id'], item['name'],
+                        item['language'], source_value)),
+                    'published_task_id': task_id,
+                })
+            history_status = 'available'
+        else:
+            pvs = []
+            history_status = (
+                'empty' if scantask.vendor_snapshot_valid is True
+                else 'unavailable')
         return JsonResponse(
-            {"code": 200, "status": True, "message": pvs})
+            {"code": 200, "status": True, "message": pvs,
+             "history_status": history_status})
 
 
 class RuleListApiView(View):

@@ -11,6 +11,7 @@ MODULES = [
     'tests.test_arch5_root_design',
     'tests.test_arch5_first_rework',
     'tests.test_arch5_cross_entry',
+    'tests.test_arch6_twelve_items',
     'tests.test_arch4_issue01_cli_settlement',
     'tests.test_arch4_issue03_export_delivery',
     'tests.test_arch4_issue07_import_atomic',
