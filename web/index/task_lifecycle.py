@@ -286,7 +286,7 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
 
 
 def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
-                   error_message='', claim=None):
+                   error_message='', claim=None, updates=None):
     from utils.export import discard_task_export
     task_id = int(task_id)
     now = timezone.now()
@@ -314,11 +314,20 @@ def settle_failure(task_id, execution_attempt=None, *, state=0, exit_code=1,
             pk=task_id, is_finished=2, started_at=task.started_at,
             options_json=task.options_json, dispatch_attempt=task.dispatch_attempt,
             pid=task.pid, execution_attempt=db_attempt)
-        updated = query.update(
+        update_values = dict(
             is_finished=state, pid=None, finished_at=now, exit_code=exit_code,
             error_message=(error_message or '')[:2000],
             execution_attempt='',
         )
+        if updates:
+            allowed_updates = {
+                'task_name', 'target_path', 'parameter_config',
+                'last_scan_time',
+            }
+            update_values.update({
+                key: value for key, value in updates.items()
+                if key in allowed_updates})
+        updated = query.update(**update_values)
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         if task.dispatch_attempt or task.claim_expires_at:
