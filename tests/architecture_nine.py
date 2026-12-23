@@ -24,8 +24,49 @@ from django.core.management import call_command
 from django.db import connection,transaction
 assert connection.settings_dict['NAME']==str(d/'隔离验收.sqlite3')
 from django.db.migrations.executor import MigrationExecutor
-ex=MigrationExecutor(connection)
+def test_upgrade_0040():
+    original = connection.settings_dict['NAME']
+    connection.close()
+    connection.settings_dict['NAME'] = str(d/'旧库升级.sqlite3')
+    executor = MigrationExecutor(connection)
+    target = [('index','0040_vendor_snapshot_expected')]
+    executor.migrate(target)
+    apps = executor.loader.project_state(target).apps
+    def model(name):
+        return apps.get_model('index',name)
+    project = model('Project').objects.create(project_name='旧项目',project_hash='旧')
+    def create(state):
+        return model('ScanTask').objects.create(task_name='旧书',project_id=project.pk,
+              target_path='书库',parameter_config='[]',is_finished=state)
+    a,b,c = create(1),create(1),create(2)
+    result = model('ScanResultTask').objects.create(scan_task_id=b.pk,scan_project_id=project.pk,
+               verification_status='fp',verified_by='复核员',verification_notes='保留')
+    model('ResultAnalysis').objects.create(result=result,task_id=a.pk,analysis='旧说明')
+    model('TaskResultStage').objects.create(task_id=a.pk,published=True,published_result_id=result.pk,params_json='{}')
+    model('TaskResultStage').objects.create(task_id=c.pk,params_json='{}')
+    model('TaintChain').objects.create(scan_task=a.pk,vul_result=result.pk,node_label='历史',node_name='旧关联')
+    model('TaskVendorSnapshot').objects.create(task_id=a.pk,project_id=project.pk,name='书',language='txt')
+    def state():
+        return {name:list(model(name).objects.order_by('pk').values()) for name in
+                ('Project','ScanTask','ScanResultTask','TaskResultStage','ResultAnalysis','TaintChain','TaskVendorSnapshot')}
+    before = state()
+    executor = MigrationExecutor(connection)
+    executor.migrate(executor.loader.graph.leaf_nodes())
+    assert before==state()
+    from web.index import task_lifecycle,models
+    from web.task_results import task_rows
+    ids = [r['id'] for r in task_rows(models.ScanTask.objects.get(pk=a.pk))]
+    assert ids==[result.pk]
+    outcome = task_lifecycle.settle_success(c.pk).outcome
+    assert outcome=='batch_pending' and before==state()
+    (d/'升级.json').write_text(json.dumps(dict(升级前=before,升级后=state(),可见=ids,结算=outcome),
+                                 default=str,ensure_ascii=False,indent=2),encoding='utf8')
+    connection.close()
+    connection.settings_dict['NAME'] = original
 
+
+test_upgrade_0040()
+ex=MigrationExecutor(connection)
 ex.migrate(ex.loader.graph.leaf_nodes())
 from web.index.models import ScanTask, ScanResultTask, TaskResultStage, TaintChain,ResultAnalysis,ResultAiTriage,Project,save_ai_verdict,publish_task_results, check_update_or_new_scanresult as put
 from web.task_results import task_rows, task_result_counts
@@ -1191,6 +1232,63 @@ def test_cross_3():
 
 test_cross_3()
 
+def test_configure_task():
+    from web.dashboard.controller.tasks import TaskConfigView
+    for state, protected in ((3, True), (4, True), (4, False)):
+        with isolated():
+            row = task('草稿配置',state)
+            old = row.project_id
+            target = task('目标项目',1)
+            ScanTask.objects.filter(pk=row.pk).update(options_json='{}')
+            if protected:
+                m.ImportTaskMap.objects.create(task_id=row.pk,project_id=old,source_run_key='旧')
+            request = RequestFactory().post('/',dict(task_name='新名称',description='变更',project_id=target.project_id))
+            with patch.object(sd,'try_dispatch') as dispatch,patch('web.dashboard.controller.tasks.redirect'):
+                TaskConfigView().post(request,row.pk)
+            row.refresh_from_db()
+            des = Project.objects.get(pk=target.project_id).project_des
+            got = [row.project_id,row.task_name,row.is_finished,dispatch.call_count,des or '']
+            want = [old,'草稿配置',state,0,''] if protected else [target.project_id,'新名称',3,1,'变更']
+            check(f'X01.配置{state}-{protected}',got==want,读回=got,预期=want)
+
+
+def test_console():
+    from core.console import KunlunInterpreter
+    for move in (True,False):
+        row = task('控制台'+str(move),1)
+        new = task(row.task_name,1)
+        result = add(row)
+        shell = object.__new__(KunlunInterpreter)
+        shell.current_mode = 'result'
+        shell.result_task_id = row.pk
+        columns = []
+        def inject(execute,sql,params,many,context):
+            if not columns and sql.startswith('UPDATE') and ScanResultTask._meta.db_table in sql:
+                columns.append(sql.split(' WHERE')[0])
+                if move:
+                    assert other(lambda:ScanResultTask.objects.filter(pk=result.pk).update(scan_task_id=new.pk))==1
+                else:
+                    assert other(lambda:verify(result,'tp')['code'])==200
+            return execute(sql,params,many,context)
+        with connection.execute_wrapper(inject):
+            shell.command_del('vuls '+str(result.pk))
+        state = status(result)
+        valid = (result.is_active and result.scan_task_id==new.pk if move else
+                 not result.is_active and state['current']==state['ledger']=='tp')
+        check('X03.控制台'+str(move),bool(columns) and ',' not in columns[0] and valid,列=columns,状态=state,活跃=result.is_active)
+
+
+def test_supplement():
+    row = task('成功补录',1)
+    result = add(row)
+    saved = list(TaskResultStage.objects.filter(task_id=row.pk,published=True).values_list('published_result_id',flat=True))
+    check('X02.直接补录',saved==[result.pk],映射=saved)
+
+
+test_configure_task()
+test_console()
+test_supplement()
+
 failed=[k for k,v in evidence.items() if not v['通过']]
 print('检查',len(evidence),'未通过',failed)
-assert len(evidence)==113 and not failed
+assert len(evidence)==119 and not failed
