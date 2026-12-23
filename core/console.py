@@ -1138,14 +1138,11 @@ Input Control:
 
         result_id = param[1]
         if mod == 'vuls':
-            project_id = get_and_check_scantask_project_id(self.result_task_id)
-
-            sr = get_and_check_scanresult(self.result_task_id).objects.filter(scan_project_id=project_id, id=result_id, is_active=True).first()
-            if sr:
-                logger.info("[Console] Delete ScanTask {} id {}.".format(self.result_task_id, result_id))
-
-                sr.is_active = False
-                sr.save()
+            from web.index.models import get_scantask_project_id_readonly
+            from web.review_service import deactivate_result
+            project_id = get_scantask_project_id_readonly(self.result_task_id)
+            if project_id and deactivate_result(result_id,int(self.result_task_id),project_id)=='ok':
+                logger.info("[Console] 停用任务 %s 的结果 %s",self.result_task_id,result_id)
             else:
                 logger.error("[Console] ScanTask {} not found id {}. please check the result id by Command 'show vuls all'.".format(self.result_task_id, result_id))
                 return
