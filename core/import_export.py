@@ -2033,16 +2033,9 @@ def import_project(archive_path, force=False):
                     incoming_run_at = task_run_time(ScanTask.objects.filter(
                         pk=mapped_published).first())
                 fields['published_run_at'] = incoming_run_at
-                vendor_query = ProjectVendors.objects.filter(
-                    project_id=new_project_id, name=fields.get('name'),
-                    language=fields.get('language'))
-                source_value = fields.get('source')
-                if source_value:
-                    vendor_query = vendor_query.filter(source=source_value)
-                else:
-                    vendor_query = vendor_query.filter(
-                        Q(source__isnull=True) | Q(source=''))
-                existing_vendor = vendor_query.first()
+                from web.index.models import find_vendor
+                fields['source'] = (fields.get('source') or '').strip() or None
+                existing_vendor = find_vendor(new_project_id,fields['name'],fields['language'],fields['source'])
                 if existing_vendor is not None:
                     # 旧包没有发布来源字段时，不覆盖本地可能更新的现有声明。
                     if not source_has_published_field or not mapped_published:
@@ -2212,13 +2205,16 @@ def import_project(archive_path, force=False):
                     })
                     continue
                 source_value = (fields.get('source') or '').strip() or None
-                snapshot, _ = TaskVendorSnapshot.objects.update_or_create(
+                from web.index.models import find_vendor
+                snapshot = find_vendor(new_project_id,fields['name'],fields['language'],source_value,mapped_task)
+                if snapshot:
+                    if (snapshot.version,snapshot.ext)!=(fields.get('version'),fields.get('ext')):
+                        raise ValueError('同任务组件快照冲突')
+                    continue
+                snapshot = TaskVendorSnapshot.objects.create(
                     task_id=mapped_task, project_id=new_project_id,
-                    name=fields.get('name'),
-                    language=fields.get('language') or '',
-                    source=source_value,
-                    defaults={'version': fields.get('version'),
-                              'ext': fields.get('ext')})
+                    name=fields['name'], language=fields['language'], source=source_value,
+                    version=fields.get('version'),ext=fields.get('ext'))
                 if created_at:
                     TaskVendorSnapshot.objects.filter(pk=snapshot.pk).update(
                         created_at=created_at)

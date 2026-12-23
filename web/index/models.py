@@ -251,6 +251,24 @@ class ProjectVendors(models.Model):
         super().save(*args, **kwargs)
 
 
+def vendor_identity(project_id, name, language, source):
+    return int(project_id), name, language, (source or '').strip()
+
+
+def find_vendor(pid, name, language, source, task_id=None):
+    if connection.vendor == 'sqlite':
+        Project.objects.filter(pk=pid).update(project_name=models.F('project_name'))
+    Project.objects.select_for_update().get(pk=pid)
+    key = vendor_identity(pid,name,language,source)
+    query = (ProjectVendors.objects.all() if task_id is None else
+             TaskVendorSnapshot.objects.filter(task_id=task_id))
+    rows = [v for v in query.select_for_update().filter(project_id=pid,name=name,language=language)
+            if vendor_identity(v.project_id,v.name,v.language,v.source)==key]
+    if len(rows)>1:
+        raise ValueError('组件身份歧义')
+    return rows[0] if rows else None
+
+
 def update_and_new_project_vendor(project_id, name, version, language, source=None, ext=None):
     active_task = current_active_execution_task()
     if active_task is not None:
@@ -272,11 +290,10 @@ def update_and_new_project_vendor(project_id, name, version, language, source=No
                     'name': name, 'version': version, 'language': language,
                     'source': (source or '').strip() or None, 'ext': ext,
                 }
-                key = (item['name'], item['language'], item['source'] or '')
+                key = vendor_identity(project_id,name,language,source)
                 declarations = [
                     old for old in declarations
-                    if (old.get('name'), old.get('language'),
-                        (old.get('source') or '').strip()) != key
+                    if vendor_identity(project_id,old.get('name'),old.get('language'),old.get('source')) != key
                 ]
                 declarations.append(item)
                 ScanTask.objects.filter(pk=locked.pk).update(
@@ -361,18 +378,8 @@ def result_review_eligibility(result, task=_UNSET_TASK):
 @transaction.atomic
 def _upsert_project_vendor(project_id, name, version, language, source=None,
                            ext=None, source_task_id=0):
-    source = source or ""
-    hash = md5("{},{},{},{}".format(project_id, name, language, source))
-    base = ProjectVendors.objects.select_for_update().filter(
-        project_id=project_id, name=name, language=language)
-    if source:
-        vendor = base.filter(source=source).first()
-    else:
-        vendor = base.filter(models.Q(source__isnull=True) | models.Q(source='')).first()
-    if vendor is None:
-        vendor = ProjectVendors.objects.filter(
-            project_id=project_id, hash=hash).first()
-
+    source = (source or '').strip()
+    vendor = find_vendor(project_id,name,language,source)
     if vendor:
         changed = False
         if source_task_id:
