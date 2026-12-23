@@ -94,7 +94,7 @@ class ChainWriter:
                 raise RuntimeError('execution no longer owns task')
             if task.is_finished != 1 or not _has_receipt(task, result_id, lock=True):
                 return False
-            last = TaintChain.objects.filter(scan_task=task.pk,vul_result=result.pk
+            last = TaintChain.objects.filter(scan_task=task.pk, vul_result=result_id
                                              ).aggregate(n=Max('chain_index'))['n']
             index = 0 if last is None else last + 1
             TaintChain.objects.bulk_create([
