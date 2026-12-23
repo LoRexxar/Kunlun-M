@@ -16,8 +16,7 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='ImportTaskMap',
             fields=[
-                ('id', models.AutoField(auto_created=True, primary_key=True,
-                                        serialize=False, verbose_name='ID')),
+                ('id', models.AutoField(primary_key=True, serialize=False)),
                 ('project_id', models.IntegerField(db_index=True)),
                 ('source_run_key', models.CharField(max_length=80)),
                 ('task_id', models.IntegerField(db_index=True)),

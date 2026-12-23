@@ -1897,6 +1897,7 @@ class ImportBatch(models.Model):
 
 class ImportTaskMap(models.Model):
     """目标项目内稳定来源运行到本地任务的映射（仅合并模式使用）。"""
+    id = models.AutoField(primary_key=True)
     project_id = models.IntegerField(db_index=True)
     source_run_key = models.CharField(max_length=80)
     task_id = models.IntegerField(db_index=True)
