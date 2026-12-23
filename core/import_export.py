@@ -959,6 +959,20 @@ def import_project(archive_path, force=False):
                 fields['scan_project_id'] = new_project_id
                 mapped_scan = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
                 if not mapped_scan:
+                    if old_scan_id is not None:
+                        try:
+                            old_scan_nonzero = int(old_scan_id) != 0
+                        except (TypeError, ValueError):
+                            old_scan_nonzero = True
+                        if old_scan_nonzero:
+                            missing_evidence.append({
+                                'old_result_id': old_rid,
+                                'old_task_id': old_scan_id,
+                                'reason': '结果引用来源任务缺少本地映射，已跳过',
+                            })
+                            warnings.append(
+                                'result {} 缺少对应任务 {}'.format(old_rid, old_scan_id))
+                            continue
                     warnings.append('result {} 缺少对应任务 {}'.format(old_rid, old_scan_id))
                 fields['scan_task_id'] = mapped_scan
                 fields['vul_hash'] = new_hash
@@ -986,6 +1000,7 @@ def import_project(archive_path, force=False):
             analyses_imported = 0
             mapped_analyses = []
             archive_counts = {}
+            seen_analysis_ids = set()
             for a_data in analyses_data:
                 fields = _dict_to_model_fields(a_data)
                 old_aid = fields.pop('id', None)
@@ -993,10 +1008,36 @@ def import_project(archive_path, force=False):
                 old_tid = fields.pop('task_id', None)
                 if old_rid is None:
                     old_rid = fields.pop('result', None)
+                if old_aid is not None:
+                    try:
+                        old_aid_key = int(old_aid)
+                    except (TypeError, ValueError):
+                        old_aid_key = None
+                    if old_aid_key is not None:
+                        if old_aid_key in seen_analysis_ids:
+                            missing_evidence.append({
+                                'analysis_id': old_aid_key,
+                                'reason': '归档说明分节出现重复主键，已跳过重复行',
+                            })
+                            continue
+                        seen_analysis_ids.add(old_aid_key)
                 new_rid = result_id_map.get(int(old_rid) if old_rid else 0)
                 new_tid = scan_id_map.get(int(old_tid) if old_tid else 0, 0)
                 if not new_rid:
                     warnings.append('analysis {} 缺少对应结果 {}'.format(old_aid, old_rid))
+                    continue
+                old_tid_nonzero = False
+                if old_tid is not None:
+                    try:
+                        old_tid_nonzero = int(old_tid) != 0
+                    except (TypeError, ValueError):
+                        old_tid_nonzero = True
+                if old_tid_nonzero and not new_tid:
+                    missing_evidence.append({
+                        'analysis_id': old_aid,
+                        'old_task_id': old_tid,
+                        'reason': '说明引用来源任务缺少本地映射，已跳过',
+                    })
                     continue
                 key = (new_rid, new_tid, fields.get('analysis', ''),
                        bool(fields.get('is_unconfirm', False)))
@@ -1203,7 +1244,21 @@ def import_project(archive_path, force=False):
                 old_nid = fields.pop('id', None)
                 old_scan_id = fields.pop('scan_task_id', None)
                 fields['project_id'] = new_project_id
-                fields['scan_task_id'] = scan_id_map.get(int(old_scan_id) if old_scan_id else 0, 0)
+                mapped_scan_id = scan_id_map.get(
+                    int(old_scan_id) if old_scan_id else 0, 0)
+                if old_scan_id is not None:
+                    try:
+                        nef_task_nonzero = int(old_scan_id) != 0
+                    except (TypeError, ValueError):
+                        nef_task_nonzero = True
+                    if nef_task_nonzero and not mapped_scan_id:
+                        missing_evidence.append({
+                            'newevilfunc_id': old_nid,
+                            'old_task_id': old_scan_id,
+                            'reason': '新增恶意函数引用来源任务缺少本地映射，已跳过',
+                        })
+                        continue
+                fields['scan_task_id'] = mapped_scan_id
                 fields['func_hash'] = ''  # 让 save() 重新计算
                 try:
                     NewEvilFunc.objects.create(**fields)
@@ -1468,6 +1523,19 @@ def import_project(archive_path, force=False):
                 # 映射到新 ID
                 new_scan_task = scan_id_map.get(int(old_scan_task) if old_scan_task else 0, 0)
                 new_vul_result = result_id_map.get(int(old_vul_result) if old_vul_result else 0, 0)
+                if old_scan_task is not None:
+                    try:
+                        old_task_nonzero = int(old_scan_task) != 0
+                    except (TypeError, ValueError):
+                        old_task_nonzero = True
+                    if old_task_nonzero and not new_scan_task:
+                        missing_chain_refs += 1
+                        missing_evidence.append({
+                            'taint_chain_id': old_tc_id,
+                            'old_task_id': old_scan_task,
+                            'reason': '关联引用来源任务缺少本地映射，已跳过',
+                        })
+                        continue
                 if not new_vul_result:
                     missing_chain_refs += 1
                     continue

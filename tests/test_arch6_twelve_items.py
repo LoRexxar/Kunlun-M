@@ -524,6 +524,73 @@ class ArchiveAndHistoryTests(TestCase):
             self.assertEqual(TaskVendorSnapshot.objects.filter(
                 task_id=task.pk).count(), 2)
 
+    def test_analysis_primary_key_and_missing_task_mapping(self):
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    project = Project.objects.create(
+                        project_name='说明复核', project_hash='analysis-rows')
+                    task = ScanTask.objects.create(
+                        project_id=project.pk, task_name='说明复核',
+                        target_path='book.txt', parameter_config='[]',
+                        is_finished=2, execution_attempt='src')
+                    rows = []
+                    for title in ('甲', '乙'):
+                        item = VulnerabilityResult.from_match(
+                            ('book.txt', 1, '书名'), '9000', 'php')
+                        item.analysis = title
+                        item.chain = []
+                        rows.append(item)
+                    set_execution_attempt(task.pk, 'src')
+                    persist_results(task.pk, 'demo', rows,
+                                    ChainWriter(task.pk, None))
+                    clear_execution_attempt(task.pk, 'src')
+                    self.assertTrue(life.settle_success(task.pk, 'src').ok)
+                    archive = ie.export_project(project.pk, output_dir=td)
+                    transaction.set_rollback(True)
+                for mode, expect_complete in (
+                        ('normal', True), ('duplicate', False),
+                        ('different', False), ('unmapped', False),
+                        ('same-text', True)):
+                    out = os.path.join(td, mode + '.tar.gz')
+                    member = 'db/analyses.json'
+                    with tarfile.open(archive, 'r:gz') as src, \
+                            tarfile.open(out, 'w:gz') as dst:
+                        for entry in src:
+                            if entry.name != member:
+                                dst.addfile(entry, src.extractfile(entry)
+                                            if entry.isfile() else None)
+                                continue
+                            data = json.load(src.extractfile(entry))
+                            if mode == 'duplicate':
+                                data[1] = data[0].copy()
+                            elif mode == 'different':
+                                data[1]['id'] = data[0]['id']
+                            elif mode == 'unmapped':
+                                data[1]['task_id'] = 999999
+                            elif mode == 'same-text':
+                                data[1]['analysis'] = data[0]['analysis']
+                            raw = json.dumps(data).encode('utf8')
+                            entry.size = len(raw)
+                            import io
+                            dst.addfile(entry, io.BytesIO(raw))
+                    report = ie.import_project(out, force=False)
+                    self.assertEqual(report['complete'], expect_complete, mode)
+                    mapped = ScanTask.objects.get(
+                        project_id=report['new_project_id'])
+                    result_ids = list(ScanResultTask.objects.filter(
+                        scan_project_id=report['new_project_id']).values_list(
+                        'pk', flat=True))
+                    values = list(m.ResultAnalysis.objects.filter(
+                        result_id__in=result_ids).order_by('pk').values_list(
+                        'task_id', flat=True))
+                    self.assertTrue(all(tid == mapped.pk for tid in values),
+                                    (mode, values))
+                    self.assertEqual(len(values), 2 if expect_complete else 1,
+                                     mode)
+
 
 class UpgradeRegressionTests(TransactionTestCase):
     def test_0035_upgrade_keeps_old_rows_and_new_tables(self):
