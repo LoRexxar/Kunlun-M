@@ -32,7 +32,8 @@ def main():
     env['DJANGO_SETTINGS_MODULE'] = 'Kunlun_M.settings_ci'
     cmd = [sys.executable, '-B', '-X', 'utf8', '-m', 'django', 'test',
            *MODULES, '--settings=Kunlun_M.settings_ci']
-    return subprocess.call(cmd, cwd=str(ROOT), env=env)
+    nine = subprocess.call([sys.executable, '-B', '-X', 'utf8', 'tests/architecture_nine.py'], cwd=str(ROOT))
+    return subprocess.call(cmd, cwd=str(ROOT), env=env) or nine
 
 
 if __name__ == '__main__':
