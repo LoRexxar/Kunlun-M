@@ -33,7 +33,8 @@ from utils.log import logger
 
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
-    ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch, md5, display_source,
+    ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
+    ImportTaskMap, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version,
 )
 from core.graph.workspace import WORKSPACE_ROOT
@@ -144,6 +145,28 @@ def _cleanup_workspace(created_files, created_dirs):
                 os.rmdir(directory)
         except OSError:
             pass
+
+
+def _origin_task_key(fields, manifest):
+    """稳定来源运行标识：新包直接使用，旧包按不可逆摘要保守回退。"""
+    explicit = (fields.get('source_run_id') or '').strip()
+    if explicit:
+        return explicit if explicit.startswith(('run:', 'legacy:')) else 'run:' + explicit
+    project_anchor = (manifest.get('project_hash')
+                      or manifest.get('project_identity') or '')
+    old_task_id = fields.get('id')
+    created_at = fields.get('created_at')
+    visit_token = fields.get('visit_token')
+    if not (project_anchor and old_task_id is not None
+            and created_at and visit_token):
+        return None
+    if isinstance(created_at, datetime):
+        created_text = created_at.isoformat()
+    else:
+        created_text = str(created_at)
+    raw = '|'.join([str(project_anchor), str(old_task_id),
+                    created_text, str(visit_token)])
+    return 'legacy:' + hashlib.sha256(raw.encode('utf8')).hexdigest()
 
 
 def _indexed_parts(ws_dir):
@@ -506,22 +529,71 @@ def import_project(archive_path, force=False):
             for st_data in scantasks_data:
                 fields = _dict_to_model_fields(st_data)
                 old_sid = fields.pop('id', None)
+                origin_key = _origin_task_key(
+                    dict(fields, id=old_sid), manifest)
+                reused_task = None
                 if reuse_existing and old_sid is not None:
-                    existing_task = ScanTask.objects.filter(
-                        pk=int(old_sid), project_id=new_project_id).first()
-                    identity_keys = (
-                        'task_name', 'target_path', 'parameter_config',
-                        'source_type', 'source_archive', 'source_dir',
-                        'created_at', 'visit_token')
-                    if (existing_task is not None
-                            and all((getattr(existing_task, key, None) or '')
+                    if origin_key:
+                        mapping = ImportTaskMap.objects.filter(
+                            project_id=new_project_id,
+                            source_run_key=origin_key).first()
+                        if mapping is not None:
+                            mapped_task = ScanTask.objects.filter(
+                                pk=mapping.task_id,
+                                project_id=new_project_id).first()
+                            if mapped_task is not None:
+                                reused_task = mapped_task
+                            else:
+                                warnings.append(
+                                    '任务来源映射指向不存在或错误项目的本地任务 {}'.format(
+                                        mapping.task_id))
+                                missing_evidence.append({
+                                    'old_task_id': old_sid,
+                                    'reason': '来源任务映射失效，需人工核对',
+                                })
+                    if reused_task is None:
+                        existing_task = ScanTask.objects.filter(
+                            pk=int(old_sid), project_id=new_project_id).first()
+                        identity_keys = (
+                            'task_name', 'target_path', 'parameter_config',
+                            'source_type', 'source_archive', 'source_dir',
+                            'created_at', 'visit_token')
+                        explicit_source = (fields.get('source_run_id') or '').strip()
+                        source_matches = bool(
+                            existing_task is not None and explicit_source
+                            and existing_task.source_run_id == explicit_source)
+                        if (existing_task is not None
+                                and (source_matches or all(
+                                    (getattr(existing_task, key, None) or '')
                                     == (fields.get(key, None) or '')
-                                    for key in identity_keys)):
-                        scan_id_map[int(old_sid)] = int(old_sid)
-                        continue
+                                    for key in identity_keys))):
+                            reused_task = existing_task
                 # 设置新的 project_id，生成新的 visit_token
                 fields['project_id'] = new_project_id
                 fields['visit_token'] = str(uuid.uuid4())
+                fields['source_run_id'] = (
+                    origin_key if (reuse_existing and origin_key)
+                    else uuid.uuid4().hex)
+                if reused_task is not None:
+                    scan_id_map[int(old_sid)] = reused_task.id
+                    if origin_key:
+                        ImportTaskMap.objects.update_or_create(
+                            project_id=new_project_id,
+                            source_run_key=origin_key,
+                            defaults={
+                                'task_id': reused_task.id,
+                                'old_project_id': old_project_id,
+                                'old_task_id': old_sid,
+                            })
+                    continue
+                if reuse_existing and not origin_key:
+                    warnings.append(
+                        '任务 {} 缺少可验证的来源运行身份，已安全创建独立任务'.format(
+                            old_sid))
+                    missing_evidence.append({
+                        'old_task_id': old_sid,
+                        'reason': '旧包缺少稳定来源运行标识，无法安全复用本地任务',
+                    })
                 source_state = fields.get('is_finished')
                 fields['archived_state'] = source_state
                 fields['archived_pid'] = fields.get('pid')
@@ -553,6 +625,15 @@ def import_project(archive_path, force=False):
                 new_st = ScanTask.objects.create(**fields)
                 if old_sid is not None:
                     scan_id_map[int(old_sid)] = new_st.id
+                if reuse_existing and old_sid is not None and origin_key:
+                    ImportTaskMap.objects.update_or_create(
+                        project_id=new_project_id,
+                        source_run_key=origin_key,
+                        defaults={
+                            'task_id': new_st.id,
+                            'old_project_id': old_project_id,
+                            'old_task_id': old_sid,
+                        })
                 if source_state in (2, 3):
                     unfinished_tasks.append({
                         'old_task_id': old_sid,
@@ -963,14 +1044,31 @@ def import_project(archive_path, force=False):
                     continue
                 new_sid = scan_id_map[old_sid_key]
                 dst_f = os.path.join(WORKSPACE_ROOT, str(new_sid), *rel.split('/'))
+                src_f = os.path.join(tmpdir, "workspace", str(old_sid), *rel.split('/'))
+                source_matches_manifest = False
+                if os.path.isfile(src_f):
+                    source_ok = True
+                    if item.get('size') is not None and os.path.getsize(src_f) != int(item['size']):
+                        source_ok = False
+                    elif item.get('sha256') and _file_digest(src_f) != item['sha256']:
+                        source_ok = False
+                    source_matches_manifest = source_ok
                 if not os.path.isfile(dst_f):
                     missing_files.append('workspace/{}/{}'.format(old_sid, rel))
                     missing_by_scan.add(str(old_sid))
                     continue
                 if item.get('size') is not None and os.path.getsize(dst_f) != int(item['size']):
+                    if source_matches_manifest:
+                        raise RuntimeError(
+                            'workspace copy size mismatch: workspace/{}/{}'.format(
+                                old_sid, rel))
                     missing_files.append('workspace/{}/{} (size mismatch)'.format(old_sid, rel))
                     missing_by_scan.add(str(old_sid))
                 elif item.get('sha256') and _file_digest(dst_f) != item['sha256']:
+                    if source_matches_manifest:
+                        raise RuntimeError(
+                            'workspace copy digest mismatch: workspace/{}/{}'.format(
+                                old_sid, rel))
                     missing_files.append('workspace/{}/{} (digest mismatch)'.format(old_sid, rel))
                     missing_by_scan.add(str(old_sid))
 
@@ -992,6 +1090,13 @@ def import_project(archive_path, force=False):
                 loaded = None
             graph_readable[str(new_sid)] = loaded is not None
             if loaded is None:
+                source_declared_missing = any(
+                    str(old_sid) in str(entry)
+                    for entry in (manifest.get('missing_graph_files') or []))
+                if (expected_here and str(old_sid) not in missing_by_scan
+                        and not source_declared_missing):
+                    raise RuntimeError(
+                        'graph validation failed for task {}'.format(old_sid))
                 graph_unreadable.append(str(old_sid))
                 for missing in _missing_indexed_graph_files(dst_dir):
                     missing_files.append('workspace/{}/{}'.format(old_sid, missing))
@@ -1033,8 +1138,8 @@ def import_project(archive_path, force=False):
             "scans_imported": len(scantasks_data),
             "results_expected": len(results_data),
             "results_imported": results_imported if 'results_imported' in dir() else 0,
-            "analyses_expected": len(analyses_data),
-            "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
+        "analyses_expected": len(analyses_data),
+        "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
             "ai_triages_expected": len(ai_triages_data),
             "ai_triages_imported": ai_triages_imported if 'ai_triages_imported' in dir() else 0,
             "newevilfuncs_imported": len(newevilfuncs_data),

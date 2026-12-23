@@ -84,7 +84,8 @@ class ForceReplayTests(TestCase):
                 archive = ie.export_project(project.pk, output_dir=td)
             ScanTask.objects.filter(pk=task.pk).update(
                 created_at=timezone.now() + timedelta(days=1),
-                visit_token='local-run-token')
+                visit_token='local-run-token',
+                source_run_id='local-different-run')
             ScanResultTask.objects.filter(scan_task_id=task.pk).update(
                 vulfile_path='book.txt:2', vul_hash='local-different-hash')
             with patch.object(ie, 'WORKSPACE_ROOT', ws):
