@@ -21,7 +21,7 @@ class ChainWriter:
     def __init__(self, task_id, context):
         self.task_id = task_id
         self.context = context
-        self.next_group = None
+        self.buffer = None
         self.staged = False
 
     def append(self, result_id, chain):
@@ -41,9 +41,8 @@ class ChainWriter:
         if not nodes:
             return
         with transaction.atomic():
-            task = ScanTask.objects.select_for_update().filter(
-                pk=int(self.task_id)).only(
-                'is_finished', 'execution_attempt').first()
+            from web.index.models import lock_task, ScanResultTask
+            task = lock_task(self.task_id)
             if task is not None:
                 allowed, _decision = task_write_eligibility(task, 'stage')
                 if not allowed:
@@ -57,15 +56,17 @@ class ChainWriter:
                     raise RuntimeError('execution no longer owns task')
             if self.staged:
                 raise RuntimeError('禁止补写暂存')
-            if self.next_group is None:
-                existing = (
-                    TaintChain.objects.filter(scan_task=int(self.task_id))
-                    .order_by().values('vul_result').annotate(
-                        last=Max('chain_index')))
-                self.next_group = {
-                    r['vul_result']: r['last'] + 1 for r in existing}
-
-            index = self.next_group.get(result_id, 0)
+            result = ScanResultTask.objects.select_for_update().filter(
+                pk=result_id, scan_project_id=task.project_id).first()
+            if not result or task.is_finished != 1:
+                return False
+            if result.scan_task_id != task.pk and not TaskResultStage.objects.filter(
+                    task_id=task.pk, published_result_id=result.pk, published=True,
+                    execution_attempt=task.settled_execution_attempt or '').exists():
+                return False
+            last = TaintChain.objects.filter(scan_task=task.pk,vul_result=result.pk
+                                             ).aggregate(n=Max('chain_index'))['n']
+            index = 0 if last is None else last + 1
             TaintChain.objects.bulk_create([
                 TaintChain(
                     scan_task=int(self.task_id), vul_result=result_id,
@@ -77,7 +78,7 @@ class ChainWriter:
                     source_code=self.context(node[2], node[3]))
                 for step, node in enumerate(nodes)
             ])
-            self.next_group[result_id] = index + 1
+            return True
 
 
 def chain_map(rows, *, list_view=False):
