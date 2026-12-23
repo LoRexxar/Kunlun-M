@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import threading
 from collections import Counter
 from codecs import open
 from datetime import datetime
@@ -28,6 +29,80 @@ from Kunlun_M.settings import RUNNING_PATH, EXPORT_PATH, DEFAULT_RESULT_PATH, HT
 from utils.log import logger
 
 import html
+
+_REAL_OS = os
+_TARGET_LOCKS = {}
+_TARGET_LOCKS_GUARD = threading.Lock()
+
+
+def export_target_key(path):
+    if not path:
+        return ''
+    return _REAL_OS.path.normcase(_REAL_OS.path.realpath(
+        _REAL_OS.path.abspath(path)))
+
+
+class _TargetFileLock:
+    def __init__(self, path, key):
+        self.path = path
+        self.key = key
+        self.fd = None
+        self.tlock = None
+
+    def acquire(self):
+        with _TARGET_LOCKS_GUARD:
+            tlock = _TARGET_LOCKS.setdefault(self.key, threading.Lock())
+        if not tlock.acquire(False):
+            return False
+        self.tlock = tlock
+        try:
+            directory = _REAL_OS.path.dirname(_REAL_OS.path.abspath(self.path))
+            _REAL_OS.makedirs(directory, exist_ok=True)
+            lock_path = _REAL_OS.path.join(
+                directory, '.kunlun-export-' +
+                hashlib.sha1(self.key.encode('utf8')).hexdigest()[:16] + '.lock')
+            fd = _REAL_OS.open(lock_path, _REAL_OS.O_CREAT | _REAL_OS.O_RDWR, 0o600)
+            try:
+                _REAL_OS.lseek(fd, 0, 0)
+                if _REAL_OS.fstat(fd).st_size == 0:
+                    _REAL_OS.write(fd, b'0')
+                _REAL_OS.lseek(fd, 0, 0)
+                if _REAL_OS.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except Exception:
+                _REAL_OS.close(fd)
+                self.tlock = None
+                tlock.release()
+                return False
+            self.fd = fd
+            return True
+        except Exception:
+            self.tlock = None
+            tlock.release()
+            return False
+
+    def release(self):
+        try:
+            if self.fd is not None:
+                try:
+                    if _REAL_OS.name == 'nt':
+                        import msvcrt
+                        _REAL_OS.lseek(self.fd, 0, 0)
+                        msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.fd, fcntl.LOCK_UN)
+                finally:
+                    _REAL_OS.close(self.fd)
+                    self.fd = None
+        finally:
+            if self.tlock is not None:
+                self.tlock.release()
+                self.tlock = None
 
 try:
     import jinja2
@@ -907,6 +982,7 @@ def stage_task_export(target, sid, output_format, filename, template_path,
     updated = ScanTask.objects.filter(
         pk=int(task_id), execution_attempt=attempt, is_finished=2
     ).update(export_status='pending', export_path=final_path,
+             export_target_key=export_target_key(final_path),
              export_pending_path=pending, export_digest=digest,
              export_error='', export_attempt=attempt,
              export_delivered_at=None)
@@ -920,22 +996,35 @@ def stage_task_export(target, sid, output_format, filename, template_path,
     return True
 
 
-def discard_task_export(task_id, attempt=None):
+def discard_task_export(task_id, attempt=None, reason='任务结算失败，导出文件未交付'):
     from web.index.models import ScanTask
+    from django.db import transaction
     task = ScanTask.objects.filter(pk=int(task_id)).first()
-    if not task or task.export_status != 'pending':
+    if not task:
+        return
+    if task.export_status == 'delivered':
         return
     if attempt and task.export_attempt and task.export_attempt != attempt:
         return
     pending = task.export_pending_path
-    if pending and os.path.exists(pending):
-        try:
-            os.remove(pending)
-        except OSError:
-            pass
-    ScanTask.objects.filter(pk=task.pk, export_attempt=task.export_attempt).update(
-        export_status='failed', export_pending_path='',
-        export_error='任务结算失败，导出文件未交付')
+    export_attempt = task.export_attempt or ''
+    if task.export_status or pending:
+        ScanTask.objects.filter(pk=task.pk).exclude(
+            export_status='delivered').update(
+            export_status='failed', export_pending_path='',
+            export_error=reason[:500])
+    if pending:
+        def cleanup():
+            try:
+                if not ScanTask.objects.filter(
+                        pk=task.pk, export_attempt=export_attempt).exclude(
+                        export_status='delivered').exists():
+                    return
+                if os.path.exists(pending):
+                    os.remove(pending)
+            except Exception:
+                pass
+        transaction.on_commit(cleanup)
 
 
 def deliver_task_export(task_id, attempt=None):
@@ -946,80 +1035,128 @@ def deliver_task_export(task_id, attempt=None):
         return False
     if not task.export_status and not task.export_pending_path:
         return True
-    if task.is_finished != 1:
-        return False
-    if (attempt and task.settled_execution_attempt
-            and task.settled_execution_attempt != attempt):
-        return False
-    if (task.export_status == 'delivered'
-            and (attempt is None or task.export_attempt == attempt)):
-        return True
-    if task.export_status not in ('pending', 'failed'):
-        return False
-    if attempt and task.export_attempt and task.export_attempt != attempt:
-        return False
-    pending = task.export_pending_path
     final_path = task.export_path
-    def _newer_export_owns_final(current_final_digest=''):
-        other = (ScanTask.objects.filter(export_path=final_path)
-                 .exclude(pk=task.pk).filter(pk__gt=task.pk))
-        if other.filter(export_status='delivered').exists():
-            return True
-        if current_final_digest:
-            for candidate in other.filter(
-                    export_status__in=('pending', 'failed')).exclude(
-                        export_digest=''):
-                if candidate.export_digest != current_final_digest:
-                    continue
-                candidate_pending = candidate.export_pending_path
-                if not candidate_pending or not os.path.isfile(candidate_pending):
-                    return True
+    if not final_path:
         return False
-
-    if not pending or not final_path or not os.path.isfile(pending):
-        # 替换已成功但确认写库中断时，候选可能已被原子移动；核对成品摘要与占用顺序。
-        current_digest = (_file_sha256(final_path)
-                          if final_path and os.path.isfile(final_path) else '')
-        if (final_path and os.path.isfile(final_path) and task.export_digest
-                and current_digest == task.export_digest
-                and not _newer_export_owns_final(current_digest)):
-            updates = dict(export_status='delivered', export_pending_path='',
-                           export_error='', export_delivered_at=timezone.now())
-            if task.error_message and ('导出' in task.error_message
-                                       or '交付' in task.error_message):
-                updates['error_message'] = ''
-            ScanTask.objects.filter(pk=task.pk).update(**updates)
-            return True
-        ScanTask.objects.filter(pk=task.pk).update(
-            export_status='failed', export_error='候选导出文件不存在或已清理')
+    target_key = task.export_target_key or export_target_key(final_path)
+    lock = _TargetFileLock(final_path, target_key)
+    if not lock.acquire():
+        # 另一个进程正在交付同一目标；保留待交付状态，等待后续显式重试。
         return False
-    if task.export_digest and _file_sha256(pending) != task.export_digest:
-        ScanTask.objects.filter(pk=task.pk).update(
-            export_status='failed', export_error='候选导出文件校验值不匹配')
-        return False
+    handoff_task = None
     try:
-        parent = os.path.dirname(final_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        if os.path.exists(final_path):
-            final_digest = _file_sha256(final_path)
-            if _newer_export_owns_final(final_digest):
-                ScanTask.objects.filter(pk=task.pk).update(
-                    export_status='failed',
-                    export_error='目标路径已有更新的成功导出或待确认交付，拒绝覆盖')
-                return False
-        os.replace(pending, final_path)
-    except Exception as exc:
-        ScanTask.objects.filter(pk=task.pk).update(
-            export_status='failed', export_error=str(exc)[:500])
-        return False
-    updates = dict(export_status='delivered', export_pending_path='',
-                   export_error='', export_delivered_at=timezone.now())
-    if task.error_message and ('导出' in task.error_message
-                               or '交付' in task.error_message):
-        updates['error_message'] = ''
-    ScanTask.objects.filter(pk=task.pk).update(**updates)
-    return True
+        task = ScanTask.objects.filter(pk=int(task_id)).first()
+        if not task:
+            return False
+        if not task.export_status and not task.export_pending_path:
+            return True
+        if task.is_finished != 1:
+            return False
+        if (attempt and task.settled_execution_attempt
+                and task.settled_execution_attempt != attempt):
+            return False
+        if (task.export_status == 'delivered'
+                and (attempt is None or task.export_attempt == attempt)):
+            return True
+        if task.export_status not in ('pending', 'failed'):
+            return False
+        if attempt and task.export_attempt and task.export_attempt != attempt:
+            return False
+        pending = task.export_pending_path
+        final_path = task.export_path
+        target_key = task.export_target_key or export_target_key(final_path)
+        from django.db.models import Q
+        peer_qs = (ScanTask.objects.filter(
+            Q(export_target_key=target_key) | Q(export_target_key=''))
+            .exclude(export_path='').exclude(pk=task.pk))
+        peers = [peer for peer in peer_qs
+                 if (peer.export_target_key == target_key
+                     or export_target_key(peer.export_path) == target_key)]
+
+        def _mark_failed(message):
+            ScanTask.objects.filter(pk=task.pk).exclude(
+                export_status='delivered').update(
+                export_status='failed', export_error=message[:500])
+
+        def _newer_export_owns_final(current_final_digest=''):
+            newer = [peer for peer in peers if peer.pk > task.pk]
+            if any(peer.export_status == 'delivered' for peer in newer):
+                return True
+            if current_final_digest:
+                for candidate in newer:
+                    if candidate.export_digest != current_final_digest:
+                        continue
+                    candidate_pending = candidate.export_pending_path
+                    if not candidate_pending or not os.path.isfile(candidate_pending):
+                        return True
+            return False
+
+        if not pending or not os.path.isfile(pending):
+            current_digest = (_file_sha256(final_path)
+                              if os.path.isfile(final_path) else '')
+            if (os.path.isfile(final_path) and task.export_digest
+                    and current_digest == task.export_digest
+                    and not _newer_export_owns_final(current_digest)):
+                updates = dict(
+                    export_status='delivered', export_pending_path='',
+                    export_error='', export_delivered_at=timezone.now())
+                if task.error_message and ('导出' in task.error_message
+                                           or '交付' in task.error_message):
+                    updates['error_message'] = ''
+                ScanTask.objects.filter(pk=task.pk).exclude(
+                    export_status='delivered').update(**updates)
+                return True
+            _mark_failed('候选导出文件不存在或已清理')
+            return False
+        if task.export_digest and _file_sha256(pending) != task.export_digest:
+            _mark_failed('候选导出文件校验值不匹配')
+            return False
+        try:
+            parent = os.path.dirname(final_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            if os.path.exists(final_path):
+                final_digest = _file_sha256(final_path)
+                if _newer_export_owns_final(final_digest):
+                    _mark_failed('目标路径已有更新的成功导出或待确认交付，拒绝覆盖')
+                    return False
+            os.replace(pending, final_path)
+        except Exception as exc:
+            _mark_failed(str(exc))
+            return False
+        # 若替换期间有更新任务进入待交付，让位于较新任务并触发其交付。
+        peers = [peer for peer in ScanTask.objects.filter(
+            Q(export_target_key=target_key) | Q(export_target_key=''))
+            .exclude(export_path='').exclude(pk=task.pk)
+            if (peer.export_target_key == target_key
+                or export_target_key(peer.export_path) == target_key)]
+        newer_pending = sorted([
+            peer for peer in peers
+            if peer.pk > task.pk and peer.is_finished == 1
+            and peer.export_status == 'pending'
+            and peer.export_pending_path
+            and os.path.isfile(peer.export_pending_path)
+        ], key=lambda peer: peer.pk)
+        if newer_pending:
+            handoff_task = newer_pending[-1]
+            ScanTask.objects.filter(pk=task.pk).exclude(
+                export_status='delivered').update(
+                export_status='failed', export_pending_path='',
+                export_error='已由较新任务接管交付')
+            return False
+        updates = dict(export_status='delivered', export_pending_path='',
+                       export_error='', export_delivered_at=timezone.now())
+        if task.error_message and ('导出' in task.error_message
+                                   or '交付' in task.error_message):
+            updates['error_message'] = ''
+        ScanTask.objects.filter(pk=task.pk).exclude(
+            export_status='delivered').update(**updates)
+        return True
+    finally:
+        lock.release()
+        if handoff_task is not None:
+            deliver_task_export(handoff_task.pk,
+                                handoff_task.export_attempt or None)
 
 
 def retry_task_export(task_id):
@@ -1027,4 +1164,14 @@ def retry_task_export(task_id):
     task = ScanTask.objects.filter(pk=int(task_id)).first()
     if not task:
         return False
-    return deliver_task_export(task.pk, task.export_attempt or None)
+    ok = deliver_task_export(task.pk, task.export_attempt or None)
+    if ok:
+        return True
+    task.refresh_from_db()
+    # 同一任务正在另一个进程/线程交付同一候选时，重试视为已进入交付序列；
+    # 最终确认仍由持有目标锁的交付流程完成。
+    if (task.is_finished == 1 and task.export_status == 'pending'
+            and task.export_pending_path
+            and os.path.isfile(task.export_pending_path)):
+        return True
+    return False
