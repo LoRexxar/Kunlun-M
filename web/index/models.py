@@ -609,6 +609,8 @@ class ScanTask(models.Model):
                 with transaction.atomic():
                     current = lock_task(self.pk)
                     reason = decide_project_change(current, self.project_id, update_fields)
+                    if current.project_id != row['project_id']:
+                        reason = '并发改属'
                     if reason:
                         self.refresh_from_db()
                         logger.warning('拒绝任务 %s 改属 %s', self.pk, reason)
@@ -724,6 +726,8 @@ def lock_task(pk):
 
 
 def decide_project_change(task, pid, fields, *, binding=False):
+    if task.project_id and not Project.objects.filter(pk=task.project_id).exists():
+        return '旧项目无效'
     if not pid or not Project.objects.filter(pk=pid).exists():
         return '目标项目无效'
     if not binding and (task.is_finished != 4 or not task.project_id or
@@ -747,7 +751,9 @@ def get_and_check_scantask_project_id(scantask_id):
     st = lock_task(scantask_id)
     if st.project_id:
         return st.project_id
-    pid = get_scantask_project_id_readonly(st)
+    identity = _stable_task_identity(st)
+    matches = list(Project.objects.select_for_update().filter(project_hash=md5(identity))[:2]) if identity else []
+    pid = matches[0].pk if len(matches)==1 and matches[0].project_identity in (None,'',identity) else 0
     if not pid or decide_project_change(st, pid, None, binding=True):
         return 0
     ScanTask.objects.filter(pk=st.pk).update(project_id=pid)
@@ -1320,16 +1326,13 @@ def _normalize_stage_params(params):
     return params
 
 
-def _assert_stage_owner(scan_task_id):
+def _assert_stage_owner(scan_task_id, task=None):
     if scan_task_id is None:
         return
-    current = (ScanTask.objects.filter(pk=int(scan_task_id))
-               .values_list('execution_attempt', 'is_finished').first())
-    if current is None:
-        raise RuntimeError('task does not exist')
-    owner, state = current
-    allowed, _decision = task_write_eligibility(
-        ScanTask(is_finished=state), 'stage')
+    if task is None:
+        task = ScanTask.objects.get(pk=scan_task_id)
+    owner = task.execution_attempt
+    allowed, _decision = task_write_eligibility(task, 'stage')
     if not allowed:
         raise RuntimeError('task is not writable')
     owner = owner or ''
@@ -1822,7 +1825,7 @@ def _publish_simple_stages(task, stages):
 
 
 @transaction.atomic
-def publish_task_results(scan_task_id, execution_attempt=None):
+def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=False):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
     if task is None:
@@ -1867,13 +1870,14 @@ def publish_task_results(scan_task_id, execution_attempt=None):
         if not installed:
             return 0
         raise
-    if apply_task_vendor_declarations(
-            scan_task_id, execution_attempt=execution_attempt,
-            expected_attempt=execution_attempt):
+    if not supplement:
+        if apply_task_vendor_declarations(
+                scan_task_id, execution_attempt=execution_attempt,
+                expected_attempt=execution_attempt):
+            ScanTask.objects.filter(pk=int(scan_task_id)).update(
+                vendor_declarations='[]', vendor_declaration_attempt='')
         ScanTask.objects.filter(pk=int(scan_task_id)).update(
-            vendor_declarations='[]', vendor_declaration_attempt='')
-    ScanTask.objects.filter(pk=int(scan_task_id)).update(
-        vendor_snapshot_valid=True)
+            vendor_snapshot_valid=True)
     if not stages:
         return 0
     chain_payloads = []

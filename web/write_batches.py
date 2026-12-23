@@ -1,17 +1,23 @@
 """按执行和业务批号登记，事务外准备，事务内一次写入完整回执。"""
+
 import hashlib
 import json
 import uuid
 from functools import wraps
 from django.db import transaction
 from django.db.models import Max
-from web.index.models import (TaskWriteBatch, TaskResultStage, lock_task,
-                              _normalize_stage_params, _assert_stage_owner,
-                              current_execution_attempt, publish_task_results)
+from web.index.models import (
+    TaskWriteBatch,
+    TaskResultStage,
+    lock_task,
+    _normalize_stage_params,
+    _assert_stage_owner,
+    publish_task_results,
+)
 
 
 def invalidate(pk):
-    TaskWriteBatch.objects.filter(task_id=pk).exclude(state='PUBLISHED').update(state='CANCELLED')
+    TaskWriteBatch.objects.filter(task_id=pk).exclude(state="PUBLISHED").update(state="CANCELLED")
 
 
 def digest(rows):
@@ -20,25 +26,33 @@ def digest(rows):
 
 def pending(pk, attempt):
     batches = TaskWriteBatch.objects.filter(task_id=pk, execution_attempt=attempt)
-    if batches.exclude(state__in=['READY','PUBLISHED']).exists():
+    if batches.exclude(state__in=["READY", "PUBLISHED"]).exists():
         return True
     stages = TaskResultStage.objects.filter(task_id=pk, published=False)
     if stages.filter(batch=None).exists():
         return True
     stages = stages.filter(execution_attempt=attempt)
-    if stages.exclude(execution_attempt=attempt, batch__state='READY', batch__task_id=pk,
-                      batch__execution_attempt=attempt).exists():
+    if stages.exclude(
+        execution_attempt=attempt,
+        batch__state="READY",
+        batch__task_id=pk,
+        batch__execution_attempt=attempt,
+    ).exists():
         return True
     grouped = {}
-    for bid, n, params, chain in stages.order_by('ordinal').values_list(
-            'batch_id','ordinal','params_json','chain_json'):
+    for bid, n, params, chain in stages.order_by("ordinal").values_list(
+        "batch_id", "ordinal", "params_json", "chain_json"
+    ):
         rows = grouped.setdefault(bid, [])
         if n != len(rows):
             return True
-        rows.append((json.loads(params),json.loads(chain)))
-    for batch in batches.filter(state='READY'):
+        nodes = json.loads(chain)
+        if not isinstance(nodes,list) or not all(isinstance(node,dict) for node in nodes):
+            raise ValueError('暂存关联格式无效')
+        rows.append((json.loads(params),nodes))
+    for batch in batches.filter(state="READY"):
         rows = grouped.get(batch.pk, [])
-        if len(rows)!=batch.expected_rows or digest(rows)!=batch.payload_digest:
+        if len(rows) != batch.expected_rows or digest(rows) != batch.payload_digest:
             return True
     return False
 
@@ -46,55 +60,79 @@ def pending(pk, attempt):
 @transaction.atomic
 def begin_batch(pk, producer, key, size):
     task = lock_task(pk)
-    _assert_stage_owner(pk)
-    attempt = task.execution_attempt or task.settled_execution_attempt or ''
+    _assert_stage_owner(pk, task)
+    attempt = task.execution_attempt or task.settled_execution_attempt or ""
     qs = TaskWriteBatch.objects.filter(task_id=pk, execution_attempt=attempt, producer=producer)
+    if task.is_finished == 1 and producer not in ("single", "supplement"):
+        # 已结束的生产入口只能核对旧批次。显式补录使用独立命名空间。
+        if producer == "scan" or (attempt and not qs.filter(batch_key=key, state="PUBLISHED").exists()):
+            raise RuntimeError("执行已结算，需显式补录")
     if key is None:
-        failed = qs.filter(state='FAILED').first()
-        key = failed.batch_key if failed else str(qs.count())
-    batch, created = qs.get_or_create(task_id=pk, execution_attempt=attempt,
-        producer=producer, batch_key=str(key), defaults=dict(expected_rows=size,owner=uuid.uuid4().hex))
-    if (size>=0 and batch.expected_rows != size) or (not created and batch.state in ('OPEN','CANCELLED')):
-        raise RuntimeError('批次冲突')
-    if batch.state=='FAILED':
-        batch.state, batch.owner = 'OPEN', uuid.uuid4().hex
-        batch.save(update_fields=['state','owner'])
+        failed = qs.filter(state="FAILED").first()
+        key = failed.batch_key if failed else f"auto:{qs.count()}"
+    batch = qs.filter(batch_key=str(key)).first()
+    created = batch is None
+    if created:
+        batch = TaskWriteBatch.objects.create(task_id=pk, execution_attempt=attempt,
+            producer=producer,batch_key=str(key),expected_rows=size,owner=uuid.uuid4().hex)
+    if (size >= 0 and batch.expected_rows != size) or (
+        not created and batch.state in ("OPEN", "CANCELLED")
+    ):
+        raise RuntimeError("批次冲突")
+    if batch.state == "FAILED":
+        batch.state, batch.owner = "OPEN", uuid.uuid4().hex
+        batch.save(update_fields=["state", "owner"])
     return batch
 
 
 @transaction.atomic
 def commit_batch(batch, rows):
     task = lock_task(batch.task_id)
-    _assert_stage_owner(task.pk)
+    _assert_stage_owner(task.pk, task)
     cur = TaskWriteBatch.objects.select_for_update().get(pk=batch.pk)
-    if (cur.owner!=batch.owner or cur.expected_rows not in (-1,len(rows)) or
-            cur.execution_attempt!=(task.execution_attempt or task.settled_execution_attempt or '')):
-        raise RuntimeError('批次归属冲突')
+    if (
+        cur.owner != batch.owner
+        or cur.expected_rows not in (-1, len(rows))
+        or cur.execution_attempt != (task.execution_attempt or task.settled_execution_attempt or "")
+    ):
+        raise RuntimeError("批次归属冲突")
     checksum = digest(rows)
-    if cur.state in ('READY','PUBLISHED') and cur.payload_digest==checksum:
-        return list(cur.taskresultstage_set.order_by('ordinal'))
-    if cur.state!='OPEN':
-        raise RuntimeError('批次载荷冲突')
-    last = TaskResultStage.objects.filter(task_id=task.pk).aggregate(n=Max('sequence'))['n'] or 0
-    items = [TaskResultStage(task_id=task.pk, execution_attempt=cur.execution_attempt,
-             batch=cur, ordinal=n, sequence=last+n+1, params_json=json.dumps(params,default=str),
-             chain_json=json.dumps(chain,default=str)) for n,(params,chain) in enumerate(rows)]
-    TaskResultStage.objects.bulk_create(items,batch_size=100)
+    if cur.state in ("READY", "PUBLISHED") and cur.payload_digest == checksum:
+        return list(cur.taskresultstage_set.order_by("ordinal"))
+    if cur.state != "OPEN":
+        raise RuntimeError("批次载荷冲突")
+    last = TaskResultStage.objects.filter(task_id=task.pk).aggregate(n=Max("sequence"))["n"] or 0
+    items = [
+        TaskResultStage(
+            task_id=task.pk,
+            execution_attempt=cur.execution_attempt,
+            batch=cur,
+            ordinal=n,
+            sequence=last + n + 1,
+            params_json=json.dumps(params, default=str),
+            chain_json=json.dumps(chain, default=str),
+        )
+        for n, (params, chain) in enumerate(rows)
+    ]
+    if cur.producer=='single' and len(items)==1:
+        items[0].save(force_insert=True)
+    else:
+        TaskResultStage.objects.bulk_create(items, batch_size=100)
     cur.expected_rows = len(rows)
-    cur.state, cur.payload_digest = 'READY', checksum
-    cur.save(update_fields=['state','payload_digest','expected_rows'])
-    if task.is_finished==1:
-        publish_task_results(task.pk)
+    cur.state, cur.payload_digest = "READY", checksum
+    cur.save(update_fields=["state", "payload_digest", "expected_rows"])
+    if task.is_finished == 1:
+        publish_task_results(task.pk, supplement=True)
     return items
 
 
 def write_batch(pk, producer, key, size, prepare):
-    batch = begin_batch(pk,producer,key,size)
+    batch = begin_batch(pk, producer, key, size)
     try:
-        rows = [(_normalize_stage_params(p), chain) for p,chain in prepare()]
+        rows = [(_normalize_stage_params(p), chain) for p, chain in prepare()]
         return commit_batch(batch, rows)
     except BaseException:
-        TaskWriteBatch.objects.filter(pk=batch.pk,owner=batch.owner,state='OPEN').update(state='FAILED')
+        TaskWriteBatch.objects.filter(pk=batch.pk, owner=batch.owner, state="OPEN").update(state="FAILED")
         raise
 
 
@@ -102,13 +140,16 @@ def producing(fn):
     @wraps(fn)
     def run(target_directory, a_sid=None, *args, **kwargs):
         if not a_sid:
-            return fn(target_directory,a_sid,*args,**kwargs)
-        batch = begin_batch(a_sid,fn.__name__,'producer',0)
+            return fn(target_directory, a_sid, *args, **kwargs)
+        batch = begin_batch(a_sid, fn.__name__, "producer", 0)
         try:
-            result = fn(target_directory,a_sid,*args,**kwargs)
-            commit_batch(batch,[])
+            result = fn(target_directory, a_sid, *args, **kwargs)
+            commit_batch(batch, [])
             return result
         except BaseException:
-            TaskWriteBatch.objects.filter(pk=batch.pk,owner=batch.owner,state='OPEN').update(state='FAILED')
+            TaskWriteBatch.objects.filter(pk=batch.pk, owner=batch.owner, state="OPEN").update(
+                state="FAILED"
+            )
             raise
+
     return run

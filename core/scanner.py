@@ -4108,7 +4108,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                == os.path.realpath(php_entry_file) else 'other')
         decision_log.append(detail)
     persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
-                    vertices=occurrence_vertices, source_files=source_files,
+                    vertices=occurrence_vertices, source_files=source_files, batch_key='graph:0',
                     save_result=check_update_or_new_scanresult)
 
     graph_required = any(lang_rules.values())

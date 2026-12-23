@@ -93,8 +93,9 @@ class ResultPublicationTests(TestCase):
         self.assertEqual(self.api(self.bad)['code'], 403)
         self.assertEqual(self.detail(self.bad, result.pk)['code'], 403)
         self.assertEqual(self.export(self.bad).status_code, 409)
-        self.assertEqual(TaskResultStage.objects.filter(task_id=self.bad.pk).count(), 1)
-        self.assertFalse(TaskResultStage.objects.get(task_id=self.bad.pk).published)
+        from web.index.models import TaskWriteBatch
+        self.assertEqual(TaskResultStage.objects.filter(task_id=self.bad.pk).count(), 0)
+        self.assertEqual(TaskWriteBatch.objects.get(task_id=self.bad.pk).state, 'FAILED')
         self.assertEqual(TaintChain.objects.filter(scan_task=self.bad.pk).count(), 0)
 
     def test_publish_failure_rolls_back_whole_task(self):
