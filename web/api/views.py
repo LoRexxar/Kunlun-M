@@ -30,6 +30,8 @@ from web.task_results import SCOPE_NOTE, analysis_fields, current_analyses, task
 from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
 from Kunlun_M.settings import LOGS_PATH
+from web.status_contract import (task_status_counts, rule_level_name,
+                                 LEVEL_ORDER)
 
 
 def _get_cached_session(scan_id):
@@ -718,42 +720,41 @@ class StatsApiView(View):
             .order_by('-count')
         )
 
-        # 漏洞按等级分布 — 通过 join Rules 获取 level
-        level_map = {0: '信息', 1: '低危', 2: '低危', 3: '中危', 4: '中危', 5: '高危', 6: '高危', 7: '高危', 8: '高危', 9: '高危', 10: '严重'}
+        # 漏洞按等级分布：与详情/全局筛选共用 VUL_LEVEL 映射，缺失/越界为未知。
         rules = {str(r.svid): r.level for r in Rules.objects.all()}
-        vuls = ScanResultTask.objects.filter(is_active=1).only('cvi_id')
-        level_dist = {'高危': 0, '中危': 0, '低危': 0, '信息': 0}
-        for v in vuls:
-            lv = rules.get(v.cvi_id, 5)
-            level_name = level_map.get(lv, '中危')
+        level_dist = {name: 0 for name in LEVEL_ORDER}
+        for cvi_id in ScanResultTask.objects.filter(
+                is_active=1).values_list('cvi_id', flat=True):
+            level_name = rule_level_name(rules.get(cvi_id))
             level_dist[level_name] = level_dist.get(level_name, 0) + 1
 
         # 任务状态分布
         tasks = ScanTask.objects.all()
-        task_status = {
-            'success': tasks.filter(is_finished=1).count(),
-            'running': tasks.filter(is_finished=2).count(),
-            'failed': tasks.filter(is_finished=0).count(),
-            'pending': tasks.filter(is_finished=3).count(),
-        }
+        task_status = task_status_counts(tasks)
 
-        # 最近 7 天扫描量
+        # 最近七个自然日：以应用时区的今天为末日，含今天及前六天。
+        from datetime import datetime, time as dt_time, timedelta
         from django.db.models.functions import TruncDate
-        from django.utils import timezone as tz
-        seven_days_ago = tz.now() - tz.timedelta(days=7)
-        daily_tasks = list(
-            tasks.filter(created_at__gte=seven_days_ago)
-            .annotate(date=TruncDate('created_at'))
+        current_tz = timezone.get_current_timezone()
+        today = timezone.localtime(timezone.now()).date()
+        start = today - timedelta(days=6)
+        start_dt = timezone.make_aware(
+            datetime.combine(start, dt_time.min), current_tz)
+        end_dt = start_dt + timedelta(days=7)
+        counts_by_date = {
+            row['date']: row['count']
+            for row in tasks.filter(
+                created_at__gte=start_dt, created_at__lt=end_dt)
+            .annotate(date=TruncDate(
+                'created_at', tzinfo=current_tz))
             .values('date').annotate(count=Count('id'))
-            .order_by('date')
-        )
-        # 补齐空白天数
-        daily_map = {str(d['date']): d['count'] for d in daily_tasks}
-        for i in range(7):
-            d = (seven_days_ago + tz.timedelta(days=i)).strftime('%Y-%m-%d')
-            if d not in daily_map:
-                daily_tasks.append({'date': d, 'count': 0})
-        daily_tasks.sort(key=lambda x: str(x['date']))
+        }
+        daily_tasks = [
+            {'date': (start + timedelta(days=offset)).isoformat(),
+             'count': counts_by_date.get(
+                 start + timedelta(days=offset), 0)}
+            for offset in range(7)
+        ]
 
         return JsonResponse({
             "code": 200,

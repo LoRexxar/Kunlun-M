@@ -17,6 +17,7 @@ from django.views.generic import TemplateView
 from django.views import View
 from django.shortcuts import render, redirect
 from django.db.models import Count
+from django.core.paginator import Paginator
 
 from Kunlun_M.const import VENDOR_VUL_LEVEL
 
@@ -32,30 +33,19 @@ class VendorListView(TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super(VendorListView, self).get_context_data(**kwargs)
-        vendor_count = ProjectVendors.objects.all().count()
-
-        if 'p' in self.request.GET:
-            page = int(self.request.GET['p'])
-        else:
-            page = 1
-
-        # check page
-        if page*100 > vendor_count:
-            page = 1
-
-        rows = ProjectVendors.objects.all()[(page-1)*100: page*100]
-
+        rows = ProjectVendors.objects.all().order_by('id')
+        paginator = Paginator(rows, 100)
+        page_obj = paginator.get_page(self.request.GET.get('p', 1))
+        rows = list(page_obj.object_list)
         context['vendors'] = rows
-
-        context['page'] = page
-        max_page = vendor_count / 100 if vendor_count % 100 == 0 else (vendor_count / 100)+1
-        context['max_page'] = int(max_page)
-        context['page_range'] = range(int(max_page))[1:]
-
-        for row in context['vendors']:
-            project = Project.objects.filter(id=row.project_id).first()
-
-            row.project_name = project.project_name if project else '-'
+        context['page'] = page_obj.number
+        context['max_page'] = paginator.num_pages
+        context['page_range'] = list(paginator.page_range)
+        project_ids = {row.project_id for row in rows}
+        names = dict(Project.objects.filter(
+            id__in=project_ids).values_list('id', 'project_name'))
+        for row in rows:
+            row.project_name = names.get(row.project_id, '-')
 
         return context
 
@@ -66,25 +56,14 @@ class VendorVulnListView(TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super(VendorVulnListView, self).get_context_data(**kwargs)
-        vendor_vulns_count = VendorVulns.objects.all().count()
-
-        if 'p' in self.request.GET:
-            page = int(self.request.GET['p'])
-        else:
-            page = 1
-
-        # check page
-        if page*100 > vendor_vulns_count:
-            page = 1
-
-        rows = VendorVulns.objects.all()[(page-1)*100: page*100]
-
+        rows = VendorVulns.objects.all().order_by('id')
+        paginator = Paginator(rows, 100)
+        page_obj = paginator.get_page(self.request.GET.get('p', 1))
+        rows = list(page_obj.object_list)
         context['vendorvulns'] = rows
-
-        context['page'] = page
-        max_page = vendor_vulns_count / 100 if vendor_vulns_count % 100 == 0 else (vendor_vulns_count / 100)+1
-        context['max_page'] = int(max_page)
-        context['page_range'] = range(int(max_page))[1:]
+        context['page'] = page_obj.number
+        context['max_page'] = paginator.num_pages
+        context['page_range'] = list(paginator.page_range)
 
         for vendorvul in context['vendorvulns']:
             vendorvul.severity = VENDOR_VUL_LEVEL[vendorvul.severity]
