@@ -651,6 +651,14 @@ def import_project(archive_path, force=False):
             result_fields = {f.name for f in ScanResultTask._meta.fields}
             results_imported = 0
             imported_results = {}
+            analyses_backfilled = 0
+            explicit_analysis_pairs = set()
+            for a_data in analyses_data:
+                af = _dict_to_model_fields(a_data)
+                arid = af.get('result_id', af.get('result'))
+                atid = af.get('task_id', 0) or 0
+                if arid is not None:
+                    explicit_analysis_pairs.add((int(arid), int(atid)))
             for r_data in results_data:
                 if any(r_data.get(k) for k in (
                         'ai_verdict', 'ai_source_task_id', 'ai_evidence_version',
@@ -716,6 +724,42 @@ def import_project(archive_path, force=False):
                         imported_results[int(old_rid)] = existing_result
                         reused_result_old_ids.add(int(old_rid))
                         results_imported += 1
+                        mapped_scan = scan_id_map.get(
+                            int(old_scan_id) if old_scan_id else 0, 0)
+                        source_analysis = fields.get('result_type') or ''
+                        source_unconfirm = bool(fields.get('is_unconfirm'))
+                        pair = (int(old_rid),
+                                int(old_scan_id) if old_scan_id else 0)
+                        explicit_here = pair in explicit_analysis_pairs or any(
+                            rid == pair[0] and tid == 0
+                            for rid, tid in explicit_analysis_pairs)
+                        if mapped_scan and not explicit_here:
+                            if (exact_identity and source_analysis
+                                    and source_analysis != MULTIPLE_ANALYSES):
+                                exists = ResultAnalysis.objects.filter(
+                                    result_id=existing_result.id,
+                                    task_id=mapped_scan,
+                                    analysis=source_analysis,
+                                    is_unconfirm=source_unconfirm).exists()
+                                if not exists:
+                                    ResultAnalysis.objects.create(
+                                        result_id=existing_result.id,
+                                        task_id=mapped_scan,
+                                        analysis=source_analysis,
+                                        is_unconfirm=source_unconfirm)
+                                    analyses_backfilled += 1
+                            else:
+                                missing_evidence.append({
+                                    'result_id': existing_result.id,
+                                    'task_id': mapped_scan,
+                                    'reason': '源任务单值说明缺少明细行且身份不足，未补造',
+                                })
+                        elif not mapped_scan and not explicit_here:
+                            missing_evidence.append({
+                                'result_id': existing_result.id,
+                                'task_id': mapped_scan,
+                                'reason': '缺少对应任务映射，源任务说明未补造',
+                            })
                         continue
                 # 映射到新的 ID
                 fields['scan_project_id'] = new_project_id
@@ -1140,6 +1184,7 @@ def import_project(archive_path, force=False):
             "results_imported": results_imported if 'results_imported' in dir() else 0,
         "analyses_expected": len(analyses_data),
         "analyses_imported": analyses_imported if 'analyses_imported' in dir() else 0,
+        "analyses_backfilled": analyses_backfilled if 'analyses_backfilled' in dir() else 0,
             "ai_triages_expected": len(ai_triages_data),
             "ai_triages_imported": ai_triages_imported if 'ai_triages_imported' in dir() else 0,
             "newevilfuncs_imported": len(newevilfuncs_data),
