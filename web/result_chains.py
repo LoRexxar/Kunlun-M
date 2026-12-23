@@ -4,15 +4,15 @@ from itertools import groupby
 import json
 
 from django.db.models import Max, Q
-from django.db import transaction
+from django.db import connection, transaction
 
-from web.index.models import TaintChain, TaskResultStage
+from web.index.models import TaintChain, TaskResultStage, ScanResultTask, lock_task
 from web.index.models import (ScanTask, current_execution_attempt,
                               task_write_eligibility)
 
 
 def append_stage_chain(task_id, stage_id, rows):
-    from web.index.models import lock_task, _assert_stage_owner, TaskWriteBatch
+    from web.index.models import _assert_stage_owner, TaskWriteBatch
     from web.write_batches import digest
     with transaction.atomic():
         lock_task(task_id)
@@ -27,6 +27,18 @@ def append_stage_chain(task_id, stage_id, rows):
         if all(r.chain_json for r in items):
             checksum = digest([(json.loads(r.params_json),json.loads(r.chain_json)) for r in items])
             TaskWriteBatch.objects.filter(pk=stage.batch_id).update(state='READY',payload_digest=checksum)
+
+
+def _has_receipt(task, result_id, *, lock=False):
+    results = ScanResultTask.objects.filter(pk=result_id, scan_project_id=task.project_id)
+    if lock:
+        results = results.select_for_update()
+    result = results.only('scan_task_id').first()
+    if result is None:
+        return False
+    return result.scan_task_id == task.pk or TaskResultStage.objects.filter(
+        task_id=task.pk, published_result_id=result.pk, published=True,
+        execution_attempt=task.settled_execution_attempt or '').exists()
 
 
 class ChainWriter:
@@ -59,27 +71,28 @@ class ChainWriter:
             return append_stage_chain(self.task_id,result_id,rows)
         if not rows:
             return
-        with transaction.atomic():
-            from web.index.models import lock_task, ScanResultTask
-            task = lock_task(self.task_id)
-            if task is not None:
-                allowed, _decision = task_write_eligibility(task, 'stage')
-                if not allowed:
-                    raise RuntimeError('task is not writable for chain')
-                owner = task.execution_attempt or ''
-                context_attempt = current_execution_attempt(self.task_id)
-                if owner and context_attempt != owner:
-                    raise RuntimeError(
-                        'stale execution attempt cannot write chain')
-                if not owner and context_attempt:
-                    raise RuntimeError('execution no longer owns task')
-            result = ScanResultTask.objects.select_for_update().filter(
-                pk=result_id, scan_project_id=task.project_id).first()
-            if not result or task.is_finished != 1:
+        if connection.vendor == 'sqlite':
+            # SQLite 锁任务需要一次写入。先只读排除无凭证请求，锁内仍须重新核对。
+            observed = ScanTask.objects.filter(pk=self.task_id).only(
+                'project_id', 'is_finished', 'settled_execution_attempt').first()
+            if observed is None or (observed.is_finished == 1 and not _has_receipt(observed, result_id)):
                 return False
-            if result.scan_task_id != task.pk and not TaskResultStage.objects.filter(
-                    task_id=task.pk, published_result_id=result.pk, published=True,
-                    execution_attempt=task.settled_execution_attempt or '').exists():
+        with transaction.atomic():
+            try:
+                task = lock_task(self.task_id)
+            except ScanTask.DoesNotExist:
+                return False
+            allowed, _decision = task_write_eligibility(task, 'stage')
+            if not allowed:
+                raise RuntimeError('task is not writable for chain')
+            owner = task.execution_attempt or ''
+            context_attempt = current_execution_attempt(self.task_id)
+            if owner and context_attempt != owner:
+                raise RuntimeError(
+                    'stale execution attempt cannot write chain')
+            if not owner and context_attempt:
+                raise RuntimeError('execution no longer owns task')
+            if task.is_finished != 1 or not _has_receipt(task, result_id, lock=True):
                 return False
             last = TaintChain.objects.filter(scan_task=task.pk,vul_result=result.pk
                                              ).aggregate(n=Max('chain_index'))['n']

@@ -1,7 +1,9 @@
 """使用 Django 测试库验证已生成记录的持久化和页面读取。"""
 from types import SimpleNamespace
 
+from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from web.index.models import Project, ScanResultTask, ScanTask, TaintChain, TaskResultStage
 from web.result_chains import ChainWriter, chain_map, chain_summary
@@ -39,8 +41,11 @@ class ResultChainTests(TestCase):
                     task_result_counts([1, 2, 3]),
                     [task_rows(task) for task in ScanTask.objects.order_by('pk')])
         before = snapshot()
-        self.assertIs(ChainWriter(task_id, context).append(
-            result_id, [('记录', '不应写入', 'a', 1)]), False)
+        with CaptureQueriesContext(connection) as queries:
+            self.assertIs(ChainWriter(task_id, context).append(
+                result_id, [('记录', '不应写入', 'a', 1)]), False)
+        self.assertEqual([q['sql'] for q in queries if q['sql'].lstrip().upper().startswith(
+            ('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))], [])
         self.assertEqual(snapshot(), before)
 
     def test_missing_task_rejected(self):
