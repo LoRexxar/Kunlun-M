@@ -1044,6 +1044,7 @@ def deliver_task_export(task_id, attempt=None):
         # 另一个进程正在交付同一目标；保留待交付状态，等待后续显式重试。
         return False
     handoff_task = None
+    handoff_succeeded = False
     try:
         task = ScanTask.objects.filter(pk=int(task_id)).first()
         if not task:
@@ -1137,13 +1138,7 @@ def deliver_task_export(task_id, attempt=None):
             and peer.export_pending_path
             and os.path.isfile(peer.export_pending_path)
         ], key=lambda peer: peer.pk)
-        if newer_pending:
-            handoff_task = newer_pending[-1]
-            ScanTask.objects.filter(pk=task.pk).exclude(
-                export_status='delivered').update(
-                export_status='failed', export_pending_path='',
-                export_error='已由较新任务接管交付')
-            return False
+        # 先按实际替换结果确认本次交付；后继失败时当前任务仍是有效交付。
         updates = dict(export_status='delivered', export_pending_path='',
                        export_error='', export_delivered_at=timezone.now())
         if task.error_message and ('导出' in task.error_message
@@ -1151,12 +1146,23 @@ def deliver_task_export(task_id, attempt=None):
             updates['error_message'] = ''
         ScanTask.objects.filter(pk=task.pk).exclude(
             export_status='delivered').update(**updates)
+        if newer_pending:
+            handoff_task = newer_pending[-1]
+            return True
+        # 较新任务接管成功后，同目标更早的已交付记录不再对应当前成品。
+        for peer in peers:
+            if peer.pk < task.pk and peer.export_status == 'delivered':
+                ScanTask.objects.filter(pk=peer.pk).update(
+                    export_status='failed', export_error='已由较新任务接管交付')
         return True
     finally:
         lock.release()
         if handoff_task is not None:
-            deliver_task_export(handoff_task.pk,
-                                handoff_task.export_attempt or None)
+            handoff_succeeded = deliver_task_export(
+                handoff_task.pk, handoff_task.export_attempt or None)
+            if handoff_succeeded:
+                ScanTask.objects.filter(pk=task_id).update(
+                    export_status='failed', export_error='已由较新任务接管交付')
 
 
 def retry_task_export(task_id):

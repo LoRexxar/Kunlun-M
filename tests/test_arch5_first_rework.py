@@ -168,6 +168,44 @@ class DeliveryCommitBoundaryTests(TransactionTestCase):
             with open(path2, 'rb') as fh:
                 self.assertEqual(fh.read(), b'new')
 
+    def test_failed_successor_keeps_current_delivered_and_retries(self):
+        with TemporaryDirectory() as td:
+            path = os.path.join(td, 'handoff.csv')
+            first, first_token = self.pending('甲', path, b'first')
+            second, second_token = self.pending('乙', path, b'second')
+            native_replace = os.replace
+            calls = []
+
+            def hook(a, b):
+                if not calls:
+                    calls.append('first')
+                    self.assertTrue(life.settle_success(
+                        second.pk, second_token).ok)
+                elif len(calls) == 1:
+                    calls.append('successor-fail')
+                    raise PermissionError('模拟后继交付失败')
+                else:
+                    calls.append('successor-retry')
+                    return native_replace(a, b)
+                return native_replace(a, b)
+
+            with patch.object(export.os, 'replace', side_effect=hook):
+                self.assertTrue(life.settle_success(
+                    first.pk, first_token).ok)
+            first.refresh_from_db()
+            second.refresh_from_db()
+            self.assertEqual(first.export_status, 'delivered')
+            self.assertEqual(first.export_digest, export._file_sha256(path))
+            self.assertIn(second.export_status, ('failed', 'pending'))
+            self.assertTrue(os.path.isfile(second.export_pending_path))
+            self.assertTrue(export.retry_task_export(second.pk))
+            second.refresh_from_db()
+            first.refresh_from_db()
+            self.assertEqual(second.export_status, 'delivered')
+            self.assertEqual(second.export_digest, export._file_sha256(path))
+            self.assertEqual(open(path, 'rb').read(), b'second')
+            self.assertEqual(first.export_status, 'failed')
+
 
 class HistoryAndListTests(TestCase):
     def test_task_list_counts_match_task_rows_and_active_filter(self):
