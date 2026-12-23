@@ -382,6 +382,10 @@ class TwoDatabaseIdentityTests(TestCase):
                                 ScanTask.objects.filter(
                                     project_id=result['new_project_id']).count()))
                 self.assertEqual(seq, [(pid, 1), (pid, 2), (pid, 2)])
+                imported_ids = sorted(ScanTask.objects.filter(
+                    project_id=pid).values_list('pk', flat=True))
+                self.assertEqual(self.versions(pid),
+                                 [['5', imported_ids[1]]])
                 local = self.create_task('外库', '2', pid)
                 self.assertEqual(self.versions(pid), [['2', local.pk]])
                 # 晚到旧包不得把目标库较新声明回退。
@@ -393,6 +397,54 @@ class TwoDatabaseIdentityTests(TestCase):
                 self.assertEqual(self.versions(pid), [['2', local.pk]])
                 self.assertEqual(ScanTask.objects.filter(
                     project_id=pid).count(), 3)
+
+    def test_late_foreign_archives_do_not_override_newer_local_task(self):
+        from core import import_export as ie
+        with TemporaryDirectory() as td:
+            ws = os.path.join(td, 'ws')
+            os.makedirs(ws)
+            with patch.object(ie, 'WORKSPACE_ROOT', ws):
+                with transaction.atomic():
+                    ScanTask.objects.create(
+                        pk=98, task_name='填充', target_path='填充',
+                        parameter_config='[]', is_finished=1)
+                    a = self.create_task('外库', '7')
+                    pack_raw = ie.export_project(a.project_id, output_dir=td)
+                    pack = os.path.join(td, '甲.tar.gz')
+                    shutil.copyfile(pack_raw, pack)
+                    self.create_task('外库', '5', a.project_id)
+                    allpkg_raw = ie.export_project(a.project_id, output_dir=td)
+                    allpkg = os.path.join(td, '甲乙.tar.gz')
+                    shutil.copyfile(allpkg_raw, allpkg)
+                    transaction.set_rollback(True)
+                local = self.create_task('外库', '2')
+                pid = local.project_id
+                for archive in (pack, allpkg):
+                    report = ie.import_project(archive, force=True)
+                    self.assertEqual(report['new_project_id'], pid)
+                    self.assertEqual(self.versions(pid), [['2', local.pk]])
+                # 去掉任务时间证据的旧包不能凭导入时编号覆盖当前版本。
+                extracted = os.path.join(td, 'extracted')
+                os.makedirs(extracted)
+                with tarfile.open(allpkg, 'r:gz') as tar:
+                    tar.extractall(extracted)
+                tasks_path = os.path.join(extracted, 'db', 'scantasks.json')
+                with open(tasks_path, encoding='utf8') as fh:
+                    tasks_data = json.load(fh)
+                for item in tasks_data:
+                    item.pop('created_at', None)
+                    item.pop('finished_at', None)
+                    item.pop('ordering_time_valid', None)
+                with open(tasks_path, 'w', encoding='utf8') as fh:
+                    json.dump(tasks_data, fh, ensure_ascii=False)
+                from web.index.models import ImportTaskMap
+                ImportTaskMap.objects.filter(project_id=pid).delete()
+                tampered = os.path.join(td, 'no-time.tar.gz')
+                with tarfile.open(tampered, 'w:gz') as tar:
+                    for entry in os.listdir(extracted):
+                        tar.add(os.path.join(extracted, entry), arcname=entry)
+                ie.import_project(tampered, force=True)
+                self.assertEqual(self.versions(pid), [['2', local.pk]])
 
     def test_vendor_without_source_task_mapping_is_reported_not_adopted(self):
         from core import import_export as ie
