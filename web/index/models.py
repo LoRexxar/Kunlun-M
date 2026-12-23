@@ -251,6 +251,11 @@ class ProjectVendors(models.Model):
         super().save(*args, **kwargs)
 
 
+def project_vendor_from_snapshot(snapshot):
+    return _upsert_project_vendor(snapshot.project_id, snapshot.name, snapshot.version,
+                                  snapshot.language, snapshot.source, snapshot.ext, snapshot.task_id)
+
+
 def vendor_identity(project_id, name, language, source):
     return int(project_id), name, language, (source or '').strip()
 
@@ -381,43 +386,17 @@ def _upsert_project_vendor(project_id, name, version, language, source=None,
     source = (source or '').strip()
     vendor = find_vendor(project_id,name,language,source)
     if vendor:
-        changed = False
-        if source_task_id:
-            existing_published = int(vendor.published_task_id or 0)
-            incoming_task = ScanTask.objects.filter(
-                pk=int(source_task_id)).first()
-            incoming_at = task_run_time(incoming_task)
-            if existing_published and existing_published != int(source_task_id):
-                existing_at = vendor.published_run_at
-                if existing_at is None:
-                    existing_task = ScanTask.objects.filter(
-                        pk=existing_published).first()
-                    existing_at = task_run_time(existing_task)
-                if incoming_at is None or existing_at is None:
-                    return True
-                if incoming_at <= existing_at:
-                    return True
-            if vendor.published_task_id != int(source_task_id):
-                vendor.published_task_id = int(source_task_id)
-                changed = True
-            if incoming_at is not None and vendor.published_run_at != incoming_at:
-                vendor.published_run_at = incoming_at
-                changed = True
-        if vendor.version != version and version != 'unknown':
-            logger.debug("[Vendors] Component {} update to version {}".format(name, version))
-            vendor.version = version
-            changed = True
-        if source and not vendor.source:
-            vendor.source = source
-            changed = True
-        if ext and not vendor.ext:
-            vendor.ext = ext
-            changed = True
-        if changed:
-            try:
-                vendor.save()
-            except IntegrityError:
-                logger.warn("[Model Save] vendor model not changed")
+        if vendor.published_task_id and not source_task_id:
+            return False
+        incoming = task_run_time(ScanTask.objects.filter(pk=source_task_id).first()) if source_task_id else None
+        if vendor.published_task_id and vendor.published_task_id != source_task_id:
+            previous = vendor.published_run_at
+            if not incoming or not previous or incoming <= previous:
+                logger.warning('组件来源较早或时间不可比较，保留当前值')
+                return False
+        vendor.version, vendor.ext = version, ext
+        vendor.published_task_id, vendor.published_run_at = source_task_id, incoming
+        vendor.save(update_fields=['version','ext','published_task_id','published_run_at'])
     else:
         v = ProjectVendors(project_id=project_id, name=name, version=version,
                            language=language, source=source or None, ext=ext,
@@ -458,15 +437,16 @@ def apply_task_vendor_declarations(task_id, execution_attempt=None,
         if not isinstance(item, dict) or not item.get('name'):
             continue
         source_norm = (item.get('source') or '').strip() or None
-        _upsert_project_vendor(
-            task.project_id, item.get('name'), item.get('version'),
-            item.get('language') or '', source_norm, item.get('ext'),
-            source_task_id=task.pk)
-        TaskVendorSnapshot.objects.update_or_create(
-            task_id=task.pk, project_id=task.project_id,
-            name=item.get('name'), language=item.get('language') or '',
-            source=source_norm,
-            defaults={'version': item.get('version'), 'ext': item.get('ext')})
+        name, language = item['name'], item.get('language') or ''
+        snapshot = find_vendor(task.project_id,name,language,source_norm,task.pk)
+        if snapshot:
+            if (snapshot.version,snapshot.ext)!=(item.get('version'),item.get('ext')):
+                raise ValueError('同任务组件快照冲突')
+        else:
+            snapshot = TaskVendorSnapshot.objects.create(
+                task_id=task.pk,project_id=task.project_id,name=name,language=language,
+                source=source_norm,version=item.get('version'),ext=item.get('ext'))
+        project_vendor_from_snapshot(snapshot)
         applied += 1
     if applied:
         ScanTask.objects.filter(pk=task.pk).update(

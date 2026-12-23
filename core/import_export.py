@@ -1980,112 +1980,6 @@ def import_project(archive_path, force=False):
 
             logger.info("[IMPORT]   Imported {} newevilfuncs".format(len(newevilfuncs_data)))
 
-            # 5d. 导入 vendors
-            seen_vendor_ids = set()
-            for v_data in vendors_data:
-                vendors_processed += 1
-                raw_vendor = v_data if isinstance(v_data, dict) else {}
-                source_has_published_field = 'published_task_id' in raw_vendor
-                fields = _dict_to_model_fields(v_data)
-                old_vid = fields.pop('id', None)
-                if old_vid is not None:
-                    try:
-                        old_vid_key = int(old_vid)
-                    except (TypeError, ValueError):
-                        old_vid_key = None
-                    if old_vid_key is not None:
-                        if old_vid_key in seen_vendor_ids:
-                            missing_evidence.append({
-                                'vendor_id': old_vid_key,
-                                'reason': '归档组件分节出现重复主键，未冒认为不同记录',
-                            })
-                            continue
-                        seen_vendor_ids.add(old_vid_key)
-                old_published = fields.pop('published_task_id', 0) or 0
-                fields['project_id'] = new_project_id
-                fields['hash'] = ''  # 让 save() 重新计算
-                mapped_published = 0
-                if old_published:
-                    try:
-                        old_published_int = int(old_published)
-                    except (TypeError, ValueError):
-                        old_published_int = 0
-                    if old_published_int:
-                        mapped_task = scan_id_map.get(old_published_int)
-                        if mapped_task:
-                            mapped_published = int(mapped_task)
-                            if mapped_task in conflict_task_new_ids:
-                                missing_evidence.append({
-                                    'vendor': fields.get('name'),
-                                    'new_task_id': mapped_task,
-                                    'reason': '组件发布来源任务处于终态冲突，未修改本地组件',
-                                })
-                                continue
-                        else:
-                            missing_evidence.append({
-                                'vendor': fields.get('name'),
-                                'old_published_task_id': old_published_int,
-                                'reason': '归档组件发布任务缺少本地映射，未冒认同号任务',
-                            })
-                fields['published_task_id'] = mapped_published
-                incoming_run_at = None
-                if mapped_published:
-                    incoming_run_at = task_run_time(ScanTask.objects.filter(
-                        pk=mapped_published).first())
-                fields['published_run_at'] = incoming_run_at
-                from web.index.models import find_vendor
-                fields['source'] = (fields.get('source') or '').strip() or None
-                existing_vendor = find_vendor(new_project_id,fields['name'],fields['language'],fields['source'])
-                if existing_vendor is not None:
-                    # 旧包没有发布来源字段时，不覆盖本地可能更新的现有声明。
-                    if not source_has_published_field or not mapped_published:
-                        continue
-                    existing_published = int(
-                        existing_vendor.published_task_id or 0)
-                    if existing_published:
-                        if existing_published == mapped_published:
-                            continue
-                        existing_at = existing_vendor.published_run_at
-                        if existing_at is None:
-                            existing_at = task_run_time(
-                                ScanTask.objects.filter(
-                                    pk=existing_published).first())
-                        if (incoming_run_at is None or existing_at is None
-                                or incoming_run_at <= existing_at):
-                            # 时间不可比、同时间或晚到旧包不得回退当前声明。
-                            continue
-                    else:
-                        # 旧记录无发布来源时，仅在时间有依据时允许首次接管。
-                        if incoming_run_at is None:
-                            continue
-                    changed = False
-                    version = fields.get('version')
-                    if version != 'unknown' and existing_vendor.version != version:
-                        existing_vendor.version = version
-                        changed = True
-                    if fields.get('ext') and not existing_vendor.ext:
-                        existing_vendor.ext = fields.get('ext')
-                        changed = True
-                    if (existing_vendor.published_task_id != mapped_published):
-                        existing_vendor.published_task_id = mapped_published
-                        changed = True
-                    if incoming_run_at is not None and (
-                            existing_vendor.published_run_at != incoming_run_at):
-                        existing_vendor.published_run_at = incoming_run_at
-                        changed = True
-                    if changed:
-                        try:
-                            existing_vendor.save()
-                        except Exception as e:
-                            logger.debug("[IMPORT] Skip vendor update: {}".format(e))
-                    continue
-                try:
-                    ProjectVendors.objects.create(**fields)
-                except Exception as e:
-                    logger.debug("[IMPORT] Skip vendor: {}".format(e))
-
-            logger.info("[IMPORT]   Imported {} vendors".format(len(vendors_data)))
-
             raw_snapshot_counts = {}
             seen_snapshot_ids = set()
             seen_snapshot_identities = set()
@@ -2220,6 +2114,75 @@ def import_project(archive_path, force=False):
                         created_at=created_at)
                 vendor_snapshots_imported += 1
                 imported_snapshot_tasks.add(mapped_task)
+
+            # 5d. 导入 vendors
+            seen_vendor_ids = set()
+            for v_data in vendors_data:
+                vendors_processed += 1
+                raw_vendor = v_data if isinstance(v_data, dict) else {}
+                source_has_published_field = 'published_task_id' in raw_vendor
+                fields = _dict_to_model_fields(v_data)
+                old_vid = fields.pop('id', None)
+                if old_vid is not None:
+                    try:
+                        old_vid_key = int(old_vid)
+                    except (TypeError, ValueError):
+                        old_vid_key = None
+                    if old_vid_key is not None:
+                        if old_vid_key in seen_vendor_ids:
+                            missing_evidence.append({
+                                'vendor_id': old_vid_key,
+                                'reason': '归档组件分节出现重复主键，未冒认为不同记录',
+                            })
+                            continue
+                        seen_vendor_ids.add(old_vid_key)
+                old_published = fields.pop('published_task_id', 0) or 0
+                fields['project_id'] = new_project_id
+                fields['hash'] = ''  # 让 save() 重新计算
+                mapped_published = 0
+                if old_published:
+                    try:
+                        old_published_int = int(old_published)
+                    except (TypeError, ValueError):
+                        old_published_int = 0
+                    if old_published_int:
+                        mapped_task = scan_id_map.get(old_published_int)
+                        if mapped_task:
+                            mapped_published = int(mapped_task)
+                            if mapped_task in conflict_task_new_ids:
+                                missing_evidence.append({
+                                    'vendor': fields.get('name'),
+                                    'new_task_id': mapped_task,
+                                    'reason': '组件发布来源任务处于终态冲突，未修改本地组件',
+                                })
+                                continue
+                        else:
+                            missing_evidence.append({
+                                'vendor': fields.get('name'),
+                                'old_published_task_id': old_published_int,
+                                'reason': '归档组件发布任务缺少本地映射，未冒认同号任务',
+                            })
+                fields['published_task_id'] = mapped_published
+                incoming_run_at = None
+                if mapped_published:
+                    incoming_run_at = task_run_time(ScanTask.objects.filter(
+                        pk=mapped_published).first())
+                fields['published_run_at'] = incoming_run_at
+                from web.index.models import find_vendor
+                fields['source'] = (fields.get('source') or '').strip() or None
+                existing_vendor = find_vendor(new_project_id,fields['name'],fields['language'],fields['source'])
+                if mapped_published:
+                    from web.index.models import project_vendor_from_snapshot
+                    snap = find_vendor(new_project_id,fields['name'],fields['language'],fields['source'],mapped_published)
+                    if snap:
+                        project_vendor_from_snapshot(snap)
+                        continue
+                    missing_evidence.append({'vendor_id':old_vid,'reason':'来源缺少对应快照'})
+                if not existing_vendor:
+                    fields.update(published_task_id=0,published_run_at=None)
+                    ProjectVendors.objects.create(**fields)
+
+            logger.info("[IMPORT]   Imported {} vendors".format(len(vendors_data)))
 
             if isinstance(snapshot_manifest_counts, dict):
                 for old_tid, expected_count in expected_snapshot_tasks.items():
