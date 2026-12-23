@@ -876,3 +876,128 @@ class FourMechanismTests(TransactionTestCase):
             self.assertEqual(
                 (legal.is_finished, legal.archived_state), (1, 1))
             self.assertEqual(len(task_rows(legal)), 1)
+
+    def test_cross_version_empty_source_key_cache_and_mapping_recheck(self):
+        # E1：目标来源键为空时不能校正或补齐，依赖、任务、历史、映射不变。
+        with TemporaryDirectory() as td:
+            fx = self._make_legacy_fixture(td, tag='emptykey')
+            ScanTask.objects.filter(pk=fx['task'].pk).update(
+                source_run_id='')
+            fx['task'].refresh_from_db()
+            mapping_before = list(ImportTaskMap.objects.filter(
+                task_id=fx['task'].pk).values_list(
+                'source_run_key', 'task_id', 'old_task_id'))
+            preview = ie.preview_import_project(fx['relay'], force=True)
+            self.assertFalse(
+                preview['tasks'][0]['allowed_dependencies'])
+            self.assertTrue(preview['tasks'][0]['reason'])
+            report = ie.import_project(fx['relay'], force=True)
+            self.assertFalse(report['complete'])
+            self.assertTrue(report['missing_evidence'])
+            self.assertEqual(preview['tasks'], report['task_decisions'])
+            fx['task'].refresh_from_db()
+            self.assertEqual(
+                (fx['task'].is_finished, fx['task'].archived_state,
+                 fx['task'].snapshot_history), (0, 0, ''))
+            self.assertEqual(list(ImportTaskMap.objects.filter(
+                task_id=fx['task'].pk).values_list(
+                'source_run_key', 'task_id', 'old_task_id')),
+                mapping_before)
+        # G1：完整缓存再次导入时仍按同一决策器重算当前相同终态，
+        # 返回当前报告但保留旧报告原件且 SQL 零写入。
+        with TemporaryDirectory() as td:
+            fx = self._make_legacy_fixture(td, tag='g1')
+            ie.import_project(fx['relay'], force=True)
+            done = ie.import_project(fx['later'], force=True)
+            self.assertTrue(done['complete'])
+            later_digest = ie._file_digest(fx['later'])
+            batch = ImportBatch.objects.get(
+                target_project_id=fx['project'].id,
+                archive_digest=later_digest)
+            old_report_text = batch.report_json
+            old_report = json.loads(old_report_text)
+            self.assertEqual(
+                old_report['task_decisions'][0]['action'],
+                'complete_terminal')
+            fx['task'].refresh_from_db()
+            history_before = fx['task'].snapshot_history
+            result_before = ScanResultTask.objects.filter(
+                scan_project_id=fx['project'].id).count()
+            preview = ie.preview_import_project(fx['later'], force=True)
+            self.assertEqual(
+                preview['tasks'][0]['action'], 'same_terminal')
+            with CaptureQueriesContext(connection) as queries:
+                repeated = ie.import_project(fx['later'], force=True)
+            writes = sum(
+                q['sql'].strip().upper().startswith(
+                    ('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+                for q in queries.captured_queries)
+            self.assertEqual(writes, 0)
+            self.assertTrue(repeated['complete'])
+            self.assertEqual(repeated['task_decisions'], preview['tasks'])
+            self.assertEqual(
+                repeated['task_decisions'][0]['action'], 'same_terminal')
+            batch.refresh_from_db()
+            self.assertEqual(batch.report_json, old_report_text)
+            fx['task'].refresh_from_db()
+            self.assertEqual(fx['task'].snapshot_history, history_before)
+            self.assertEqual(ScanResultTask.objects.filter(
+                scan_project_id=fx['project'].id).count(), result_before)
+        # G2：完整缓存后映射改指其他项目任务，缓存不得掩盖当前冲突。
+        with TemporaryDirectory() as td:
+            fx = self._make_legacy_fixture(td, tag='g2')
+            ie.import_project(fx['relay'], force=True)
+            ie.import_project(fx['later'], force=True)
+            other_project = Project.objects.create(
+                project_name='另一项目', project_hash='other-project-g2')
+            other_task = ScanTask.objects.create(
+                project_id=other_project.id, task_name='另一任务',
+                target_path='另一任务', parameter_config='[]',
+                is_finished=1, source_run_id='run:other-g2')
+            ImportTaskMap.objects.filter(pk=fx['mapping'].pk).update(
+                task_id=other_task.pk)
+            fx['task'].refresh_from_db()
+            mapping_before = list(ImportTaskMap.objects.filter(
+                pk=fx['mapping'].pk).values_list(
+                'source_run_key', 'task_id', 'old_task_id'))
+            history_before = fx['task'].snapshot_history
+            before = (
+                fx['task'].is_finished, fx['task'].archived_state,
+                len(task_rows(fx['task'])),
+                ScanResultTask.objects.filter(
+                    scan_project_id=fx['project'].id).count())
+            preview = ie.preview_import_project(fx['later'], force=True)
+            self.assertFalse(
+                preview['tasks'][0]['allowed_dependencies'])
+            self.assertEqual(
+                preview['tasks'][0]['action'], 'mapping_conflict')
+            with CaptureQueriesContext(connection) as queries:
+                conflict = ie.import_project(fx['later'], force=True)
+            self.assertFalse(conflict['complete'])
+            self.assertTrue(conflict['missing_evidence'])
+            self.assertEqual(conflict['task_decisions'], preview['tasks'])
+            protected_writes = [
+                q['sql'] for q in queries.captured_queries
+                if q['sql'].strip().upper().startswith(
+                    ('INSERT', 'UPDATE', 'DELETE', 'REPLACE'))
+                and any(name in q['sql'] for name in (
+                    'index_scantask', 'index_importtaskmap',
+                    'index_scanresulttask', 'index_taintchain'))]
+            self.assertEqual(protected_writes, [])
+            fx['task'].refresh_from_db()
+            self.assertEqual(
+                fx['task'].is_finished, before[0])
+            self.assertEqual(
+                fx['task'].archived_state, before[1])
+            self.assertEqual(fx['task'].snapshot_history, history_before)
+            self.assertEqual(len(task_rows(fx['task'])), before[2])
+            self.assertEqual(ScanResultTask.objects.filter(
+                scan_project_id=fx['project'].id).count(), before[3])
+            self.assertEqual(list(ImportTaskMap.objects.filter(
+                pk=fx['mapping'].pk).values_list(
+                'source_run_key', 'task_id', 'old_task_id')),
+                mapping_before)
+            other_task.refresh_from_db()
+            self.assertEqual(
+                (other_task.is_finished, other_task.archived_state),
+                (1, None))

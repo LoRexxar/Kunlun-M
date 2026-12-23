@@ -172,6 +172,22 @@ def _origin_task_key(fields, manifest):
     return 'legacy:' + hashlib.sha256(raw.encode('utf8')).hexdigest()
 
 
+def _normalized_source_run_key(value):
+    text = (value or '').strip()
+    if not text:
+        return ''
+    if text.startswith(('run:', 'legacy:')):
+        return text
+    return 'run:' + text
+
+
+def _task_source_key_matches(task, origin_key):
+    """映射目标必须有非空且与来源包一致的规范化来源键。"""
+    if task is None or not origin_key:
+        return False
+    return _normalized_source_run_key(task.source_run_id) == origin_key
+
+
 def _effective_source_task_state(task):
     archived = getattr(task, 'archived_state', None)
     if archived in (0, 1, 2, 3, -1):
@@ -287,8 +303,7 @@ def _evaluate_legacy_correction(fields, old_sid, origin_key, project_id,
         if (mapping_found and mapping is not None
                 and mapping.task_id == local_task.pk
                 and local_task.project_id == project_id
-                and (not origin_key or not local_task.source_run_id
-                     or local_task.source_run_id == origin_key)):
+                and _task_source_key_matches(local_task, origin_key)):
             return {'legacy_shape': True, 'action': 'already_provisional',
                     'source_state': source_state,
                     'local_task_id': local_task.pk,
@@ -317,9 +332,8 @@ def _evaluate_legacy_correction(fields, old_sid, origin_key, project_id,
     else:
         if local_task.project_id != project_id:
             reasons.append('目标本地任务属于其他项目')
-        if origin_key and local_task.source_run_id and (
-                local_task.source_run_id != origin_key):
-            reasons.append('目标任务稳定来源键与映射不一致')
+        if not _task_source_key_matches(local_task, origin_key):
+            reasons.append('目标任务来源运行键为空或与映射不一致')
         shape_ok, shape_reason = _legacy_target_is_temporary(
             local_task, fields)
         if not shape_ok:
@@ -506,9 +520,12 @@ def resolve_task_import_decision(
         mapping_conflict_reason = ''
         if mapped_task is None:
             mapping_conflict_reason = '来源映射指向不存在或其他项目任务'
-        elif (origin_key and mapped_task.source_run_id
-              and mapped_task.source_run_id != origin_key):
-            mapping_conflict_reason = '来源映射指向同项目另一运行'
+        elif origin_key and not _task_source_key_matches(
+                mapped_task, origin_key):
+            if not (mapped_task.source_run_id or '').strip():
+                mapping_conflict_reason = '来源映射目标来源运行键为空'
+            else:
+                mapping_conflict_reason = '来源映射指向同项目另一运行或来源键不一致'
         if mapping_conflict_reason:
             return _decision(
                 'mapping_conflict', local_task=mapped_task,
@@ -743,6 +760,34 @@ def resolve_task_import_decision(
         'preserve_local', local_task=local_task,
         allowed_dependencies=True,
         reason='来源状态未知，保留本地状态')
+
+
+def _compute_import_task_decisions(
+        manifest, scantasks_data, project_id, old_project_id,
+        old_project_hash, reuse_existing, force_merge_origin,
+        old_batch, archive_digest):
+    """只读重算全部任务决策；预览、缓存核验共用同一决策入口。"""
+    plans = []
+    legacy_corrections = []
+    for st_data in scantasks_data:
+        fields = _dict_to_model_fields(st_data)
+        old_sid = fields.pop('id', None)
+        if (not isinstance(st_data, dict)
+                or 'ordering_time_valid' not in st_data):
+            fields['ordering_time_valid'] = bool(
+                isinstance(st_data, dict) and st_data.get('created_at'))
+        origin_key = _origin_task_key(
+            dict(fields, id=old_sid), manifest)
+        decision = resolve_task_import_decision(
+            fields, old_sid, origin_key, manifest, project_id,
+            old_project_id, old_project_hash, reuse_existing,
+            force_merge_origin, old_batch, archive_digest)
+        summary = _decision_summary(decision, old_sid, origin_key)
+        plans.append((decision, summary))
+        if decision.get('legacy_correction'):
+            legacy_corrections.append(
+                dict(decision['legacy_correction']))
+    return plans, legacy_corrections
 
 
 def _indexed_parts(ws_dir):
@@ -1134,6 +1179,7 @@ def import_project(archive_path, force=False):
         existing = Project.objects.filter(project_hash=old_project_hash).first()
         old_batch = None
         old_batch_report = None
+        cached_candidate = None
         if force and existing:
             old_batch = ImportBatch.objects.filter(
                 archive_digest=archive_digest,
@@ -1155,7 +1201,22 @@ def import_project(archive_path, force=False):
                             and old_batch_report.get('archive_digest')
                             == archive_digest
                             and old_batch.old_project_hash == old_project_hash):
-                        return old_batch_report
+                        cached_candidate = old_batch_report
+        if cached_candidate is not None and existing:
+            # 缓存保存的是历史事实；命中前用同一只读决策器核验当前状态、
+            # 归属和映射。只有全部任务均为当前相同终态才原报告只读返回。
+            cached_plans, _ = _compute_import_task_decisions(
+                manifest, scantasks_data, existing.id, old_project_id,
+                old_project_hash, True, bool(force), old_batch,
+                archive_digest)
+            if (cached_plans
+                    and all(decision.get('action') == 'same_terminal'
+                            for decision, _summary in cached_plans)):
+                current_report = dict(cached_candidate)
+                current_report['task_decisions'] = [
+                    summary for _decision, summary in cached_plans]
+                current_report['legacy_corrections'] = []
+                return current_report
         import_atomic = transaction.atomic()
         import_atomic.__enter__()
         if existing:
@@ -2502,21 +2563,11 @@ def preview_import_project(archive_path, force=False):
         and old_project_hash == existing.project_hash)
     force_merge_origin = bool(force)
     project_id = existing.id if existing else 0
-    tasks = []
-    legacy_corrections = []
-    for st_data in scantasks_data:
-        fields = _dict_to_model_fields(st_data)
-        old_sid = fields.pop('id', None)
-        origin_key = _origin_task_key(dict(fields, id=old_sid), manifest)
-        decision = resolve_task_import_decision(
-            fields, old_sid, origin_key, manifest, project_id,
-            old_project_id, old_project_hash, reuse_existing,
-            force_merge_origin, old_batch, archive_digest)
-        summary = _decision_summary(decision, old_sid, origin_key)
-        tasks.append(summary)
-        if decision.get('legacy_correction'):
-            legacy_corrections.append(dict(
-                decision['legacy_correction']))
+    plans, legacy_corrections = _compute_import_task_decisions(
+        manifest, scantasks_data, project_id, old_project_id,
+        old_project_hash, reuse_existing, force_merge_origin,
+        old_batch, archive_digest)
+    tasks = [summary for _decision, summary in plans]
     return {
         'preview': True,
         'business_writes': 0,
