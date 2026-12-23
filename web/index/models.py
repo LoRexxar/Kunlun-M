@@ -563,7 +563,9 @@ class ScanTask(models.Model):
     snapshot_history = models.TextField(default='', blank=True)
 
     def _save_fields(self, *args, **kwargs):
-        if self._state.adding and not self.source_run_id:
+        if not self._state.adding:
+            return super().save(*args, **kwargs)
+        if not self.source_run_id:
             self.source_run_id = uuid.uuid4().hex
         # 检查project存不存在，如果不存在，那么新建一个
         project = Project.objects.filter(id=self.project_id).first()
@@ -615,6 +617,21 @@ class ScanTask(models.Model):
         row = ScanTask.objects.filter(pk=self.pk).values(
             'is_finished', 'execution_attempt', 'dispatch_attempt',
             'claim_expires_at', 'started_at', 'pid', 'project_id').first()
+        if (not explicit_update_fields or 'project_id' in update_fields):
+            if int(self.project_id or 0) != int(row['project_id'] or 0):
+                with transaction.atomic():
+                    current = lock_task(self.pk)
+                    reason = decide_project_change(current, self.project_id, update_fields)
+                    if reason:
+                        self.refresh_from_db()
+                        logger.warning('拒绝任务 %s 改属 %s', self.pk, reason)
+                        return None
+                    fields = set(update_fields or ['task_name','target_path','parameter_config','project_id'])
+                    fields &= {'project_id','task_name','target_path','parameter_config','options_json'}
+                    self._save_fields(*args, update_fields=list(fields))
+                    return None
+            if explicit_update_fields:
+                update_fields.remove('project_id')
         old_state = row['is_finished'] if row else None
         db_attempt = (row['execution_attempt'] or '') if row else ''
         metadata_fields = {
@@ -636,20 +653,6 @@ class ScanTask(models.Model):
                          if name in allowed]
             if not candidate:
                 return None
-            if 'project_id' in candidate:
-                old_pid = int(row['project_id'] or 0)
-                new_pid = int(self.project_id or 0)
-                if (old_pid and new_pid != old_pid
-                        and ScanResultTask.objects.filter(
-                            scan_task_id=self.pk, is_active=True).exists()):
-                    self.project_id = old_pid
-                    candidate = [name for name in candidate
-                                 if name != 'project_id']
-                    if not candidate:
-                        logger.warning(
-                            "[INIT] Task %s project change ignored: "
-                            "task has published results.", self.pk)
-                        return None
             kwargs['update_fields'] = candidate
             self._save_fields(*args, **kwargs)
             return None
@@ -727,21 +730,41 @@ class ScanSlot(models.Model):
         ordering = ('slot',)
 
 
+def lock_task(pk):
+    if connection.vendor == 'sqlite':
+        ScanTask.objects.filter(pk=pk).update(project_id=models.F('project_id'))
+    return ScanTask.objects.select_for_update().get(pk=pk)
+
+
+def decide_project_change(task, pid, fields, *, binding=False):
+    if not pid or not Project.objects.filter(pk=pid).exists():
+        return '目标项目无效'
+    if not binding and (task.is_finished != 4 or not task.project_id or
+                        task.started_at or task.finished_at or task.pid or
+                        task.dispatch_attempt or task.execution_attempt or
+                        task.settled_execution_attempt or task.claim_expires_at):
+        return '非空草稿'
+    if task.vendor_declaration_attempt or task.vendor_declarations not in (None, '', '[]'):
+        return '组件声明'
+    for model, field in ((ScanResultTask,'scan_task_id'), (TaskResultStage,'task_id'),
+                         (ResultAnalysis,'task_id'), (TaintChain,'scan_task'),
+                         (ResultAiTriage,'task_id'), (ResultAiTriage,'source_task_id'),
+                         (NewEvilFunc,'scan_task_id'), (TaskVendorSnapshot,'task_id'),
+                         (ProjectVendors,'published_task_id'), (ImportTaskMap,'task_id')):
+        if model.objects.filter(**{field:task.pk}).exists():
+            return model.__name__
+
+
+@transaction.atomic
 def get_and_check_scantask_project_id(scantask_id):
-    st = ScanTask.objects.filter(id=scantask_id).first()
+    st = lock_task(scantask_id)
     if st.project_id:
         return st.project_id
-
-    identity = task_project_identity(st)
-    p = Project.objects.filter(project_hash=md5(identity)).first()
-    if not p:
-        p = Project(project_name=st.task_name, project_hash=md5(identity),
-                    project_identity=identity, identity_status='verified')
-        p.save()
-
-        st.project_id = p.id
-        st.save(update_fields=['project_id'])
-    return p.id
+    pid = get_scantask_project_id_readonly(st)
+    if not pid or decide_project_change(st, pid, None, binding=True):
+        return 0
+    ScanTask.objects.filter(pk=st.pk).update(project_id=pid)
+    return pid
 
 
 def _stable_task_identity(task):
@@ -791,33 +814,19 @@ def get_scantask_project_id_readonly(scantask_id):
     return matches[0] if len(matches) == 1 else 0
 
 
+@transaction.atomic
 def check_and_new_project_id(scantask_id, task_name, project_origin, project_des=""):
     st = ScanTask.objects.filter(id=scantask_id).first()
     if st is None:
         return None
+    st = lock_task(st.pk)
+    if not st.project_id and not get_and_check_scantask_project_id(st.pk):
+        return None
+    st.refresh_from_db()
     p = Project.objects.filter(id=st.project_id).first() if st.project_id else None
 
     if not p:
-        identity = task_project_identity(st)
-        identity_hash = md5(identity)
-        p = Project.objects.filter(project_hash=identity_hash).first()
-        if not p:
-            p = Project(project_name=task_name, project_des=project_des,
-                        project_hash=identity_hash, project_origin=project_origin,
-                        project_identity=identity, identity_status='verified')
-            p.save()
-        else:
-            p.project_des = project_des
-            p.project_origin = project_origin
-            if not p.project_identity:
-                p.project_identity = identity
-                p.identity_status = 'verified'
-            try:
-                p.save()
-            except IntegrityError:
-                logger.warn("[Model Save] Project model not changed")
-        st.project_id = p.id
-        st.save(update_fields=['project_id'])
+        return None
     else:
         if ((p.project_identity or '').startswith('draft:')
                 and ((st.target_path or '').strip()
@@ -827,8 +836,10 @@ def check_and_new_project_id(scantask_id, task_name, project_origin, project_des
             other = Project.objects.filter(
                 project_hash=identity_hash).exclude(pk=p.pk).first()
             if other:
-                st.project_id = other.id
-                st.save(update_fields=['project_id'])
+                if (Project.objects.filter(project_hash=identity_hash).count()!=1
+                        or decide_project_change(st, other.id, None, binding=True)):
+                    return None
+                ScanTask.objects.filter(pk=st.pk).update(project_id=other.id)
                 p = other
             else:
                 p.project_name = task_name
