@@ -31,7 +31,8 @@ from core.vendors import get_project_vendor_by_name, get_vendor_vul_by_name
 
 from Kunlun_M.settings import LOGS_PATH
 from web.status_contract import (task_status_counts, rule_level_name,
-                                 LEVEL_ORDER)
+                                 resolve_result_level_key, level_label_from_key,
+                                 vendor_vul_id_from_path, LEVEL_ORDER)
 
 
 def _get_cached_session(scan_id):
@@ -721,11 +722,29 @@ class StatsApiView(View):
         )
 
         # 漏洞按等级分布：与详情/全局筛选共用 VUL_LEVEL 映射，缺失/越界为未知。
-        rules = {str(r.svid): r.level for r in Rules.objects.all()}
+        rules = {str(r.svid): r.level for r in Rules.objects.all().only(
+            'svid', 'level')}
+        result_levels = list(ScanResultTask.objects.filter(
+            is_active=1).values_list('cvi_id', 'vulfile_path'))
+        vendor_ids = {
+            vid for vid in (
+                vendor_vul_id_from_path(path)
+                for cvi_id, path in result_levels if str(cvi_id) == '9999')
+            if vid is not None}
+        vendor_severity = {
+            vuln['id']: vuln['severity']
+            for vuln in VendorVulns.objects.filter(
+                id__in=vendor_ids).values('id', 'severity')} if vendor_ids else {}
         level_dist = {name: 0 for name in LEVEL_ORDER}
-        for cvi_id in ScanResultTask.objects.filter(
-                is_active=1).values_list('cvi_id', flat=True):
-            level_name = rule_level_name(rules.get(cvi_id))
+        for cvi_id, path in result_levels:
+            vendor_severity_value = None
+            if str(cvi_id) == '9999':
+                vid = vendor_vul_id_from_path(path)
+                vendor_severity_value = vendor_severity.get(vid)
+            level_key = resolve_result_level_key(
+                cvi_id, rules.get(str(cvi_id)),
+                vendor_severity=vendor_severity_value)
+            level_name = level_label_from_key(level_key)
             level_dist[level_name] = level_dist.get(level_name, 0) + 1
 
         # 任务状态分布

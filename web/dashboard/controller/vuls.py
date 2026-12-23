@@ -9,7 +9,7 @@ from django.views.generic import TemplateView, View
 from django.db.models import Count, Exists, F, OuterRef, Q
 
 from web.index.models import (ResultAnalysis, ScanResultTask, ScanTask, Rules,
-                              Project, tasks_for_project_readonly,
+                              VendorVulns, Project, tasks_for_project_readonly,
                               resolve_tasks_project_ids_readonly,
                               canonical_result_project_map,
                               results_for_project_readonly)
@@ -17,7 +17,9 @@ from web.task_results import analysis_fields, current_analyses
 from web.result_chains import chain_map, chain_summary
 from web.index.models import get_and_check_scantask_project_id
 from Kunlun_M.const import VUL_LEVEL
-from web.status_contract import unconfirmed_q, rule_level_name
+from web.status_contract import (unconfirmed_q, resolve_result_level_key,
+                                 level_display, normalize_level_filter,
+                                 rule_level_key, vendor_vul_id_from_path)
 
 
 # 节点 label → 可读角色（链的首尾节点语义推断）
@@ -107,15 +109,54 @@ class VulListView(TemplateView):
             )
 
         # 等级筛选
-        level_rule_ids = []
         if level:
-            for r in Rules.objects.all().only('svid', 'level'):
-                if r.level < len(VUL_LEVEL) and VUL_LEVEL[r.level].lower() == level.lower():
-                    level_rule_ids.append(r.svid)
-            if level_rule_ids:
-                qs = qs.filter(cvi_id__in=level_rule_ids)
-            else:
+            level_key = normalize_level_filter(level)
+            if not level_key:
                 qs = qs.none()
+            else:
+                rule_rows = list(Rules.objects.all().only('svid', 'level'))
+                known_svids = {r.svid for r in rule_rows}
+                matching_svids = [
+                    r.svid for r in rule_rows
+                    if rule_level_key(r.level) == level_key]
+                parts = []
+                if matching_svids:
+                    parts.append(Q(cvi_id__in=matching_svids))
+                component_rows = list(qs.filter(cvi_id='9999').values_list(
+                    'id', 'vulfile_path'))
+                vendor_ids = {
+                    vid for vid in (
+                        vendor_vul_id_from_path(path)
+                        for _rid, path in component_rows)
+                    if vid is not None}
+                vendor_severity = {
+                    vuln['id']: vuln['severity']
+                    for vuln in VendorVulns.objects.filter(
+                        id__in=vendor_ids).values('id', 'severity')}
+                matching_components = []
+                for rid, path in component_rows:
+                    vid = vendor_vul_id_from_path(path)
+                    severity = vendor_severity.get(vid)
+                    if resolve_result_level_key(
+                            '9999', vendor_severity=severity) == level_key:
+                        matching_components.append(rid)
+                if matching_components:
+                    parts.append(Q(pk__in=matching_components))
+                if level_key == 'unknown':
+                    unknown_svids = [
+                        r.svid for r in rule_rows
+                        if rule_level_key(r.level) == 'unknown']
+                    if unknown_svids:
+                        parts.append(Q(cvi_id__in=unknown_svids))
+                    parts.append(
+                        ~Q(cvi_id__in=known_svids) & ~Q(cvi_id='9999'))
+                if not parts:
+                    qs = qs.none()
+                else:
+                    condition = parts[0]
+                    for extra in parts[1:]:
+                        condition |= extra
+                    qs = qs.filter(condition)
 
         total = qs.count()
 
@@ -148,6 +189,15 @@ class VulListView(TemplateView):
         rules_map = {}
         for r in Rules.objects.filter(svid__in=cvi_set).only('svid', 'rule_name', 'level'):
             rules_map[r.svid] = r
+        vendor_ids = {
+            vid for vid in (
+                vendor_vul_id_from_path(r.vulfile_path)
+                for r in rows if r.cvi_id == '9999')
+            if vid is not None}
+        vendor_severity_map = {
+            vuln['id']: vuln['severity']
+            for vuln in VendorVulns.objects.filter(
+                id__in=vendor_ids).values('id', 'severity')}
 
         # 批量获取传播链（含 source_code 和 vid）
         by_result = chain_map(rows, list_view=True)
@@ -181,11 +231,16 @@ class VulListView(TemplateView):
         results = []
         for r in rows:
             rule = rules_map.get(r.cvi_id)
-            if rule and 0 <= int(rule.level) < len(VUL_LEVEL):
-                level_str = VUL_LEVEL[int(rule.level)]
-            else:
-                level_str = '未知'
-            rule_name = rule.rule_name if rule else r.cvi_id
+            vendor_severity = None
+            if r.cvi_id == '9999':
+                vid = vendor_vul_id_from_path(r.vulfile_path)
+                vendor_severity = vendor_severity_map.get(vid)
+            level_key = resolve_result_level_key(
+                r.cvi_id, rule.level if rule else None,
+                vendor_severity=vendor_severity)
+            level_str = level_display(level_key)
+            rule_name = (rule.rule_name if rule
+                         else ('Vendor Vuln' if r.cvi_id == '9999' else r.cvi_id))
 
             chains = by_result.get((r.scan_task_id, r.id), [])
 
@@ -208,6 +263,7 @@ class VulListView(TemplateView):
                 **analysis_fields(r.result_type, explanations.get((r.scan_task_id, r.id), [])),
                 'rule_name': rule_name,
                 'level': level_str,
+                'level_key': level_key,
                 'level_lower': level_str.lower(),
                 'is_unconfirm': r.is_unconfirm,
                 'verification_status': r.verification_status,

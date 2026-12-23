@@ -39,7 +39,8 @@ from web.index.models import (ScanTask, ScanResultTask, Rules, NewEvilFunc,
                               results_for_project_readonly,
                               canonical_result_project_map)
 from web.status_contract import (task_status_key, task_status_label,
-                                 unconfirmed_q)
+                                 unconfirmed_q, resolve_result_level_key,
+                                 level_display, vendor_vul_id_from_path)
 
 
 class ProjectListView(TemplateView):
@@ -227,11 +228,18 @@ class ProjectDetailView(View):
                 if tid in task_by_id:
                     chain_tasks[rid].add(tid)
         first_counts = defaultdict(int)
+        unknown_counts = defaultdict(int)
+        successful_tasks = {
+            tid: task for tid, task in task_by_id.items()
+            if task.is_finished == 1}
         for result in taskresults:
             candidates = (set(receipts.get(result.id, set()))
                           | set(chain_tasks.get(result.id, set())))
             if result.scan_task_id in task_by_id:
                 candidates.add(result.scan_task_id)
+            candidates = {
+                tid for tid in candidates
+                if tid in successful_tasks}
             if not candidates:
                 continue
             if len(candidates) == 1:
@@ -243,11 +251,17 @@ class ProjectDetailView(View):
                 if when is not None:
                     timed.append((when, tid))
             if len(timed) != len(candidates):
+                for tid in candidates:
+                    unknown_counts[tid] += 1
                 continue
             earliest = min(timed, key=lambda item: item[0])
-            if sum(1 for when, _tid in timed
-                   if when == earliest[0]) == 1:
-                first_counts[earliest[1]] += 1
+            earliest_ids = [
+                tid for when, tid in timed if when == earliest[0]]
+            if len(earliest_ids) == 1:
+                first_counts[earliest_ids[0]] += 1
+            else:
+                for tid in earliest_ids:
+                    unknown_counts[tid] += 1
         scan_records = []
         for task in tasks:
             scan_records.append({
@@ -258,6 +272,7 @@ class ProjectDetailView(View):
                 'status_key': task_status_key(task.is_finished),
                 'status_label': task_status_label(task.is_finished),
                 'results_count': first_counts.get(task.id, 0),
+                'unknown_count': unknown_counts.get(task.id, 0),
             })
 
         # 加载漏洞链数据
@@ -288,11 +303,9 @@ class ProjectDetailView(View):
         vendor_vul_ids = []
         for item in taskresults:
             if item.cvi_id == '9999':
-                raw_id = (item.vulfile_path or '').split(':')[-1]
-                try:
-                    vendor_vul_ids.append(int(raw_id))
-                except (TypeError, ValueError):
-                    continue
+                vid = vendor_vul_id_from_path(item.vulfile_path)
+                if vid is not None:
+                    vendor_vul_ids.append(vid)
         vendor_vul_map = {
             vuln.id: vuln for vuln in VendorVulns.objects.filter(
                 id__in=set(vendor_vul_ids))}
@@ -300,27 +313,19 @@ class ProjectDetailView(View):
 
             if taskresult.cvi_id == '9999':
                 taskresult.rule_name = 'Vendor Vuln'
-                vender_vul_id = taskresult.vulfile_path.split(":")[-1]
-                vv = None
-                if vender_vul_id:
-                    try:
-                        vv = vendor_vul_map.get(int(vender_vul_id))
-                    except (TypeError, ValueError):
-                        vv = None
+                vid = vendor_vul_id_from_path(taskresult.vulfile_path)
+                vv = vendor_vul_map.get(vid) if vid is not None else None
                 if vv:
                     taskresult.vulfile_path = "[{}]{}".format(
                         vv.vendor_name, vv.title)
-                    try:
-                        severity = int(vv.severity)
-                    except (TypeError, ValueError):
-                        severity = -1
-                    if 0 <= severity < len(VENDOR_VUL_LEVEL):
-                        taskresult.level = VENDOR_VUL_LEVEL[severity]
-                    else:
-                        taskresult.level = '未知'
+                    level_key = resolve_result_level_key(
+                        '9999', vendor_severity=vv.severity)
+                    taskresult.level = level_display(level_key)
+                    taskresult.level_key = level_key
                     taskresult.vid = vv.id
                 else:
                     taskresult.level = '未知'
+                    taskresult.level_key = 'unknown'
                     taskresult.vid = 0
                 # 处理多个refer的显示问题
                 references = []
@@ -335,10 +340,10 @@ class ProjectDetailView(View):
 
             else:
                 r = rules_map.get(taskresult.cvi_id)
-                if r and 0 <= int(r.level) < len(VUL_LEVEL):
-                    taskresult.level = VUL_LEVEL[int(r.level)]
-                else:
-                    taskresult.level = '未知'
+                level_key = resolve_result_level_key(
+                    taskresult.cvi_id, r.level if r else None)
+                taskresult.level = level_display(level_key)
+                taskresult.level_key = level_key
                 taskresult.rule_name = r.rule_name if r else taskresult.cvi_id
 
         if not project:

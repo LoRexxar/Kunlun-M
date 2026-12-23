@@ -291,7 +291,11 @@
         <td class="km-td-nowrap">
           <span class="km-pill {% if rec.status_key == 'success' %}km-pill-green{% elif rec.status_key == 'running' %}km-pill-amber{% elif rec.status_key == 'failed' %}km-pill-red{% else %}km-pill-gray{% endif %}">{{ rec.status_label }}</span>
         </td>
-        <td class="km-td-nowrap">{{ rec.results_count }}</td>
+        <td class="km-td-nowrap">
+          {% if rec.unknown_count %}
+            {% if rec.results_count %}{{ rec.results_count }} + 未知{{ rec.unknown_count }}{% else %}未知{% endif %}
+          {% else %}{{ rec.results_count }}{% endif %}
+        </td>
       </tr>
       {% endfor %}
     </tbody>

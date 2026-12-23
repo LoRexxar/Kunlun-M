@@ -34,7 +34,9 @@ from web.index.models import (get_and_check_scantask_project_id,
                               resolve_tasks_project_ids_readonly)
 from web.task_results import SCOPE_NOTE, task_result_counts, task_rows
 from web.status_contract import (filter_task_status, task_status_counts,
-                                 task_status_key, task_status_label)
+                                 task_status_key, task_status_label,
+                                 resolve_result_level_key, level_display,
+                                 vendor_vul_id_from_path)
 
 
 class TaskListView(TemplateView):
@@ -366,11 +368,9 @@ class TaskDetailView(View):
         vendor_vul_ids = []
         for item in taskresults:
             if item.cvi_id == '9999':
-                raw_id = (item.vulfile_path or '').split(':')[-1]
-                try:
-                    vendor_vul_ids.append(int(raw_id))
-                except (TypeError, ValueError):
-                    continue
+                vid = vendor_vul_id_from_path(item.vulfile_path)
+                if vid is not None:
+                    vendor_vul_ids.append(vid)
         vendor_vul_map = {
             vuln.id: vuln for vuln in VendorVulns.objects.filter(
                 id__in=set(vendor_vul_ids))}
@@ -382,27 +382,19 @@ class TaskDetailView(View):
 
             if taskresult.cvi_id == '9999':
                 taskresult.rule_name = 'Vendor Vuln'
-                vender_vul_id = taskresult.vulfile_path.split(":")[-1]
-                vv = None
-                if vender_vul_id:
-                    try:
-                        vv = vendor_vul_map.get(int(vender_vul_id))
-                    except (TypeError, ValueError):
-                        vv = None
+                vid = vendor_vul_id_from_path(taskresult.vulfile_path)
+                vv = vendor_vul_map.get(vid) if vid is not None else None
                 if vv:
                     taskresult.vulfile_path = "[{}]{}".format(
                         vv.vendor_name, vv.title)
-                    try:
-                        severity = int(vv.severity)
-                    except (TypeError, ValueError):
-                        severity = -1
-                    if 0 <= severity < len(VENDOR_VUL_LEVEL):
-                        taskresult.level = VENDOR_VUL_LEVEL[severity]
-                    else:
-                        taskresult.level = '未知'
+                    level_key = resolve_result_level_key(
+                        '9999', vendor_severity=vv.severity)
+                    taskresult.level = level_display(level_key)
+                    taskresult.level_key = level_key
                     taskresult.vid = vv.id
                 else:
                     taskresult.level = '未知'
+                    taskresult.level_key = 'unknown'
                     taskresult.vid = 0
                 references = []
                 source_text = taskresult.source_code or ''
@@ -416,10 +408,10 @@ class TaskDetailView(View):
 
             else:
                 r = rules.get(taskresult.cvi_id)
-                if r and 0 <= int(r.level) < len(VUL_LEVEL):
-                    taskresult.level = VUL_LEVEL[int(r.level)]
-                else:
-                    taskresult.level = '未知'
+                level_key = resolve_result_level_key(
+                    taskresult.cvi_id, r.level if r else None)
+                taskresult.level = level_display(level_key)
+                taskresult.level_key = level_key
                 taskresult.rule_name = r.rule_name if r else taskresult.cvi_id
 
         # AI 分诊统计（任务维度，来自 ai_pipeline 落库数据）
