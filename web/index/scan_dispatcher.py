@@ -84,66 +84,21 @@ class _NoSlotAvailable(Exception):
 
 def _claim_candidate(task, started_at, options, max_concurrency):
     """短事务内同时占用一个槽位并认领任务；冲突时整笔回滚。"""
-    options = dict(options)
-    options['_dispatch_claim'] = started_at.timestamp()
-    options_json = json.dumps(options, ensure_ascii=False)
-    attempt = uuid.uuid4().hex
-    timeout = int(getattr(settings, "WEB_SCAN_CLAIM_TIMEOUT_SECONDS", 600) or 600)
-    expires_at = started_at + timedelta(seconds=max(1, timeout))
-    with transaction.atomic():
-        updated = ScanTask.objects.filter(
-            pk=task.pk, is_finished=3, started_at__isnull=True, pid__isnull=True,
-            options_json=task.options_json, target_path=task.target_path,
-        ).update(is_finished=2, started_at=started_at, options_json=options_json,
-                 exit_code=None, error_message=None,
-                 dispatch_attempt=attempt, claim_expires_at=expires_at)
-        if not updated:
-            return False
-        claimed = False
-        for index in range(max_concurrency):
-            if ScanSlot.objects.filter(slot=index, task_id__isnull=True).update(
-                    task_id=task.pk, claim=str(started_at.timestamp())):
-                claimed = True
-                break
-        if not claimed:
-            raise _NoSlotAvailable()
-    task.is_finished = 2
-    task.started_at = started_at
-    task.options_json = options_json
-    task.dispatch_attempt = attempt
-    task.claim_expires_at = expires_at
+    from web.index.task_lifecycle import claim_task
+    result = claim_task(task.pk, started_at=started_at, options=options,
+                        max_concurrency=max_concurrency)
+    if result.outcome == 'no_slot':
+        raise _NoSlotAvailable()
+    if not result.ok:
+        return False
+    task.refresh_from_db()
     return True
 
 
 def _reap_dead_processes():
     """回收启动阶段超时认领，以及能够确认进程不存在的运行中执行。"""
-    now = timezone.now()
-    timeout = int(getattr(settings, "WEB_SCAN_CLAIM_TIMEOUT_SECONDS", 600) or 600)
-    can_check_proc = sys.platform.startswith('linux') and os.path.isdir('/proc/self')
-    for task in ScanTask.objects.filter(is_finished=2, started_at__isnull=False):
-        if not owns_claim(task):
-            continue
-        if not task.pid or task.pid <= 0:
-            expires = task.claim_expires_at or (task.started_at + timedelta(seconds=timeout))
-            if expires > now:
-                continue
-            updated = current_run(task).update(
-                is_finished=0, finished_at=now, exit_code=-1,
-                error_message="Scan process did not start before claim expired.", pid=None)
-            if updated:
-                release_slot(task.pk, claim=str(task.started_at.timestamp()))
-            continue
-        if not can_check_proc:
-            continue
-        try:
-            os.stat(f'/proc/{task.pid}')
-        except FileNotFoundError:
-            current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1,
-                                     error_message="Scan process exited unexpectedly (no exit code captured).",
-                                     pid=None)
-            release_slot(task.pk, claim=str(task.started_at.timestamp()))
-        except OSError:
-            continue
+    from web.index.task_lifecycle import recover_tasks
+    recover_tasks()
 
 
 def _check_target_too_large(target_path):
@@ -214,10 +169,10 @@ def try_dispatch():
             break
         skip_reason = _check_target_too_large(task.target_path) if task.target_path else "Empty target_path."
         if skip_reason:
-            current_run(task).update(
-                is_finished=0, finished_at=timezone.now(), exit_code=-1,
-                error_message=skip_reason)
-            release_slot(task.pk, claim=str(task.started_at.timestamp()))
+            from web.index.task_lifecycle import settle_failure
+            settle_failure(task.pk, '', state=0, exit_code=-1,
+                           error_message=skip_reason,
+                           claim=str(task.started_at.timestamp()))
             continue
         # 预检期间可能已被取消并补位；失去本次认领归属后不得再启动原任务。
         if not current_run(task).exists():
@@ -240,8 +195,10 @@ def try_dispatch():
                     proc.terminate()
                 release_slot(task.pk, claim=str(task.started_at.timestamp()))
         except Exception as e:
-            current_run(task).update(is_finished=0, finished_at=timezone.now(), exit_code=-1, error_message=str(e)[:2000])
-            release_slot(task.pk, claim=str(task.started_at.timestamp()))
+            from web.index.task_lifecycle import settle_failure
+            settle_failure(task.pk, '', state=0, exit_code=-1,
+                           error_message=str(e)[:2000],
+                           claim=str(task.started_at.timestamp()))
 
     return started
 

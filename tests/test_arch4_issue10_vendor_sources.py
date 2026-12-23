@@ -18,8 +18,16 @@ class VendorSourceTests(TestCase):
         reset_active_execution_task(token)
         clear_execution_attempt(task.pk)
         self.assertFalse(ProjectVendors.objects.filter(project_id=task.project_id).exists())
-        # 未成功不应用；成功后按来源并存。
-        apply_task_vendor_declarations(task.pk)
+        # 运行、失败、取消状态独立调用均拒绝且零写入。
+        for state in (2, 0, -1):
+            ScanTask.objects.filter(pk=task.pk).update(is_finished=state)
+            self.assertEqual(apply_task_vendor_declarations(task.pk), 0)
+        self.assertFalse(ProjectVendors.objects.filter(project_id=task.project_id).exists())
+        # 真实成功结算后才应用，重复应用零变动。
+        ScanTask.objects.filter(pk=task.pk).update(
+            is_finished=1, settled_execution_attempt='v1')
+        self.assertEqual(apply_task_vendor_declarations(task.pk), 1)
+        self.assertEqual(apply_task_vendor_declarations(task.pk), 0)
         rows = list(ProjectVendors.objects.filter(project_id=task.project_id)
                     .values_list('name', 'version', 'source'))
         self.assertEqual(rows, [('book', '2', '目录乙')])

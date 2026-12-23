@@ -1546,6 +1546,25 @@ Tamper Name:
                 logger.info("[INIT] Task {} already finished.".format(s.id))
                 return
 
+            import uuid
+            from web.index.models import (set_execution_attempt,
+                                          clear_execution_attempt,
+                                          set_active_execution_task,
+                                          reset_active_execution_task)
+            from web.index.task_lifecycle import (start_task, settle_success,
+                                                  settle_failure)
+            console_attempt = uuid.uuid4().hex
+            started = start_task(
+                int(s.pk), execution_attempt=console_attempt,
+                fields_updates=dict(
+                    target_path=self.scan_options['target'],
+                    parameter_config=self.get_sacn_parameters()))
+            if not started.ok:
+                logger.warning("[INIT] Task {} could not start: {}.".format(
+                    s.id, started.outcome))
+                return
+            set_execution_attempt(int(s.pk), console_attempt)
+            console_context = set_active_execution_task(int(s.pk))
             # 标识任务id
             sid = str(s.id)
             get_scan_id()
@@ -1554,15 +1573,25 @@ Tamper Name:
                 'status': 'running',
                 'report': ''
             }
-            Running(sid).status(data)
-
-            cli.start(self.scan_options['target'], self.scan_options['format'], self.scan_options['output'],
-                      self.scan_options['rule_id'], sid, self.scan_options['language'], self.scan_options['tamper'],
-                      self.scan_options['black_path'], True, self.scan_options['is_without_precom'])
-
-            s.is_finished = 1
-            s.save()
-            publish_task_results(s.id)
+            try:
+                Running(sid).status(data)
+                cli.start(self.scan_options['target'], self.scan_options['format'], self.scan_options['output'],
+                          self.scan_options['rule_id'], sid, self.scan_options['language'], self.scan_options['tamper'],
+                          self.scan_options['black_path'], True, self.scan_options['is_without_precom'])
+                settled = settle_success(
+                    int(s.pk), execution_attempt=console_attempt,
+                    publish=publish_task_results)
+                if not settled.ok:
+                    logger.warning("[INIT] Task {} settlement ignored: {}.".format(
+                        s.id, settled.outcome))
+            except Exception:
+                settle_failure(
+                    int(s.pk), console_attempt, state=0, exit_code=1,
+                    error_message='Console scan failed')
+                raise
+            finally:
+                clear_execution_attempt(int(s.pk), console_attempt)
+                reset_active_execution_task(console_context)
             t2 = time.time()
             logger.info('[INIT] Done! Consume Time:{ct}s'.format(ct=t2 - t1))
 

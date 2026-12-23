@@ -418,34 +418,25 @@ class TaskCancelApiView(View):
     @staticmethod
     @login_or_token_required
     def post(request, task_id):
-        task = ScanTask.objects.filter(id=task_id).first()
-        if not task:
+        from web.index.task_lifecycle import cancel_task
+        result = cancel_task(int(task_id))
+        if result.outcome == 'not_found':
             return JsonResponse({"code": 404, "message": "Task not found."})
-
-        if task.is_finished != 2:
+        if result.outcome == 'not_running':
             return JsonResponse({"code": 400, "message": "Task is not running."})
-
-        from web.index.scan_dispatcher import current_run, owns_claim, release_slot
-        if not owns_claim(task):
+        if result.outcome == 'stale_claim':
             return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
-        pid = task.pid
-        if pid and pid > 0:
-            try:
-                os.kill(pid, 9)
-            except OSError as exc:
-                # 信号未送达时保留进程号和运行状态作为核对线索，不提前补位。
-                return JsonResponse({
-                    "code": 409, "status": False,
-                    "message": "取消信号发送失败，任务保持运行。",
-                    "pid": pid, "error": str(exc),
-                })
-        if not current_run(task).update(
-            is_finished=0, finished_at=timezone.now(), exit_code=-1,
-            error_message="Cancelled by user.", pid=None
-        ):
+        if result.outcome == 'signal_failed':
+            task = ScanTask.objects.filter(pk=task_id).first()
+            return JsonResponse({
+                "code": 409, "status": False,
+                "message": "取消信号发送失败，任务保持运行。",
+                "pid": getattr(task, 'pid', None), "error": result.error,
+            })
+        if result.outcome == 'conflict':
             return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
-        release_slot(task.pk, claim=str(task.started_at.timestamp())
-                     if task.started_at else None)
+        if not result.ok:
+            return JsonResponse({"code": 409, "message": "任务状态已变化或不属于调度器。"})
         from web.index.scan_dispatcher import try_dispatch
         transaction.on_commit(try_dispatch, robust=True)
         return JsonResponse({"code": 200, "message": "Task cancelled."})

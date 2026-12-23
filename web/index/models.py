@@ -216,6 +216,7 @@ class ProjectVendors(models.Model):
     source = models.CharField(max_length=100, null=True, default=None)
     ext = models.CharField(max_length=100, null=True, default=None)
     hash = models.CharField(max_length=32)
+    published_task_id = models.IntegerField(default=0, db_index=True)
 
     def save(self, *args, **kwargs):
         source = self.source or ""
@@ -226,16 +227,18 @@ class ProjectVendors(models.Model):
 def update_and_new_project_vendor(project_id, name, version, language, source=None, ext=None):
     active_task = current_active_execution_task()
     if active_task is not None:
-        task = (ScanTask.objects.filter(pk=int(active_task))
-                .only('project_id', 'is_finished', 'execution_attempt').first())
         context_attempt = current_execution_attempt(active_task)
-        if (task is not None and int(task.project_id or 0) == int(project_id or 0)
-                and task.is_finished == 2 and context_attempt
-                and (task.execution_attempt or '') == context_attempt):
-            with transaction.atomic():
-                locked = ScanTask.objects.select_for_update().get(pk=task.pk)
+        with transaction.atomic():
+            locked = (ScanTask.objects.select_for_update()
+                      .filter(pk=int(active_task)).first())
+            if (locked is not None
+                    and int(locked.project_id or 0) == int(project_id or 0)
+                    and locked.is_finished == 2 and context_attempt
+                    and (locked.execution_attempt or '') == context_attempt):
                 try:
-                    declarations = json.loads(locked.vendor_declarations or '[]')
+                    declarations = (
+                        json.loads(locked.vendor_declarations or '[]')
+                        if locked.vendor_declaration_attempt == context_attempt else [])
                 except (TypeError, ValueError):
                     declarations = []
                 item = {
@@ -251,17 +254,20 @@ def update_and_new_project_vendor(project_id, name, version, language, source=No
                 declarations.append(item)
                 locked.vendor_declarations = json.dumps(
                     declarations, ensure_ascii=False, default=str)
-                locked.save(update_fields=['vendor_declarations'])
-            return True
+                locked.vendor_declaration_attempt = context_attempt
+                locked.save(update_fields=['vendor_declarations',
+                                           'vendor_declaration_attempt'])
+                return True
         # 处于失效执行上下文的回调不得绕过暂存直接修改项目清单。
         return False
     return _upsert_project_vendor(project_id, name, version, language, source, ext)
 
 
-def _upsert_project_vendor(project_id, name, version, language, source=None, ext=None):
+def _upsert_project_vendor(project_id, name, version, language, source=None,
+                           ext=None, source_task_id=0):
     source = source or ""
     hash = md5("{},{},{},{}".format(project_id, name, language, source))
-    base = ProjectVendors.objects.filter(
+    base = ProjectVendors.objects.select_for_update().filter(
         project_id=project_id, name=name, language=language)
     if source:
         vendor = base.filter(source=source).first()
@@ -273,6 +279,13 @@ def _upsert_project_vendor(project_id, name, version, language, source=None, ext
 
     if vendor:
         changed = False
+        if source_task_id:
+            published_task_id = int(vendor.published_task_id or 0)
+            if published_task_id and int(source_task_id) < published_task_id:
+                return True
+            if vendor.published_task_id != int(source_task_id):
+                vendor.published_task_id = int(source_task_id)
+                changed = True
         if vendor.version != version and version != 'unknown':
             logger.debug("[Vendors] Component {} update to version {}".format(name, version))
             vendor.version = version
@@ -290,15 +303,30 @@ def _upsert_project_vendor(project_id, name, version, language, source=None, ext
                 logger.warn("[Model Save] vendor model not changed")
     else:
         v = ProjectVendors(project_id=project_id, name=name, version=version,
-                           language=language, source=source or None, ext=ext)
+                           language=language, source=source or None, ext=ext,
+                           published_task_id=int(source_task_id or 0))
         v.save()
     return True
 
 
-def apply_task_vendor_declarations(task_id):
-    task = ScanTask.objects.filter(pk=int(task_id)).only(
-        'project_id', 'vendor_declarations').first()
-    if not task or not task.vendor_declarations:
+@transaction.atomic
+def apply_task_vendor_declarations(task_id, execution_attempt=None,
+                                   expected_attempt=None):
+    task = ScanTask.objects.select_for_update().filter(pk=int(task_id)).first()
+    if not task or task.is_finished != 1:
+        return 0
+    declared_attempt = task.vendor_declaration_attempt or ''
+    if execution_attempt is not None and (execution_attempt or '') != declared_attempt:
+        return 0
+    settled = task.settled_execution_attempt or ''
+    if declared_attempt:
+        if settled and settled != declared_attempt:
+            return 0
+    elif execution_attempt not in (None, ''):
+        return 0
+    if expected_attempt is not None and (expected_attempt or '') != declared_attempt:
+        return 0
+    if not task.vendor_declarations:
         return 0
     try:
         declarations = json.loads(task.vendor_declarations)
@@ -310,8 +338,12 @@ def apply_task_vendor_declarations(task_id):
             continue
         _upsert_project_vendor(
             task.project_id, item.get('name'), item.get('version'),
-            item.get('language') or '', item.get('source'), item.get('ext'))
+            item.get('language') or '', item.get('source'), item.get('ext'),
+            source_task_id=task.pk)
         applied += 1
+    if applied:
+        ScanTask.objects.filter(pk=task.pk).update(
+            vendor_declarations='[]', vendor_declaration_attempt='')
     return applied
 
 
@@ -398,12 +430,16 @@ class ScanTask(models.Model):
     export_attempt = models.CharField(max_length=64, default='', blank=True)
     export_delivered_at = models.DateTimeField(null=True, blank=True)
     vendor_declarations = models.TextField(default='[]', blank=True)
+    vendor_declaration_attempt = models.CharField(max_length=64, default='', blank=True)
     archived_state = models.IntegerField(null=True, blank=True)
     archived_pid = models.IntegerField(null=True, blank=True)
     archived_execution_attempt = models.CharField(max_length=64, default='', blank=True)
     archived_started_at = models.DateTimeField(null=True, blank=True)
+    source_run_id = models.CharField(max_length=80, default='', blank=True, db_index=True)
 
     def _save_fields(self, *args, **kwargs):
+        if not self.source_run_id:
+            self.source_run_id = uuid.uuid4().hex
         # 检查project存不存在，如果不存在，那么新建一个
         project = Project.objects.filter(id=self.project_id).first()
 
@@ -435,44 +471,13 @@ class ScanTask(models.Model):
                 'is_finished', flat=True).first()
         if (self.pk and self.is_finished == 1 and old_state is not None
                 and old_state != 1):
-            if old_state not in (2, 3):
+            from web.index.task_lifecycle import settle_success
+            result = settle_success(
+                self.pk, object_attempt=getattr(self, 'execution_attempt', '') or '')
+            if not result.ok:
                 logger.warning(
-                    "[INIT] Task %s settlement ignored: current state %s is terminal.",
-                    self.pk, old_state)
-                return None
-            # 状态置成功与暂存结果发布必须同事务生效；发布失败整体回滚可重试。
-            with transaction.atomic():
-                current = (ScanTask.objects.select_for_update()
-                           .filter(pk=self.pk)
-                           .values_list('is_finished', 'execution_attempt',
-                                        'settled_execution_attempt').first())
-                current_state = current[0] if current else None
-                db_attempt = (current[1] or '') if current else ''
-                settled_attempt = (current[2] or '') if current else ''
-                if current_state not in (2, 3):
-                    logger.warning(
-                        "[INIT] Task %s settlement ignored: state changed to %s.",
-                        self.pk, current_state)
-                    return None
-                context_attempt = current_execution_attempt(self.pk)
-                object_attempt = getattr(self, 'execution_attempt', '') or ''
-                effective_attempt = context_attempt or object_attempt
-                if db_attempt and effective_attempt != db_attempt:
-                    logger.warning(
-                        "[INIT] Task %s settlement ignored: stale execution attempt.",
-                        self.pk)
-                    return None
-                if not db_attempt and effective_attempt:
-                    logger.warning(
-                        "[INIT] Task %s settlement ignored: execution no longer owns task.",
-                        self.pk)
-                    return None
-                publish_attempt = db_attempt if db_attempt else ''
-                self._save_fields(*args, **kwargs)
-                if (settled_attempt or '') != (publish_attempt or ''):
-                    ScanTask.objects.filter(pk=self.pk).update(
-                        settled_execution_attempt=publish_attempt or '')
-                publish_task_results(int(self.pk), execution_attempt=publish_attempt)
+                    "[INIT] Task %s settlement ignored: %s.",
+                    self.pk, result.outcome)
             return None
         self._save_fields(*args, **kwargs)
 
@@ -1351,9 +1356,11 @@ def publish_task_results(scan_task_id, execution_attempt=None):
         if not installed:
             return 0
         raise
-    if apply_task_vendor_declarations(scan_task_id):
+    if apply_task_vendor_declarations(
+            scan_task_id, execution_attempt=execution_attempt,
+            expected_attempt=execution_attempt):
         ScanTask.objects.filter(pk=int(scan_task_id)).update(
-            vendor_declarations='[]')
+            vendor_declarations='[]', vendor_declaration_attempt='')
     if not stages:
         return 0
     chain_payloads = []
@@ -1825,6 +1832,19 @@ class ImportBatch(models.Model):
 
     class Meta:
         unique_together = (('archive_digest', 'target_project_id'),)
+
+
+class ImportTaskMap(models.Model):
+    """目标项目内稳定来源运行到本地任务的映射（仅合并模式使用）。"""
+    project_id = models.IntegerField(db_index=True)
+    source_run_key = models.CharField(max_length=80)
+    task_id = models.IntegerField(db_index=True)
+    old_project_id = models.IntegerField(null=True, blank=True)
+    old_task_id = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (('project_id', 'source_run_key'),)
 
 
 class AiConfig(models.Model):

@@ -43,6 +43,8 @@ from web.index.models import (ScanTask, check_and_new_project_id, publish_task_r
                               set_execution_attempt, clear_execution_attempt,
                               set_active_execution_task, reset_active_execution_task)
 from utils.export import deliver_task_export, discard_task_export
+from web.index.task_lifecycle import (start_task, settle_success,
+                                      settle_failure)
 
 # 注册 scan_id 提供者回调，解耦 utils/status.py 对 web 层的直接依赖
 set_scan_id_provider(lambda: (lambda o: o.id if o else -1)(ScanTask.objects.order_by("-id").first()))
@@ -639,17 +641,17 @@ def main():
         execution_task_id = int(s.pk)
         started = timezone.now()
         if claimed_start is not None:
-            from django.db.models import Q
-            claimed = task.filter(
-                pk=s.pk, is_finished=2, started_at=claimed_start,
-                options_json=s.options_json, dispatch_attempt=s.dispatch_attempt,
-                execution_attempt='').filter(
-                Q(pid=None) | Q(pid=os.getpid())).update(
+            fields_updates = dict(
                 target_path=s.target_path, parameter_config=s.parameter_config,
                 last_scan_time=s.last_scan_time, task_name=s.task_name,
-                execution_attempt=execution_token,
-                settled_execution_attempt='')
-            if not claimed:
+            )
+            started_result = start_task(
+                int(s.pk), claim=claimed_start, execution_attempt=execution_token,
+                fields_updates=fields_updates,
+                expected_options_json=s.options_json,
+                dispatch_attempt=s.dispatch_attempt,
+                pid=os.getpid() if s.pid is not None else None)
+            if not started_result.ok:
                 logger.warning("[INIT] Execution claim changed before start.")
                 return 1
             started = claimed_start
@@ -657,17 +659,17 @@ def main():
                 is_finished=2, started_at=started,
                 execution_attempt=execution_token, options_json=s.options_json)
         else:
-            claimed = task.filter(
-                pk=s.pk, is_finished=3, started_at__isnull=True).update(
+            fields_updates = dict(
                 target_path=s.target_path, parameter_config=s.parameter_config,
                 last_scan_time=s.last_scan_time, task_name=s.task_name,
-                is_finished=2, started_at=started, finished_at=None,
-                exit_code=None, error_message=None, pid=None,
-                execution_attempt=execution_token,
-                settled_execution_attempt='')
-            if not claimed:
+            )
+            started_result = start_task(
+                int(s.pk), execution_attempt=execution_token,
+                fields_updates=fields_updates)
+            if not started_result.ok:
                 logger.warning("[INIT] Task changed before start.")
                 return 1
+            started = timezone.now()
             active = task.filter(
                 is_finished=2, started_at=started,
                 execution_attempt=execution_token)
@@ -711,21 +713,15 @@ def main():
         Running(sid).status({'status': 'running', 'report': ''})
         cli.start(args.target, args.format, args.output, args.special_rules, sid, args.language, args.tamper_name, args.black_path, args.unconfirm, args.unprecom, template_path=args.html_template, no_cache=args.no_cache, auto_yes=args.yes, php_entry_file=args.php_entry_file, skip_display=True)
 
-        from django.db import transaction
-        with transaction.atomic():
-            if not active.update(is_finished=1, pid=None, finished_at=timezone.now(),
-                                 exit_code=0, execution_attempt='',
-                                 settled_execution_attempt=execution_token):
-                logger.warning("[INIT] Task state changed during execution.")
-                return 1
-            # 与成功状态同一事务发布暂存结果；发布失败则任务失败且旧结果不被覆盖。
-            publish_task_results(int(s.pk), execution_attempt=execution_token)
+        settled_result = settle_success(
+            int(s.pk), execution_attempt=execution_token,
+            publish=publish_task_results)
+        if not settled_result.ok:
+            logger.warning("[INIT] Task state changed during execution.")
+            return 1
 
         active = None
-        delivery_ok = deliver_task_export(int(s.pk), execution_token)
-        if not delivery_ok:
-            ScanTask.objects.filter(pk=s.pk).update(
-                error_message='任务结果已保存，但导出文件交付失败，可重试导出')
+        delivery_ok = settled_result.error != 'export_pending'
         try:
             cli.display_result(int(s.pk))
         except Exception:
@@ -764,11 +760,10 @@ def main():
             raise
         code = e.code if isinstance(e.code, int) and e.code else 1
         message = f"任务提前退出（SystemExit: {e.code}）"
-        active.update(is_finished=0, pid=None, finished_at=timezone.now(), exit_code=code,
-                      error_message=message[:2000], execution_attempt='')
         if execution_task_id is not None and execution_token:
             try:
-                discard_task_export(execution_task_id, execution_token)
+                settle_failure(execution_task_id, execution_token, state=0,
+                               exit_code=code, error_message=message[:2000])
             except Exception:
                 pass
         logger.warning("[INIT] %s", message)
@@ -777,13 +772,12 @@ def main():
     except (KeyboardInterrupt, Exception) as e:
         interrupted = isinstance(e, KeyboardInterrupt)
         if active is not None:
-            active.update(is_finished=0, pid=None, finished_at=timezone.now(),
-                          exit_code=130 if interrupted else 1,
-                          error_message=(str(e) or type(e).__name__)[:2000],
-                          execution_attempt='')
             if execution_task_id is not None and execution_token:
                 try:
-                    discard_task_export(execution_task_id, execution_token)
+                    settle_failure(
+                        execution_task_id, execution_token, state=0,
+                        exit_code=130 if interrupted else 1,
+                        error_message=(str(e) or type(e).__name__)[:2000])
                 except Exception:
                     pass
         if interrupted:
@@ -793,15 +787,6 @@ def main():
         if scan_mode:
             return 1
     finally:
-        if execution_owned:
-            try:
-                from web.index.scan_dispatcher import release_slot
-                if 's' in locals() and getattr(s, 'pk', None):
-                    release_slot(
-                        s.pk, claim=str(s.started_at.timestamp())
-                        if getattr(s, 'started_at', None) else None)
-            except Exception:
-                pass
         if execution_task_id is not None and execution_token:
             try:
                 clear_execution_attempt(execution_task_id, execution_token)
