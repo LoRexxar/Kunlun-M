@@ -1738,7 +1738,7 @@ def save_inherited_ai_verdict(target, source, *, inherited=True, needs_review=Fa
 
 def _publish_simple_stages(task, stages):
     """无关联明细的新结果批量发布；遇到既有/非常规数据返回 None 走逐条路径。"""
-    if connection.vendor != 'sqlite':
+    if connection.vendor != 'sqlite' or any(stage.batch.producer=='single' for stage in stages):
         return None
     parsed = []
     for stage in stages:
@@ -1855,7 +1855,7 @@ def publish_task_results(scan_task_id, execution_attempt=None):
         from web.write_batches import pending
         if pending(task.pk, execution_attempt):
             raise RuntimeError('batch_pending')
-        stages = list(stage_query.order_by('sequence', 'id'))
+        stages = list(stage_query.filter(batch__isnull=False).select_related('batch').order_by('sequence', 'id'))
         TaskWriteBatch.objects.filter(task_id=task.pk, execution_attempt=execution_attempt,
                                       state='READY').update(state='PUBLISHED')
     except OperationalError as exc:
@@ -1899,8 +1899,7 @@ def publish_task_results(scan_task_id, execution_attempt=None):
             params = {}
         params = dict(params)
         params.pop('scan_task_id', None)
-        result = check_update_or_new_scanresult(
-            scan_task_id=int(scan_task_id), _ai_chain_rows=chain_rows, **params)
+        result = _apply_published_result(task, _ai_chain_rows=chain_rows, **params)
         if result is None:
             raise RuntimeError('result publication failed for task %s' % scan_task_id)
         if chain_rows:
@@ -1926,38 +1925,37 @@ def publish_task_results(scan_task_id, execution_attempt=None):
 @transaction.atomic
 def check_update_or_new_scanresult(scan_task_id, cvi_id, language, vulfile_path, source_code, result_type,
                                    is_unconfirm=None, is_active=True, occurrence=None,
-                                   _ai_chain_rows=None):
-    if scan_task_id is not None:
-        task = ScanTask.objects.filter(pk=int(scan_task_id)).only(
-            'is_finished', 'execution_attempt', 'settled_execution_attempt',
-            'created_at', 'finished_at', 'ordering_time_valid').first()
-    else:
-        task = None
-    if scan_task_id is not None and task is None:
+                                   _ai_chain_rows=None, *, batch_key=None):
+    from web.write_batches import write_batch
+    if not scan_task_id:
         return None
-    if task is not None:
-        eligible, _reason = task_write_eligibility(task, 'stage')
-        if not eligible:
-            return None
-    if task is not None and scan_task_id is not None:
-        context_attempt = current_execution_attempt(scan_task_id)
-        if context_attempt:
-            owner_attempt = task.execution_attempt or ''
-            settled_attempt = getattr(task, 'settled_execution_attempt', '') or ''
-            if owner_attempt != context_attempt and not (
-                    task.is_finished == 1
-                    and settled_attempt == context_attempt):
-                return None
-    if task is not None:
-        allowed, decision = task_write_eligibility(task, 'stage')
-        if not allowed:
-            return None
-    if task is not None and decision == 'running':
-        # 运行中任务只能写入任务暂存，不改动项目已发布结果；结构异常必须上抛回滚。
-        return _stage_scan_result(scan_task_id, dict(
-            cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,
-            source_code=source_code, result_type=result_type,
-            is_unconfirm=is_unconfirm, is_active=is_active, occurrence=occurrence))
+    try:
+        task = lock_task(scan_task_id)
+    except ScanTask.DoesNotExist:
+        return None
+    allowed, decision = task_write_eligibility(task, 'stage')
+    if not allowed:
+        return None
+    token = current_execution_attempt(scan_task_id)
+    if token and token != task.execution_attempt:
+        return None
+    params = dict(cvi_id=cvi_id, language=language, vulfile_path=vulfile_path,
+                  source_code=source_code, result_type=result_type,
+                  is_unconfirm=is_unconfirm, is_active=is_active, occurrence=occurrence)
+    stage, = write_batch(task.pk,'single',batch_key,1,lambda:[(params,_ai_chain_rows or [])])
+    if decision=='running':
+        return stage
+    stage.refresh_from_db()
+    result = ScanResultTask.objects.get(pk=stage.published_result_id)
+    if result.scan_task_id != task.pk:
+        history = ResultAnalysis.objects.filter(task_id=task.pk,result_id=result.pk)
+        result.result_type = MULTIPLE_ANALYSES if history.exclude(analysis=result_type).exists() else result_type
+    return result
+
+
+def _apply_published_result(task, cvi_id, language, vulfile_path, source_code, result_type,
+                            is_unconfirm=None, is_active=True, occurrence=None, _ai_chain_rows=None):
+    scan_task_id = task.pk
     # 优化基础扫描结果
     if str(cvi_id).startswith('5'):
         base, sep, line = vulfile_path.rpartition(':')

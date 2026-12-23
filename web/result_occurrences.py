@@ -83,6 +83,8 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
             if result and chain_writer is not None:
                 chain_writer.append(result.id, row.chain)
         return
+    if not ScanTask.objects.filter(pk=task_id,is_finished__in=(1,2)).exists():
+        return []
     from web.write_batches import write_batch
 
     def prepare():
