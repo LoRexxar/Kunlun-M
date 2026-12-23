@@ -4160,7 +4160,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     return complete
 
 
-@producing
 def oldscan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
             extension_count=0, files=None, tamper_name=None, is_unconfirm=False):
     raise RuntimeError(

@@ -134,38 +134,32 @@ def normalize_vendor_version(vendor_version):
     return av.strip() if av else "unknown"
 
 
-def check_and_save_result(task_id, language, vendor_name, vendor_version):
-    """
-    检查并保存结果。
-    :param vendor_name:
-    :param vendor_version:
-    :return:
-    """
-    vvs = get_vendor_vul_by_name(vendor_name.strip())
-    # vendor_version = abstract_version(vendor_version)
-    result_list = []
+def check_and_save_result(task_id, language, vendor_name, vendor_version, *, batch_key=None):
+    def matching():
+        for vv in get_vendor_vul_by_name(vendor_name.strip()):
+            versions = vv.affected_versions.split(',')
+            if not vendor_version or vendor_version in versions:
+                yield vv
 
-    for vv in vvs:
-        vv_affect_version = vv.affected_versions.split(',')
+    if not task_id:
+        return list(matching())
 
-        if not vendor_version or vendor_version in vv_affect_version:
+    from web.write_batches import write_batch
 
-            if task_id:
-                from web.write_batches import write_batch
-                def prepare():
-                    params = dict(cvi_id=VENDOR_CVIID, language=language,
-                                  vulfile_path="VendorVul:{}".format(vv.id),
-                                  source_code=vv.reference[:180], result_type=vendor_source_match,
-                                  is_unconfirm=False, is_active=True)
-                    return [(params, [dict(node_label='sca_scan', node_name=vv.title,
-                            file_path=vv.reference[:280], lineno=0, vid=None,
-                            source_code=vv.description or '')])]
-                write_batch(task_id,'vendor',None,1,prepare)
+    def prepare():
+        for vv in matching():
+            params = dict(cvi_id=VENDOR_CVIID, language=language,
+                          vulfile_path="VendorVul:{}".format(vv.id),
+                          source_code=vv.reference[:180], result_type=vendor_source_match,
+                          is_unconfirm=False, is_active=True)
+            yield params, [dict(node_label='sca_scan', node_name=vv.title,
+                                file_path=vv.reference[:280], lineno=0, vid=None,
+                                source_code=vv.description or '')]
 
-            else:
-                result_list.append(vv)
-
-    return result_list
+    if batch_key is None:
+        batch_key = repr((language,vendor_name,vendor_version))
+    write_batch(task_id,'vendor',batch_key,-1,prepare)
+    return []
 
 
 def get_and_save_vendor_vuls(task_id, vendor_name, vendor_version, language, ext=None):
@@ -575,6 +569,7 @@ class Vendors:
             seen.add(key)
             normalized.append(key)
 
+        shards = {key:n for n,key in enumerate(normalized)}
         by_language = {}
         for language, name, version, ext in normalized:
             by_language.setdefault(language, []).append((name, version, ext))
@@ -597,7 +592,7 @@ class Vendors:
                     _vendor = {"name": name, "version": version}
                     for vuln in vulns:
                         update_and_new_vendor_vuln(_vendor, vuln)
-                    check_and_save_result(self.task_id, language, name, version)
+                    check_and_save_result(self.task_id, language, name, version, batch_key=shards[language,name,version,ext])
                     continue
                 remaining.append((name, version, ext))
 
@@ -618,7 +613,7 @@ class Vendors:
                     _vendor = {"name": name, "version": version}
                     for vuln in vulns:
                         update_and_new_vendor_vuln(_vendor, vuln)
-                    check_and_save_result(self.task_id, language, name, version)
+                    check_and_save_result(self.task_id, language, name, version, batch_key=shards[language,name,version,ext])
                     continue
                 remaining2.append((name, version, ext))
 
@@ -636,7 +631,7 @@ class Vendors:
                         _vendor = {"name": name, "version": version}
                         for vuln in vulns:
                             update_and_new_vendor_vuln(_vendor, vuln)
-                        check_and_save_result(self.task_id, language, name, version)
+                        check_and_save_result(self.task_id, language, name, version, batch_key=shards[language,name,version,ext])
                     else:
                         remaining3.append((name, version, ext))
 
@@ -646,7 +641,7 @@ class Vendors:
                         continue
                     for vuln in get_vulns_from_source(language, name, version, sources=["murphysec"]):
                         update_and_new_vendor_vuln({"name": name, "version": version}, vuln)
-                    check_and_save_result(self.task_id, language, name, version)
+                    check_and_save_result(self.task_id, language, name, version, batch_key=shards[language,name,version,ext])
 
     @staticmethod
     def parse_xml(file_path):

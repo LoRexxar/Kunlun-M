@@ -1341,13 +1341,25 @@ def _assert_stage_owner(scan_task_id):
 
 
 def _stage_scan_result(scan_task_id, params):
-    return _stage_scan_results(scan_task_id, [params])[0]
-
-
-def _stage_scan_results(scan_task_id, params_list):
     from web.write_batches import write_batch
-    return write_batch(scan_task_id, 'single', None, len(params_list),
-                       lambda: [(params, []) for params in params_list])
+    return write_batch(scan_task_id,'single',None,1,lambda:[(params,[])])[0]
+
+
+@transaction.atomic
+def _stage_scan_results(scan_task_id, params_list):
+    """兼容显式分步调用，补齐前不授予结算资格。"""
+    from web.write_batches import write_batch
+    task = lock_task(scan_task_id)
+    if not task_write_eligibility(task,'stage')[0]:
+        return []
+    if task.is_finished!=2:
+        raise RuntimeError('成功补录必须整批提交')
+    rows = write_batch(scan_task_id,'legacy',None,len(params_list),
+                       lambda:[(params,[]) for params in params_list])
+    if rows:
+        TaskWriteBatch.objects.filter(pk=rows[0].batch_id).update(state='ASSEMBLING')
+        TaskResultStage.objects.filter(batch_id=rows[0].batch_id).update(chain_json='')
+    return rows
 
 
 def _chain_evidence_rows(result, task_id, chain_rows=None):

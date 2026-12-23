@@ -12,7 +12,21 @@ from web.index.models import (ScanTask, current_execution_attempt,
 
 
 def append_stage_chain(task_id, stage_id, rows):
-    raise RuntimeError('暂存只接受完整批次')
+    from web.index.models import lock_task, _assert_stage_owner, TaskWriteBatch
+    from web.write_batches import digest
+    with transaction.atomic():
+        lock_task(task_id)
+        _assert_stage_owner(task_id)
+        stage = TaskResultStage.objects.filter(
+            pk=stage_id,task_id=task_id,execution_attempt=current_execution_attempt(task_id),
+            published=False,batch__state='ASSEMBLING',batch__producer='legacy').first()
+        if not stage or TaskResultStage.objects.filter(pk=stage_id,chain_json='').update(
+                chain_json=json.dumps(rows,ensure_ascii=False))!=1:
+            raise RuntimeError('暂存不可补写')
+        items = list(TaskResultStage.objects.filter(batch_id=stage.batch_id).order_by('ordinal'))
+        if all(r.chain_json for r in items):
+            checksum = digest([(json.loads(r.params_json),json.loads(r.chain_json)) for r in items])
+            TaskWriteBatch.objects.filter(pk=stage.batch_id).update(state='READY',payload_digest=checksum)
 
 
 class ChainWriter:
@@ -26,7 +40,7 @@ class ChainWriter:
 
     def append(self, result_id, chain):
         nodes = [c for c in chain if type(c) is tuple]
-        if getattr(self,'buffer',None) is not None:
+        if self.staged or self.buffer is not None:
             rows = [{
                 'node_label': node[0], 'node_name': node[1],
                 'file_path': node[2],
@@ -36,6 +50,8 @@ class ChainWriter:
                     self.context(node[2], node[3])
                     if self.context else ''),
             } for node in nodes]
+            if self.buffer is None:
+                return append_stage_chain(self.task_id,result_id,rows)
             self.buffer[result_id] = rows
             return
         if not nodes:

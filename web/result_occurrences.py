@@ -41,37 +41,40 @@ def _read_lines(path, numbers):
 def persist_results(task_id, target, findings, chain_writer, *, vertices=None, source_files=None,
                     save_result=check_update_or_new_scanresult, producer='ordinary', batch_key='0'):
     """同一节点的不同说明共用结果。图编号只用于在本行内部排序。"""
-    groups = defaultdict(list)
-    for row in findings:
-        groups[str(row.id), row.language, row.file_path, row.line_number, row.code_content].append(row)
+    def locate():
+        groups = defaultdict(list)
+        for row in findings:
+            groups[str(row.id), row.language, row.file_path, row.line_number, row.code_content].append(row)
 
-    lines = dict(_source_lines(vertices, target, source_files))
-    positions = {}
-    for group in groups.values():
-        if vertices and all(row in vertices for row in group):
-            ordered = sorted({vertices[row] for row in group})
-            # 编号仅用于同行内的相对顺序。行内容或同名操作数量变化时不复用。
-            ranks = {vid: rank for rank, vid in enumerate(ordered)}
-            first = group[0]
-            text = lines.get((first.file_path, first.line_number))
-            name = str(first.code_content or '')
-            if text and name and text.casefold().count(name.casefold()) == len(ordered):
-                scope = ('line', text)
-            else:
-                scope = ('unresolved', task_id)
-            for row in group:
-                positions[row] = (*scope, len(ordered), ranks[vertices[row]])
-        elif len(group) > 1:
-            # 旧回执没有列号。不同传播证据只在本次任务内分开，不推测源码位置。
-            evidence = {row: tuple(tuple(step[:4]) for step in row.chain
-                                   if isinstance(step, (tuple, list))) for row in group}
-            if len(set(evidence.values())) > 1:
-                logger.warning('任务 %s 同行记录缺少位置，仅在本次任务区分', task_id)
+        lines = dict(_source_lines(vertices, target, source_files))
+        positions = {}
+        for group in groups.values():
+            if vertices and all(row in vertices for row in group):
+                ordered = sorted({vertices[row] for row in group})
+                # 编号仅用于同行内的相对顺序。行内容或同名操作数量变化时不复用。
+                ranks = {vid: rank for rank, vid in enumerate(ordered)}
+                first = group[0]
+                text = lines.get((first.file_path, first.line_number))
+                name = str(first.code_content or '')
+                if text and name and text.casefold().count(name.casefold()) == len(ordered):
+                    scope = ('line', text)
+                else:
+                    scope = ('unresolved', task_id)
                 for row in group:
-                    positions[row] = ('unresolved', task_id, evidence[row])
+                    positions[row] = (*scope, len(ordered), ranks[vertices[row]])
+            elif len(group) > 1:
+                # 旧回执没有列号。不同传播证据只在本次任务内分开，不推测源码位置。
+                evidence = {row: tuple(tuple(step[:4]) for step in row.chain
+                                       if isinstance(step, (tuple, list))) for row in group}
+                if len(set(evidence.values())) > 1:
+                    logger.warning('任务 %s 同行记录缺少位置，仅在本次任务区分', task_id)
+                    for row in group:
+                        positions[row] = ('unresolved', task_id, evidence[row])
 
-    previous_staged = getattr(chain_writer, 'staged', None)
+        return positions
+
     if task_id is None:
+        positions = locate()
         for row in findings:
             params = row.to_db_params(target_directory=target)
             if row in positions:
@@ -83,6 +86,7 @@ def persist_results(task_id, target, findings, chain_writer, *, vertices=None, s
     from web.write_batches import write_batch
 
     def prepare():
+        positions = locate()
         if chain_writer is not None:
             chain_writer.buffer = {}
         try:

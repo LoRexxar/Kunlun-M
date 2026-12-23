@@ -28,7 +28,7 @@ ex=MigrationExecutor(connection)
 
 ex.migrate(ex.loader.graph.leaf_nodes())
 from web.index.models import ScanTask, ScanResultTask, TaskResultStage, TaintChain,ResultAnalysis,ResultAiTriage,Project,save_ai_verdict,publish_task_results, check_update_or_new_scanresult as put
-from web.task_results import task_rows
+from web.task_results import task_rows, task_result_counts
 from web.result_occurrences import persist_results
 from web.result_chains import ChainWriter
 from Kunlun_M.const import VulnerabilityResult
@@ -582,6 +582,615 @@ def test_group_5():
 
 test_group_5()
 
+assert len(evidence)==47 and set(cases.values()).issubset(evidence)
+import traceback, hashlib
+from django.db import connections
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from django.core.exceptions import ValidationError
+from contextlib import ExitStack
+from unittest.mock import Mock
+from web.api.views import TaskResultDetailDelApiView
+from web.dashboard.interface.scanresult import ScanResultDelInterfaceView
+def together(*calls):
+    orig=connection.connection
+    assert connection.get_autocommit()
+    gate=Barrier(len(calls))
+    def thread(fn):
+        db=connections['default']
+        db.ensure_connection()
+        assert db.get_autocommit() and db.connection is not orig and Path(db.settings_dict['NAME']).samefile(d/'隔离验收.sqlite3')
+        try:
+            gate.wait(timeout=15)
+            return fn()
+        finally:db.close()
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        fs=[pool.submit(thread,fn) for fn in calls]
+        return [f.result(timeout=35) for f in fs]
+def other(fn):return together(fn)[0]
+def observe(name,func):
+    assert name not in evidence
+    record={}
+    try:
+        ok=func(record)
+        assert type(ok) is bool and record
+        check(name,ok,**record)
+    except Exception:
+        record['执行异常']=traceback.format_exc()[-1000:]
+        check(name,False,**record)
+def response(fn):
+    try:
+        val=fn()
+        return str(getattr(val,'outcome',val))
+    except (RuntimeError,ValueError,ValidationError) as e:return type(e).__name__+'/'+str(e)
+def fresh():connection.close();connection.ensure_connection()
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+from web.api.views import TaskVendorsApiView
+from tests.test_result_analysis import TaskAnalysisTests
+helper=TaskAnalysisTests()
+helper.factory=RequestFactory()
+def take(package,force=True):
+    with patch.object(ie,'WORKSPACE_ROOT',str(d/'工作区')),patch.object(ie.tempfile,'mkdtemp',side_effect=local),patch.object(ie.shutil,'rmtree'),contextlib.redirect_stderr(io.StringIO()):
+        return ie.import_project(package,force=force)
+def summary(z):
+    return {k:z[k] for k in ('complete','snapshot_complete','history_complete','warnings','missing_sections','missing_evidence') if k in z}
+
+
+def sizes():
+    return dict(项目=Project.objects.count(),任务=ScanTask.objects.count(),主记录=ScanResultTask.objects.count(),关联=TaintChain.objects.count(),事件=VerdictEvent.objects.count())
+
+def test_cross_0():
+    """X01、X03、X04。各次试验独立构造真实状态。"""
+    def history(out,kind):
+        t=task('单证'+kind,4)
+        a=task('单证'+kind,1)
+        b=task('旁系'+kind,1)
+        r=add(a)
+        if kind=='快照':m.TaskVendorSnapshot.objects.create(task_id=t.pk,project_id=t.project_id,name='样本',language='txt')
+        if kind=='映射':m.ImportTaskMap.objects.create(task_id=t.pk,project_id=t.project_id,source_run_key='甲'+kind)
+        if kind=='说明':ResultAnalysis.objects.create(task_id=t.pk,result=r,analysis='旧页',is_unconfirm=False)
+        if kind=='链':TaintChain.objects.create(scan_task=t.pk,vul_result=r.pk,node_label='注释',node_name='记录')
+        if kind=='函数':m.NewEvilFunc.objects.create(scan_task_id=t.pk,func_name='章节',project_id=t.project_id,svid=9000)
+        if kind=='自动来源':ResultAiTriage.objects.create(task_id=a.pk,result_id=r.pk,ai_verdict='fp',source_task_id=t.pk,inherited=True)
+        if kind=='声明':ScanTask.objects.filter(pk=t.pk).update(vendor_declarations='[{"name":"旧声明"}]')
+        if kind=='已发组件':m.ProjectVendors.objects.create(name='目录',language='txt',project_id=t.project_id,published_task_id=t.pk)
+        if kind=='仅停用':
+            ScanResultTask.objects.filter(pk=r.pk).update(scan_task_id=t.pk,is_active=False)
+        def info():return [t.project_id,t.task_name,[x['id'] for x in task_rows(t)]]
+        old=info()
+        t.project_id=b.project_id
+        t.task_name='混合改名'
+        out['返回']=response(lambda:t.save(False,False,None,['task_name','is_finished','project_id']))
+        t.refresh_from_db()
+        now=info()
+        out.update(原始=old,更新=now)
+        t.task_name='仅改名'
+        t.save(update_fields=['task_name'])
+        t.refresh_from_db()
+        return old==now and t.task_name=='仅改名' and t.project_id==a.project_id
+    for kind in ['快照','映射','说明','链','函数','自动来源','声明','已发组件','仅停用']:
+        observe('X01.孤立证据.'+kind,lambda out:history(out,kind))
+    def binding(out):
+        t=task('唯一补号',4,path='C:/样本/独立书库')
+        expected=t.project_id
+        ScanTask.objects.filter(pk=t.pk).update(project_id=0)
+        chosen=m.get_and_check_scantask_project_id(t.pk)
+        t.refresh_from_db()
+        out.update(原号=expected,返回=chosen,落库=t.project_id)
+        return expected==chosen==t.project_id
+    observe('X01.已知唯一项目缺号补绑定',binding)
+    def late(out):
+        t=task('任务发布交接')
+        b=task('后来的项目',1)
+        submit(t,book('初始',1,True))
+        old=t.project_id
+        original=t.task_name
+        ret=other(lambda:life.settle_success(t.pk).outcome)
+        t.project_id=b.project_id
+        t.task_name='混合晚到'
+        t.is_finished=1
+        result=response(lambda:t.save(update_fields=['project_id','task_name','is_finished']))
+        fresh()
+        t.refresh_from_db()
+        rec=task_rows(t)
+        out.update(结算=ret,旧对象保存=result,项目=[old,t.project_id],名称=t.task_name,可见=[r['id'] for r in rec])
+        return t.project_id==old and t.is_finished==1 and len(rec)==1 and rec[0]['scan_project_id']==old and t.task_name==original
+    observe('X01.旧对象在另一连接发布后写入',late)
+    def disable(which,r):
+        with patch('web.index.controller.API_TOKEN','local-test'):
+            res=ScanResultDelInterfaceView.get(req(),r.pk) if which=='界面' else TaskResultDetailDelApiView.get(req(apitoken='local-test'),r.pk)
+        return json.loads(res.content)['code']
+    def info(r):
+        s=status(r)
+        return dict(**s,人=r.verified_by,时间=str(r.verified_at),备注=r.verification_notes,确认=r.is_unconfirm)
+    def review(out,which,mode,verdict):
+        name=which+mode+verdict
+        t=task(name,1)
+        r=add(t)
+        u=task(name,1)
+        details=[]
+        sqls=[]
+        def action():
+            if mode=='换主':
+                return ScanResultTask.objects.filter(pk=r.pk).update(scan_task_id=u.pk)
+            return verify(ScanResultTask.objects.get(pk=r.pk),verdict)['code']
+        def on_sql(execute,sql,params,many,context):
+            if sql.lstrip().upper().startswith('UPDATE') and ScanResultTask._meta.db_table in sql:
+                sqls.append(sql.split(' WHERE ')[0])
+                if mode!='先停' and not details:
+                    stamp=other(action)
+                    details.append([stamp,other(lambda:info(ScanResultTask.objects.get(pk=r.pk)))])
+            return execute(sql,params,many,context)
+        with connection.execute_wrapper(on_sql):rc=disable(which,r)
+        if mode=='先停':details.append([other(action)])
+        fresh()
+        seen=info(r)
+        again=None if mode=='换主' else disable(which,r)
+        again_state=info(r)
+        out.update(观测=details,响应=rc,主行=seen,活跃=r.is_active,写列=sqls,再次=again)
+        if not details or not sqls or seen!=again_state or any('verification_' in s or 'verified_' in s for s in sqls):return False
+        if mode=='换主':return r.scan_task_id==u.pk and r.is_active and rc!=200 and not seen['events']
+        if mode=='先停':return rc==200 and not r.is_active and not seen['events'] and not seen['current']
+        return rc==200 and not r.is_active and details[0][0]==200 and details[0][1]==seen and seen['current']==seen['ledger']==verdict and seen['events']==[verdict]
+    for which in ['界面','接口']:
+        for mode in ['先停','先复核','换主']:
+            for val in (['fp','tp'] if mode!='换主' else ['无']):
+                observe('X03.'+which+mode+val,lambda out:review(out,which,mode,val))
+    def shared(out):
+        t=task('并发分组',1)
+        r=add(t)
+        def append(text):
+            w=ChainWriter(t.pk,lambda *args:'')
+            w.append(r.pk,[('note',text+str(i),'a',i+1) for i in range(3)])
+            return text
+        out['提交']=together(lambda:append('蓝'),lambda:append('绿'))
+        fresh()
+        steps=list(TaintChain.objects.filter(scan_task=t.pk,vul_result=r.pk).order_by('chain_index','step_order').values_list('chain_index','step_order','node_name'))
+        out['内容']=steps
+        return [s[:2] for s in steps]==[(i,j) for i in range(2) for j in range(3)] and sorted([k[2] for k in steps])==sorted([p+str(i) for i in range(3) for p in '蓝绿']) and len(set(v[2][0] for v in steps[:3]))==1
+    observe('X04.两个写者各三步',shared)
+    def legacy(out):
+        a=task('旧记录',1)
+        b=task('旧记录',1)
+        r=add(b)
+        for value in ('历史红','历史蓝'):
+            TaintChain.objects.create(scan_task=a.pk,vul_result=r.pk,node_label='note',node_name=value,step_order=1,chain_index=4)
+        c=task_rows(a)
+        item=SimpleNamespace(scan_task_id=a.pk,id=r.pk)
+        nodes=chain_map([item])[a.pk,r.pk]
+        result=response(lambda:ChainWriter(a.pk,lambda *args:'').append(r.pk,[('note','不应写入','页',2)]))
+        fresh()
+        saved=list(TaintChain.objects.filter(scan_task=a.pk,vul_result=r.pk).order_by('id').values_list('node_name',flat=True))
+        count=task_result_counts([a.pk])
+        out.update(可见=len(c),节点=nodes,返回=result,写后=saved,计数=count)
+        return len(c)==1 and c[0]['id']==r.pk and len(nodes)==2 and all(i['conflict'] for i in nodes) and saved==['历史红','历史蓝'] and count.get(a.pk)==(1,0)
+    observe('X04.已有冲突可见但不赋予写权',legacy)
+
+test_cross_0()
+
+def test_cross_1():
+    """X02。模拟三份图书记录，分别在构造、发布和回调时中断。"""
+    from core import vendors
+    import inspect
+    def ledger(t):
+        t.refresh_from_db()
+        return [t.is_finished,TaskResultStage.objects.filter(task_id=t.pk).count(),
+                TaskResultStage.objects.filter(task_id=t.pk,published=True).count(),
+                ScanResultTask.objects.filter(scan_task_id=t.pk).count(),TaintChain.objects.filter(scan_task=t.pk).count(),
+                ResultAnalysis.objects.filter(task_id=t.pk).count()]
+    def run(t,source,values,context=None,key='图书一'):
+        if source=='vendor':
+            class Issue:
+                def __init__(self,n):
+                    self.id=n
+                    self.affected_versions='1'
+                    self.reference='书编号'+str(n)
+                    self.title='书名'+str(n)
+                @property
+                def description(self):
+                    return context('页',self.id) if context else '合成'
+            kw={}
+            if 'batch_key' in inspect.signature(vendors.check_and_save_result).parameters:kw['batch_key']=key
+            with patch.object(vendors,'get_vendor_vul_by_name',return_value=[Issue(i) for i in values]):
+                return vendors.check_and_save_result(t.pk,'txt','目录','1',**kw)
+        rows=[book('标题'+str(n),n,True) for n in values]
+        opts={}
+        if 'batch_key' in inspect.signature(persist_results).parameters:
+            opts=dict(producer=source,batch_key=key)
+        return persist_results(t.pk,'demo',rows,ChainWriter(t.pk,context),**opts)
+    def fault(out,source,n):
+        t=task('断点'+source+str(n))
+        calls=[]
+        def cut(*args):
+            calls.append(args)
+            if len(calls)==n:raise RuntimeError('模拟输入失败')
+            return '合成'
+        try:run(t,source,[1,2,3],cut)
+        except RuntimeError as e:assert str(e)=='模拟输入失败'
+        out.update(触发=calls,中断后=ledger(t))
+        out['提前结算']=other(lambda:life.settle_success(t.pk).outcome)
+        out['提前结算后']=ledger(t)
+        if out['提前结算后']!=[2,0,0,0,0,0]:return False
+        run(t,source,[1,2,3])
+        assert life.settle_success(t.pk).ok
+        out['结算']=ledger(t)
+        run(t,source,[1,2,3])
+        out['重放']=ledger(t)
+        return len(calls)==n and out['中断后']==[2,0,0,0,0,0] and out['提前结算']=='batch_pending' and out['结算']==out['重放']==[1,3,3,3,3,0]
+    def publish(out,source):
+        t=task('发布'+source)
+        run(t,source,[1,2,3])
+        def stop(execute,sql,params,many,context):
+            if sql.startswith('INSERT') and TaintChain._meta.db_table in sql:
+                raise RuntimeError('写关联中断')
+            return execute(sql,params,many,context)
+        with connection.execute_wrapper(stop):
+            try:life.settle_success(t.pk)
+            except RuntimeError as e:out['故障']=str(e)
+        fresh()
+        out['回滚']=ledger(t)
+        out['重试']=life.settle_success(t.pk).outcome
+        out['最后']=ledger(t)
+        return out.get('故障')=='写关联中断' and out['回滚']==[2,3,0,0,0,0] and out['最后']==[1,3,3,3,3,0]
+    def identity(out,source):
+        t=task('身份'+source)
+        run(t,source,[1])
+        run(t,source,[1])
+        out['同键']=ledger(t)
+        out['同键异值']=response(lambda:run(t,source,[2]))
+        out['冲突后']=ledger(t)
+        run(t,source,[1],key='图书二')
+        out['异键']=ledger(t)
+        settle(t)
+        out['全部']=ledger(t)
+        return out['同键异值'].startswith('RuntimeError/') and out['同键']==out['冲突后']==[2,1,0,0,0,0] and out['异键']==[2,2,0,0,0,0] and out['全部'][:5]==[1,2,2,1,2]
+    def cancel(out,source):
+        t=task('取消'+source,3)
+        assert life.claim_task(t.pk,max_concurrency=1).ok
+        run(t,source,[1])
+        assert life.cancel_task(t.pk,signal_pid=False).ok
+        old=ledger(t)
+        out['迟到']=response(lambda:run(t,source,[2],key='迟到'))
+        out['结算']=life.settle_success(t.pk).outcome
+        out['后']=ledger(t)
+        return out['后']==old and old[0]==0 and old[2:]==[0,0,0,0]
+    def pending(out,source):
+        t=task('交错'+source)
+        def step(*args):
+            if '结算' not in out:
+                out['结算']=other(lambda:life.settle_success(t.pk).outcome)
+                out['准备中']=ledger(t)
+            return '合成'
+        run(t,source,[1,2],step)
+        out['最后']=life.settle_success(t.pk).outcome
+        out['完成']=ledger(t)
+        return out.get('结算')=='batch_pending' and out['准备中']==[2,0,0,0,0,0] and out['完成']==[1,2,2,2,2,0]
+    for entry in ('ordinary','replay','vendor'):
+        for stop in (1,2,3):
+            observe('X02.'+entry+'第'+str(stop)+'项中断',lambda out:fault(out,entry,stop))
+        for call,name in ((publish,'发布回滚'),(identity,'重试身份'),(cancel,'取消迟到'),(pending,'准备时外部结算')):
+            observe('X02.'+entry+name,lambda out:call(out,entry))
+    def zero(out):
+        t=task('正常空任务')
+        run(t,'ordinary',[])
+        out['结果']=life.settle_success(t.pk).outcome
+        out['库']=ledger(t)
+        return out['库']==[1,0,0,0,0,0]
+    observe('X02.明确空批',zero)
+    def before_prepare(out):
+        t=task('读取前')
+        with patch('web.result_occurrences._source_lines',side_effect=OSError('来源读取中断')):
+            try:run(t,'ordinary',[1,2])
+            except OSError as e:out['出错']=str(e)
+        out['随后结算']=life.settle_success(t.pk).outcome
+        out['库']=ledger(t)
+        return out.get('出错')=='来源读取中断' and out['随后结算']=='batch_pending' and out['库']==[2,0,0,0,0,0]
+    observe('X02.读取来源时中断',before_prepare)
+
+test_cross_1()
+
+def test_cross_2():
+    """X05、X06。独立解析清单及归属，校验归档中断的可见性。"""
+    import os,hashlib
+    from datetime import datetime
+    def inspect_pack(path):
+        with tarfile.open(path,'r:gz') as t:
+            names=[m.name for m in t if m.isfile()]
+            assert len(set(names))==len(names)
+            data={k:t.extractfile(k).read() for k in names}
+        items={k:json.loads(v) for k,v in data.items() if k=='manifest.json' or k.startswith('db/')}
+        meta=items['manifest.json']
+        for field,fname in [('scan_count','scantasks'),('result_count','results'),('analyses_count','analyses'),('ai_triages_count','ai_triages'),('newevilfunc_count','newevilfuncs'),('vendor_count','vendors'),('vendor_snapshot_count','task_vendor_snapshots'),('verdict_events_count','verdict_events'),('taint_chain_rows','taint_chains')]:
+            key='db/'+fname+'.json'
+            if fname=='taint_chains' and not meta[field] and key not in items:continue
+            assert len(items[key])==meta[field],fname
+        ids=set(meta['scan_ids'])
+        pid=meta['project_id']
+        assert ids=={r['id'] for r in items['db/scantasks.json']}
+        rids={r['id'] for r in items['db/results.json']}
+        faults=[]
+        for f,rows in items.items():
+            if f=='manifest.json':continue
+            for r in rows:
+                for k in ['scan_task_id','scan_task','task_id','published_task_id','source_task_id','ai_source_task_id']:
+                    if r.get(k) and r[k] not in ids:faults.append([f,k,r[k]])
+                for k in ['scan_project_id','project_id']:
+                    if r.get(k) and r[k]!=pid:faults.append([f,k,r[k]])
+                for k in ['vul_result','result_id','vul_id']:
+                    if r.get(k) and r[k] not in rids:faults.append([f,k,r[k]])
+        for file in meta['workspace_files']:
+            k='workspace/'+str(file['scan_id'])+'/'+file['path']
+            assert len(data[k])==file['size'] and hashlib.sha256(data[k]).hexdigest()==file['sha256']
+        return dict(完整=meta['complete'],问题=meta['scope_issues'],成员=names,异常=faults,任务=sorted(ids),结果=sorted(rids))
+    def dirty(out):
+        a=task('甲独立',1)
+        b=task('乙独立',1)
+        r=add(a)
+        verify(r,'tp')
+        ResultAnalysis.objects.create(result=r,task_id=b.pk,analysis='越界说明',is_unconfirm=False)
+        ResultAiTriage.objects.create(result_id=r.pk,task_id=a.pk,source_task_id=b.pk,ai_verdict='tp',inherited=True)
+        ScanResultTask.objects.filter(pk=r.pk).update(ai_verdict='tp',ai_source_task_id=b.pk,ai_inherited=True)
+        m.NewEvilFunc.objects.create(scan_task_id=a.pk,project_id=b.project_id,func_name='归属矛盾',svid=9000)
+        m.TaskVendorSnapshot.objects.create(project_id=b.project_id,task_id=a.pk,name='排版',language='txt')
+        with CaptureQueriesContext(connection) as cap:
+            x=pack(a,'甲独立')
+            y=pack(b,'乙独立')
+        left,right=inspect_pack(x),inspect_pack(y)
+        payload=archive_data(x)
+        out.update(甲=left,乙=right,写入=writes(cap),人工事件=len(payload['db/verdict_events.json']),主行自动来源=payload['db/results.json'][0].get('ai_source_task_id'))
+        return not writes(cap) and all(not i['异常'] and not i['完整'] and i['问题'] for i in (left,right)) and not payload['db/ai_triages.json'] and not payload['db/analyses.json'] and not payload['db/results.json'][0].get('ai_verdict') and len(payload['db/verdict_events.json'])==1
+    observe('X05.双向旧冲突及主行回填',dirty)
+    def corrupt(out):
+        a=task('来源矛盾',1)
+        r=add(a)
+        ResultAiTriage.objects.create(result_id=r.pk,task_id=a.pk,source_task_id=a.pk,ai_verdict='tp')
+        packet=pack(a,'正本')
+        other_archive=d/'合成来源冲突.tar.gz'
+        with tarfile.open(packet,'r:gz') as prev,tarfile.open(other_archive,'x:gz') as nxt:
+            for member in prev:
+                if not member.isfile():continue
+                content=prev.extractfile(member).read()
+                if member.name=='db/ai_triages.json':
+                    values=json.loads(content)
+                    values[0]['source_task_id']=99988877
+                    content=json.dumps(values).encode()
+                    member.size=len(content)
+                nxt.addfile(member,io.BytesIO(content))
+        begin=sizes()
+        with CaptureQueriesContext(connection) as cap:
+            pre=response(lambda:ie.preview_import_project(str(other_archive),force=True))
+            apply=response(lambda:take(str(other_archive),force=True))
+        out.update(预览=pre[:220],执行=apply[:220],写入=writes(cap)[:20],开始=begin,结束=sizes())
+        return all(v.startswith(('ValueError','RuntimeError','ValidationError')) for v in (pre,apply)) and not writes(cap) and begin==sizes()
+    observe('X05.清单自报完整但来源越界',corrupt)
+    def good(out):
+        t=task('旧版与新版')
+        submit(t,book('红',1,True),book('蓝',2,True))
+        settle(t)
+        r=ScanResultTask.objects.filter(scan_task_id=t.pk).first()
+        verify(r,'fp')
+        package=pack(t,'正确归档')
+        check=inspect_pack(package)
+        with CaptureQueriesContext(connection) as cap:
+            preview=ie.preview_import_project(package,force=True)
+        r1=take(package)
+        counts=sizes()
+        r2=take(package)
+        fresh()
+        vals=[v['id'] for v in task_rows(t)]
+        out.update(包=check,写入=writes(cap),预览=preview.get('tasks'),首次=r1.get('tasks',r1.get('task_decisions')),首次项目=r1.get('new_project_id'),一=counts,二=sizes(),恢复=[summary(z) for z in (r1,r2)],可见=vals)
+        return check['完整'] and not check['异常'] and not writes(cap) and counts==sizes() and all(rep['complete'] for rep in (r1,r2)) and len(vals)==2 and status(r)['current']=='fp' and preview['project_id']==t.project_id and r1.get('new_project_id')==t.project_id
+    observe('X05.正常包预览和两次重放',good)
+    class Same(datetime):
+        @classmethod
+        def utcnow(cls):return cls(2026,12,21,15,23,12)
+    def public(dest):return {s.name:sha(s) for s in dest.glob('kunlun-export-*.tar.gz')}
+    def pair(out):
+        t=task('双成品',1)
+        add(t)
+        with patch.object(ie,'datetime',Same),patch.object(ie,'WORKSPACE_ROOT',str(d/'工作区')),contextlib.redirect_stderr(io.StringIO()):
+            a=Path(pack(t,'同目录'))
+            data=sha(a)
+            m.check_update_or_new_scanresult(t.pk,'9000','php','新页:10','新图书','摘要')
+            original=tarfile.open
+            def guard(name=None,mode='r',*args,**kw):
+                if name and str(name)==str(a) and mode.startswith('w'):
+                    raise FileExistsError('试图覆盖第一份成品，已拦截')
+                return original(name,mode,*args,**kw)
+            with patch.object(tarfile,'open',side_effect=guard):
+                try:b=Path(ie.export_project(t.project_id,output_dir=str(a.parent)))
+                except FileExistsError as exc:
+                    out.update(同名=str(exc),首份仍在=sha(a)==data)
+                    return False
+        out.update(成品=public(a.parent),原件不变=sha(a)==data,行数=[len(inspect_pack(p)['结果']) for p in (a,b)])
+        return a!=b and len(out['成品'])==2 and out['原件不变'] and out['行数']==[1,2]
+    observe('X06.锁定同秒同目录',pair)
+    def late_failure(out,kind):
+        t=task('归档写入'+kind,1)
+        add(t)
+        prior=Path(pack(t,'现场'+kind))
+        dest=prior.parent
+        stamps=public(dest)
+        marks=[]
+        def raised(tag):
+            marks.append(tag)
+            raise OSError('合成故障'+tag)
+        old_close=tarfile.TarFile.close
+        def finishing(self,*args,**kwargs):
+            valid=not self.closed and self.mode in ('w','x')
+            old_close(self,*args,**kwargs)
+            if valid and not marks:raised('关闭')
+        old_read=tarfile.TarFile.extractfile
+        def verifying(self,*args,**kwargs):
+            if not marks:raised('复读')
+            return old_read(self,*args,**kwargs)
+        def exporting():return ie.export_project(t.project_id,output_dir=str(dest))
+        with patch.object(ie,'WORKSPACE_ROOT',str(d/'工作区')),contextlib.redirect_stderr(io.StringIO()):
+            with ExitStack() as stack:
+                if kind=='关闭':stack.enter_context(patch.object(tarfile.TarFile,'close',finishing))
+                if kind=='复读':stack.enter_context(patch.object(tarfile.TarFile,'extractfile',verifying))
+                if kind=='发布':
+                    for attr in ('link','rename','replace'):
+                        actual=getattr(os,attr)
+                        def stop(src,dst,*args,_call=actual,**kwargs):
+                            if str(dst).endswith('.tar.gz'):raised('发布')
+                            return _call(src,dst,*args,**kwargs)
+                        stack.enter_context(patch.object(os,attr,stop))
+                # 首份采用真实时间，后续测试给独立秒以保护首份
+                stack.enter_context(patch.object(ie,'datetime',Same))
+                err=None
+                try:exporting()
+                except (OSError,ValueError,RuntimeError,tarfile.TarError) as exc:err=str(exc)
+            after=public(dest)
+            out.update(注入=marks,故障=err,前=stamps,后=after)
+            if not err or marks!=[kind] or stamps!=after:return False
+            with patch.object(ie,'datetime',Same):
+                final=Path(exporting())
+        out.update(重试=public(dest),再读=inspect_pack(final))
+        return len(out['重试'])==2 and out['重试'][prior.name]==stamps[prior.name] and out['再读']['完整'] and not out['再读']['异常']
+    for kind in ('关闭','复读','发布'):
+        observe('X06.故障恢复'+kind,lambda out:late_failure(out,kind))
+
+test_cross_2()
+
+def test_cross_3():
+    """X07–X09。独立库合成数据，调度启动和清理均替换为记录。"""
+    def register(label,when,version,extra):
+        t=task(label,3)
+        ScanTask.objects.filter(pk=t.pk).update(created_at=when or timezone.now(),ordering_time_valid=when is not None)
+        attempt='执行'+str(t.pk)
+        assert life.start_task(t.pk,execution_attempt=attempt).ok
+        t.refresh_from_db()
+        ctx=m.set_active_execution_task(t.pk)
+        m.set_execution_attempt(t.pk,attempt)
+        try:
+            assert m.update_and_new_project_vendor(t.project_id,'目录',version,'txt',' 清单 ',extra)
+            assert life.settle_success(t.pk,attempt).ok
+        finally:
+            m.clear_execution_attempt(t.pk)
+            m.reset_active_execution_task(ctx)
+        t.refresh_from_db()
+        return t
+    def current(t):
+        item=m.ProjectVendors.objects.get(project_id=t.project_id)
+        return [item.published_task_id,item.version,item.ext,item.published_run_at]
+    def snapshots(t):
+        return list(m.TaskVendorSnapshot.objects.filter(project_id=t.project_id).order_by('task_id').values_list('task_id','version','ext'))
+    def task_vendor(t):
+        with patch('web.index.controller.API_TOKEN','local-test'):
+            obj=json.loads(TaskVendorsApiView.get(helper.request(),t.pk).content)
+        return [[row['published_task_id'],row['version'],row['ext']] for row in obj['message']]
+    def diagnostic(out,variant):
+        tm=timezone.now()-timedelta(days=3)
+        first=register(variant,tm,'1','甲')
+        target={'逆序':tm-timedelta(days=1),'同刻':tm,'不可比':None,'未知':tm+timedelta(days=1),'新扩展':tm+timedelta(days=2)}
+        old=current(first)
+        second=register(variant,target[variant],'unknown' if variant=='未知' else '2',None if variant=='未知' else '乙')
+        fresh()
+        observed=current(first)
+        snaps=snapshots(first)
+        api_values=task_vendor(first)+task_vendor(second)
+        want=[second.pk,'unknown' if variant=='未知' else '2',None if variant=='未知' else '乙',target[variant]] if variant in ['新扩展','未知'] else [first.pk,'1','甲',tm]
+        out.update(前=old,现=observed,应=want,快照=snaps,接口=api_values)
+        return observed==want and len(snaps)==2 and api_values==list(map(list,snaps)) and old==[first.pk,'1','甲',tm]
+    for var in ('逆序','同刻','不可比','未知','新扩展'):
+        observe('X07.发布'+var,lambda out:diagnostic(out,var))
+    def history_merge(out):
+        tm=timezone.now()-timedelta(days=4)
+        old=register('归档与现值',tm,'1','旧')
+        packet=pack(old,'组件旧版')
+        updated=register('归档与现值',tm+timedelta(days=1),'unknown',None)
+        latest=current(updated)
+        packets=[take(packet),take(packet)]
+        fresh()
+        check=current(old)
+        values=task_vendor(old)+task_vendor(updated)
+        out.update(现值=latest,重放后=check,恢复=[summary(z) for z in packets],任务接口=values,快照=snapshots(old))
+        return latest==check==[updated.pk,'unknown',None,tm+timedelta(days=1)] and values==[[old.pk,'1','旧'],[updated.pk,'unknown',None]] and len(snapshots(old))==2
+    observe('X07.恢复旧包两次不回退',history_merge)
+    def identity(out,kind):
+        t=task('同源'+kind,1)
+        def write(source):return response(lambda:m.update_and_new_project_vendor(t.project_id,'目录','5','txt',source,'甲'))
+        def rows():
+            return list(m.ProjectVendors.objects.filter(project_id=t.project_id).order_by('id').values_list('id','version','source','ext'))
+        if kind=='并发':
+            resp=together(lambda:write(None),lambda:write(''))
+        elif kind=='空值':
+            resp=[write(k) for k in (None,'','  ','')]
+        elif kind=='多行':
+            for value in ('1','2'):m.ProjectVendors.objects.create(project_id=t.project_id,name='目录',version=value,language='txt',source=None)
+            old=rows()
+            resp=[write('')]
+        else:
+            resp=[write(' 前言,索引 '),write('前言,索引')]
+        fresh()
+        after=rows()
+        out.update(返回=resp,内容=after)
+        if kind=='多行':
+            out['原行']=old
+            return after==old and resp[0]!='True'
+        return len(after)==1 and after[0][1]=='5' and after[0][3]=='甲' and all(k=='True' for k in resp)
+    for kind in ('并发','空值','多行','外部空白'):
+        observe('X08.身份'+kind,lambda out:identity(out,kind))
+    def release(t):
+        assert life.cancel_task(t.pk,signal_pid=False).ok
+    def slots():return list(ScanSlot.objects.exclude(task_id=None).order_by('slot').values_list('slot','task_id','claim'))
+    @contextlib.contextmanager
+    def dispatcher():
+        with patch.object(sd,'cleanup_packages'),patch.object(sd,'_reap_dead_processes'),patch.object(sd,'_check_target_too_large',return_value=None),patch.object(sd,'_build_scan_cmd',return_value=['合成任务仅记录']),patch.object(sd.settings,'WEB_SCAN_MAX_CONCURRENCY',1,create=True),patch.object(sd.subprocess,'Popen',return_value=Mock(pid=456789012)) as start:
+            yield start
+    def shrink(out):
+        first,second,third,q1,q2=[task('缩容'+str(i),3) for i in range(5)]
+        for item in [first,second,third]:assert life.claim_task(item.pk,max_concurrency=3).ok
+        release(first)
+        states=[]
+        with dispatcher() as start:
+            for row in [None,second,third]:
+                if row:release(row)
+                res=sd.try_dispatch()
+                states.append((res,start.call_count,slots()))
+            out['三次调度']=states
+            after=slots()
+            if len(after)!=1:return False
+            sid,who,claim=after[0]
+            sd.release_slot(who,'过期的认领')
+            untouched=slots()
+            out['旧回调后']=untouched
+            q1.refresh_from_db()
+            q2.refresh_from_db()
+            ok=[i[:2] for i in states]==[(0,0),(0,0),(1,1)] and untouched==after and who==q1.pk and q2.is_finished==3
+        return ok
+    observe('X09.三降一依次释放',shrink)
+    def clear_synthetic():
+        for t in ScanTask.objects.filter(is_finished=2):
+            if t.task_name.startswith(('缩容','抢位','无槽')):release(t)
+        ScanTask.objects.filter(is_finished=3).update(is_finished=0)
+    def simultaneous(out):
+        clear_synthetic()
+        qs=[task('抢位'+str(i),3) for i in range(2)]
+        with dispatcher() as start:
+            results=together(sd.try_dispatch,sd.try_dispatch)
+            fresh()
+            state=list(ScanTask.objects.filter(pk__in=[q.pk for q in qs]).order_by('id').values_list('is_finished',flat=True))
+            out.update(调度=results,启动=start.call_count,状态=state,槽位=slots())
+            return sorted(results)==[0,1] and start.call_count==1 and sorted(state)==[2,3] and len(slots())==1
+    observe('X09.两个调度竞争一席',simultaneous)
+    def nodirect(out):
+        clear_synthetic()
+        a,b,c=[task('无槽'+str(i),3) for i in range(3)]
+        assert life.claim_task(a.pk,max_concurrency=2).ok
+        assert life.claim_task(b.pk,max_concurrency=2).ok
+        assert ScanSlot.objects.filter(task_id=b.pk).update(task_id=None,claim='')==1
+        attempt=life.claim_task(c.pk,max_concurrency=2)
+        c.refresh_from_db()
+        out.update(申请=attempt.outcome,候选=c.is_finished,占用=slots())
+        return not attempt.ok and c.is_finished==3
+    observe('X09.无槽仍有合法认领',nodirect)
+
+test_cross_3()
+
 failed=[k for k,v in evidence.items() if not v['通过']]
 print('检查',len(evidence),'未通过',failed)
-assert len(evidence)==47 and not failed
+assert len(evidence)==113 and not failed
