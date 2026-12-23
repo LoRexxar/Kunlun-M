@@ -825,6 +825,14 @@ def _select_cached_graph(graph, info, auto_yes):
     return graph
 
 
+def _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
+                           quiet_context, occurrence_vertices, source_files):
+    """单个语种分片的持久化入口。"""
+    persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
+                    vertices=occurrence_vertices, source_files=source_files, batch_key='graph:0',
+                    save_result=check_update_or_new_scanresult)
+
+
 @producing
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
          extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
@@ -4107,9 +4115,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                'explicit' if item.file_path and os.path.realpath(item.file_path)
                                == os.path.realpath(php_entry_file) else 'other')
         decision_log.append(detail)
-    persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
-                    vertices=occurrence_vertices, source_files=source_files, batch_key='graph:0',
-                    save_result=check_update_or_new_scanresult)
+    _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
+                           quiet_context, occurrence_vertices, source_files)
 
     graph_required = any(lang_rules.values())
     graph_issue = graph_build_issue(graph)

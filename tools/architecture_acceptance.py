@@ -22,6 +22,7 @@ MODULES = [
     'tests.test_arch3_issue3_execution_lifecycle',
     'tests.test_result_analysis',
     'tests.test_result_chains',
+    'tests.test_graph_shard_batches',
     'tests.test_architecture_dispatch_slots',
     'tests.test_architecture_project_archive',
     'tests.test_architecture_readonly_queries',
