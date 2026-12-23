@@ -205,13 +205,13 @@ def test_group_1():
                 if not crossed:verify(r,'fp')
                 original=ScanResultTask.save
                 calls=[]
-                def save(self,*args,**kw):
-                    if self.pk==r.pk and not self.is_active and crossed and not calls:
+                def save(execute,sql,params,many,context):
+                    if sql.upper().startswith("UPDATE") and ScanResultTask._meta.db_table in sql and crossed and not calls:
                         calls.append(1)
                         result=verify(r,'fp')
                         assert result['code']==200 and status(r)['current']=='fp'
-                    return original(self,*args,**kw)
-                with patch.object(ScanResultTask,'save',save):
+                    return execute(sql,params,many,context)
+                with connection.execute_wrapper(save):
                     if viewname=='界面':res=ScanResultDelInterfaceView.get(req(),r.pk)
                     else:
                         with patch('web.index.controller.API_TOKEN','local-test'):
@@ -537,12 +537,12 @@ def test_group_5():
         r=add(t)
         original=ScanResultTask.save
         results=[]
-        def interleave(self,*args,**kw):
-            if self.pk==r.pk and not self.is_active and not results:
+        def interleave(execute,sql,params,many,context):
+            if sql.upper().startswith("UPDATE") and ScanResultTask._meta.db_table in sql and not results:
                 results.append(other(lambda:verify(ScanResultTask.objects.get(pk=r.pk),'fp')['code']))
                 assert status(r)['current']=='fp'
-            return original(self,*args,**kw)
-        with patch.object(ScanResultTask,'save',interleave):
+            return execute(sql,params,many,context)
+        with connection.execute_wrapper(interleave):
             if kind=='界面':resp=ScanResultDelInterfaceView.get(req(),r.pk)
             else:
                 with patch('web.index.controller.API_TOKEN','local-test'):

@@ -33,7 +33,7 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
         task = scoped_task if explicit_scope else task_cache.get(
             row.scan_task_id)
         eligible, _reason = result_review_eligibility(row, task)
-        if eligible:
+        if eligible and row.is_active:
             rows.append(row)
     now = timezone.now()
     handled = []
@@ -68,3 +68,14 @@ def review_results(queryset, status, *, actor='', notes='', source='human',
             notes=(event_notes if event_notes is not None else notes), vul=row)
         handled.append(row)
     return handled
+
+
+def deactivate_result(result_id, expected_task_id, expected_project_id):
+    rows = ScanResultTask.objects.filter(pk=result_id)
+    if rows.filter(scan_task_id=expected_task_id, scan_project_id=expected_project_id,
+                   is_active=True).update(is_active=False):
+        return 'ok'
+    row = rows.values_list('scan_task_id','scan_project_id').first()
+    if not row:
+        return 'missing'
+    return 'inactive' if row == (expected_task_id,expected_project_id) else 'conflict'

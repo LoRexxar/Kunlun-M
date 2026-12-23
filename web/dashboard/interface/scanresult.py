@@ -25,13 +25,15 @@ class ScanResultDelInterfaceView(View):
     @staticmethod
     @login_required
     def get(request, vul_id):
-        srt = ScanResultTask.objects.filter(id=vul_id).first()
+        from web.review_service import deactivate_result
+        srt = ScanResultTask.objects.only('scan_task_id','scan_project_id','is_active').filter(id=vul_id).first()
 
         if not srt:
             return JsonResponse({"code": 403, "status": False, "message": "Vul {} not exist.".format(vul_id)})
 
-        srt.is_active = False
-        srt.save()
+        outcome = deactivate_result(srt.pk, srt.scan_task_id, srt.scan_project_id)
+        if outcome not in ('ok','inactive'):
+            return JsonResponse({"code":403,"status":False,"message":outcome})
 
         return JsonResponse(
             {"code": 200, "status": True})

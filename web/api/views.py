@@ -169,13 +169,15 @@ class TaskResultDetailDelApiView(View):
     @staticmethod
     @api_token_required
     def get(request, result_id):
-        srt = ScanResultTask.objects.filter(id=result_id).first()
+        from web.review_service import deactivate_result
+        srt = ScanResultTask.objects.only('scan_task_id','scan_project_id','is_active').filter(id=result_id).first()
 
         if not srt or srt.is_active == 0:
             return JsonResponse({"code": 403, "status": False, "message": "TaskResult {} not exist.".format(result_id)})
 
-        srt.is_active = 0
-        srt.save()
+        outcome = deactivate_result(srt.pk, srt.scan_task_id, srt.scan_project_id)
+        if outcome not in ('ok','inactive'):
+            return JsonResponse({"code":403,"status":False,"message":outcome})
         return JsonResponse({"code": 200, "status": True, "message": "Delete Success."})
 
 
