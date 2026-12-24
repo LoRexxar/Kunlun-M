@@ -68,8 +68,7 @@ def test_books(tmp_path, key):
     assert relations(g) == [('10', 'first'), ('20', 'second')]
     fn = g.vs.find(name='book')
     assert fn['signature'] == 'book' + str(inspect.signature(ref))
-    if key == '声明0':
-        check(g, fn, ref)
+    check(g, fn, ref)
 
 
 @pytest.mark.parametrize('value', [1, 2])
@@ -114,6 +113,8 @@ def test_method(tmp_path):
     assert obj.book(10, 20) == (10, 20)
     bound = inspect.signature(obj.book).bind(10, 20)
     assert bound.arguments == {'first': 10, 'second': 20}
+    bound.apply_defaults()
+    assert tuple(bound.arguments.values()) == obj.book(10, 20)
     g = build(tmp_path, 'class Shelf:\n def book(self, first, /, second): return first, second\n'
               'Shelf().book(10,20)')
     assert relations(g) == [('10', 'first'), ('20', 'second')]
@@ -132,7 +133,7 @@ def test_calls(tmp_path, args, expected):
     from core.graph.normalizers.python.declarations import bind_call
 
     fn = g.vs.find(name='f', label='function')
-    call = g.vs.find(name='f', label='operator')
+    call, = g.vs.select(name='f', label='operator')
     status, pairs = bind_call(g, call.index, [p.index for _, p in params(g, fn)])
     if '*' in args:
         assert status == 'unknown' and not pairs
@@ -230,3 +231,22 @@ def test_versions(tmp_path, monkeypatch):
             a, b = check(cached, cached.vs.find(name='book'), book)
             assert a.default_id is None and cached.vs[b.default_id]['name'] == '2'
             assert relations(cached) == [('10', 'a')]
+
+
+def test_receiver_is_not_a_name_convention(tmp_path):
+    class Shelf:
+        def book(shelf, first, /, second):
+            return first, second
+
+    ref = Shelf().book
+    assert inspect.signature(ref).bind(10, second=20).arguments == {'first': 10, 'second': 20}
+    g = build(tmp_path, 'class Shelf:\n def book(shelf, first, /, second): return first, second\n'
+              'Shelf().book(10,second=20)')
+    assert relations(g) == [('10', 'first'), ('20', 'second')]
+    check(g, g.vs.find(name='book'), Shelf.book)
+
+
+def test_static_method(tmp_path):
+    g = build(tmp_path, 'class Shelf:\n @staticmethod\n def book(self, second): return self, second\n'
+              'Shelf.book(10,20)')
+    assert relations(g) == [('10', 'self'), ('20', 'second')]
