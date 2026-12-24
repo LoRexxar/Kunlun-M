@@ -88,3 +88,40 @@ def test_bytes(tmp_path, data, pre):
         assert ast.dump(art.tree(), include_attributes=True) == ast.dump(expected, include_attributes=True)
         assert repr(expected.body[0].value.value) in g.vs['name']
         assert art.mapping == ('exact' if art.raw_digest == art.text_digest else 'unknown')
+
+
+def bindings(g):
+    fn = g.vs.find(label='function', name='show')
+    params = view.python_parameters(g, fn.index)
+    calls = sorted(g.vs.select(label='operator', name='show'), key=lambda v: int(v['lineno']))
+    rows = []
+    for call in calls:
+        status, mapping = bind_call(g, call.index, list(params.ids))
+        rows.append((status, {i: g.vs[v]['name'] for i, v in mapping.items()}))
+    edges = [(g.vs[e.source]['name'], g.vs[e.target]['name']) for e in g.es
+             if e['label'] == 'dfg' and e.target in params.ids]
+    print(fn['method_kind'], rows, edges)
+    return fn['method_kind'], rows, edges
+
+
+@pytest.mark.parametrize('access', ['Book', 'Book()'])
+@pytest.mark.parametrize('imports,decorator,kind', [
+    ('', 'staticmethod', 'staticmethod'), ('', 'classmethod', 'classmethod'),
+    ('from builtins import staticmethod as fixed', 'fixed', 'staticmethod'),
+    ('import builtins', 'builtins.staticmethod', 'staticmethod'),
+    ('import builtins as b', 'b.classmethod', 'classmethod'),
+    ('from builtins import classmethod as pick', 'pick', 'classmethod'),
+    ('def staticmethod(f): return f', 'staticmethod', 'unknown'),
+    ('from builtins import staticmethod as fixed\nfixed = wrap', 'fixed', 'unknown'),
+    ('import builtins as b\nb = obj', 'b.classmethod', 'unknown'),
+    ('', 'wrap\n @staticmethod', 'unknown'), ('', 'custom', 'unknown')])
+def test_decorators(tmp_path, access, imports, decorator, kind):
+    params = 'cls,title=4' if kind == 'classmethod' else 'title,qty=4'
+    g, _, _ = build(tmp_path, f'{imports}\nclass Book:\n @{decorator}\n def show({params}): return title\n'
+                              f'{access}.show(23)')
+    actual, rows, edges = bindings(g)
+    assert actual == kind
+    if kind == 'unknown':
+        assert rows == [('unknown', {})] and not edges
+    else:
+        assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
