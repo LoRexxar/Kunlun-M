@@ -567,3 +567,23 @@ def test_consumed_snapshot(tmp_path, mode):
             print(mode, info)
             assert info['scan_id'] == 2850 and info['file_count'] == len(langs)
             assert facts(hot) == facts(clean)
+
+
+@pytest.mark.parametrize('first', [b'"a\r\nb"', b"'a\r\nb'", b'"a\rb"', b'"a\\r\\nb"',
+                                   b'"a\xffb"', b"'a\x80b'", '"a�b"'.encode()])
+def test_php_raw_keys(tmp_path, first):
+    import subprocess
+    invalid = b'\xff' in first or b'\x80' in first
+    second = b'"ab"' if invalid else b'"a\\nb"'
+    src = "<?php /*书*/\r\n$x=['one'=>1];\n$y=[[".encode() + first + b'=>3,' + second + b'=>9]];'
+    native = subprocess.run(['php', '-n'], input=src + b"foreach($y[0] as $k=>$v)echo bin2hex($k).'='.$v.',';",
+                            capture_output=True, check=True).stdout.decode()
+    g, _, _ = build(tmp_path, src, 'php')
+    result = view.php_array(g, g.vs.select(raw_type='Array')[-1].index)
+    print(native, result)
+    assert len(result.items) == 2
+    if invalid:
+        assert not result.exact and result.reason == 'key_encoding_unknown' and result.final is None
+    else:
+        assert result.exact and len(result.final) == 2
+        assert ''.join(f"{k.encode().hex()}={g.vs[i]['name']}," for k, i in result.final.items()) == native
