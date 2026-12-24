@@ -23,7 +23,9 @@ class ArchivedReceiptTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.enterContext(patch.object(ie, 'WORKSPACE_ROOT', str(self.root / '工作区')))
+        workspace = patch.object(ie, 'WORKSPACE_ROOT', str(self.root / '工作区'))
+        workspace.start()
+        self.addCleanup(workspace.stop)
 
     def export(self, pid):
         return ie.export_project(pid, output_dir=str(self.root))
@@ -78,6 +80,8 @@ class ArchivedReceiptTests(TestCase):
             self.assertEqual(expected, self.pairs(self.export(pid)))
             self.assertTrue(report['complete'] and report['history_complete'], report)
             self.assertEqual(preview['receipts_expected'], 2)
+            self.assertTrue(preview['receipts_complete'])
+            self.assertEqual(report['receipts_missing'], 0)
             self.assertEqual(report['receipts_imported'], 2)
             self.assertEqual(before, (TaskResultStage.objects.count(), TaskWriteBatch.objects.count()))
             if target != '原项目':
@@ -166,3 +170,49 @@ class ArchivedReceiptTests(TestCase):
         path = self.variant(archive, '旧包', legacy)
         self.assertTrue(ie.preview_import_project(path, force=True)['preview'])
         self.assertTrue(ie.import_project(path, force=True)['complete'])
+
+    def test_old_package_and_cached_report_without_receipt_proof(self):
+        from web.index.models import ImportBatch, ArchivedResultReceipt
+        archive = self.source()
+        def legacy(name, data):
+            if name == 'manifest.json':
+                data.pop('receipt_count')
+        path = self.variant(archive, '旧版有配对', legacy)
+        with patch.object(ie.ArchivedResultReceipt.objects, 'get_or_create') as save:
+            # 用替身构造旧版成功报告和缺失的历史表记录。
+            first = ie.import_project(path, force=True)
+            self.assertEqual(save.call_count, 2)
+        self.assertFalse(ArchivedResultReceipt.objects.exists())
+        batch = ImportBatch.objects.get(target_project_id=first['new_project_id'])
+        cached = json.loads(batch.report_json)
+        cached.pop('receipts_imported')
+        batch.report_json = json.dumps(cached)
+        batch.save(update_fields=['report_json'])
+        report = ie.import_project(path, force=True)
+        self.assertEqual(self.pairs(path), self.pairs(self.export(report['new_project_id'])))
+        self.assertEqual(ArchivedResultReceipt.objects.count(), 2)
+
+    def test_ambiguous_local_result_cannot_claim_receipts(self):
+        archive = self.source(keep=True)
+        original = ScanResultTask.objects.get()
+        original.pk = None
+        original.save(force_insert=True)
+        for operation in (ie.preview_import_project, ie.import_project):
+            report = operation(archive, force=True)
+            self.assertFalse(report['history_complete'])
+            self.assertEqual(report['receipts_missing'], 2)
+        self.assertEqual(TaskResultStage.objects.count(), 2)
+
+    def test_unexportable_archived_pair_is_not_silently_dropped(self):
+        from web.index.models import ArchivedResultReceipt
+        self.source(keep=True)
+        ArchivedResultReceipt.objects.create(project_id=81, task_id=91, result_id=999)
+        archive = self.export(81)
+        self.assertEqual(len(self.pairs(archive)), 2)
+        for operation in (ie.preview_import_project, ie.import_project):
+            report = operation(archive, force=True)
+            self.assertFalse(report['history_complete'])
+            self.assertFalse(report['receipts_complete'])
+            self.assertEqual(report['receipts_missing'], 1)
+            self.assertEqual(report['receipts_expected'], 3)
+        self.assertTrue(ArchivedResultReceipt.objects.filter(result_id=999).exists())

@@ -107,6 +107,7 @@ def test_upgrade_0040():
 
     ids = [r["id"] for r in task_rows(models.ScanTask.objects.get(pk=a.pk))]
     assert ids == [result.pk]
+    assert not models.ArchivedResultReceipt.objects.exists()
     assert models.TaskWriteBatch.objects.get(task_id=legacy.pk).shard_manifest is None
     old_outcome = task_lifecycle.settle_success(legacy.pk).outcome
     assert old_outcome == "batch_pending"

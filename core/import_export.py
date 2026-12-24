@@ -25,7 +25,7 @@ import tempfile
 import uuid
 from datetime import datetime
 
-from django.db import connection, transaction
+from django.db import transaction
 from django.db.models import Q
 from django.db.models.fields import DateTimeField
 from django.utils import timezone
@@ -37,7 +37,7 @@ from web.index.models import (
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
     ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
     result_identity, result_ai_evidence_version, task_run_time,
-    resolve_tasks_project_ids_readonly, TaskResultStage,
+    resolve_tasks_project_ids_readonly, TaskResultStage, ArchivedResultReceipt,
     compare_task_source_time,
 )
 from core.graph.workspace import WORKSPACE_ROOT
@@ -832,6 +832,21 @@ def validate_package_scope(meta, sections):
     def require(ok, section):
         if not ok:
             raise ValueError('归档引用越界 '+section)
+    receipts = sections.get('receipts.json', [])
+    require(isinstance(receipts, list), 'receipts')
+    if 'receipt_count' in meta:
+        require('receipts.json' in sections and type(meta['receipt_count']) is int
+                and meta['receipt_count'] == len(receipts), 'receipts 数量')
+    if receipts:
+        for name, ids in [('scantasks', tasks), ('results', results)]:
+            require(len(ids) == len(rows(name)) and all(type(x) is int and x > 0 for x in ids), name)
+        seen = set()
+        for row in receipts:
+            require(isinstance(row, dict) and row.get('project_id', pid) == pid
+                    and row.get('scan_project_id', pid) == pid, 'receipts 项目')
+            pair = (row.get('task_id'), row.get('result_id'))
+            require(all(type(x) is int for x in pair) and pair not in seen, 'receipts 重复或无效')
+            seen.add(pair)
     if 'scan_ids' in meta:
         ids = meta['scan_ids']
         require(isinstance(ids,list) and all(type(x) is int for x in ids)
@@ -864,6 +879,80 @@ def validate_package_scope(meta, sections):
                 or r['published_task_id'] in tasks),'组件')
     for r in meta.get('workspace_files') or []:
         require(int(r['scan_id']) in tasks,'工作区')
+
+
+def _result_key(row, pid):
+    return result_identity(pid, row.get('cvi_id', ''), row.get('language', ''),
+                           row.get('vulfile_path') or '', row.get('source_code') or '')
+
+
+def _exact_result(row, pid):
+    code = row.get('source_code') or ''
+    return (row.get('vul_hash') == _result_key(row, pid)
+            and code == display_source(code) and len(row.get('vulfile_path') or '') <= 200)
+
+
+def _receipt_plan(meta, sections, summaries, project_id, *, maps=None, conflicts=()):
+    """预览和缓存只读推演，导入时再用事务内实际编号核对。负编号代表尚待创建。"""
+    receipts = sections.get('receipts.json', [])
+    if not receipts:
+        return [], []
+    from collections import Counter
+    tasks = {s['old_task_id']: s for s in summaries}
+    blocked = set(conflicts) | {k for k, s in tasks.items() if not s['allowed_dependencies']}
+    task_map = {k: s['local_task_id'] or -k for k, s in tasks.items()}
+    results = {r['id']: r for r in sections['results.json']}
+    keys = {k: _result_key(row, project_id) for k, row in results.items()}
+    key_counts = Counter(keys.values())
+    origins = Counter(s['source_run_key'] for s in summaries if s['source_run_key'])
+    matches = {}
+    if project_id:
+        local = ScanResultTask.objects.filter(scan_project_id=project_id, vul_hash__in=set(keys.values()))
+        owners = ScanTask.objects.filter(project_id=project_id).values('pk')
+        for key, rid, valid in local.annotate(
+                valid_owner=Q(scan_task_id__in=owners)).values_list('vul_hash', 'id', 'valid_owner'):
+            matches[key] = rid if valid and key not in matches else None
+    result_map = {k: matches.get(key, -k) for k, key in keys.items()}
+    if maps is not None:
+        task_map, result_map = maps
+    task_counts = Counter(task_map.values())
+    result_counts = Counter(result_map.values())
+
+    def valid_task(k):
+        return (k not in blocked and k in task_map and task_counts[task_map[k]] == 1
+                and origins[tasks[k]['source_run_key']] <= 1)
+
+    pairs, missing = [], []
+    for row in receipts:
+        tid, rid = row['task_id'], row['result_id']
+        result = results[rid]
+        key = keys[rid]
+        if not valid_task(tid) or not valid_task(result['scan_task_id']):
+            reason = '任务映射缺失、冲突或不唯一'
+        elif not _exact_result(result, meta['project_id']):
+            reason = '结果身份证据不足'
+        elif (not result_map.get(rid) or result_counts[result_map[rid]] != 1
+              or key_counts[key] != 1 or (project_id and matches.get(key) != result_map[rid]
+                                         and result_map[rid] > 0)):
+            reason = '结果映射缺失、越界或不唯一'
+        else:
+            pairs.append((task_map[tid], result_map[rid]))
+            continue
+        missing.append(dict(section='receipts', task_id=tid, result_id=rid, reason=reason))
+    return pairs, missing
+
+
+def _missing_receipts(meta):
+    return [x for x in meta.get('scope_issues') or []
+            if isinstance(x, dict) and x.get('section') == 'receipts']
+
+
+def _receipts_current(meta, sections, summaries, pid):
+    pairs, missing = _receipt_plan(meta, sections, summaries, pid)
+    if missing:
+        return False
+    saved = ArchivedResultReceipt.objects.filter(project_id=pid).values_list('task_id', 'result_id')
+    return not pairs or set(pairs).issubset(saved)
 
 
 def vendor_scope_issues(sections):
@@ -1011,10 +1100,17 @@ def export_project(project_id_or_name, output_dir=None):
                 else:
                     scope_issues.append(dict(section=label,id=x.pk,reason='归属或引用冲突'))
             return valid
-        from web.index.models import TaskResultStage
-        receipts = [dict(task_id=tk,result_id=rk) for tk,rk in
-                    TaskResultStage.objects.filter(task_id__in=scan_ids,published=True,
-                    published_result_id__in=result_ids).values_list('task_id','published_result_id').distinct()]
+        receipt_pairs = set(TaskResultStage.objects.filter(
+            task_id__in=scan_ids, published=True, published_result_id__in=result_ids
+        ).values_list('task_id', 'published_result_id'))
+        archived = ArchivedResultReceipt.objects.filter(project_id=pid)
+        task_ids = set(scan_ids)
+        for row in archived:
+            if row.task_id in task_ids and row.result_id in seen_result_ids:
+                receipt_pairs.add((row.task_id, row.result_id))
+            else:
+                scope_issues.append(dict(section='receipts', id=row.pk, reason='历史配对无法在项目内重导'))
+        receipts = [dict(task_id=tk, result_id=rk) for tk, rk in sorted(receipt_pairs)]
         pairs = {(r.scan_task_id,r.id) for r in results}
         pairs.update((r['task_id'],r['result_id']) for r in receipts)
         analyses = keep(analyses,lambda x:x.task_id in scan_ids and x.result_id in seen_result_ids,'analyses')
@@ -1121,6 +1217,7 @@ def export_project(project_id_or_name, output_dir=None):
         "identity_status": project.identity_status,
         "scan_ids": scan_ids,
         "scan_count": len(scantasks),
+        "receipt_count": len(receipts),
         "result_count": len(results),
         "analyses_count": len(analyses),
         "ai_triages_count": len(ai_triages),
@@ -1232,17 +1329,11 @@ def import_project(archive_path, force=False):
     missing_by_scan = set()
     try:
         with tarfile.open(archive_path, mode="r:gz") as tar:
-            validate_tar_scope(tar)
+            manifest, sections = validate_tar_scope(tar)
+            receipts = sections.get('receipts.json', [])
             tar.extractall(tmpdir)
 
-        # 2. 读取 manifest
-        manifest_path = os.path.join(tmpdir, "manifest.json")
-        if not os.path.isfile(manifest_path):
-            raise ValueError("Invalid archive: manifest.json not found")
-
-        with open(manifest_path, 'r', encoding='utf-8') as f:
-            manifest = json.load(f)
-
+        # 预览和写入只使用已通过引用校验的同一份归档数据。
         if manifest.get("version") != EXPORT_VERSION:
             logger.warning("[IMPORT] Archive version {} != current {}".
                            format(manifest.get("version"), EXPORT_VERSION))
@@ -1251,57 +1342,40 @@ def import_project(archive_path, force=False):
         old_project_name = manifest["project_name"]
         old_project_hash = manifest["project_hash"]
 
-        # 3. 加载 DB 数据
-        section_presence = {}
-        def _load_json(name):
-            p = os.path.join(tmpdir, "db", name)
-            if not os.path.isfile(p):
-                section_presence[name] = False
-                return None
-            section_presence[name] = True
-            with open(p, 'r', encoding='utf-8') as f:
-                return json.load(f)
-
-        project_data = _load_json("project.json")
-        scantasks_raw = _load_json("scantasks.json")
-        results_raw = _load_json("results.json")
-        newevilfuncs_raw = _load_json("newevilfuncs.json")
-        vendors_raw = _load_json("vendors.json")
-        taint_chains_raw = _load_json("taint_chains.json")
-        vendor_snapshots_raw = _load_json("task_vendor_snapshots.json")
-        scantasks_data = scantasks_raw or []
-        results_data = results_raw or []
-        newevilfuncs_data = newevilfuncs_raw or []
-        vendors_data = vendors_raw or []
-        taint_chains_data = taint_chains_raw or []
-        vendor_snapshots_data = vendor_snapshots_raw or []
-        analyses_data = _load_json("analyses.json")
+        project_data = sections.get("project.json")
+        scantasks_data = sections.get("scantasks.json") or []
+        results_data = sections.get("results.json") or []
+        newevilfuncs_data = sections.get("newevilfuncs.json") or []
+        vendors_data = sections.get("vendors.json") or []
+        taint_chains_data = sections.get("taint_chains.json") or []
+        vendor_snapshots_data = sections.get("task_vendor_snapshots.json") or []
+        analyses_data = sections.get("analyses.json")
         missing_sections = []
         if analyses_data is None:
             analyses_data = []
             missing_sections.append("analyses")
-        ai_triages_data = _load_json("ai_triages.json")
+        ai_triages_data = sections.get("ai_triages.json")
         ai_triages_present = ai_triages_data is not None
         if ai_triages_data is None:
             ai_triages_data = []
-        verdict_events_data = _load_json("verdict_events.json")
+        verdict_events_data = sections.get("verdict_events.json")
         audit_history_included = verdict_events_data is not None
         if verdict_events_data is None:
             verdict_events_data = []
             missing_sections.append("verdict_events")
-        if (not section_presence.get("results.json")
+        if ("results.json" not in sections
                 and manifest.get("result_count") not in (None, 0)):
             missing_sections.append("results")
-        if (not section_presence.get("taint_chains.json")
+        if ("taint_chains.json" not in sections
                 and manifest.get("taint_chain_rows") not in (None, 0)):
             missing_sections.append("taint_chains")
-        if (not section_presence.get("vendors.json")
+        if ("vendors.json" not in sections
                 and manifest.get("vendor_count") not in (None, 0)):
             missing_sections.append("vendors")
-        if (not section_presence.get("newevilfuncs.json")
+        if ("newevilfuncs.json" not in sections
                 and manifest.get("newevilfunc_count") not in (None, 0)):
             missing_sections.append("newevilfuncs")
-        if (not section_presence.get("task_vendor_snapshots.json")
+        if ("task_vendor_snapshots.json" not in sections
                 and manifest.get("vendor_snapshot_count") not in (None, 0)):
             missing_sections.append("task_vendor_snapshots")
         missing_files = list(manifest.get("missing_graph_files") or [])
@@ -1365,7 +1439,11 @@ def import_project(archive_path, force=False):
                 archive_digest)
             if (cached_plans
                     and all(decision.get('action') == 'same_terminal'
-                            for decision, _summary in cached_plans)):
+                            for decision, _summary in cached_plans)
+                    and (not receipts or (
+                        cached_candidate.get('receipts_imported') == len(receipts)
+                        and _receipts_current(manifest, sections,
+                                              [s for _, s in cached_plans], existing.id)))):
                 current_report = dict(cached_candidate)
                 current_report['task_decisions'] = [
                     summary for _decision, summary in cached_plans]
@@ -1625,18 +1703,8 @@ def import_project(archive_path, force=False):
                     })
                     continue
                 old_hash = fields.get('vul_hash') or ''
-                stored_code = fields.get('source_code', '') or ''
                 stored_path = fields.get('vulfile_path', '') or ''
-                old_identity = result_identity(
-                    old_result_project, fields.get('cvi_id', ''),
-                    fields.get('language', ''), stored_path, stored_code)
-                with_old_project = result_identity(
-                    new_project_id, fields.get('cvi_id', ''),
-                    fields.get('language', ''), stored_path, stored_code)
-                exact_identity = (
-                    bool(old_hash) and old_hash == old_identity
-                    and stored_code == display_source(stored_code)
-                    and len(stored_path) <= 200)
+                exact_identity = _exact_result(fields, old_result_project)
                 if not exact_identity:
                     missing_evidence.append({
                         'result_id': old_rid,
@@ -1646,7 +1714,7 @@ def import_project(archive_path, force=False):
                     new_hash = md5('unresolved-identity:{}:{}:{}:{}'.format(
                         new_project_id, old_rid, old_hash, stored_path))
                 else:
-                    new_hash = with_old_project
+                    new_hash = _result_key(fields, new_project_id)
                 if reuse_existing and old_rid is not None:
                     matches = list(ScanResultTask.objects.filter(
                         scan_project_id=new_project_id, vul_hash=new_hash)[:2])
@@ -1848,6 +1916,15 @@ def import_project(archive_path, force=False):
                     project_id=new_project_id).exists() or ScanResultTask.objects.filter(
                     pk__in=list(result_id_map.values())).exclude(scan_project_id=new_project_id).exists():
                 raise ValueError('本地归档映射项目冲突')
+            receipt_pairs, receipt_issues = _receipt_plan(
+                manifest, sections, task_decisions, new_project_id,
+                maps=(scan_id_map, result_id_map), conflicts=conflict_task_old_ids)
+            missing_evidence.extend(receipt_issues)
+            receipt_issues.extend(_missing_receipts(manifest))
+            for task_id, result_id in receipt_pairs:
+                ArchivedResultReceipt.objects.get_or_create(
+                    project_id=new_project_id, task_id=task_id, result_id=result_id)
+
             # 5b2. 导入并列说明与逐条待确认状态
             analyses_imported = 0
             mapped_analyses = []
@@ -2626,7 +2703,7 @@ def import_project(archive_path, force=False):
             or not base_counts_match)
         history_complete = bool(
             audit_history_included and events_counts_match
-            and missing_history_refs == 0)
+            and missing_history_refs == 0 and not receipt_issues)
         complete = snapshot_complete and history_complete
         if not counts_match:
             warnings.append('导入条数与归档清单不一致')
@@ -2650,6 +2727,10 @@ def import_project(archive_path, force=False):
             "missing_history_refs": missing_history_refs,
             "audit_history_included": audit_history_included,
             "history_complete": history_complete,
+            "receipts_expected": len(receipt_pairs) + len(receipt_issues),
+            "receipts_complete": not receipt_issues,
+            "receipts_imported": len(receipt_pairs),
+            "receipts_missing": len(receipt_issues),
             "snapshot_complete": snapshot_complete,
             "missing_chain_refs": missing_chain_refs if 'missing_chain_refs' in dir() else 0,
             "graph_files_copied": graphs_copied if 'graphs_copied' in dir() else 0,
@@ -2723,10 +2804,16 @@ def preview_import_project(archive_path, force=False):
         old_project_hash, reuse_existing, force_merge_origin,
         old_batch, archive_digest)
     tasks = [summary for _decision, summary in plans]
+    pairs, issues = _receipt_plan(manifest, sections, tasks, project_id if reuse_existing else 0)
+    issues.extend(_missing_receipts(manifest))
     return {
         'preview': True,
+        'receipts_expected': len(pairs) + len(issues),
+        'receipts_missing': len(issues),
+        'receipts_complete': not issues,
+        **({'complete': False, 'history_complete': False} if issues else {}),
         'scope_issues': manifest.get('scope_issues',[]),
-        'missing_evidence': vendor_scope_issues(sections),
+        'missing_evidence': vendor_scope_issues(sections) + issues,
         'business_writes': 0,
         'archive_digest': archive_digest,
         'project_id': existing.id if existing else None,

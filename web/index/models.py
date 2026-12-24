@@ -734,6 +734,7 @@ def decide_project_change(task, pid, fields, *, binding=False):
     if task.vendor_declaration_attempt or task.vendor_declarations not in (None, '', '[]'):
         return '组件声明'
     for model, field in ((ScanResultTask,'scan_task_id'), (TaskResultStage,'task_id'), (TaskWriteBatch,'task_id'),
+                         (ArchivedResultReceipt,'task_id'),
                          (ResultAnalysis,'task_id'), (TaintChain,'scan_task'),
                          (ResultAiTriage,'task_id'), (ResultAiTriage,'source_task_id'),
                          (NewEvilFunc,'scan_task_id'), (TaskVendorSnapshot,'task_id'),
@@ -1007,6 +1008,17 @@ class ResultAiTriage(models.Model):
     class Meta:
         unique_together = (('result', 'task_id'),)
         indexes = [models.Index(fields=['task_id', 'result'], name='result_ai_task_idx')]
+
+
+class ArchivedResultReceipt(models.Model):
+    """仅供归档往返的历史配对，不参与执行、暂存发布或写权限判断。"""
+    id = models.AutoField(primary_key=True)
+    project_id = models.IntegerField()
+    task_id = models.IntegerField()
+    result_id = models.IntegerField()
+
+    class Meta:
+        unique_together = (('project_id', 'task_id', 'result_id'),)
 
 
 class TaskWriteBatch(models.Model):
