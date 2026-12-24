@@ -68,15 +68,18 @@ def test_other_language_cache_is_unaffected(tmp_path, monkeypatch):
     cold = pipeline.build_ast_graph(files=files, language=['python'])
     assert cold['build_versions'] == {'python': pipeline._GRAPH_BUILD_VERSIONS['python']}
 
-    # 未变更语言的旧图没有版本表时仍可复用；PHP 版本变化不影响它。
+    # 旧图可查看，但即使解析完整也缺少局部结构凭据。
     legacy = _complete_graph()
     pipeline.save_scan_graph(legacy, 1, target, ['python'], digest, 1)
     cached, info = pipeline.load_cached_graph(target, 'python', digest)
-    assert cached is not None and info['reason'] is None
+    assert AstGraphIO(workspace.get_scan_dir(1)).load() is not None
+    assert cached is None and info['reason'] == 'structure_unverified'
+    pipeline.save_scan_graph(cold, 2, target, ['python'], digest, 1)
+    assert pipeline.load_cached_graph(target, 'python', digest)[0] is not None
 
     # 显式持久化了不兼容构建版本的产物仍会被拒绝。
     incompatible = _complete_graph()
     incompatible['build_versions'] = {'python': pipeline._GRAPH_BUILD_VERSIONS['python'] - 1}
-    pipeline.save_scan_graph(incompatible, 2, target, ['python'], digest, 1)
+    pipeline.save_scan_graph(incompatible, 3, target, ['python'], digest, 1)
     cached, info = pipeline.load_cached_graph(target, 'python', digest)
     assert cached is None and info['reason'] == 'build_version_changed'
