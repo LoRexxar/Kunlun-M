@@ -222,7 +222,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
             for link in roles['parameter']:
                 if not valid_slot(node, target_node(link[1]['target']), link[1]['index'],
                                   stored=decode_types is not None):
-                    fail('syntax_slot', 'parameter_owner_mismatch', link)
+                    fail('target', 'parameter_owner_mismatch', link)
         if node['label'] == 'parameter':
             if owners != 1:
                 fail('own', 'missing_role' if not owners else 'extra_role')
@@ -327,7 +327,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 if target in claimed:
                     fail('target', 'duplicate_item', link)
                 if not valid_slot(node, item, link[1]['index'], stored=decode_types is not None):
-                    fail('syntax_slot', 'array_owner_mismatch', link)
+                    fail('target', 'array_owner_mismatch', link)
                 claimed.add(target)
         elif roles.get('item'):
             fail('source', 'invalid_array', roles['item'][0])

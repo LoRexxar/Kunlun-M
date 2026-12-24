@@ -75,17 +75,16 @@ def _missing_owner(graph, owner):
         missing = {}
         invalid_defaults = set()
         for v in graph.vs.select(label='parameter'):
-            if v.attributes().get('language') != 'python':
+            attrs = v.attributes()
+            if attrs.get('language') != 'python':
                 continue
             # 同文件的默认项共同使用定义时位置记录。出现正文矛盾后，
             # 该文件带默认项的声明只能给出兼容投影，不再用于精确绑定。
-            attrs = v.attributes()
             if attrs.get('default_ast'):
                 for edge in _edges(graph, v.index, 'default'):
                     if not default_matches(attrs, graph.vs[edge.target]):
                         invalid_defaults.add(attrs.get('file_path'))
             if sum(e['label'] == 'own' for e in v.in_edges()) != 1:
-                attrs = v.attributes()
                 missing.setdefault(attrs.get('file_path'), []).append(attrs.get('lineno') or 0)
         for lines in missing.values():
             lines.sort()
