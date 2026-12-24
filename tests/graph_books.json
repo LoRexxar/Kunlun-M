@@ -1,0 +1,158 @@
+{
+  "0-0": {
+    "file": "book.py",
+    "source": "def price(x=1):\r\n    return x\r\nprint(price())",
+    "sha256": "8d33d5ece9f557071f0126b85bf287e50f26a47e5c3755cf661d0d33d7695839",
+    "output": "1"
+  },
+  "0-1": {
+    "file": "book.py",
+    "source": "def price(x=2):\r\n    return x\r\nprint(price())",
+    "sha256": "738263d87ec77a3fe28aefbeb6fd49f86e95c6176198a3b7d32c1ab8b35a655e",
+    "output": "2"
+  },
+  "1-0": {
+    "file": "book.py",
+    "source": "n=5\r\nprint(0 < n < 5)",
+    "sha256": "061800f6ed290ea99ae5c60f85f7627310dc55173c371108fa61854ea6727715",
+    "output": "False"
+  },
+  "1-1": {
+    "file": "book.py",
+    "source": "n=5\r\nprint(0 < n <= 5)",
+    "sha256": "88b543fed55f343ceef9735773b2a434f87516eda3e2cfb5f3511d086c1d1f23",
+    "output": "True"
+  },
+  "2-0": {
+    "file": "book.py",
+    "source": "def kind(x):\r\n    return type(x).__name__\r\na=3\r\nprint(kind(a))",
+    "sha256": "7cee047dff73e6ed0b809c7bd7ed647a53c54dec2d92f471be80430d0ef02e61",
+    "output": "int"
+  },
+  "2-1": {
+    "file": "book.py",
+    "source": "def kind(x):\r\n    return type(x).__name__\r\na=3\r\nprint(kind([a]))",
+    "sha256": "89a6d193d65c25024166ad7a3babbf71e038c11baa9b09686350812939572b94",
+    "output": "list"
+  },
+  "3-0": {
+    "file": "book.py",
+    "source": "def kind(x):\r\n    return type(x).__name__\r\na=3\r\nb=7\r\nprint(kind((a,b)))",
+    "sha256": "9419a5e0cda178918c55aa3fea1177faabf0b38086c45c6a0b33a9df9d56ce63",
+    "output": "tuple"
+  },
+  "3-1": {
+    "file": "book.py",
+    "source": "def kind(x):\r\n    return type(x).__name__\r\na=3\r\nb=7\r\nprint(kind([a,b]))",
+    "sha256": "537a144218173db46601762014884ed807883ec79f8108abd9a079e92a3b4758",
+    "output": "list"
+  },
+  "4-0": {
+    "file": "book.py",
+    "source": "for x in [2]:\r\n    break\r\nelse:\r\n    print(10)",
+    "sha256": "75804a9ea97fb2c39b1063cdd100d5ecf1f1895c64f90918f807324370d1fdc6",
+    "output": ""
+  },
+  "4-1": {
+    "file": "book.py",
+    "source": "for x in [2]:\r\n    break\r\nprint(10)",
+    "sha256": "1e712a150cc22de548a707f73889ee8f4c36a411408d4754bd1713374b538a77",
+    "output": "10"
+  },
+  "5-0": {
+    "file": "book.py",
+    "source": "print(3 + 4)",
+    "sha256": "5c16a00765823694d081c3da44d8fcfb96f9aceb829e466d05c7ad0ad2c2945b",
+    "output": "7"
+  },
+  "5-1": {
+    "file": "book.py",
+    "source": "print(3 * 4)",
+    "sha256": "f3d2378231d7f3d5446243f2445cca8fdae15800e6e4268f041f0ce9d53200c4",
+    "output": "12"
+  },
+  "6-0": {
+    "file": "book.php",
+    "source": "<?php function price($x=1){return $x;} echo price();",
+    "sha256": "b1468853e43af42f1803859a889d954bb3b7a355ea1e1929cf90ed2a61577fcb",
+    "output": "1"
+  },
+  "6-1": {
+    "file": "book.php",
+    "source": "<?php function price($x=2){return $x;} echo price();",
+    "sha256": "a1afe5b82c9f240595fa3dc01af197a31bc50f1a6ddb89eaaf065bcb06efa2ad",
+    "output": "2"
+  },
+  "7-0": {
+    "file": "book.php",
+    "source": "<?php $items = [2,5]; echo $items[0];",
+    "sha256": "49f66b99c82750821032c772c1f09ae0aebd7430db20b36ae6b09b684a586c4f",
+    "output": "2"
+  },
+  "7-1": {
+    "file": "book.php",
+    "source": "<?php $items = [2,5]; echo $items[1];",
+    "sha256": "48f203785609159e032fc41f00e3c25ae0b29238ada26539c786028b5ebfd9bc",
+    "output": "5"
+  },
+  "8-0": {
+    "file": "book.php",
+    "source": "<?php $items = [\"x\"=>3,\"y\"=>5]; echo $items[\"x\"];",
+    "sha256": "0b2c69f93fdc0a8a2ed0ba8181808ea39940ab032cbe00fbe6b67931659cbc90",
+    "output": "3"
+  },
+  "8-1": {
+    "file": "book.php",
+    "source": "<?php $items = [\"x\"=>3,\"y\"=>5]; echo $items[\"y\"];",
+    "sha256": "c2853ca32c7b18b2201fd51ecde38b171130cc0a35909e6942fe80b26e9f70b4",
+    "output": "5"
+  },
+  "9-0": {
+    "file": "book.php",
+    "source": "<?php function update($x){$x=9;} $n=2; update($n); echo $n;",
+    "sha256": "966289bc6ad7a03a235fcf774976a026fcef11fe9c51d3bd78666f97fbe84185",
+    "output": "2"
+  },
+  "9-1": {
+    "file": "book.php",
+    "source": "<?php function update(&$x){$x=9;} $n=2; update($n); echo $n;",
+    "sha256": "732389c80cb77477931efba9fcefc0b88563394360181fa1841c5bc15f96d893",
+    "output": "9"
+  },
+  "10-0": {
+    "file": "book.php",
+    "source": "<?php $x = [\"a\"=>5]; echo array_key_first($x);",
+    "sha256": "15d66b45172c66779d5dc206852f9973412d406d18a7a1642b5ddcf1f8f32581",
+    "output": "a"
+  },
+  "10-1": {
+    "file": "book.php",
+    "source": "<?php $x = [\"b\"=>5]; echo array_key_first($x);",
+    "sha256": "827025f15bd88ff88cef941d197900ca042c36e1f033ca1c2730e4cd2200dedc",
+    "output": "b"
+  },
+  "11-0": {
+    "file": "book.php",
+    "source": "<?php echo 3 + 4;",
+    "sha256": "6772b6f97a37824210e3d26a678df34b669384d15eb36f4fe302a4cd874d3149",
+    "output": "7"
+  },
+  "11-1": {
+    "file": "book.php",
+    "source": "<?php echo 3 * 4;",
+    "sha256": "367dec351afc1bc7d41949e179026451b4cf5e3c0f1c3c6c7b63e9b82cc53ecb",
+    "output": "12"
+  },
+  "声明0": {
+    "file": "book.py",
+    "source": "def book(first, /, second):\r\n    return first, second\r\nprint(book(10,20))\r\n",
+    "sha256": "6681a407dcdc7580382d54bbaffb677bd0f81a478e96a6cbd8529f293e307d74",
+    "output": "(10, 20)"
+  },
+  "声明1": {
+    "file": "book.py",
+    "source": "def book(first, second):\r\n    return first, second\r\nprint(book(10,20))\r\n",
+    "sha256": "572408d2c7d4312d94c03a346dae14e3b7652842b1d55beaec1bd4efe8a31283",
+    "output": "(10, 20)"
+  }
+}
