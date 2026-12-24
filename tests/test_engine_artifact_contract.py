@@ -142,6 +142,16 @@ def test_policy(tmp_path, monkeypatch, code, skip, status, count):
     assert g['php_incomplete_files'] == int(status in ('ok_repaired', 'repair_noop'))
     print('组图后', reads, calls)
     assert len(calls) == (1 if skip else count)
+    original = batch.parse_context.artifact(path, 'pre')
+    assert original.status == status
+    actual = batch.parse_context.artifact(path, 'graph')
+    if status == 'ok_repaired':
+        assert actual.status == 'pre_only_repair' and actual.tree() is None
+    elif skip:
+        assert original.tree() is None and actual.status == 'ok'
+    else:
+        assert original is actual
+    assert len(calls) == (1 if skip else count)
 
 
 def test_reinit(tmp_path):
@@ -251,6 +261,14 @@ def test_config(tmp_path, monkeypatch):
             with pytest.raises(ValueError, match='不兼容'):
                 ctx.parse(str(path), 'python', config=replace(current, **{field: 'other'}))
         assert len(reads) == 1 and len(calls) == 2
+        with ParseContext(tmp_path) as parallel:
+            path.write_bytes(b'title = 32')
+            newer = parallel.parse(str(path), 'python', config=older)
+            assert newer.status == 'ok' and newer.raw_digest != other.raw_digest
+            assert newer.tree().body[0].value.value == 32
+            assert ctx.parse(str(path), 'python', config=older) is other
+            assert ctx.parse(str(path), 'python') is first
+            assert len(reads) == 2 and len(calls) == 3
         print(first.config, other.config, other.diagnostics)
 
 
