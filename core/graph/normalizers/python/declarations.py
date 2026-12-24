@@ -234,15 +234,22 @@ def _implicit_receiver(graph, call, parameter_id):
 def bind_call(graph, call_id: int, parameter_ids: list[int], *,
               receiver: bool | None = None) -> tuple[str, dict[int, int]]:
     """用实参序号代替实参值，仅返回显式传入项。接收者单独占位。"""
+    from core.graph.semantic_view import python_arguments, python_parameters
+
     call = graph.vs[call_id]
-    if not call.attributes().get('argument_count') or call['unpacked'] == 'True':
+    arguments = python_arguments(graph, call_id)
+    if not arguments.exact or arguments.runtime_count is None:
         return 'unknown', {}
-    args = {}
-    for edge in call.out_edges():
-        if edge['label'] == 'ast' and edge['role'] == 'arg':
-            args[int(edge['arg_index'])] = edge.attributes().get('keyword') or ''
-    if len(args) != int(call['argument_count']):
-        return 'unknown', {}
+    params = ()
+    if parameter_ids:
+        owners = [e.source for e in graph.vs[parameter_ids[0]].in_edges() if e['label'] == 'own']
+        if len(owners) != 1:
+            return 'unknown', {}
+        declaration = python_parameters(graph, owners[0])
+        if not declaration.exact or Counter(declaration.ids) != Counter(parameter_ids):
+            return 'unknown', {}
+        params = declaration.items
+        parameter_ids = declaration.ids
 
     if receiver is None and parameter_ids:
         receiver = _implicit_receiver(graph, call, parameter_ids[0])
@@ -250,7 +257,8 @@ def bind_call(graph, call_id: int, parameter_ids: list[int], *,
             return 'unknown', {}
     positional = [-1] if receiver else []
     keywords = {}
-    for index, name in sorted(args.items()):
+    for slot in arguments.items:
+        index, name = slot.arg_index, slot.keyword
         if not name:
             positional.append(index)
         elif name in keywords:
@@ -261,10 +269,9 @@ def bind_call(graph, call_id: int, parameter_ids: list[int], *,
     mapping = {}
     cursor = 0
     extras = None
-    for vid in parameter_ids:
-        param = graph.vs[vid]
-        kind = param['parameter_kind']
-        name = param['name']
+    for vid, param in zip(parameter_ids, params):
+        kind = param.kind
+        name = param.name
         if kind == 'VAR_KEYWORD':
             extras = vid
             continue
@@ -281,7 +288,7 @@ def bind_call(graph, call_id: int, parameter_ids: list[int], *,
                 mapping[index] = vid
         elif kind in ('POSITIONAL_OR_KEYWORD', 'KEYWORD_ONLY') and name in keywords:
             mapping[keywords.pop(name)] = vid
-        elif param['default_state'] == 'missing':
+        elif param.default_state == 'missing':
             return 'invalid', {}
 
     # 仅限位置形参不消耗同名关键字，剩余关键字只能交给 **kwargs。

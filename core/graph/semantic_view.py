@@ -135,14 +135,21 @@ def _final(items):
 
 
 def php_array(graph, root: int) -> ArrayView:
+    try:
+        return _array(graph, root)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return ArrayView((), False, None, 'incomplete_array')
+
+
+def _array(graph, root: int) -> ArrayView:
     """历史图仅能恢复原始值边，不能由值顺序反推键。"""
     if graph.vs[root].attributes().get('array_data') != 'items':
-        args = sorted(_edges(graph, root, 'arg'), key=lambda e: int(e['arg_index']))
+        args = _ordered(_edges(graph, root, 'arg'), 'arg_index')
         items = tuple(ArrayItem(int(e['arg_index']), None, None, e.target, 'legacy',
                                 'unknown', None, 'unknown', None) for e in args)
         return ArrayView(items, False, None, 'legacy_keys_unknown')
     items = []
-    for edge in sorted(_edges(graph, root, 'item'), key=lambda e: int(e['index'])):
+    for edge in _ordered(_edges(graph, root, 'item'), 'index'):
         node = edge.target
         data = json.loads(graph.vs[node]['array_data'])
         keys = _edges(graph, node, 'key')
@@ -152,6 +159,8 @@ def php_array(graph, root: int) -> ArrayView:
             raise ValueError('数组项序号或键值关系不完整')
         items.append(ArrayItem(len(items), node, keys[0].target if keys else None,
                                values[0].target if values else None, *data))
+    if graph.vs[root].attributes().get('item_count') not in (None, '') and _index(graph.vs[root], 'item_count') != len(items):
+        raise ValueError('数组项数不符')
     final, reason = _final(items)
     return ArrayView(tuple(items), reason not in ('hole', 'ambiguous_reference'), final, reason)
 
@@ -185,6 +194,14 @@ class SequenceView:
 
 
 def _sequence(graph, root, call):
+    try:
+        return _read_sequence(graph, root, call)
+    except (KeyError, TypeError, ValueError):
+        kind = 'call' if call else graph.vs[root].attributes().get('container_kind')
+        return SequenceView(kind or 'unknown', (), False, None, 'incomplete_sequence')
+
+
+def _read_sequence(graph, root, call):
     attrs = graph.vs[root].attributes()
     kind = 'call' if call else attrs.get('container_kind')
     if not call and attrs.get('raw_type') in ('List', 'Tuple') and kind != attrs['raw_type'].lower():
@@ -193,15 +210,16 @@ def _sequence(graph, root, call):
         raise ValueError('该节点没有列表或元组结构')
     edges = _edges(graph, root, 'arg' if call else 'value')
     index_key = 'syntax_index' if call else 'index'
-    count = attrs.get('argument_count' if call else 'item_count')
     legacy = call and attrs.get('argument_format') != 'roots'
-    known = not legacy and all(e[index_key] != '' for e in edges)
-    if known:
-        edges.sort(key=lambda e: int(e[index_key]))
-        if [int(e[index_key]) for e in edges] != list(range(int(count))):
+    known = not legacy and all(e.attributes().get(index_key) not in (None, '') for e in edges)
+    if call:
+        edges = _ordered(edges, 'arg_index')
+    if not legacy:
+        count = _index(graph.vs[root], 'argument_count' if call else 'item_count')
+        if len(edges) != count or (not known and not call):
             raise ValueError('语法项序号或数量不完整')
-    elif call:
-        edges.sort(key=lambda e: int(e['arg_index']))
+        if known:
+            edges = _ordered(edges, index_key)
 
     items = []
     expanded = False
@@ -211,7 +229,8 @@ def _sequence(graph, root, call):
         form = data.get('arg_kind') or 'unknown'
         if not call and form not in ('star', 'value'):
             return SequenceView(kind, (), False, None, 'invalid_member')
-        if call and not legacy and not valid_keyword(form, data.get('keyword')):
+        if call and not legacy and (form not in ('positional', 'keyword', 'star', 'double_star')
+                                    or not valid_keyword(form, data.get('keyword'))):
             return SequenceView(kind, (), False, None, 'invalid_keyword')
         index = int(data[index_key]) if known else None
         span = tuple(map(int, data['span'].split(','))) if data.get('span') else None
@@ -295,9 +314,9 @@ def python_comparisons(graph, root: int) -> ComparisonView:
             return ComparisonView((), (), False, 'comparison_arity')
         if len({e.target for e in edges}) != len(edges):
             return ComparisonView((), (), False, 'duplicate_operand')
-        for i, edge in enumerate(sorted(edges, key=lambda e: int(e['operand_index']))):
+        for i, edge in enumerate(_ordered(edges, 'operand_index')):
             role = 'right' if i else 'left'
-            if edge['operand_index'] != str(i) or edge['role'] != role:
+            if edge['role'] != role:
                 return ComparisonView((), (), False, 'operand_order')
             kind, value = decode_operand(edge['operand_data'])
             span = operand_position(edge['span'])
