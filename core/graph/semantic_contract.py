@@ -57,6 +57,34 @@ def valid_keyword(kind, name):
     return isinstance(name, str) and bool(name) if kind == 'keyword' else name in ('', None)
 
 
+def is_sequence(node):
+    return ((node.get('label') == 'const' and node.get('raw_type') in ('List', 'Tuple'))
+            or bool(node.get('container_kind')))
+
+
+def _sequence_errors(members):
+    """每个成员语法节点至多一个容器父项。沿唯一父项回溯，每条边至多处理一次。"""
+    from core.graph.graph_builder import GraphStructureError
+    parents = {}
+    for path, pos, edge in members:
+        child = edge['target']
+        if child in parents:
+            yield GraphStructureError(path, pos, edge, 'target', 'duplicate_member')
+        else:
+            parents[child] = path, pos, edge
+    done = set()
+    for child in parents:
+        active = set()
+        while child in parents and child not in done:
+            active.add(child)
+            path, pos, edge = parents[child]
+            child = edge['source']
+            if child in active:
+                yield GraphStructureError(path, pos, edge, 'target', 'sequence_cycle')
+                break
+        done.update(active)
+
+
 def _validate(path, index, node, links, stored, owners, target_node, claimed):
     from core.graph.graph_builder import GraphStructureError
 
@@ -123,7 +151,7 @@ def _validate(path, index, node, links, stored, owners, target_node, claimed):
             if state not in ('none', 'missing', 'expression'):
                 fail('default_state', 'missing_evidence')
             require('default', int(state != 'missing'))
-        elif (node['label'] == 'const' and raw in ('List', 'Tuple')) or node.get('container_kind'):
+        elif is_sequence(node):
             if raw not in ('List', 'Tuple') or value(node, 'container_kind') != raw.lower():
                 fail('container_kind', 'invalid_container')
             count = number(node, 'item_count')
@@ -254,9 +282,16 @@ def validate_file(path, nodes, edges):
                 owners[edge['target']] += 1
             grouped[edge['source']].append((i, {**edge.get('attrs', {}), **edge}))
     claimed = set()
+    members = []
     for i, node in enumerate(nodes):
-        _validate(path, i, {**node.get('attrs', {}), **node}, grouped.get(i, ()), False,
+        data = {**node.get('attrs', {}), **node}
+        links = grouped.get(i, ())
+        _validate(path, i, data, links, False,
                   owners.get(i, 0), nodes.__getitem__, claimed)
+        if language == 'python' and is_sequence(data):
+            members.extend((path, pos, e) for pos, e in links if e.get('role') == 'value')
+    for error in _sequence_errors(members):
+        raise error
     if language == 'php':
         from core.graph.graph_builder import GraphStructureError
         for i, node in enumerate(nodes):
@@ -276,6 +311,7 @@ def stored_errors(graph):
     errors = []
     claimed = set()
     unowned = []
+    members = []
     for vertex in graph.vs:
         lang = vertex['language']
         if lang not in ('python', 'php'):
@@ -302,9 +338,12 @@ def stored_errors(graph):
                                               'target', 'cross_file_endpoint')
                 if edge['label'] == 'ast' or (lang == 'python' and target['label'] == 'parameter'):
                     links.append((edge.index, dict(edge.attributes(), source=edge.source, target=edge.target)))
+            if lang == 'python' and is_sequence(node):
+                members.extend((path, pos, e) for pos, e in links if e.get('role') == 'value')
             _validate(path, vertex.index, node, links, True, owners, graph.vs.__getitem__, claimed)
         except GraphStructureError as exc:
             errors.append(exc.detail)
     for i, path in unowned:
         errors.append(GraphStructureError(path, None, dict(target=i), 'item', 'missing_owner').detail)
+    errors.extend(error.detail for error in _sequence_errors(members))
     return errors
