@@ -89,9 +89,12 @@ def php_array(graph, root: int) -> ArrayView:
     return ArrayView(tuple(items), reason not in ('hole', 'ambiguous_reference'), final, reason)
 
 
-def php_values(graph, root: int) -> tuple[int, ...]:
-    """兼容汇总只投影书写值，保留每次出现。"""
-    return tuple(i.value_id for i in php_array(graph, root).items if i.value_id is not None)
+def php_values(graph, root: int, *, plain_only=False) -> tuple[int, ...]:
+    """只投影值。要求普通列表时，非普通项使整份投影不可用，不能漏项后继续判断。"""
+    items = php_array(graph, root).items
+    if plain_only and any(i.form not in ('item', 'legacy') for i in items):
+        return ()
+    return tuple(i.value_id for i in items if i.value_id is not None)
 
 
 @dataclass(frozen=True)

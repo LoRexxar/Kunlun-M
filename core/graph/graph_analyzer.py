@@ -13504,12 +13504,14 @@ class GraphAnalyzer:
         array literal (Fix 21-1 normalizer now keeps its elements)?
 
         Accepts:
-        - the array() literal node itself (ast/arg children all CONST)
+        - 数组字面量本身（值投影全部为常量）
         - an identifier/subscript node (e.g. $Config['ConfigAllowedTypes'])
           whose DFG writer is such an array() literal
         Returns False when the candidate set is dynamic (variable array,
         function call return, etc.) — membership then proves nothing.
         """
+        from core.graph.semantic_view import php_values
+
         candidates = []
         for ae in self._edge_out(call_vid, "ast"):
             if _vattr(ae, "role", "") == "arg":
@@ -13522,9 +13524,7 @@ class GraphAnalyzer:
         # Case 1: direct array() literal
         if (_vattr(wl, "label") == NodeLabel.OPERATOR.value
                 and _vattr(wl, "name") == "array"):
-            elems = [e.target for e in self.graph.es.select(
-                _source=wl_vid, label="ast")
-                if _vattr(e, "role", "") == "arg"]
+            elems = php_values(self.graph, wl_vid, plain_only=True)
             if not elems:
                 return False
             return all(_vattr(self.graph.vs[el], "label")
@@ -13546,9 +13546,7 @@ class GraphAnalyzer:
                     svv = self.graph.vs[sv]
                     if (_vattr(svv, "label") == NodeLabel.OPERATOR.value
                             and _vattr(svv, "name") == "array"):
-                        elems = [e.target for e in self.graph.es.select(
-                            _source=sv, label="ast")
-                            if _vattr(e, "role", "") == "arg"]
+                        elems = php_values(self.graph, sv, plain_only=True)
                         if elems and all(
                                 _vattr(self.graph.vs[el], "label")
                                 == NodeLabel.CONST.value for el in elems):
