@@ -222,3 +222,63 @@ def test_python_member_expansion(tmp_path):
     members = python_items(g, args.items[0].root_id)
     assert members.runtime_count is None and [m.kind for m in members.items] == ['value', 'star', 'value']
     assert [g.vs[i]['name'] for i in python_values(g, call)] == ['a', 'xs', 'a', 'b']
+
+
+def php_output(source):
+    import subprocess
+
+    return json.loads(subprocess.check_output(['php', '-n'], input=source.encode(), timeout=10))
+
+
+@pytest.mark.parametrize('prefix', ['function keep($t=[9]){} ', 'function keep($t=[9]){}\n', '',
+                                    'function keep($t=array([9])){} '])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_array_identity(tmp_path, monkeypatch, prefix, reverse):
+    first, second = ('...$ls', '&$v') if reverse else ('&$v', '...$ls')
+    w = f'array({first})' if 'array(' in prefix else f'[{first}]'
+    source = ('<?php $v=7; $ls=array(31,32); ' + prefix + f'$w={w}; $z=[{second}]; '
+              '$v=8; echo json_encode([$w,$z]);')
+    expected = [[31, 32], [8]] if reverse else [[8], [31, 32]]
+    assert php_output(source) == expected
+    for g in stages(tmp_path, monkeypatch, source, 'php'):
+        views = [array(g, 1, v.index) for v in g.vs.select(raw_type='Array')
+                 if len(children(g, v.index, 'item')) == 1]
+        assert len(views) == 2
+        for view, token in zip(views, (first, second)):
+            item, = view.items
+            ref = token == '&$v'
+            print(expected, token, item.form, view.exact, view.reason)
+            assert view.exact and item.form == ('reference' if ref else 'spread')
+            assert item.reference is ref and view.final is None
+            assert view.reason == ('dynamic_value' if ref else 'unsupported_spread')
+            assert g.vs[item.value_id]['name'] == ('$v' if ref else '$ls')
+            assert g.vs[item.node_id]['lineno'] == source[:source.index(token)].count('\n') + 1
+
+
+@pytest.mark.parametrize('setup,argument,values,fixed', [
+    ('', '["red","blue"]', ["'red'", "'blue'"], True),
+    ('$list=["red","blue"];', '$list', ["'red'", "'blue'"], True),
+    ('', '["red",$other]', ["'red'", '$other'], False),
+    ('', '[]', [], False),
+    ('', '["r"=>"red","b"=>"blue"]', ["'red'", "'blue'"], True),
+    ('', '["red",&$other]', ["'red'", '$other'], False),
+    ('', '["red",...["blue"]]', ["'red'", 'array'], False),
+])
+def test_fixed_array_reader(tmp_path, monkeypatch, setup, argument, values, fixed):
+    from core.graph.graph_analyzer import GraphAnalyzer
+    from core.graph.semantic_view import php_values
+
+    source = ('<?php $title="red"; $other="blue"; ' + setup +
+              f'$ok=in_array($title,{argument}); echo json_encode($ok);')
+    assert php_output(source) is bool(values)
+    for g in stages(tmp_path, monkeypatch, source, 'php'):
+        root = g.vs.find(raw_type='Array').index
+        call = call_root(g, 'in_array')
+        view = array(g, len(values), root)
+        assert not children(g, root, 'arg')
+        assert [g.vs[i]['name'] for i in php_values(g, root)] == values
+        assert [i.index for i in view.items] == list(range(len(values)))
+        before = g.ecount()
+        result = GraphAnalyzer(g, language='php')._array_literal_is_const_whitelist(call)
+        print(argument, values, result)
+        assert result is fixed and before == g.ecount()
