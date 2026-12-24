@@ -149,6 +149,8 @@ def raw(kind, vertices, edges, path=None):
         links = children(root, 'left') + children(root, 'right', 'operand_index')
         ops = json.loads(vertices[root]['comparison_ops'])
         assert [int(e['operand_index']) for e in links] == [0, 1, 2]
+        assert len({e['target'] for e in links}) == 3
+        assert [op['op_index'] for op in ops] == [0, 1]
         assert [op['guard'] for op in ops] == [None, {'previous_true': 0}]
         out = ([json.loads(e['operand_data'])[1] for e in links], [op['op_kind'] for op in ops])
     else:
@@ -249,7 +251,11 @@ def records(kind, data):
         for i, val in enumerate(data[0]):
             emit('compare', 'right' if i else 'left', i, val)
         for i, op in enumerate(data[1]):
-            emit('compare', 'op', i, op)
+            step = emit('compare', 'op', i, op)
+            # 实际中间节点身份、条件及方向由 raw 和 readers 分别断言。
+            emit(step, 'left_ref', 0, 'compare/left[0]' if not i else f'compare/right[{i}]')
+            emit(step, 'right_ref', 0, f'compare/right[{i + 1}]')
+            emit(step, 'guard', 0, i - 1 if i else None)
     else:
         for i, item in enumerate(data):
             if kind == 'projection':
@@ -259,7 +265,10 @@ def records(kind, data):
                           array=['key', 'value'])[kind]
             child = emit('root', dict(decl='own', args='arg', array='item')[kind], i, kind)
             for key, value in zip(fields, item, strict=True):
-                emit(child, key, 0, value)
+                if kind == 'array' and key == 'key' and value is None:
+                    emit(child, 'key_kind', 0, 'implicit')
+                else:
+                    emit(child, key, 0, value)
     return rows
 
 
@@ -306,6 +315,9 @@ def test_layers(tmp_path, monkeypatch, kind, text, expected):
         check('归一化', raw(kind, rows, links)[1])
 
     for task, paths in enumerate(([path, extra], [extra, path]), 931):
+        if task == 932:
+            renamed = text.replace('book', 'journal').replace('shelf', 'archive')
+            path.write_bytes(renamed.encode())
         files = [(suffix, {'list': list(map(str, paths))})]
         target = str(tmp_path)
         digest = pipeline.scan_input_digest(target, files)

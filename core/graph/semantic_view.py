@@ -38,8 +38,23 @@ def _ordered(edges, key):
     return [e for _, e in pairs]
 
 
+class _Precision:
+    @property
+    def precision(self):
+        if self.exact:
+            return 'exact'
+        return 'summary' if getattr(self, 'items', ()) else 'unknown'
+
+
 @dataclass(frozen=True)
-class DeclarationView:
+class ValueProjection:
+    values: tuple[int, ...]
+    reason: str
+    precision: str = 'summary'
+
+
+@dataclass(frozen=True)
+class DeclarationView(_Precision):
     items: tuple
     ids: tuple[int, ...]
     exact: bool
@@ -100,7 +115,7 @@ class ArrayItem:
 
 
 @dataclass(frozen=True)
-class ArrayView:
+class ArrayView(_Precision):
     items: tuple[ArrayItem, ...]
     exact: bool
     final: Mapping[str | int, int] | None
@@ -167,10 +182,17 @@ def _array(graph, root: int) -> ArrayView:
 
 def php_values(graph, root: int, *, plain_only=False) -> tuple[int, ...]:
     """只投影值。要求普通列表时，非普通项使整份投影不可用，不能漏项后继续判断。"""
-    items = php_array(graph, root).items
-    if plain_only and any(i.form not in ('item', 'legacy') for i in items):
-        return ()
-    return tuple(i.value_id for i in items if i.value_id is not None)
+    return php_projection(graph, root, plain_only=plain_only).values
+
+
+def php_projection(graph, root, *, plain_only=False):
+    array = php_array(graph, root)
+    if not array.exact and not array.items:
+        return ValueProjection((), array.reason, 'unknown')
+    if plain_only and any(i.form not in ('item', 'legacy') for i in array.items):
+        return ValueProjection((), 'not_plain', 'unknown')
+    values = tuple(i.value_id for i in array.items if i.value_id is not None)
+    return ValueProjection(values, array.reason or 'keys_and_forms_omitted')
 
 
 @dataclass(frozen=True)
@@ -185,12 +207,18 @@ class Slot:
 
 
 @dataclass(frozen=True)
-class SequenceView:
+class SequenceView(_Precision):
     kind: str
     items: tuple[Slot, ...]
     exact: bool
     runtime_count: int | None
     reason: str | None
+
+    @property
+    def runtime_reason(self):
+        if self.runtime_count is not None:
+            return None
+        return self.reason or 'expansion_unknown'
 
 
 def _sequence(graph, root, call):
@@ -257,15 +285,30 @@ def python_items(graph, container: int) -> SequenceView:
 
 def python_values(graph, call: int) -> tuple[int, ...]:
     """按出现顺序投影叶项，不同时返回容器和其成员。展开只返回操作数一次。"""
-    def leaves(slot):
-        kind = graph.vs[slot.root_id].attributes().get('container_kind')
-        if kind in ('list', 'tuple') and slot.kind not in ('star', 'double_star'):
-            for child in python_items(graph, slot.root_id).items:
-                yield from leaves(child)
-        else:
-            yield slot.root_id
+    return python_projection(graph, call).values
 
-    return tuple(v for arg in python_arguments(graph, call).items for v in leaves(arg))
+
+def python_projection(graph, call):
+    """仅汇总叶节点，不能用来恢复实参数、关键字名和嵌套层次。"""
+    arguments = python_arguments(graph, call)
+    if not arguments.exact and not arguments.items:
+        return ValueProjection((), arguments.reason, 'unknown')
+    pending = list(reversed(arguments.items))
+    values = []
+    reason = arguments.reason
+    while pending:
+        slot = pending.pop()
+        attrs = graph.vs[slot.root_id].attributes()
+        if (attrs.get('container_kind') in ('list', 'tuple')
+                and slot.kind not in ('star', 'double_star')):
+            children = python_items(graph, slot.root_id)
+            if not children.exact and not children.items:
+                return ValueProjection((), children.reason, 'unknown')
+            reason = reason or children.reason
+            pending.extend(reversed(children.items))
+        else:
+            values.append(slot.root_id)
+    return ValueProjection(tuple(values), reason or 'argument_boundaries_omitted')
 
 
 @dataclass(frozen=True)
@@ -290,7 +333,7 @@ class ComparisonStep:
 
 
 @dataclass(frozen=True)
-class ComparisonView:
+class ComparisonView(_Precision):
     operands: tuple[ComparisonOperand, ...]
     operators: tuple[ComparisonStep, ...]
     exact: bool
