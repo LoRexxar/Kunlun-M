@@ -612,3 +612,28 @@ def test_decorated_identity(tmp_path, mode):
         assert (method, rows, edges) == ('unknown', [('unknown', {})], [])
     else:
         assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
+
+
+@pytest.mark.parametrize('body,stable', [
+    ('def go():\n change=take\n change()\ngo()\nanswer=R.show(31)', False),
+    ('def go(f):f()\ngo(take)\nanswer=R.show(31)', False),
+    ('def go(f):f()\ngo(f=take)\nanswer=R.show(31)', False),
+    ('class Tools:\n def change(self):take()\nTools().change()\nanswer=R.show(31)', False),
+    ('for i in [0,1]:\n if i:answer=R.show(31)\n change=take\n change()', False),
+    ('answer=[R.show(31) if i else (R:=Book()) for i in [0,1]][1]', False),
+    ('answer=[(R:=Book()) if not i else R.show(31) for i in [0,1]][1]', False),
+    ('def outer():\n R=Book\n def change():\n  nonlocal R\n  R=Book()\n'
+     ' def inner():\n  edit=change\n  edit()\n inner()\n return R.show(31)\nanswer=outer()', False),
+    ('def go():\n change=take\n return 1\ngo()\nanswer=R.show(Book(),31)', True),
+    ('def go(f):f()\ndef edit():\n global Z\n Z=Book()\ngo(edit)\nanswer=R.show(Book(),31)', True),
+    ('answer=R.show(Book(),31)\nchange=take\nchange()', True)])
+def test_indirect_effects(tmp_path, body, stable):
+    ns = {}
+    exec(WRITER + body, ns)
+    assert ns['answer'] == 31
+    _, rows, edges = bindings(build(tmp_path, WRITER + body)[0])
+    if stable:
+        assert rows == [('bound', {0: 'self', 1: 'title'})]
+        assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
+    else:
+        assert rows == [('unknown', {})] and not edges
