@@ -1,0 +1,192 @@
+"""S02 仅使用独立临时目录中的手写书目。"""
+import json
+import os
+from collections import Counter
+from unittest.mock import patch
+
+import django
+import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
+
+from core.graph import graph_pipeline as pipeline, semantic_view as view, workspace
+from core.graph.graph_builder import AstGraphBuilder
+from core.graph.graph_io import AstGraphIO
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
+
+
+def inputs(root, lang, second=False):
+    suffix, source = {
+        'python': ('.py', 'def book(title, qty=2):\n return title\nbook([1,2], qty=10)\nprint(0 < n <= 5)'),
+        'php': ('.php', "<?php $book=['red'=>1,$key=>2,'blue'=>10];"),
+        'java': ('.java', 'class Book { int qty = 10; }'),
+    }[lang]
+    paths = []
+    for name in (['book', 'other'] if second else ['book']):
+        path = root / (name + suffix)
+        path.write_bytes(source.encode())
+        paths.append(str(path))
+    files = [(suffix, {'list': paths})]
+    return dict(files=files, language=[lang], target_directory=str(root),
+                input_digest=pipeline.scan_input_digest(str(root), files))
+
+
+def load(args):
+    return pipeline.load_cached_graph(args['target_directory'], args['language'], args['input_digest'])
+
+
+def save(g, args, task):
+    pipeline.save_scan_graph(g, task, args['target_directory'], args['language'],
+                             args['input_digest'], g['applicable_files'])
+
+
+def facts(g):
+    return ([v.attributes() for v in g.vs],
+            Counter((e.source, e.target, json.dumps(e.attributes(), sort_keys=True)) for e in g.es))
+
+
+def test_types(tmp_path):
+    values = [0, 1, 2, 10, '', None, False, '0', '1', '2', '10', 'False', 'None']
+    data = [dict(book=x) for x in values] + [{}]
+    b = AstGraphBuilder()
+    b.add_file(dict(label='file', name='book', language='python'),
+               [dict(label='const', attrs=a) for a in data],
+               [dict(source=0, target=i+1, label='own', attrs=a) for i, a in enumerate(data)])
+    g = b.build()
+    io = AstGraphIO(str(tmp_path / 'typed'))
+    io.save(g)
+    for graph in (g, io.load()):
+        for rows in (graph.vs[1:], graph.es):
+            print(data, [row.attributes() for row in rows])
+            assert rows['book'] == [str(x) for x in values] + ['']
+            # 在读取器之前核对实际存储信息，避免以缺少接口代替失败证据。
+            assert len({json.dumps(r.attributes(), sort_keys=True) for r in rows}) == len(data)
+            decoded = [view.semantic_attribute(r, 'book') for r in rows]
+            assert decoded[-1].present is False and decoded[-1].exact
+            for x, result in zip(values, decoded[:-1], strict=True):
+                assert result.present is True and result.exact
+                assert type(result.value) is type(x) and result.value == x
+            assert sorted(r.value for r in decoded if type(r.value) is int) == [0, 1, 2, 10]
+
+
+def corrupt(lang, fault, nodes, edges):
+    role = 'value' if lang == 'python' else 'item'
+    selected = [e for e in edges if e['label'] == 'ast' and e['attrs'].get('role') == role
+                and 'index' in e['attrs']]
+    if fault == 'endpoint':
+        selected[0]['target'] = len(nodes) + 1
+    elif fault == 'duplicate':
+        selected[1]['attrs']['index'] = 0
+    else:
+        required = 'default' if lang == 'python' else 'key'
+        edge = next(e for e in edges if e['label'] == 'ast' and e['attrs']['role'] == required)
+        edges.remove(edge)
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+@pytest.mark.parametrize('fault', ['endpoint', 'missing', 'duplicate'])
+def test_bad_file(tmp_path, lang, fault, monkeypatch):
+    args = inputs(tmp_path, lang, True)
+    cls = pipeline._try_get_normalizer(lang)
+
+    class Broken(cls):
+        def normalize(self, tree, path, source=None):
+            result = super().normalize(tree, path, source)
+            if os.path.basename(path).startswith('book.'):
+                corrupt(lang, fault, *result[1:])
+            return result
+
+    monkeypatch.setattr(pipeline, '_try_get_normalizer', lambda _: Broken)
+    g = pipeline.build_ast_graph(**args, scan_id=701)
+    cached, info = load(args)
+    print(fault, lang, g['structure_errors'], g['incomplete_files'], info)
+    assert pipeline.graph_build_issue(g) == 'structure_invalid'
+    assert g['incomplete_files'] == 1 and g['applicable_files'] == 2
+    error, = g['structure_errors']
+    assert error['file'] == args['files'][0][1]['list'][0]
+    assert error['reason'] == dict(endpoint='out_of_range', missing='missing_role',
+                                   duplicate='duplicate_index')[fault]
+    assert [n for n in g.vs['name'] if n.startswith(('book.', 'other.'))] == [
+        os.path.basename(args['files'][0][1]['list'][1])]
+    assert cached is None and info['reason'] == 'structure_invalid'
+    assert AstGraphIO(workspace.get_scan_dir(701)).load()['structure_errors'] == [error]
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'marker', 'version', 'edges', 'incomplete'])
+def test_damaged_cache(tmp_path, lang, fault):
+    args = inputs(tmp_path, lang)
+    g = pipeline.build_ast_graph(**args)
+    expected = 'structure_invalid'
+    if fault == 'missing':
+        role = 'default' if lang == 'python' else 'value'
+        e = next(e for e in g.es if e['label'] == 'ast' and e['role'] == role)
+        e['role'] = ''
+    elif fault == 'duplicate':
+        role = 'arg' if lang == 'python' else 'item'
+        key = 'syntax_index' if lang == 'python' else 'index'
+        e = next(e for e in g.es if e['label'] == 'ast' and e['role'] == role and e[key] == '1')
+        e[key] = '0'
+    elif fault == 'marker':
+        del g['structure_version']
+        expected = 'structure_unverified'
+    elif fault == 'version':
+        del g['build_versions']
+        expected = 'php_output_version_changed' if lang == 'php' else 'build_version_changed'
+    elif fault == 'edges':
+        g['edges_complete'] = False
+        expected = 'edges_incomplete'
+    else:
+        g['incomplete_files'] = 1
+        expected = 'parse_incomplete'
+    save(g, args, 702)
+    history = AstGraphIO(workspace.get_scan_dir(702)).load()
+    assert facts(history) == facts(g)
+    cached, info = load(args)
+    print(lang, fault, info)
+    assert cached is None and info['reason'] == expected
+    if fault in ('missing', 'duplicate'):
+        assert pipeline.graph_build_issue(history) == expected
+        assert info['structure_errors'][0]['file'] == args['files'][0][1]['list'][0]
+    save(history, args, 703)
+    assert load(args)[1]['reason'] == expected
+
+
+def ordered(g, lang):
+    if lang == 'php':
+        a = view.php_array(g, g.vs.find(array_data='items').index)
+        assert a.reason == 'dynamic_key' and a.final is None
+        return [(x.index, x.key_kind, x.value) for x in a.items]
+    items = view.python_items(g, g.vs.find(container_kind='list').index)
+    assert items.exact
+    return [(x.index, g.vs[x.root_id]['name']) for x in items.items]
+
+
+def test_cache_adoption(tmp_path):
+    from core.scanner import _select_cached_graph
+    shards = {}
+    for lang in ('python', 'php', 'java'):
+        args = inputs(tmp_path, lang)
+        with patch.object(pipeline, '_parse_source', wraps=pipeline._parse_source) as parse:
+            g = pipeline.build_ast_graph(**args, scan_id=704)
+            assert parse.call_count == 1 and pipeline.graph_build_issue(g) is None
+            shards[lang] = (args, g)
+    for lang, (args, g) in shards.items():
+        with patch.object(pipeline, '_parse_source', side_effect=AssertionError('热载重解析')) as parse:
+            for i, task in enumerate((704, 704, 705)):
+                hit, info = load(args)
+                assert info['scan_id'] == task and _select_cached_graph(hit, info, True) is hit
+                assert hit is not None and facts(g) == facts(hit)
+                if lang != 'java':
+                    assert ordered(hit, lang) == ordered(g, lang) == (
+                        [(0, '1'), (1, '2')] if lang == 'python' else
+                        [(0, 'string', 1), (1, 'dynamic', 2), (2, 'string', 10)])
+                assert parse.call_count == 0
+                print(lang, task, info, parse.call_count)
+                if i == 1:
+                    save(hit, args, 705)
