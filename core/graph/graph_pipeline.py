@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from core.parse_context import ParseContext, source_path as _source_path
+from core.parse_context import ParseContext
 
 import hashlib
 import os
@@ -37,7 +37,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 21,  # 混合文件清单去重
+    "php": 22,  # 纯文件清单去重
     "java": 1,
     "javascript": 1,
     "typescript": 1,
@@ -139,6 +139,7 @@ _MAX_GRAPH_FILE_SIZE = 512 * 1024
 
 
 _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
+_CODE_EXTENSIONS = frozenset().union(*_CODE_EXT_MAP.values())
 
 
 class _Manifest(NamedTuple):
@@ -147,11 +148,14 @@ class _Manifest(NamedTuple):
 
 
 def _input_manifest(target, files, context):
-    """试点分片内所有文件共用同一份物理路径清单，包括只产生文件节点的输入。"""
+    """文件节点和摘要使用同一份有序、按物理路径去重的输入。"""
     inputs = [path for _, group in files or () if isinstance(group, dict) for path in group.get('list', ())]
-    if not any(os.path.splitext(p)[1].lower() in _SNAPSHOT_EXTENSIONS for p in inputs):
-        return _Manifest([_source_path(target, path) for path in inputs], False)
     with nullcontext(context) if context is not None else ParseContext(target) as current:
+        if not any(os.path.splitext(p)[1].lower() in _SNAPSHOT_EXTENSIONS for p in inputs):
+            if any(os.path.splitext(p)[1].lower() in _CODE_EXTENSIONS for p in inputs):
+                # 非试点源码保留首次出现的顺序，顺序也是摘要的一部分。
+                paths = dict.fromkeys(current.canonical(target, p) for p in inputs)
+                return _Manifest(list(paths), False)
         paths = current.canonical_many(target, inputs)
     return _Manifest(sorted(paths), True)
 
@@ -163,7 +167,7 @@ def scan_input_digest(target, files, parse_context=None):
 
 def _manifest_digest(manifest, parse_context):
     digest = hashlib.sha256()
-    paths = manifest.paths if manifest.shared else sorted(set(manifest.paths))
+    paths = manifest.paths
     for path in paths:
         try:
             shared = parse_context is not None and manifest.shared
@@ -752,6 +756,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     graph["edges_complete"] = False
     # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
     built_languages = sorted({lang for lang, cls in normalizer_cache.items() if cls is not None})
+    if manifest is not None and not {'python', 'php'}.intersection(built_languages):
+        graph["ordered_manifest"] = True
     if built_languages:
         # 随图持久化每种实际构建语言的版本；读取时逐语言核对，未变更语言互不影响。
         graph["build_versions"] = {
@@ -928,6 +934,27 @@ def graph_build_issue(graph, *, details=None):
     return None
 
 
+def _legacy_order_proven(graph):
+    """旧摘要按有序集合计算。多文件旧分片须以子节点路径证明次序与唯一性。"""
+    if 'label' not in graph.vs.attributes():
+        return True
+    files = [v for v in graph.vs if v['label'] in ('file', 'File')]
+    if len(files) < 2:
+        return True
+    if 'file_path' not in graph.vs.attributes():
+        return False
+    previous = None
+    for file in files:
+        paths = {v['file_path'] for v in file.successors() if v['file_path']}
+        if len(paths) != 1:
+            return False
+        path = paths.pop()
+        if os.path.basename(path) != file['name'] or (previous is not None and path <= previous):
+            return False
+        previous = path
+    return True
+
+
 def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["igraph.Graph | None", dict]:
     """尝试从 workspace 中加载同一 target 的缓存图。
 
@@ -1056,6 +1083,11 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     if reason:
         info["reason"] = reason
+        return None, info
+    if (not languages.intersection(('python', 'php'))
+            and not ('ordered_manifest' in graph_attrs and graph['ordered_manifest'] is True)
+            and not _legacy_order_proven(graph)):
+        info['reason'] = 'input_order_unverified'
         return None, info
     if scope:
         return graph, info
