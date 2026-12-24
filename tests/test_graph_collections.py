@@ -29,7 +29,7 @@ def stages(root, monkeypatch, source, lang):
     cold, files = build(root, source, lang)
     target = str(root)
     digest = pipeline.scan_input_digest(target, files)
-    yield cold
+    yield cold.copy()
     assert cold['build_versions'][lang] > {'php': 12, 'python': 4}[lang]
     pipeline.save_scan_graph(cold, 51, target, [lang], digest, 1)
     with patch.object(pipeline, '_parse_source', side_effect=AssertionError('热载不得解析')):
