@@ -723,3 +723,55 @@ def test_unverified_legacy_source(tmp_path):
     g = pipeline.build_ast_graph(pre, scan_id=2910, input_digest=pipeline.scan_input_digest(root, files))
     assert g.vcount() and 'Old' in g.vs['name']
     assert not list(tmp_path.rglob('*.pkz'))
+
+
+_CALLBACKS = [
+    'def run():\n fn:object=take\n fn()\nrun()',
+    'def run():\n (fn:=take)()\nrun()',
+    'def run(fn=take):fn()\ntake=noop\nrun()',
+    'def run(*, fn=take):fn()\nrun()',
+    'class Tools:\n def edit(x):take()\n def start(x):x.edit()\nTools().start()',
+    'def factory(fn):\n def act():fn()\n return act\na=factory(take)\nb=factory(noop)\na()',
+    'def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(True)',
+]
+
+
+@pytest.mark.parametrize('action', _CALLBACKS + [
+    'def factory(fn):\n def act(x):fn()\n return act\n@factory(take)\n@factory(noop)\ndef tag():pass'])
+@pytest.mark.parametrize('decorated', [False, True])
+def test_callback_effect(tmp_path, action, decorated):
+    prefix = 'def noop():pass\n'
+    if decorated:
+        prefix += ('from builtins import staticmethod as fixed\ndef take():\n global fixed\n fixed=lambda f:f\n')
+        text = prefix + action + '\nclass Book:\n @fixed\n def show(self,title=4):return title\nanswer=Book().show(23)'
+    else:
+        text = prefix + WRITER + action + '\nanswer=R.show(31)'
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == (23 if decorated else 31)
+    graph = build(tmp_path, text)[0]
+    method, rows, edges = bindings(graph)
+    assert method == ('unknown' if decorated else 'instance')
+    assert graph.vs.find(label='operator', name='show')['receiver_kind'] == ('instance' if decorated else 'unknown')
+    assert rows == [('unknown', {})] and edges == []
+
+
+@pytest.mark.parametrize('action', [
+    'def run(fn=take):return 7\nrun()',
+    'def run(fn=take):fn()\nrun(noop)',
+    'def run(*,fn=take):fn()\nrun(fn=noop)',
+    'def run(fn=noop):fn()\nnoop=take\nrun()',
+    'def factory(fn):\n def act():fn()\n return act\na=factory(noop)\nb=factory(take)\na()',
+    'def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(False)',
+    'def run(flag):\n if flag:fn=noop\n else:fn=take\n fn()\nrun(True)',
+])
+def test_callback_stable(tmp_path, action):
+    text = WRITER + 'def noop():pass\n' + action + '\nanswer=R.show(Book(),31)'
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 31
+    graph = build(tmp_path, text)[0]
+    method, rows, edges = bindings(graph)
+    assert (method, rows) == ('instance', [('bound', {0: 'self', 1: 'title'})])
+    assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
+
