@@ -337,14 +337,15 @@ def test_native_binding():
     assert label(32, code=81) == (32, {'code': 81})
 
 
-def test_old_binding_cache(tmp_path, monkeypatch):
+@pytest.mark.parametrize('version', [2, 3])
+def test_old_binding_cache(tmp_path, monkeypatch, version):
     monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
     target = str(tmp_path)
     graph = build(tmp_path, RACK + 'Rack.label(r,81)')
     digest = pipeline.scan_input_digest(target, [('.py', {'list': [str(tmp_path / 'book.py')]})])
-    graph['build_versions'] = {'python': 2}
+    graph['build_versions'] = {'python': version}
     pipeline.save_scan_graph(graph, 5, target, ['python'], digest, 1)
-    assert AstGraphIO(workspace.get_scan_dir(5)).load()['build_versions'] == {'python': 2}
+    assert AstGraphIO(workspace.get_scan_dir(5)).load()['build_versions'] == {'python': version}
     cached, info = pipeline.load_cached_graph(target, 'python', digest)
     assert cached is None and info['reason'] == 'build_version_changed'
 
@@ -354,3 +355,69 @@ def test_constructor_receiver(tmp_path):
               'Rack(81, qty=32)')
     graph = build(tmp_path, source)
     assert relations(graph) == [('32', 'qty'), ('81', 'code')]
+
+
+SHELF = 'class Shelf:\n def page(container, number=3,/,size=5):return number,size\n'
+
+
+@pytest.mark.parametrize('body,kind,value', [
+    ('def show(flag):\n ref=Shelf()\n if flag:\n  ref=Shelf\n else:\n  return ref.page(11,22)\n'
+     'value=show(False)', 'instance', (11, 22)),
+    ('def show(flag):\n ref=Shelf\n r=Shelf()\n if flag:\n  ref=r\n else:\n  return ref.page(r,11)\n'
+     'value=show(False)', 'class', (11, 5)),
+    ('ref=Shelf\ndef show():\n return ref.page(11,22)\nref=Shelf()\nvalue=show()', 'unknown', (11, 22)),
+    ('class Group:\n ref=Shelf\n def show(): return ref.page(11,22)\nref=Shelf()\nvalue=Group.show()',
+     'instance', (11, 22)),
+    ('ref=Shelf()\nif True:\n value=ref.page(11,22)\nelse:\n ref=Shelf', 'instance', (11, 22)),
+    ('ref=Shelf\nr=Shelf()\nif True:\n if False:\n  ref=r\n else:\n  value=ref.page(r,11)\n'
+     'else:\n ref=r', 'class', (11, 5)),
+    ('ref=Shelf()\ndef show(): return ref.page(11,22)\nvalue=show()', 'instance', (11, 22)),
+    ('ref=Shelf\nclass Group:\n def show(ref): return ref.page(11,22)\nvalue=Group.show(Shelf())',
+     'unknown', (11, 22)),
+    ('def show(flag):\n ref=Shelf()\n if flag:\n  ref=Shelf\n  return None\n'
+     ' return ref.page(11,22)\nvalue=show(False)', 'instance', (11, 22)),
+    ('def show(flag):\n if flag:\n  ref=Shelf()\n else:\n  ref=Shelf()\n'
+     ' return ref.page(11,22)\nvalue=show(False)', 'instance', (11, 22)),
+    ('def outer():\n ref=Shelf\n def show(): return ref.page(11,22)\n ref=Shelf()\n'
+     ' return show()\nvalue=outer()', 'unknown', (11, 22)),
+    ('ref=Shelf()\nclass Group:\n ref=Shelf\n def show(): return ref.page(11,22)\nvalue=Group.show()',
+     'instance', (11, 22)),
+], ids=['分支2', '分支3', '重绑4', '类体9', '互换', '嵌套', '稳定外层', '形参遮蔽',
+        '提前返回', '出口一致', '闭包重绑', '类体遮蔽'])
+def test_receiver_scope(tmp_path, monkeypatch, body, kind, value):
+    from core.graph.normalizers.python.declarations import bind_call
+
+    source = SHELF + body
+    # 仅运行本测试内手写的纯函数，图构建不执行输入。
+    namespace = {}
+    exec(source, namespace)
+    assert namespace['value'] == value
+    expected = {'instance': [('11', 'number'), ('22', 'size')],
+                'class': [('11', 'number'), ('r', 'container')], 'unknown': []}[kind]
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
+    target = str(tmp_path)
+    cold = build(tmp_path, source)
+    digest = pipeline.scan_input_digest(target, [('.py', {'list': [str(tmp_path / 'book.py')]})])
+    pipeline.save_scan_graph(cold, 31, target, ['python'], digest, 1)
+
+    def verify(g, stage):
+        call, = g.vs.select(name='page', label='operator')
+        fn, = g.vs.select(name='page', label='function')
+        ids = [v.index for _, v in params(g, fn)]
+        status, mapping = bind_call(g, call.index, ids)
+        edges = sorted((g.vs[e.source]['name'], g.vs[e.target]['name']) for e in g.es
+                       if e['label'] == 'dfg' and e.target in ids)
+        print(stage, value, call['receiver_kind'], status, edges)
+        assert edges == expected
+        assert call['receiver_kind'] == kind
+        assert status == ('unknown' if kind == 'unknown' else 'bound')
+        names = {int(e['arg_index']): g.vs[e.target]['name'] for e in call.out_edges()
+                 if e['label'] == 'ast' and e['role'] == 'arg'}
+        assert sorted((names[i], g.vs[v]['name']) for i, v in mapping.items()) == expected
+
+    verify(cold, '冷建')
+    with patch.object(pipeline, '_parse_source', side_effect=AssertionError('热载不得解析')):
+        for i in (1, 2):
+            cached, info = pipeline.load_cached_graph(target, 'python', digest)
+            assert info['reason'] is None and info['scan_id'] == 31
+            verify(cached, f'热载{i}')
