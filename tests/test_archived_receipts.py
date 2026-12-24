@@ -2,6 +2,7 @@
 import io
 import json
 import tarfile
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -100,7 +101,10 @@ class ArchivedReceiptTests(TestCase):
                         result_id=result.pk, task_id=first.pk, ai_verdict='fp').exists())
 
     def test_shared_without_chain(self):
-        self.round_trip()
+        # 两次读取默认时钟返回同一刻，夹具仍应按声明的任务先后移交归属。
+        field = ScanTask._meta.get_field('created_at')
+        with patch.object(field, 'get_default', return_value=datetime(2025, 1, 1, tzinfo=timezone.utc)):
+            self.round_trip()
 
     def test_shared_with_chain(self):
         self.round_trip(chain=True)
