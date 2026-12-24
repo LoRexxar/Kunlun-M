@@ -12,12 +12,13 @@ from dataclasses import dataclass, field, replace
 from importlib.metadata import version, PackageNotFoundError
 
 
-def source_path(target, path, *, cwd=None):
+def source_path(target, path, *, isfile=None):
     if not target or os.path.isabs(path):
         return path
+    isfile = isfile or os.path.isfile
     for base in (target, os.path.dirname(target), ""):
         candidate = os.path.join(base, path)
-        if os.path.isfile(os.path.join(cwd, candidate) if cwd else candidate):
+        if isfile(candidate):
             return candidate
     return os.path.join(target, path)
 
@@ -122,7 +123,9 @@ class ParseContext:
     def __init__(self, target):
         self._cwd = os.getcwd()
         self.target = os.path.abspath(target or '.')
-        self._root = os.path.dirname(self.target) if os.path.isfile(self.target) else self.target
+        self._target_key = os.path.normcase(self.target)
+        self._target_is_file = os.path.isfile(self.target)
+        self._root = os.path.dirname(self.target) if self._target_is_file else self.target
         self._identities = {}
         self._paths = {}
         self._oversize = set()
@@ -153,10 +156,17 @@ class ParseContext:
     def resolve(self, target, path):
         """同一目标和输入只做一次路径选择，后续不再查询候选文件是否存在。"""
         # 摘要仍使用原路径拼写，文件访问固定在任务起始目录。
-        key = (target, path)
+        if not target or os.path.isabs(path):
+            return path
+        key = (self._identity(target)[0], os.fspath(path))
         if key not in self._paths:
-            self._paths[key] = source_path(target, path, cwd=self._cwd)
+            self._paths[key] = source_path(target, path, isfile=self._is_file)
         return self._paths[key]
+
+    def _is_file(self, candidate):
+        # 单文件目标的父目录候选可能正是目标本身。
+        key, absolute = self._identity(candidate)
+        return self._target_is_file if key == self._target_key else os.path.isfile(absolute)
 
     def _identity(self, path):
         name = os.fspath(path)
