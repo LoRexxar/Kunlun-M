@@ -287,3 +287,128 @@ def test_missing_evidence(tmp_path, kind):
     hit, info = load(args)
     assert hit is None and info['reason'] == 'structure_invalid'
     assert info['structure_errors'][0]['file'] == args['files'][0][1]['list'][0]
+
+
+@pytest.mark.parametrize('versions', [None, {}, {'java': None}, '1', {'java': True},
+                                      {'java': '1'}, {'java': 2}, {'java': 1}])
+def test_java_version(tmp_path, versions):
+    args = inputs(tmp_path, 'java')
+    g = pipeline.build_ast_graph(**args)
+    if versions is None:
+        del g['build_versions']
+    else:
+        g['build_versions'] = versions
+    from core.graph.sqlite_index import FileHash
+    hashes = FileHash(workspace.get_workspace_db())
+    path = args['files'][0][1]['list'][0]
+    for task in (750, 751):
+        save(g, args, task)
+        hashes.ensure_tables()
+        hashes.update_hash(path, pipeline._compute_file_hash(path), 'java', task)
+        g = AstGraphIO(workspace.get_scan_dir(task)).load()
+        assert ('build_versions' in g.attributes()) == (versions is not None)
+        if versions is not None:
+            assert json.dumps(g['build_versions']) == json.dumps(versions)
+        for hit, info in (load(args), pipeline.load_cached_graph(str(tmp_path))):
+            print(task, versions, info)
+            valid = json.dumps(versions) == '{"java": 1}'
+            assert info['scan_id'] == task and (hit is not None) == valid
+            assert info['reason'] == (None if valid else 'build_version_changed')
+    other = inputs(tmp_path, 'python')
+    pipeline.build_ast_graph(**other, scan_id=751)
+    assert load(other)[0] is not None
+
+
+@pytest.mark.parametrize('lang,fault,field', [
+    ('python', 'operand', 'operand_data'), ('python', 'member', 'arg_kind'),
+    ('python', 'wrong_container', 'container_kind'), ('python', 'wrong_member', 'arg_kind'),
+    ('python', 'keyword', 'keyword'),
+    ('python', 'container', 'container_kind'), ('php', 'value', 'target'),
+    ('php', 'duplicate_item', 'target'), ('php', 'self', 'target')])
+@pytest.mark.parametrize('cold', [True, False])
+def test_local_contract(tmp_path, lang, fault, field, cold):
+    args = inputs(tmp_path, lang, True)
+    first, other = args['files'][0][1]['list']
+    cls = pipeline._try_get_normalizer(lang)
+
+    def damage(nodes, edges, graph=None):
+        def links(role):
+            return [e for e in edges if e['label'] == 'ast' and attrs(e)['role'] == role]
+
+        def attrs(row):
+            return row['attrs'] if cold else row
+
+        if field == 'container_kind':
+            row = next(n for n in nodes if (n.get('attrs', {}) if cold else n.attributes()).get(field) == 'list')
+        elif fault == 'keyword':
+            row = next(e for e in links('arg') if attrs(e)['arg_kind'] == 'positional')
+        elif lang == 'python':
+            row = links('left')[0] if fault == 'operand' else links('value')[1]
+        else:
+            a, b = links('item')[:2]
+            dest = {'self': a, 'duplicate_item': b, 'value': links('value')[0]}[fault]
+            key = 'source' if fault == 'self' else 'target'
+            if cold:
+                a['target'] = dest[key]
+            else:
+                source, target, data = a.source, getattr(dest, key), a.attributes()
+                graph.delete_edges([a.index])
+                graph.add_edge(source, target, **data)
+            return
+        wrong = dict(wrong_container='tuple', wrong_member='keyword', keyword='title')
+        if fault in wrong:
+            attrs(row)[field] = wrong[fault]
+        elif cold:
+            del attrs(row)[field]
+        else:
+            row[field] = ''
+            if fault == 'member':
+                assert not view.python_items(graph, row.source).exact
+
+    class Broken(cls):
+        def normalize(self, tree, path, source=None):
+            result = super().normalize(tree, path, source)
+            if path == first:
+                damage(*result[1:])
+            return result
+
+    if cold:
+        with patch.object(pipeline, '_try_get_normalizer', return_value=Broken):
+            g = pipeline.build_ast_graph(**args, scan_id=760)
+        assert g['incomplete_files'] == 1 and g['applicable_files'] == 2
+        alone = pipeline.build_ast_graph(files=[(args['files'][0][0], {'list': [other]})],
+                                         language=[lang], target_directory=str(tmp_path))
+        assert facts(g) == facts(alone)
+    else:
+        g = pipeline.build_ast_graph(**args)
+        damage(g.vs, g.es, g)
+        save(g, args, 760)
+    for task in (760, 761):
+        history = AstGraphIO(workspace.get_scan_dir(task)).load()
+        assert facts(history) == facts(g)
+        hit, info = load(args)
+        print(fault, task, info)
+        assert hit is None and info['reason'] == pipeline.graph_build_issue(history) == 'structure_invalid'
+        error = info['structure_errors'][0]
+        assert error['file'] == first and error['field'] == field and error['reason']
+        if field != 'container_kind':
+            assert type(error['edge_index']) is int
+        if task == 760:
+            save(history, args, 761)
+
+
+@pytest.mark.parametrize('lang,source', [
+    ('python', 'def book(a=[]):\n return ([], [*books, a], ())\nprint(0 < n <= 4)'),
+    ('php', "<?php $book=['red'=>1,'red'=>2, [], [&$v], ...$books];")])
+def test_legal_contract(tmp_path, lang, source):
+    from pathlib import Path
+    args = inputs(tmp_path, lang)
+    Path(args['files'][0][1]['list'][0]).write_bytes(source.encode())
+    args['input_digest'] = pipeline.scan_input_digest(str(tmp_path), args['files'])
+    g = pipeline.build_ast_graph(**args)
+    assert g.vcount() and pipeline.graph_build_issue(g) is None
+    if lang == 'python':
+        next(e for e in g.es if e['role'] == 'left')['span'] = ''
+        assert view.python_comparisons(g, g.vs.find(raw_type='Compare').index).reason == 'position_unknown'
+    save(g, args, 762)
+    assert facts(load(args)[0]) == facts(g)
