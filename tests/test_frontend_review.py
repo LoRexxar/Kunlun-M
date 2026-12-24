@@ -447,3 +447,26 @@ def test_applied_decorator(tmp_path, definition, action):
     else:
         assert method == ('unknown' if action == 'replace' else 'instance')
         assert rows == [('unknown', {})] and not edges
+
+
+@pytest.mark.parametrize('body,exact', [
+    ('for i in [0,1]:\n if i:answer=R.show(31)\n take()', False),
+    ('answer=[R.show(31) if i else take() for i in [0,1]][1]', False),
+    ('answer=list(R.show(31) if i else take() for i in [0,1])[1]', False),
+    ('i=0\nwhile i<2:\n if i:answer=R.show(31)\n take()\n i+=1', False),
+    ('def run():\n R=Book\n def edit():\n  nonlocal R\n  R=Book()\n'
+     ' return [R.show(31) if i else edit() for i in [0,1]][1]\nanswer=run()', False),
+    ('for i in [0,1]:\n R=Book()\n answer=R.show(31)\n take()', True),
+    ('answer=[R.show(31) for R in [Book(),Book()] if not take()][1]', True),
+    ('S=Book()\nanswer=[S.show(31) if i else take() for i in [0,1]][1]', True),
+    ('class Shelf:\n if True:take()\nanswer=R.show(31)', False),
+    ('class Shelf:\n R=Book\n take()\n xs=[R.show(31) for i in [1]]\nanswer=Shelf.xs[0]', False),
+])
+def test_repeated_effects(tmp_path, body, exact):
+    ns = {}
+    exec(WRITER + body, ns)
+    assert ns['answer'] == 31
+    g, _, _ = build(tmp_path, WRITER + body)
+    _, rows, edges = bindings(g)
+    assert (rows, edges) == (([('bound', {0: 'title'})], [('31', 'title')]) if exact else
+                             ([('unknown', {})], []))
