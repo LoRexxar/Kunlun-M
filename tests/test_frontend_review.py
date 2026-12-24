@@ -726,6 +726,10 @@ def test_unverified_legacy_source(tmp_path):
 
 
 _CALLBACKS = [
+    'def run(flag):\n fn=take if flag else noop\n fn()\nrun(True)',
+    'def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(bool(1))',
+    'def choose(flag):\n if flag:return take\n return noop\nchoose(bool(1))()',
+    'class Tools:\n @classmethod\n def edit(cls):take()\n @staticmethod\n def start():Tools.edit()\nTools().start()',
     'def run():\n fn:object=take\n fn()\nrun()',
     'def run():\n (fn:=take)()\nrun()',
     'def run(fn=take):fn()\ntake=noop\nrun()',
@@ -757,6 +761,8 @@ def test_callback_effect(tmp_path, action, decorated):
 
 
 @pytest.mark.parametrize('action', [
+    'def run(flag):\n fn=take if flag else noop\n fn()\nrun(False)',
+    'def run(flag):\n global R\n if flag:R=Book()\nrun(False)',
     'def run(fn=take):return 7\nrun()',
     'def run(fn=take):fn()\nrun(noop)',
     'def run(*,fn=take):fn()\nrun(fn=noop)',
@@ -810,4 +816,3 @@ def test_callback_replay_arguments():
                      'repeat(noop)\nR.show(Book(),31)\nrepeat(take)\nR.show(31)')
     result = receiver_kinds(tree)
     assert [result[tree.body[i].value] for i in (-3, -1)] == ['class', 'unknown']
-
