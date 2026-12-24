@@ -76,14 +76,21 @@ class _Writes(ast.NodeVisitor):
         self.counts = Counter()
         self.globals = set()
         self.nonlocals = set()
-        self.calls = set()
+        self.events = []
         for stmt in statements:
             self.visit(stmt)
 
     def visit_Call(self, node):
-        if isinstance(node.func, ast.Name):
-            self.calls.add(node.func.id)
         self.generic_visit(node)
+        self.events.append(node)
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        self.events.append(node)
+
+    def visit_Return(self, node):
+        self.generic_visit(node)
+        self.events.append(node)
 
     def visit_Global(self, node):
         self.globals.update(node.names)
@@ -105,8 +112,7 @@ class _Writes(ast.NodeVisitor):
         self.counts[node.name] += 1
         for expr in node.decorator_list:
             self.visit(expr)
-            if isinstance(expr, ast.Name):
-                self.calls.add(expr.id)
+        self.events.append(node)
 
     def visit_FunctionDef(self, node):
         self.decorated(node)
@@ -143,6 +149,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     result = {}
     descriptors = {'staticmethod', 'classmethod'}
     effects = {}
+    members = {}
+    active = set()
+    captures = {}
 
     class Scope(ast.NodeVisitor):
         def __init__(self, names, deferred, locals_=frozenset()):
@@ -152,6 +161,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.class_outer = None
             self.invalidated = set()
             self.private = set()
+            self.results = {}
 
         def fork(self):
             child = Scope(self.names.copy(), self.deferred, self.locals)
@@ -175,38 +185,87 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
-            if (isinstance(expr, ast.Attribute) and expr.attr in descriptors
-                    and self.kind(expr.value) == 'builtins'):
-                return expr.attr
-            if isinstance(expr, ast.Call) and self.kind(expr.func) == 'class':
-                return 'instance'
+            if isinstance(expr, ast.Attribute):
+                owner = self.kind(expr.value)
+                if owner == 'builtins' and expr.attr in descriptors:
+                    return expr.attr
+                if isinstance(owner, tuple):
+                    member = members.get(owner[1], {}).get(expr.attr)
+                    if member in effects and owner[0] == 'instance':
+                        return ('bound', member)
+                    return member
+            if isinstance(expr, ast.Call):
+                return self.results.get(expr, 'unknown')
             return 'unknown'
 
         def visit_Call(self, node):
+            self.visit(node.func)
             if isinstance(node.func, ast.Attribute):
-                kind = self.kind(node.func.value)
-                result[node] = kind if kind in ('class', 'instance') else 'unknown'
+                owner = self.kind(node.func.value)
+                result[node] = (owner[0] if isinstance(owner, tuple)
+                                and owner[0] in ('class', 'instance') else 'unknown')
             callee = self.kind(node.func)
-            self.generic_visit(node)
-            self.apply_effects(callee)
+            for arg in (*node.args, *node.keywords):
+                self.visit(arg)
+            self.call(node, callee)
 
-        def apply_effects(self, callee):
-            if callee in effects:
-                # 包装函数可能调用同一词法环境中的写入者。只撤回被影响的身份，
-                # 不根据调用结果构造新的接收者，也不修改图上的调用关系。
-                pending = [callee]
-                visited = set()
-                invalid = set()
-                while pending:
-                    fn = pending.pop()
-                    if fn in visited:
-                        continue
-                    visited.add(fn)
-                    global_names, closure_names, calls = effects[fn]
-                    invalid.update(global_names - self.locals)
-                    invalid.update(closure_names)
-                    pending.extend(self.names[name] for name in calls if self.names.get(name) in effects)
-                self.invalidate(invalid)
+        def call(self, node, callee):
+            args = [self.kind(arg) for arg in node.args]
+            named = {kw.arg: self.kind(kw.value) for kw in node.keywords if kw.arg}
+            self.results[node] = self.apply_effects(callee, args, named)
+
+        def replay(self, writes):
+            # 只回放身份相关的语法事件，不执行源码。赋给局部名字本身不产生调用。
+            returns = []
+            for event in writes.events:
+                if isinstance(event, ast.Call):
+                    self.call(event, self.kind(event.func))
+                elif isinstance(event, ast.Assign):
+                    for target in event.targets:
+                        if isinstance(target, ast.Name):
+                            self.names[target.id] = self.kind(event.value)
+                elif isinstance(event, ast.Return):
+                    returns.append(self.kind(event.value))
+                else:
+                    value = event
+                    for expr in reversed(event.decorator_list):
+                        value = self.apply_effects(self.kind(expr), [value])
+                    self.names[event.name] = value
+            return returns
+
+        def apply_effects(self, callee, args=(), named=None):
+            if isinstance(callee, tuple):
+                if callee[0] == 'class':
+                    return ('instance', callee[1])
+                if callee[0] == 'bound':
+                    callee = callee[1]
+                    args = ['unknown', *args]
+            if not isinstance(callee, (ast.FunctionDef, ast.AsyncFunctionDef)) or callee in active:
+                return 'unknown'
+            if callee not in effects:
+                effects[callee] = _Writes(callee.body)
+            writes = effects[callee]
+            active.add(callee)
+            try:
+                params = [*callee.args.posonlyargs, *callee.args.args]
+                local = set(writes.counts) - writes.globals - writes.nonlocals
+                local.update(a.arg for a in (*params, *callee.args.kwonlyargs))
+                env = {k: v for k, v in self.free().names.items() if k not in local}
+                env.update(captures.get(callee, {}))
+                env.update((a.arg, v) for a, v in zip(params, args))
+                env.update(named or {})
+                frame = Scope(env, [], self.locals)
+                returned = frame.replay(writes)
+                invalid = (writes.globals - self.locals) | writes.nonlocals
+                self.invalidate(invalid.intersection(writes.counts) | frame.invalidated)
+                if len(returned) == 1 and isinstance(callee.body[-1], ast.Return):
+                    value = returned[0]
+                    if isinstance(value, ast.FunctionDef) and value in callee.body:
+                        captures[value] = {k: env[k] for k in local if k in env and env[k] is not value}
+                    return value
+                return 'unknown'
+            finally:
+                active.remove(callee)
 
         def visit_ListComp(self, node):
             first = node.generators[0]
@@ -217,8 +276,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 # 首个可迭代对象已经求值，其余自由变量要等外围写入收集完毕。
                 self.deferred.append((node, free.names.copy(), kinds))
                 # 消费时点未知。即使生成器交给其他函数，也不能在外围断言旧身份。
-                for name in _Writes([node]).calls:
-                    self.apply_effects(free.names.get(name))
+                pending = free.fork()
+                pending.backedge([node])
+                self.invalidate(pending.invalidated)
             else:
                 local = free.fork()
                 local.comprehension(node, kinds)
@@ -233,9 +293,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def backedge(self, expressions):
             # 下一轮可见前一轮任一调用的写回。只撤销可能变化的名字，
             # 每轮目标和显式赋值随后仍按执行顺序建立自己的身份。
-            calls = _Writes(expressions).calls
-            for callee in {self.names.get(name) for name in calls}:
-                self.apply_effects(callee)
+            writes = _Writes(expressions)
+            preview = self.fork()
+            preview.replay(writes)
+            self.invalidate(preview.invalidated | set(writes.counts))
 
         def comprehension(self, node, kinds):
             # 第一项迭代对象在外层已求值，不属于重复执行的部分。
@@ -267,13 +328,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             # 定义完成后应用的是该表达式返回的对象。
             values = []
             for expr in node.decorator_list:
-                values.append(self.kind(expr))
                 self.visit(expr)
+                values.append(self.kind(expr))
             return values
 
-        def apply_decorators(self, values):
+        def apply_decorators(self, values, identity):
             for value in reversed(values):
-                self.apply_effects(value)
+                identity = self.apply_effects(value, [identity])
+            return identity
 
         def visit_ClassDef(self, node):
             # 类体立即执行。方法的自由变量由外围函数或模块提供，跳过类属性。
@@ -290,8 +352,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.invalidated.update(exported.intersection(writes.counts))
             child.body(node.body)
             self.invalidate(child.invalidated)
-            self.apply_decorators(values)
-            self.names[node.name] = 'class'
+            members[node] = {k: child.names[k] for k in writes.counts if k in child.names}
+            self.names[node.name] = self.apply_decorators(values, ('class', node))
 
         def visit_FunctionDef(self, node):
             values = self.decorators(node)
@@ -299,12 +361,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 kind = values[0] if len(values) == 1 else None
                 methods[node] = kind if kind in descriptors else 'unknown'
             self.defaults(node.args)
-            self.apply_decorators(values)
-            writes = _Writes(node.body)
-            # 记录可见的跨作用域写入，调用时撤回旧身份，不推测调用结果。
-            effects[node] = (writes.globals.intersection(writes.counts),
-                             writes.nonlocals.intersection(writes.counts), writes.calls)
-            self.names[node.name] = node
+            effects[node] = _Writes(node.body)
+            self.names[node.name] = self.apply_decorators(values, node)
             self.deferred.append(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
