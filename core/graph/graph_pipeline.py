@@ -1000,6 +1000,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         for lang in (scope or info["language"] or "").split(",")
         if lang.strip()
     }
+    if not scope and "language" in graph.vs.attributes():
+        languages.update(lang.lower() for lang in graph.vs["language"] if lang)
     if not languages and build_versions:
         languages = set(build_versions)
     if not languages and "php_output_version" in graph_attrs:
@@ -1014,18 +1016,14 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
                 info.update(reason="php_output_version_changed", expected_version=expected,
                             actual_version=actual, php_output_version=legacy)
                 return None, info
-        elif build_versions is not None:
-            if type(build_versions.get(lang)) is not int or build_versions.get(lang) != expected:
-                info.update(expected_version=expected, actual_version=build_versions.get(lang))
-                info["reason"] = "build_version_changed"
-                info["language"] = lang
+        else:
+            actual = build_versions.get(lang) if build_versions is not None else None
+            if type(actual) is not int or actual != expected:
+                # 默认版本也需要写入凭据。缺表时保留已有的覆盖或结构缺证原因。
+                issue = graph_build_issue(graph, details=info) if build_versions is None else None
+                info.update(expected_version=expected, actual_version=actual,
+                            language=lang, reason=issue or "build_version_changed")
                 return None, info
-        elif expected != _DEFAULT_GRAPH_BUILD_VERSION:
-            # 无版本表时保留已有覆盖或结构缺证原因，凭据齐全仍需拒用旧语义。
-            info.update(expected_version=expected, actual_version=None)
-            info["reason"] = graph_build_issue(graph) or "build_version_changed"
-            info["language"] = lang
-            return None, info
 
     reason = graph_build_issue(graph, details=info)
     if reason in ("structure_invalid", "delivery_failed"):

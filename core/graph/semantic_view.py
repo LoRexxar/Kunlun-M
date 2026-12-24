@@ -7,6 +7,8 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
+from core.graph.semantic_contract import comparison_position, decode_operand, operand_position, valid_keyword
+
 
 def _edges(graph, parent, role):
     return [e for e in graph.vs[parent].out_edges()
@@ -120,6 +122,8 @@ class SequenceView:
 def _sequence(graph, root, call):
     attrs = graph.vs[root].attributes()
     kind = 'call' if call else attrs.get('container_kind')
+    if not call and attrs.get('raw_type') in ('List', 'Tuple') and kind != attrs['raw_type'].lower():
+        return SequenceView(kind or 'unknown', (), False, None, 'invalid_container')
     if not call and kind not in ('tuple', 'list'):
         raise ValueError('该节点没有列表或元组结构')
     edges = _edges(graph, root, 'arg' if call else 'value')
@@ -140,6 +144,10 @@ def _sequence(graph, root, call):
     for edge in edges:
         data = edge.attributes()
         form = data.get('arg_kind') or 'unknown'
+        if not call and form not in ('star', 'value'):
+            return SequenceView(kind, (), False, None, 'invalid_member')
+        if call and not legacy and not valid_keyword(form, data.get('keyword')):
+            return SequenceView(kind, (), False, None, 'invalid_keyword')
         index = int(data[index_key]) if known else None
         span = tuple(map(int, data['span'].split(','))) if data.get('span') else None
         expanded |= form in ('star', 'double_star')
@@ -205,27 +213,6 @@ class ComparisonView:
     reason: str | None
 
 
-def _comparison_position(coords):
-    if not coords:
-        return None
-    if (len(coords) != 4 or any(type(n) is not int for n in coords)
-            or coords[0] < 1 or min(coords[1], coords[3]) < 0 or coords[:2] >= coords[2:]):
-        raise ValueError('比较位置无效')
-    return tuple(coords)
-
-
-def _operand_value(data):
-    if not isinstance(data, dict):
-        return data
-    if 'bytes' in data:
-        return bytes.fromhex(data['bytes'])
-    if 'complex' in data:
-        return complex(*data['complex'])
-    if 'ellipsis' in data:
-        return Ellipsis
-    raise ValueError('未知字面值')
-
-
 def python_comparisons(graph, root: int) -> ComparisonView:
     """读取结构化比较序列，不按边插入顺序、表达式文本或首符号补猜。"""
     from core.graph.node_edge_schema import PYTHON_COMPARISON_KINDS
@@ -247,25 +234,13 @@ def python_comparisons(graph, root: int) -> ComparisonView:
             role = 'right' if i else 'left'
             if edge['operand_index'] != str(i) or edge['role'] != role:
                 return ComparisonView((), (), False, 'operand_order')
-            data = json.loads(edge['operand_data'])
-            if not isinstance(data, list) or len(data) != 2:
-                raise ValueError('操作数记录无效')
-            kind, value = data
-            if not isinstance(kind, str) or not kind or isinstance(value, list):
-                raise ValueError('操作数类型无效')
-            if kind == 'Name' and (not isinstance(value, str) or not value):
-                raise ValueError('缺少标识符')
-            if kind not in ('Name', 'Constant') and value is not None:
-                raise ValueError('复合表达式应由节点表示')
-            encoded = edge['span']
-            if encoded and not isinstance(encoded, str):
-                raise ValueError('操作数位置无效')
-            span = _comparison_position([int(n) for n in encoded.split(',')] if encoded else None)
+            kind, value = decode_operand(edge['operand_data'])
+            span = operand_position(edge['span'])
             if not span:
                 reason = 'position_unknown'
             if graph.vs[edge.target]['label'] == 'unknown_expression':
                 reason = 'unsupported_operand'
-            operands.append(ComparisonOperand(i, edge.target, role, kind, _operand_value(value), span))
+            operands.append(ComparisonOperand(i, edge.target, role, kind, value, span))
 
         for i, op in enumerate(ops):
             if (type(op['op_index']) is not int or op['op_index'] != i
@@ -276,7 +251,7 @@ def python_comparisons(graph, root: int) -> ComparisonView:
                     guard != {'previous_true': i - 1} or type(guard['previous_true']) is not int)):
                 return ComparisonView((), (), False, 'comparison_guard')
             left, right = operands[i:i + 2]
-            span = _comparison_position(op['span'])
+            span = comparison_position(op['span'])
             if not span:
                 reason = 'position_unknown'
             elif ((left.span and left.span[2:] > span[:2])
@@ -284,7 +259,7 @@ def python_comparisons(graph, root: int) -> ComparisonView:
                 return ComparisonView((), (), False, 'comparison_position')
             steps.append(ComparisonStep(i, op['op_kind'], left.root_id, right.root_id,
                                         guard['previous_true'] if guard else None, span))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return ComparisonView((), (), False, 'invalid_comparison')
     return ComparisonView(tuple(operands), tuple(steps), reason is None, reason)
 

@@ -412,3 +412,18 @@ def test_legal_contract(tmp_path, lang, source):
         assert view.python_comparisons(g, g.vs.find(raw_type='Compare').index).reason == 'position_unknown'
     save(g, args, 762)
     assert facts(load(args)[0]) == facts(g)
+
+
+def test_unowned_item(tmp_path):
+    args = inputs(tmp_path, 'php')
+    g = pipeline.build_ast_graph(**args)
+    root = g.vs.find(array_data='items')
+    last = next(e for e in root.out_edges() if e['role'] == 'item' and e['index'] == '2')
+    target = last.target
+    root['item_count'] = '2'
+    g.delete_edges([last.index])
+    save(g, args, 763)
+    hit, info = load(args)
+    assert hit is None and info['reason'] == 'structure_invalid'
+    error, = info['structure_errors']
+    assert error['target'] == target and error['reason'] == 'missing_owner'
