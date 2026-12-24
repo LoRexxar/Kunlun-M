@@ -828,6 +828,8 @@ _SET = ('def make(fn):\n def change(new):\n  nonlocal fn\n  fn=new\n'
     ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=noop\n invoke(click)\nouter(noop)', False),
     ('def inner():edit()\nedit=noop\nif bool(1):\n edit=take\n inner()', True),
     ('def inner():edit()\nedit=take\nif bool(1):\n edit=noop\n inner()', False),
+    ('def inner():edit()\ndef wrap(edit):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True),
+    ('def inner():edit()\ndef wrap(other):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True),
     ('def run(R):take()\nrun(1)', True),
     ('def run(shelf):take()\nrun(1)', True),
     ('def inner():take()\ndef outer():\n take=noop\n inner()\nouter()', True),
