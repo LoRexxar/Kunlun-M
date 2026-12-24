@@ -10,7 +10,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
-from core.graph.semantic_contract import comparison_position, decode_operand, is_sequence, operand_position, valid_keyword
+from core.graph.semantic_contract import comparison_position, decode_operand, is_sequence, operand_position, relation_error, valid_keyword
 
 
 def _edges(graph, parent, role):
@@ -121,12 +121,12 @@ def python_parameters(graph, owner):
             state = 'unknown'
             reason = 'legacy_default_unknown'
         elif len(defaults) != int(state != 'missing') or (defaults and
-                graph.vs[defaults[0].target]['label'] != 'default_expression'):
+                relation_error(data, graph.vs[defaults[0].target].attributes(), 'default', state)):
             state = 'unknown'
             reason = 'incomplete_default'
         ids.append(edge.target)
         rows.append(ParameterView(index, data['name'], kind, state,
-                                  defaults[0].target if len(defaults) == 1 else None))
+                                  defaults[0].target if len(defaults) == 1 and state != 'unknown' else None))
     if _missing_owner(graph, owner):
         reason = 'incomplete_declaration'
     return DeclarationView(tuple(rows), tuple(ids), reason is None, reason)
@@ -214,6 +214,11 @@ def _array(graph, root: int) -> ArrayView:
         if (int(edge['index']) != len(items) or len(keys) != (data[1] != 'implicit')
                 or len(values) != (data[0] != 'hole')):
             raise ValueError('数组项序号或键值关系不完整')
+        for role, links, fact in (('key', keys, data[1:3]), ('value', values, data[3:5])):
+            if links and item.attributes().get('_semantic_types') is not None:
+                error = relation_error(item.attributes(), graph.vs[links[0].target].attributes(), role, fact)
+                if error:
+                    return ArrayView((), False, None, error)
         items.append(ArrayItem(len(items), node, keys[0].target if keys else None,
                                values[0].target if values else None, *data))
     attrs = graph.vs[root].attributes()

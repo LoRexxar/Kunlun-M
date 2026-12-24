@@ -86,6 +86,45 @@ def _sequence_errors(members):
         done.update(active)
 
 
+def array_operand(occurrence, role, kind, value):
+    """出现序号仅在文件内有效。键值使用带类型的语义值，不依赖展示名称。"""
+    return json.dumps([occurrence, role, kind, value], ensure_ascii=False, separators=(',', ':'))
+
+
+def relation_error(source, target, role, fact, *, stored=True, decode_types=None):
+    """局部建图、持久化复查与历史只读共用相同的归属证据。"""
+    def field(row, name):
+        if not stored:
+            return row.get('attrs', row).get(name)
+        item = decode_field(row, name, decode_types=decode_types)
+        return item.value if item.present and item.exact else None
+
+    if source.get('file_path') and source['file_path'] != target.get('attrs', target).get('file_path'):
+        return 'cross_file_endpoint'
+    if role == 'default':
+        if target['label'] != 'default_expression' or target['language'] != 'python':
+            return 'invalid_default_target'
+        origin = field(source, 'default_origin')
+        if not origin or origin != field(target, 'default_origin'):
+            return 'default_owner_mismatch'
+        expression = field(target, 'expression_ast')
+        if not expression or (fact == 'none') != (expression == 'Constant(value=None)'):
+            return 'default_state_mismatch'
+    else:
+        occurrence = field(source, 'array_occurrence')
+        if type(occurrence) is not int or occurrence < 0:
+            return 'missing_array_occurrence'
+        if target['language'] != 'php' or target['label'] in ('file', 'array_item'):
+            return 'invalid_array_target'
+        if field(target, 'array_operand') != array_operand(occurrence, role, *fact):
+            return 'array_operand_mismatch'
+        if fact[0] == 'array' and field(target, 'array_data') != 'items':
+            return 'invalid_nested_array'
+        if fact[0] in ('integer', 'string', 'int', 'float', 'str') and target['label'] != 'const':
+            return 'invalid_literal_target'
+    return None
+
+
 def _validate(path, index, node, links, decode_types, owners, target_node, claimed):
     def fail(field, reason, link=None):
         from core.graph.graph_builder import GraphStructureError
@@ -123,6 +162,20 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
         if actual != count:
             fail(role, 'missing_role' if actual < count else 'extra_role')
 
+    def check_target(role, fact):
+        for link in roles[role]:
+            target = link[1]['target']
+            if target == index or ('operand', target) in claimed:
+                fail('target', 'invalid_operand_owner', link)
+            claimed.add(('operand', target))
+            row = target_node(target)
+            if decode_types is not None:
+                row = row.attributes()
+            error = relation_error(node, row, role, fact, stored=decode_types is not None,
+                                   decode_types=decode_types)
+            if error:
+                fail('target', error, link)
+
     roles = defaultdict(list)
     for link in links:
         data = link[1]
@@ -151,6 +204,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
             if state not in ('none', 'missing', 'expression'):
                 fail('default_state', 'missing_evidence')
             require('default', int(state != 'missing'))
+            check_target('default', state)
         elif is_sequence(node):
             if raw not in ('List', 'Tuple') or value(node, 'container_kind') != raw.lower():
                 fail('container_kind', 'invalid_container')
@@ -267,6 +321,8 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 fail('array_data', 'invalid_item')
             require('key', int(data[1] != 'implicit'))
             require('value', int(data[0] != 'hole'))
+            check_target('key', (key_kind, key))
+            check_target('value', (kind, literal))
 
 
 def validate_file(path, nodes, edges):

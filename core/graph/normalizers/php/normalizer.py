@@ -21,6 +21,7 @@ from phply.phpparse import make_parser
 from phply.phplex import lexer
 from phply import phpast
 
+from core.graph.semantic_contract import array_operand
 from core.graph.node_edge_schema import (
     NodeLabel,
     EdgeLabel,
@@ -770,6 +771,8 @@ class Normalizer:
         """
         # File node
         self._array_heads = _array_heads(ast_nodes, source_content)
+        self._array_operands = {}
+        self._array_occurrence = 0
         self._global_functions = not any(
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
@@ -839,6 +842,8 @@ class Normalizer:
             top_idx += 1
 
         # file_node 在 nodes[0]，提取后返回（nodes 不再包含 file_node）
+        for target, evidence in self._array_operands.items():
+            nodes[target].setdefault("attrs", {})["array_operand"] = evidence
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -1931,10 +1936,12 @@ class Normalizer:
                 except (ValueError, OverflowError):
                     key_kind, key_value = "unresolved", None
             value_kind, literal = _literal(value)
+            occurrence = self._array_occurrence
+            self._array_occurrence += 1
             item = add_node({
                 "label": NodeLabel.ARRAY_ITEM.value, "name": "", "lineno": line,
                 "language": self.language,
-                "attrs": {"raw_type": "ArrayElement", "source_offset": head[2] if head else "",
+                "attrs": {"raw_type": "ArrayElement", "array_occurrence": occurrence, "source_offset": head[2] if head else "",
                           "key_quote": token[0] if token else "", "key_end": head[2] + len(token) if token else "",
                           "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
@@ -1949,6 +1956,8 @@ class Normalizer:
                     target = add_node({"label": NodeLabel.UNKNOWN_EXPRESSION.value, "name": "",
                                        "lineno": line, "language": self.language,
                                        "attrs": {"raw_type": type(expr).__name__}})
+                fact = (key_kind, key_value) if role == AstRole.KEY else (value_kind, literal)
+                self._array_operands[target] = array_operand(occurrence, role.value, *fact)
                 add_edge({"label": EdgeLabel.AST.value, "source": item, "target": target,
                           "attrs": {"role": role.value}})
         return pos

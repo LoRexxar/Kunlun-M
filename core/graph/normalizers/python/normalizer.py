@@ -1018,6 +1018,7 @@ class Normalizer:
         for index, param in enumerate(params):
             arg, default = param.arg, param.default
             text = ast.unparse(default) if default is not None else ""
+            origin = f"{arg.lineno}:{arg.col_offset}" if default is not None else ""
             pos = add_node({
                 "label": NodeLabel.PARAMETER.value,
                 "name": arg.arg,
@@ -1028,6 +1029,7 @@ class Normalizer:
                     "type_hint": self._expr_text(arg.annotation) if arg.annotation else "",
                     "parameter_kind": param.kind,
                     "default_state": param.default_state,
+                    "default_origin": origin,
                     "default_value": text,
                 },
             })
@@ -1045,6 +1047,7 @@ class Normalizer:
                 "attrs": {
                     "raw_type": type(default).__name__,
                     "expression_ast": ast.dump(default),
+                    "default_origin": origin,
                     "col_offset": default.col_offset,
                     "end_col_offset": default.end_col_offset,
                 },
