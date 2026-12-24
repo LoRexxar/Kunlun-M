@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone as utc_zone
 import json
 import os
 import shutil
@@ -140,6 +141,16 @@ class ArchiveAndHistoryTests(TestCase):
                     self.assertIn(section, report['missing_sections'])
 
     def test_historical_vendor_snapshot_and_old_identity_preserved(self):
+        self._check_vendor(same=False)
+
+    def test_same_time_vendor(self):
+        self._check_vendor(same=True)
+
+    def _check_vendor(self, same):
+        start = datetime(2026, 1, 10, tzinfo=utc_zone.utc)
+        clock = patch.object(ScanTask._meta.get_field('created_at'), 'get_default', return_value=start)
+        clock.start()
+        self.addCleanup(clock.stop)
         project = Project.objects.create(project_name='组件历史',
                                          project_hash='vendor-history')
         versions = []
@@ -176,6 +187,10 @@ class ArchiveAndHistoryTests(TestCase):
         self.assertEqual([(x['version'], x['published_task_id'])
                           for x in old_payload['message']],
                          [('1', ids[0])])
+        if same:
+            current = ProjectVendors.objects.get(project_id=project.pk)
+            self.assertEqual((current.version, current.published_task_id), ('1', ids[0]))
+            return
         self.assertEqual(ProjectVendors.objects.get(project_id=project.pk).version, '2')
         ScanTask.objects.filter(pk=ids[0]).update(source_run_id='')
         legacy = ScanTask.objects.get(pk=ids[0])
