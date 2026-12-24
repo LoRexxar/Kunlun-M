@@ -262,3 +262,88 @@ def test_static_method(tmp_path):
     g = build(tmp_path, 'class Shelf:\n @staticmethod\n def book(self, second): return self, second\n'
               'Shelf.book(10,20)')
     assert relations(g) == [('10', 'self'), ('20', 'second')]
+
+
+RACK = 'class Rack:\n def label(rack, code, /, qty=4): return code, qty\nr = Rack()\n'
+
+
+@pytest.mark.parametrize('source,status,expected', [
+    (RACK + 'Rack.label(r,81)', 'bound', [('81', 'code'), ('r', 'rack')]),
+    (RACK + 'Rack.label(81)', 'invalid', []),
+    (RACK + 'Rack.label(r,81,32)', 'bound', [('32', 'qty'), ('81', 'code'), ('r', 'rack')]),
+    (RACK + 'Rack().label(81,32)', 'bound', [('32', 'qty'), ('81', 'code')]),
+    (RACK + 'r.label(81)', 'bound', [('81', 'code')]),
+    ((RACK + 'Rack.label(r,81)').replace('Rack', 'shelf'), 'bound', [('81', 'code'), ('r', 'rack')]),
+    (RACK + 'def show(Rack): return Rack.label(81)', 'unknown', []),
+    (RACK + 'if flag: r = Rack\nr.label(81)', 'unknown', []),
+    (RACK.replace(' def label', ' @classmethod\n def label') + 'Rack.label(81)', 'bound', [('81', 'code')]),
+    (RACK.replace(' def label', ' @classmethod\n def label') + 'r.label(81)', 'bound', [('81', 'code')]),
+    (RACK.replace(' def label', ' @staticmethod\n def label') + 'r.label(81,32)', 'bound',
+     [('32', 'code'), ('81', 'rack')]),
+    ('def label(code=17,/,**extras): return code,extras\nlabel(code=81)', 'bound', [('81', 'extras')]),
+    ('def label(code=17,/,**extras): return code,extras\nlabel(32,code=81)', 'bound',
+     [('32', 'code'), ('81', 'extras')]),
+    ('def label(code,/,**extras): return code,extras\nlabel(code=81)', 'invalid', []),
+    ('def label(code=17,/): return code\nlabel(code=81)', 'invalid', []),
+    ('def label(code): return code\nlabel(32,code=81)', 'invalid', []),
+    ('def label(code): return code\nlabel(**options)', 'unknown', []),
+])
+def test_binding_cache(tmp_path, monkeypatch, source, status, expected):
+    from core.graph.normalizers.python.declarations import bind_call
+
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
+    target = str(tmp_path)
+    cold = build(tmp_path, source)
+    digest = pipeline.scan_input_digest(target, [('.py', {'list': [str(tmp_path / 'book.py')]})])
+    pipeline.save_scan_graph(cold, 4, target, ['python'], digest, 1)
+
+    def verify(g, stage):
+        call, = g.vs.select(name='label', label='operator')
+        fn, = g.vs.select(name='label', label='function')
+        ids = [v.index for _, v in params(g, fn)]
+        actual, pairs = bind_call(g, call.index, ids)
+        print(stage, source.splitlines()[-1], actual, relations(g))
+        assert relations(g) == expected
+        assert actual == status
+        names = {int(e['arg_index']): g.vs[e.target]['name'] for e in call.out_edges()
+                 if e['label'] == 'ast' and e['role'] == 'arg'}
+        assert sorted((names[i], g.vs[v]['name']) for i, v in pairs.items()) == expected
+        if 'code=17' in source:
+            assert g.vs[ids[0]]['default_value'] == '17'
+
+    verify(cold, '冷建')
+    with patch.object(pipeline, '_parse_source', side_effect=AssertionError('热载不得解析')):
+        for i in (1, 2):
+            cached, info = pipeline.load_cached_graph(target, 'python', digest)
+            assert info['reason'] is None and info['scan_id'] == 4
+            verify(cached, f'热载{i}')
+
+
+def test_native_binding():
+    class Rack:
+        def label(rack, code, /, qty=4):
+            return code, qty
+
+    r = Rack()
+    assert Rack.label(r, 81) == (81, 4)
+    with pytest.raises(TypeError):
+        Rack.label(81)
+    assert Rack.label(r, 81, 32) == Rack().label(81, 32) == (81, 32)
+
+    def label(code=17, /, **extras):
+        return code, extras
+
+    assert label(code=81) == (17, {'code': 81})
+    assert label(32, code=81) == (32, {'code': 81})
+
+
+def test_old_binding_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
+    target = str(tmp_path)
+    graph = build(tmp_path, RACK + 'Rack.label(r,81)')
+    digest = pipeline.scan_input_digest(target, [('.py', {'list': [str(tmp_path / 'book.py')]})])
+    graph['build_versions'] = {'python': 2}
+    pipeline.save_scan_graph(graph, 5, target, ['python'], digest, 1)
+    assert AstGraphIO(workspace.get_scan_dir(5)).load()['build_versions'] == {'python': 2}
+    cached, info = pipeline.load_cached_graph(target, 'python', digest)
+    assert cached is None and info['reason'] == 'build_version_changed'
