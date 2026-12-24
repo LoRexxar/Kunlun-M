@@ -824,6 +824,10 @@ _SET = ('def make(fn):\n def change(new):\n  nonlocal fn\n  fn=new\n'
 
 
 @pytest.mark.parametrize('body,changed', [
+    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=take\n invoke(click)\nouter(noop)', True),
+    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=noop\n invoke(click)\nouter(noop)', False),
+    ('def inner():edit()\nedit=noop\nif bool(1):\n edit=take\n inner()', True),
+    ('def inner():edit()\nedit=take\nif bool(1):\n edit=noop\n inner()', False),
     ('def run(R):take()\nrun(1)', True),
     ('def run(shelf):take()\nrun(1)', True),
     ('def inner():take()\ndef outer():\n take=noop\n inner()\nouter()', True),
