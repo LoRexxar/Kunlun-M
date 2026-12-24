@@ -200,10 +200,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
         self._erole = [''] * ec
         self._earg_index = [None] * ec
         self._eindex_attr = [''] * ec
+        has_role = 'role' in self.graph.es.attributes()
         for e in self.graph.es:
             ei = e.index
             self._elabel[ei] = e['label'] or ''
-            self._erole[ei] = e['role'] or ''
+            # 只有声明归属边的图可能没有整列 role；语法边仍要求角色。
+            if has_role or self._elabel[ei] == EdgeLabel.AST.value:
+                self._erole[ei] = e['role'] or ''
             try:
                 self._earg_index[ei] = e['arg_index']
             except KeyError:
