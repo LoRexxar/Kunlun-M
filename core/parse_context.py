@@ -61,7 +61,7 @@ class Snapshot:
         # 只交给词法适配器，非法字节不能与真正的 U+FFFD 混淆。
         if language == 'php':
             return self.raw.decode('utf8', 'surrogateescape') if '\ufffd' in self.text else self.text
-        return self.source
+        return self.source if language == "python" else self.text
 
     @cached_property
     def file_id(self):

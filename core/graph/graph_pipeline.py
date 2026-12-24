@@ -800,6 +800,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     if filepath in rejected:
                         continue
                     language = file_data.get("language", "")
+                    if language not in ('python', 'php'):
+                        continue
                     norm_cls = normalizer_cache.get(language)
                     if norm_cls is None:
                         continue
@@ -813,16 +815,13 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         continue
 
                     try:
-                        if language in ('python', 'php'):
-                            result = norm_cls().normalize(ast_nodes, filepath, parse_context.snapshot(filepath).normalizer_text(language))
-                        else:
-                            result = norm_cls().normalize(ast_nodes, filepath)
+                        source = parse_context.snapshot(filepath)
+                        result = norm_cls().normalize(ast_nodes, filepath, source.normalizer_text(language))
                         if result is None:
                             continue
                         file_node, nodes, _ = result
 
-                        content_hash = (parse_context.snapshot(filepath).checksum
-                                        if language in ('python', 'php') else _compute_file_hash(filepath))
+                        content_hash = source.checksum
                         file_hash.update_hash(filepath, content_hash, language, scan_id=scan_id or 0)
 
                         all_index_nodes = [file_node] + nodes
@@ -841,6 +840,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     if (graph.vcount() or structure_errors) and scan_id:
         try:
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
+            if manifest is None and set(built_languages) - {'python', 'php'}:
+                # 旧入口只交付树，无法证明它与调用方传入的摘要来自相同字节。
+                logger.warning('[GraphPipeline] 旧预处理缺少消费快照，保留内存结果并拒绝发布')
+                return graph
             inputs = files or getattr(pretreatment, 'file_list', None)
             if inputs and (manifest is not None or any(lang in ('python', 'php') for lang in built_languages)):
                 actual = (_manifest_digest(manifest, parse_context) if manifest is not None
@@ -1054,7 +1057,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         return None, info
     # 旧版非试点解析器会重新打开磁盘文件，输入摘要不能证明实际消费的字节。
     if (languages - {'python', 'php'} and graph['applicable_files']
-            and ('input_snapshot_version' not in graph_attrs or graph['input_snapshot_version'] != 1)):
+            and ('input_snapshot_version' not in graph_attrs or type(graph['input_snapshot_version']) is not int
+                 or graph['input_snapshot_version'] != 1)):
         info['reason'] = 'input_snapshot_unverified'
         return None, info
     if (not languages.intersection(('python', 'php'))
