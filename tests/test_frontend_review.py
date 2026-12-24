@@ -324,3 +324,32 @@ def test_effect_descriptor(tmp_path, descriptor, write):
     g, _, _ = build(tmp_path, text)
     assert bindings(g) == (('unknown', [('unknown', {})], []) if shadow else
                            (descriptor, [('bound', {0: 'title'})], [('23', 'title')]))
+
+
+@pytest.mark.parametrize('body,known', [
+    ('[take() for i in [1]]\nanswer=R.show(31)', False),
+    ('class Setup:\n x=take()\nanswer=R.show(31)', False),
+    ('for i in [1]: take()\nanswer=R.show(31)', False),
+    ('def runner(x=take()): pass\nanswer=R.show(31)', False),
+    ('runner=lambda *,x=take():x\nanswer=R.show(31)', False),
+    ('if True: take()\nanswer=R.show(31)', False),
+    ('series=(R.show(31) for i in [1])\nR=Book()\nanswer=next(series)', False),
+    ('series=(R.show(31) for i in [1])\ntake()\nanswer=next(series)', False),
+    ('R=Book()\nclass Index:\n R=Book\n xs=[R.show(31) for i in [1]]\nanswer=Index.xs[0]', True),
+    ('class Index:\n R=Book()\n xs=[i.show(31) for i in [R]]\nanswer=Index.xs[0]', True),
+    ('S=Book()\nseries=(S.show(31) for i in [1])\ntake()\nanswer=next(series)', True),
+    ('def outer():\n R=Book\n def change():\n  nonlocal R\n  R=Book()\n'
+     ' [change() for _ in [1]]\n return R.show(31)\nanswer=outer()', False),
+])
+def test_effect_receiver(tmp_path, body, known):
+    text = BOOK + 'def take():\n global R\n R=Book()\n' + body
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 31
+    g, _, _ = build(tmp_path, text)
+    _, rows, edges = bindings(g)
+    call = g.vs.find(label='operator', name='show')
+    if known:
+        assert (call['receiver_kind'], rows, edges) == ('instance', [('bound', {0: 'title'})], [('31', 'title')])
+    else:
+        assert (call['receiver_kind'], rows, edges) == ('unknown', [('unknown', {})], [])
