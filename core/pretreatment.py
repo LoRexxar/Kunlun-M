@@ -173,7 +173,9 @@ class Pretreatment(object):
         self.target_queue = queue.Queue()
 
     def _pre_source(self, path, language):
-        path = self.parse_context.resolve(self.target_directory, path)
+        path = self.parse_context.canonical(self.target_directory, path)
+        if path in self.pre_result and self.pre_result[path].get('language') == language:
+            return self.pre_result[path]
         artifact = self.parse_context.parse(path, language, stage='pre', skip=self.is_unprecom)
         status = artifact.status
         nodes = []
@@ -823,7 +825,7 @@ class Pretreatment(object):
                     try:
                         self._pre_source(filepath, 'python')
                     except OSError as exc:
-                        path = self.parse_context.resolve(self.target_directory, filepath)
+                        path = self.parse_context.canonical(self.target_directory, filepath)
                         self.parse_context.record('pre', path, 'failed', type(exc).__name__)
                         self.pre_result[path] = dict(language='python', ast_nodes=[], parse_status='read_error')
                         logger.warning('[AST] %s %s', path, exc)

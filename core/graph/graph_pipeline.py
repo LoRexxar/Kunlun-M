@@ -37,11 +37,11 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 18,  # 从原始词法区间恢复数组键
+    "php": 19,  # 按稳定文件清单构建
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 12,  # 推导式局部目标与跨作用域重绑
+    "python": 13,  # 按稳定文件清单构建
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -141,17 +141,36 @@ _MAX_GRAPH_FILE_SIZE = 512 * 1024
 _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
 
 
-def _input_path(target, path, parse_context):
-    if parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS:
-        return parse_context.resolve(target, path)
-    return _source_path(target, path)
+def _input_manifest(target, files, context):
+    """两种试点语言共用有序文件身份，保留其他语种原有的分组和消费顺序。"""
+    sources = set()
+    other = []
+    for _, group in files or ():
+        if not isinstance(group, dict):
+            continue
+        rest = []
+        for path in group.get('list', ()):
+            if os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS:
+                selected = (context.canonical(target, path) if context is not None
+                            else os.path.realpath(_source_path(target, path)))
+                sources.add(selected)
+            else:
+                rest.append(_source_path(target, path))
+        if rest:
+            other.append(rest)
+    if sources:
+        other.append(sorted(sources))
+    return other
 
 
 def scan_input_digest(target, files, parse_context=None):
     """将本次实际输入的文件名和内容一起纳入缓存校验。"""
+    return _manifest_digest(_input_manifest(target, files, parse_context), parse_context)
+
+
+def _manifest_digest(manifest, parse_context):
     digest = hashlib.sha256()
-    paths = {_input_path(target, path, parse_context) for _, group in files or []
-             for path in group.get("list", [])}
+    paths = {path for group in manifest for path in group}
     for path in sorted(paths):
         try:
             shared = parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS
@@ -461,6 +480,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     applicable = 0
     completed = 0
 
+    manifest = None
     scan_languages = language or (pretreatment.lan if pretreatment else [])
     if files and language:
         # ── New path: iterate files directly, bypass pretreatment ──
@@ -482,11 +502,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             for ext in _CODE_EXT_MAP.get(lan, set()):
                 code_ext_to_lang[ext] = lan
 
-        for ext, file_data in files:
-            if not isinstance(file_data, dict) or "list" not in file_data:
-                continue
-            for filepath in file_data["list"]:
-                abs_filepath = _input_path(target_directory, filepath, parse_context)
+        manifest = _input_manifest(target_directory, files, parse_context)
+        for group in manifest:
+            for abs_filepath in group:
                 file_ext = os.path.splitext(abs_filepath)[1].lower()
 
                 shared = file_ext in _SNAPSHOT_EXTENSIONS
@@ -636,7 +654,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
     elif pretreatment is not None:
         # ── Legacy path: use pretreatment.pre_result ──
-        for filepath, file_data in pretreatment.pre_result.items():
+        prepared = pretreatment.pre_result.items()
+        if any(item.get('language') in ('python', 'php') for _, item in prepared):
+            prepared = sorted(prepared)
+        for filepath, file_data in prepared:
             language = file_data.get("language", "")
             ast_nodes = file_data.get("ast_nodes")
 
@@ -856,7 +877,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
             inputs = files or getattr(pretreatment, 'file_list', None)
             if inputs and any(lang in ('python', 'php') for lang in built_languages):
-                actual = scan_input_digest(scan_target, inputs, parse_context)
+                actual = (_manifest_digest(manifest, parse_context) if manifest is not None
+                          else scan_input_digest(scan_target, inputs, parse_context))
                 if not actual or (input_digest is not None and actual != input_digest):
                     logger.warning('[GraphPipeline] 输入摘要与快照不一致，拒绝发布，需重新构建')
                     return graph

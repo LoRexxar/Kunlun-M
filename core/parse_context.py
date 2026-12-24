@@ -141,6 +141,7 @@ class ParseContext:
         self._root = os.path.dirname(self.target) if self._target_is_file else self.target
         self._identities = {}
         self._paths = {}
+        self._canonical = {}
         self._oversize = set()
         self._sources = {}
         self._failures = {}
@@ -158,6 +159,7 @@ class ParseContext:
 
     def close(self):
         self._paths.clear()
+        self._canonical.clear()
         self._identities.clear()
         self._oversize.clear()
         self._sources.clear()
@@ -175,6 +177,15 @@ class ParseContext:
         if key not in self._paths:
             self._paths[key] = source_path(target, path, isfile=self._is_file)
         return self._paths[key]
+
+    def canonical(self, target, path):
+        """固定首次选中的物理路径，同一文件的别名共用快照和图身份。"""
+        key, absolute = self._identity(self.resolve(target, path))
+        if key not in self._canonical:
+            selected = os.path.realpath(absolute)
+            self._canonical[key] = selected
+            self._canonical[os.path.normcase(selected)] = selected
+        return self._canonical[key]
 
     def _is_file(self, candidate):
         # 单文件目标的父目录候选可能正是目标本身。
