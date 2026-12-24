@@ -836,7 +836,7 @@ def _persist_graph_results(a_sid, target_directory, language, find_vulnerabiliti
 @producing
 def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=None, framework=None, file_count=0,
          extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
-         php_entry_file=None):
+         php_entry_file=None, parse_context=None):
     """Graph-based scan — AST 图扫描引擎入口"""
     r = Rule(language)
     rules = r.rules(special_rules)
@@ -1002,40 +1002,47 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     analysis_warnings = set()
 
     from core.graph.graph_pipeline import graph_build_issue, load_cached_graph, scan_input_digest, save_scan_graph
-    if input_digest is None and (a_sid or not no_cache):
-        input_digest = scan_input_digest(target_directory, files)
+    from contextlib import nullcontext
+    from core.parse_context import ParseContext
+    # CLI 持有跨语言分片的上下文，单独调用时只保留到取图结束。
+    with nullcontext(parse_context) if parse_context is not None else ParseContext(target_directory) as context:
+        # 直接入口没有 CLI 的固定快照，不能拿调用前的摘要命中另一份内容。
+        languages = [language] if isinstance(language, str) else language or ()
+        verify = parse_context is None and files and any(x.lower() in ('python', 'py', 'php') for x in languages)
+        if (a_sid or not no_cache) and (input_digest is None or verify):
+            input_digest = scan_input_digest(target_directory, files, context)
 
-    if no_cache:
-        logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
-    else:
-        try:
-            cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
-            graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
-            if graph is not None:
-                graph_source = 'cache'
-                cache_source = cache_info['scan_id']
-        except Exception as e:
-            logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
-        if graph is not None and a_sid:
+        if no_cache:
+            logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
+        else:
             try:
-                save_scan_graph(graph, a_sid, target_directory, language, input_digest,
-                                cache_info["file_count"])
+                cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
+                graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
+                if graph is not None:
+                    graph_source = 'cache'
+                    cache_source = cache_info['scan_id']
             except Exception as e:
-                logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
+                logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
+            if graph is not None and a_sid:
+                try:
+                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                    cache_info["file_count"])
+                except Exception as e:
+                    logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
 
-    if graph is None:
-        try:
-            from core.pretreatment import ast_object
-            from core.graph.graph_pipeline import build_ast_graph
-            from Kunlun_M.settings import BASE_DIR
-            # db_path 传 None，让 pipeline 根据 scan_id 自动使用 workspace DB
-            # 仅在无 scan_id 时 fallback 到主库（保持 analyze 子命令可用）
-            db_path = os.path.join(BASE_DIR, 'db', 'kunlun.db') if not a_sid else None
-            graph = build_ast_graph(files=files, language=language, target_directory=target_directory,
-                                    db_path=db_path, scan_id=a_sid, input_digest=input_digest)
-            logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
-        except Exception as e:
-            logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
+        if graph is None:
+            try:
+                from core.graph.graph_pipeline import build_ast_graph
+                from Kunlun_M.settings import BASE_DIR
+                # db_path 传 None，让 pipeline 根据 scan_id 自动使用 workspace DB
+                # 仅在无 scan_id 时 fallback 到主库（保持 analyze 子命令可用）
+                db_path = os.path.join(BASE_DIR, 'db', 'kunlun.db') if not a_sid else None
+                graph = build_ast_graph(files=files, language=language, target_directory=target_directory,
+                                        db_path=db_path, scan_id=a_sid, input_digest=input_digest,
+                                        parse_context=context)
+                logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
+            except Exception as e:
+                logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
 
     # 只读实际采用的图，未记录的语言和目录覆盖均不能由此推断。
     php_incomplete = None

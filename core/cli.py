@@ -27,7 +27,7 @@ from .engine import scan, Running
 from web.write_batches import BatchConflict, freeze_roster, producing
 from .vendors import Vendors
 
-from core.pretreatment import ast_object
+from core.pretreatment import ast_object, pretreatment_scope
 from utils.export import write_to_file, stage_task_export
 from utils.log import logger, logger_console
 from utils.file import Directory, load_kunlunmignore
@@ -230,6 +230,7 @@ def display_result(scan_id, is_ask=False):
 
 
 @producing(group=True)
+@pretreatment_scope()
 def start(target, formatter, output, special_rules, a_sid=None, language=None, tamper_name=None, black_path=None, is_unconfirm=False, is_unprecom=False, template_path=None, no_cache=False, auto_yes=False, php_entry_file=None, skip_display=False):
     """
     Start CLI
@@ -243,7 +244,6 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
     :param a_sid: all scan id
     :return:
     """
-    global ast_object
     # generate single scan id
     s_sid = get_sid(target)
     r = Running(a_sid)
@@ -358,7 +358,8 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         # 言扫描的并集（实测 ci_cases：合并图 all 模式 >879s 仍未建完边，
         # 拆开 6 个语言全流程合计 647s）。
         from core.graph.graph_pipeline import scan_input_digest
-        input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
+        input_digest = (scan_input_digest(target_directory, files, ast_object.parse_context)
+                        if a_sid or not no_cache else None)
         shards = []
         for _si, _sl in enumerate(_scan_langs, 1):
             if len(_scan_langs) > 1:
@@ -371,7 +372,8 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                           special_rules=pa.special_rules, language=[_sl], framework=main_framework,
                           file_count=file_count, extension_count=len(files), files=files,
                           tamper_name=tamper_name, is_unconfirm=is_unconfirm, no_cache=no_cache,
-                          auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file)
+                          auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file,
+                          parse_context=ast_object.parse_context)
                 if ok is False:
                     error = '扫描返回失败'
             except BatchConflict:

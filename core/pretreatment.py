@@ -20,6 +20,10 @@ from utils.log import logger
 from Kunlun_M.const import ext_dict
 from utils.file import un_zip
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from core.parse_context import ParseContext, source_path
+
 import gc
 import os
 import re
@@ -158,9 +162,30 @@ class Pretreatment(object):
         self.define_dict = {}
         self.decompiled_files = []
 
-        # self.pre_ast_all()
+        self.parse_context = None
+
+    def close(self):
+        if self.parse_context is not None:
+            self.parse_context.close()
+        self.pre_result.clear()
+        self.define_dict.clear()
+        self.decompiled_files = []
+        self.target_queue = queue.Queue()
+
+    def _pre_source(self, path, language):
+        path = source_path(self.target_directory, path)
+        artifact = self.parse_context.parse(path, language, stage='pre', skip=self.is_unprecom)
+        self.pre_result[path] = {
+            'language': language, 'ast_nodes': artifact.tree() if artifact.status in ('ok', 'ok_repaired') else [],
+            'parse_status': artifact.status,
+        }
+        if artifact.diagnostics:
+            logger.warning('[AST] %s %s %s', path, artifact.status, artifact.diagnostics)
+        return self.pre_result[path]
 
     def init_pre(self, target_directory, files):
+        self.close()
+        self.parse_context = ParseContext(target_directory)
         self.file_list = files
         self.target_directory = target_directory
 
@@ -255,7 +280,11 @@ class Pretreatment(object):
         async def _run_pretreatment(tasks):
             await asyncio.gather(*tasks)
 
-        asyncio.run(_run_pretreatment(scan_list))
+        try:
+            asyncio.run(_run_pretreatment(scan_list))
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
     def _repair_php_code_for_parser(code_content):
@@ -335,79 +364,10 @@ class Pretreatment(object):
             if fileext[0] in ext_dict['php'] and 'php' in self.lan:
                 # 下面是对于php文件的处理逻辑
                 for filepath in fileext[1]['list']:
-                    all_nodes = []
-                    filepath = self.get_path(filepath)
-                    self.pre_result[filepath] = {}
-                    self.pre_result[filepath]['language'] = 'php'
-                    self.pre_result[filepath]['ast_nodes'] = []
-
-                    fi = codecs.open(filepath, "r", encoding='utf-8', errors='ignore')
-                    code_content = fi.read()
-                    fi.close()
-
-                    # self.pre_result[filepath]['content'] = code_content
-
-                    try:
-                        if not self.is_unprecom:
-                            parser = make_parser()
-                            all_nodes = parser.parse(code_content, debug=False, lexer=new_php_lexer(), tracking=True)
-                        else:
-                            all_nodes = []
-
-                        # 合并字典
-                        self.pre_result[filepath]['ast_nodes'] = all_nodes
-                        # Fix 58 (observability): explicit parse status so the
-                        # pipeline can report coverage instead of silently
-                        # dropping files the parser cannot handle.
-                        self.pre_result[filepath]['parse_status'] = 'ok' if not self.is_unprecom else 'unprecom'
-                        continue  # 解析成功，跳过 repair 逻辑
-
-                    except PhpLexerUnderflow as e:
-                        logger.warning('[AST] [ERROR] parser %s: %s', filepath, e)
-                        self.pre_result[filepath]['parse_status'] = 'lexer_underflow'
+                    result = self._pre_source(filepath, 'php')
+                    if result['parse_status'] != 'ok_repaired':
                         continue
-                    except (SyntaxError, AssertionError) as e:
-                        if isinstance(e, AssertionError):
-                            logger.warning('[AST] [ERROR] parser {}: {}'.format(filepath, traceback.format_exc()))
-                            self.pre_result[filepath]['parse_status'] = 'assertion_error'
-                            continue
-                        if self.is_unprecom:
-                            logger.warning('[AST] [ERROR] parser {} SyntaxError'.format(filepath))
-                            self.pre_result[filepath]['parse_status'] = 'syntax_error_unprecom'
-                            continue
-                        self.pre_result[filepath]['parse_status'] = 'syntax_error'
-
-                    try:
-                        repaired_code_content = self._repair_php_code_for_parser(code_content)
-                    except Exception:
-                        logger.warning('[AST] [ERROR] lexer repair failed for {}'.format(filepath))
-                        self.pre_result[filepath]['parse_status'] = 'repair_failed'
-                        continue
-
-                    # repair 成功后，尝试用修复后的代码重新解析
-                    if repaired_code_content == code_content:
-                        logger.warning('[AST] [ERROR] parser {} SyntaxError'.format(filepath))
-                        self.pre_result[filepath]['parse_status'] = 'repair_noop'
-                        continue
-
-                    try:
-                        parser = make_parser()
-                        all_nodes = parser.parse(repaired_code_content, debug=False, lexer=new_php_lexer(), tracking=True)
-                        logger.warning('[AST] [INFO] parser {} fallback with callable-variable repair'.format(filepath))
-                        self.pre_result[filepath]['ast_nodes'] = all_nodes
-                        self.pre_result[filepath]['parse_status'] = 'ok_repaired'
-                    except AssertionError:
-                        logger.warning('[AST] [ERROR] parser {}: {}'.format(filepath, traceback.format_exc()))
-                        self.pre_result[filepath]['parse_status'] = 'assertion_error'
-                        continue
-                    except Exception:
-                        logger.warning('[AST] [ERROR] parser {} SyntaxError'.format(filepath))
-                        self.pre_result[filepath]['parse_status'] = 'syntax_error_after_repair'
-                        continue
-                    except:
-                        logger.warning('[AST] something error, {}'.format(traceback.format_exc()))
-                        self.pre_result[filepath]['parse_status'] = 'unknown_error'
-                        continue
+                    all_nodes = result['ast_nodes']
 
                     # 搜索所有的常量
                     for node in all_nodes:
@@ -856,30 +816,13 @@ class Pretreatment(object):
             elif fileext[0] in ext_dict["python"] and "python" in self.lan:
                 # 针对 Python 的预处理
                 for filepath in fileext[1]["list"]:
-                    filepath = self.get_path(filepath)
-                    self.pre_result[filepath] = {}
-                    self.pre_result[filepath]["language"] = "python"
-                    self.pre_result[filepath]["ast_nodes"] = []
-
                     try:
-                        fi = codecs.open(filepath, "r", encoding="utf-8", errors="ignore")
-                        code_content = fi.read()
-                        fi.close()
-
-                        if not self.is_unprecom:
-                            import ast as python_ast
-                            tree = python_ast.parse(code_content, filename=filepath)
-                            self.pre_result[filepath]["ast_nodes"] = tree
-                        else:
-                            self.pre_result[filepath]["ast_nodes"] = []
-
-                    except SyntaxError as e:
-                        logger.warning("[AST] [ERROR] parser {} SyntaxError: {}".format(filepath, str(e)))
-                        continue
-
-                    except Exception:
-                        logger.warning("[AST] something error, {}".format(traceback.format_exc()))
-                        continue
+                        self._pre_source(filepath, 'python')
+                    except OSError as exc:
+                        path = source_path(self.target_directory, filepath)
+                        self.parse_context.record('pre', path, 'failed', type(exc).__name__)
+                        self.pre_result[path] = dict(language='python', ast_nodes=[], parse_status='read_error')
+                        logger.warning('[AST] %s %s', path, exc)
 
             elif fileext[0] in ext_dict["go"] and "go" in self.lan:
                 # 针对 Go 的预处理
@@ -1245,4 +1188,34 @@ class Pretreatment(object):
             return "not_found"
 
 
-ast_object = Pretreatment()
+# 既有读者会提前导入 ast_object，按任务转发，嵌套退出还原外层实例。
+_current = ContextVar('pretreatment', default=None)
+
+
+class _PretreatmentProxy:
+    def _instance(self):
+        batch = _current.get()
+        if batch is None:
+            batch = Pretreatment()
+            _current.set(batch)
+        return batch
+
+    def __getattr__(self, name):
+        return getattr(self._instance(), name)
+
+    def __setattr__(self, name, value):
+        setattr(self._instance(), name, value)
+
+
+@contextmanager
+def pretreatment_scope():
+    batch = Pretreatment()
+    token = _current.set(batch)
+    try:
+        yield batch
+    finally:
+        batch.close()
+        _current.reset(token)
+
+
+ast_object = _PretreatmentProxy()

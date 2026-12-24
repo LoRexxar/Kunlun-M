@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from core.parse_context import ParseContext, source_path as _source_path
+
 import hashlib
 import os
 import re
@@ -34,11 +37,11 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 14,  # 在归一化前按原生数组路径对位，隔离同行引用与展开
+    "php": 15,  # 隔离旧摘要与实际语法树可能不一致的缓存
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 6,  # 有序比较操作数、操作符及短路依赖
+    "python": 7,  # 隔离旧摘要与实际语法树可能不一致的缓存
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -135,28 +138,26 @@ _LANG_ALIASES = {
 _MAX_GRAPH_FILE_SIZE = 512 * 1024
 
 
-def _source_path(target, path):
-    if not target or os.path.isabs(path):
-        return path
-    for base in (target, os.path.dirname(target), ""):
-        candidate = os.path.join(base, path)
-        if os.path.isfile(candidate):
-            return candidate
-    return os.path.join(target, path)
+_SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
 
 
-def scan_input_digest(target, files):
+def scan_input_digest(target, files, parse_context=None):
     """将本次实际输入的文件名和内容一起纳入缓存校验。"""
     digest = hashlib.sha256()
     paths = {_source_path(target, path) for _, group in files or []
              for path in group.get("list", [])}
     for path in sorted(paths):
         try:
-            size = os.path.getsize(path)
+            shared = parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS
+            size = parse_context.size(path) if shared else os.path.getsize(path)
+            if size > _MAX_GRAPH_FILE_SIZE:
+                checksum = "oversize"
+            elif shared:
+                checksum = parse_context.snapshot(path).checksum
+            else:
+                checksum = _compute_file_hash(path)
         except OSError:
             return None
-        # 超出建图上限的文件只需标记，缩小到可解析范围时会使缓存失效。
-        checksum = _compute_file_hash(path) if size <= _MAX_GRAPH_FILE_SIZE else "oversize"
         if not checksum:
             return None
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
@@ -246,12 +247,22 @@ def _looks_like_php_data_file(content: str) -> bool:
     return per_item < 20
 
 
-def _parse_source(filepath: str, language: str):
+def _parse_source(filepath: str, language: str, parse_context=None):
     """Parse a source file into language-specific AST nodes.
 
     Returns:
         Parsed AST nodes, or None on failure / unsupported language.
     """
+    if language in ('python', 'php'):
+        with nullcontext(parse_context) if parse_context is not None else ParseContext(None) as context:
+            try:
+                artifact = context.parse(filepath, language)
+                return artifact.tree() if artifact.status == 'ok' else None
+            except Exception as exc:
+                context.record('graph', filepath, 'failed', type(exc).__name__)
+                logger.debug('[GraphPipeline] %s: %s', filepath, exc)
+                return None
+
     import codecs
 
     try:
@@ -263,23 +274,13 @@ def _parse_source(filepath: str, language: str):
 
     logger.debug("[GraphPipeline] _parse_source: %s (%s), code_len=%d", filepath, language, len(code))
     try:
-        if language == "php":
-            from phply.phpparse import make_parser
-            from core.php_lexer import new_php_lexer
-            parser = make_parser()
-            return parser.parse(code, debug=False, lexer=new_php_lexer(), tracking=True)
-
-        elif language == "java":
+        if language == "java":
             import javalang.parse
             return javalang.parse.parse(code)
 
         elif language == "javascript":
             import esprima
             return esprima.parse(code, {"loc": True, "tolerant": True})
-
-        elif language == "python":
-            import ast as python_ast
-            return python_ast.parse(code)
 
         elif language in _TS_MODULE_MAP:
             return _parse_tree_sitter(code, language)
@@ -361,6 +362,7 @@ def build_ast_graph(
     db_path: str | None = None,
     scan_id: int | str | None = None,
     input_digest: str | None = None,
+    parse_context: ParseContext | None = None,
 ):
     """从 Pretreatment 的 ``pre_result`` 构建 AST 图。
 
@@ -375,10 +377,11 @@ def build_ast_graph(
     When *files* and *language* are provided (new mode), this function iterates
     the file list directly: files matching the language's code extensions are
     AST-parsed and normalized; all others receive a File-only node (no children).
-    The *pretreatment* object is not used in this mode.
+    传入预处理实例时只共享本次构建的解析上下文。
 
     Args:
-        pretreatment: Pretreatment 单例实例（``ast_object``）。
+        pretreatment: 预处理实例。
+        parse_context: 与摘要及预处理共享的任务上下文，由调用者释放。
         graph_dir: 图文件输出目录。提供时保存 ``.graphmlz``。
         db_path: SQLite 数据库路径。提供时更新节点索引和文件哈希。
             未提供但设置了 ``scan_id`` 时，自动使用 workspace 共享 DB。
@@ -388,6 +391,18 @@ def build_ast_graph(
     Returns:
         igraph.Graph 对象。无文件可处理时返回空图。
     """
+    prepared = getattr(pretreatment, 'parse_context', None)
+    if prepared is not None and parse_context is not None and prepared is not parse_context:
+        raise ValueError('预处理和建图必须属于同一构建')
+    context = parse_context or prepared
+    target = target_directory or getattr(pretreatment, 'target_directory', None)
+    with nullcontext(context) if context is not None else ParseContext(target) as current:
+        return _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
+                                db_path, scan_id, input_digest, current)
+
+
+def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
+                     db_path, scan_id, input_digest, parse_context):
     try:
         import igraph as ig
     except ImportError:
@@ -458,9 +473,12 @@ def build_ast_graph(
                 abs_filepath = _source_path(target_directory, filepath)
                 file_ext = os.path.splitext(abs_filepath)[1].lower()
 
+                shared = file_ext in _SNAPSHOT_EXTENSIONS
                 # 跳过特殊文件（minified / vendor / bundled 等）
                 _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
                 if any(pat in abs_filepath for pat in _skip_patterns):
+                    if shared:
+                        parse_context.record('graph', abs_filepath, 'skipped', 'special')
                     skipped_special += 1
                     continue
 
@@ -473,7 +491,9 @@ def build_ast_graph(
                 # (.min.js / node_modules / jquery); 512KB keeps a guard
                 # against generated garbage without dropping real code.
                 try:
-                    if os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE:
+                    if parse_context.size(abs_filepath) > _MAX_GRAPH_FILE_SIZE:
+                        if shared:
+                            parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
                         skipped_large += 1
                         continue
                 except OSError:
@@ -488,7 +508,15 @@ def build_ast_graph(
 
                 detected_lang = code_ext_to_lang.get(file_ext)
 
-                content_hash = _compute_file_hash(abs_filepath)
+                source = None
+                if shared:
+                    try:
+                        source = parse_context.snapshot(abs_filepath)
+                    except OSError as exc:
+                        parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
+                    content_hash = source.checksum if source else ''
+                else:
+                    content_hash = _compute_file_hash(abs_filepath)
 
                 if detected_lang:
                     # JS/TS: 基于代码格式的启发式过滤（与 pretreatment 一致）
@@ -511,21 +539,13 @@ def build_ast_graph(
                     # 无 superglobal、无调用点），却把全库图撑到 92.8 万节点 /
                     # 114 万边，use builder 单 pass 847s，全库扫描超时
                     # （CVE-2026-111990 的 HMS 项目 1750s 超时现场）。跳过之。
-                    if detected_lang == 'php':
-                        try:
-                            with open(abs_filepath, 'r', encoding='utf-8', errors='ignore') as _df:
-                                _dc = _df.read(262144)  # 前 256KB 足以识别数据形态
-                            # Fix 120: .inc 按内容甄别——HTML 模板片段（无 PHP 开标签）
-                            # 不是源码，跳过；PHP 库文件（pfSense interfaces.inc 等）
-                            # 放行进入解析。
-                            if file_ext == '.inc' and not _INC_PHP_OPEN_RE.match(_dc):
-                                skipped_special += 1
-                                continue
-                            if _looks_like_php_data_file(_dc):
-                                skipped_special += 1
-                                continue
-                        except (OSError, IOError):
-                            pass
+                    if detected_lang == 'php' and source is not None:
+                        prefix = source.source[:262144]
+                        if ((file_ext == '.inc' and not _INC_PHP_OPEN_RE.match(prefix))
+                                or _looks_like_php_data_file(prefix)):
+                            parse_context.record('graph', abs_filepath, 'skipped', 'php_data')
+                            skipped_special += 1
+                            continue
 
                     applicable += 1
                     if detected_lang == 'php':
@@ -535,18 +555,24 @@ def build_ast_graph(
                         skipped_no_normalizer += 1
                         continue
                     try:
-                        ast_nodes = _parse_source(abs_filepath, detected_lang)
+                        if shared:
+                            ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
+                        else:
+                            ast_nodes = _parse_source(abs_filepath, detected_lang)
                         if ast_nodes is None:
                             parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
                             errors += 1
                             continue
 
                         normalizer = norm_cls()
-                        try:
-                            with open(abs_filepath, "r", encoding="utf-8", errors="ignore") as f:
-                                source_content = f.read()
-                        except Exception:
-                            source_content = None
+                        if source is not None:
+                            source_content = source.source
+                        else:
+                            try:
+                                with open(abs_filepath, "r", encoding="utf-8", errors="ignore") as f:
+                                    source_content = f.read()
+                            except Exception:
+                                source_content = None
 
                         result = normalizer.normalize(ast_nodes, abs_filepath, source_content)
                         if result is None:
@@ -592,6 +618,18 @@ def build_ast_graph(
             if language in _CODE_EXT_MAP:
                 applicable += 1
             status = file_data.get('parse_status')
+            source = None
+            if language in ('python', 'php') and getattr(pretreatment, 'parse_context', None) is not None:
+                if status != 'read_error':
+                    source = parse_context.snapshot(filepath)
+                if status == 'read_error':
+                    parse_context.record('graph', filepath, 'failed', status)
+                elif status != 'unprecom':
+                    ast_nodes = _parse_source(filepath, language, parse_context)
+                    if status == 'ok_repaired':
+                        status = 'pre_only_repair'
+                else:
+                    parse_context.record('graph', filepath, 'skipped', 'unprecom')
             if language == 'php' and not status:
                 status = 'unknown'
             if status:
@@ -619,11 +657,14 @@ def build_ast_graph(
             try:
                 normalizer = norm_cls()
                 # PHP Normalizer 接口: normalize(ast_nodes, file_path, source_content=None)
-                try:
-                    with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
-                        source_content = f.read()
-                except Exception:
-                    source_content = None
+                if source is not None:
+                    source_content = source.source
+                else:
+                    try:
+                        with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
+                            source_content = f.read()
+                    except Exception:
+                        source_content = None
                 result = normalizer.normalize(ast_nodes, filepath, source_content)
                 if result is None:
                     skipped_empty_ast += 1
@@ -723,7 +764,7 @@ def build_ast_graph(
             file_hash = FileHash(db_path)
             file_hash.ensure_tables()
 
-            if pretreatment is not None:
+            if pretreatment is not None and files is None:
                 rejected = {error["file"] for error in structure_errors}
                 for filepath, file_data in pretreatment.pre_result.items():
                     if filepath in rejected:
@@ -734,16 +775,24 @@ def build_ast_graph(
                         continue
 
                     ast_nodes = file_data.get("ast_nodes")
+                    if language in ('python', 'php') and getattr(pretreatment, 'parse_context', None) is not None:
+                        if file_data.get('parse_status') != 'ok':
+                            continue
+                        ast_nodes = _parse_source(filepath, language, parse_context)
                     if not ast_nodes:
                         continue
 
                     try:
-                        result = norm_cls().normalize(ast_nodes, filepath)
+                        if language in ('python', 'php'):
+                            result = norm_cls().normalize(ast_nodes, filepath, parse_context.snapshot(filepath).source)
+                        else:
+                            result = norm_cls().normalize(ast_nodes, filepath)
                         if result is None:
                             continue
                         file_node, nodes, _ = result
 
-                        content_hash = _compute_file_hash(filepath)
+                        content_hash = (parse_context.snapshot(filepath).checksum
+                                        if language in ('python', 'php') else _compute_file_hash(filepath))
                         file_hash.update_hash(filepath, content_hash, language, scan_id=scan_id or 0)
 
                         all_index_nodes = [file_node] + nodes
@@ -762,7 +811,14 @@ def build_ast_graph(
     if (graph.vcount() or structure_errors) and scan_id:
         try:
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
-            if input_digest is None and files:
+            inputs = files or getattr(pretreatment, 'file_list', None)
+            if inputs and any(lang in ('python', 'php') for lang in built_languages):
+                actual = scan_input_digest(scan_target, inputs, parse_context)
+                if not actual or (input_digest is not None and actual != input_digest):
+                    logger.warning('[GraphPipeline] 输入摘要与快照不一致，拒绝发布，需重新构建')
+                    return graph
+                input_digest = actual
+            elif input_digest is None and files:
                 input_digest = scan_input_digest(scan_target, files)
             save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
         except Exception as e:
