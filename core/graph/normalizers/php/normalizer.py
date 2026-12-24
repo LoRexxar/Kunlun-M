@@ -1831,6 +1831,10 @@ class Normalizer:
         """
         lineno = getattr(node, "lineno", 0)
 
+        # 原生解析器可能为尾逗号保留一个空槽。
+        children = list(node.nodes)
+        if children and children[-1] is None:
+            children.pop()
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": "array",
@@ -1839,7 +1843,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.CALL.value,
                 "callee": "array",
-                "raw_type": "Array", "array_data": "items",
+                "raw_type": "Array", "array_data": "items", "item_count": len(children),
             },
         })
 
@@ -1849,10 +1853,6 @@ class Normalizer:
             add_edge({"label": EdgeLabel.OWN.value, "source": ctx[0], "target": pos,
                        "attrs": {"index": depth}})
 
-        # 原生解析器可能为尾逗号保留一个空槽。
-        children = list(node.nodes)
-        if children and children[-1] is None:
-            children.pop()
         heads = self._array_heads.get(id(node), [None] * len(children))
 
         for index, (entry, head) in enumerate(zip(children, heads)):

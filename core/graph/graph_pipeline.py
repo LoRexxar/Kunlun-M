@@ -37,11 +37,11 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 16,  # 隔离路径改指或超限决定与摘要错配的旧图
+    "php": 17,  # 扩展属性类型与数组项结构凭据
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 8,  # 隔离路径改指或超限决定与摘要错配的旧图
+    "python": 9,  # 扩展属性类型与声明、序列、比较结构凭据
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -447,6 +447,15 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     errors = 0
     parse_failures = {}
     delivery_failures = 0
+    notes = []
+
+    def note_repair(path):
+        artifact = parse_context.artifact(path, 'graph')
+        if artifact is not None and artifact.status == 'pre_only_repair':
+            notes.append(dict(file=artifact.file_id, status='ok_repaired',
+                              mapping=artifact.mapping, reason=artifact.status))
+
+
     status_counts = {}
     # 只有成功加入图的文件才从未完成数中扣除。
     php_incomplete = 0
@@ -571,6 +580,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                             ast_nodes = _parse_source(abs_filepath, detected_lang)
                         if ast_nodes is None:
                             parsed = parse_context.artifact(abs_filepath, 'graph') if shared else None
+                            if detected_lang == 'php':
+                                note_repair(abs_filepath)
                             if parsed is not None and parsed.status == 'ok':
                                 delivery_failures += 1
                                 logger.warning('[GraphPipeline] %s 语法树交付失败', abs_filepath)
@@ -642,6 +653,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 elif status != 'unprecom':
                     ast_nodes = _parse_source(filepath, language, parse_context)
                     if status == 'ok_repaired':
+                        note_repair(filepath)
                         status = 'pre_only_repair'
                     elif ast_nodes is None and status in ('ok', 'delivery_failed'):
                         status = 'delivery_failed'
@@ -706,6 +718,18 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 errors += 1
 
     graph = builder.build()
+    if notes:
+        graph['parse_notes'] = notes
+    if 'array_data' in graph.vs.attributes():
+        from collections import Counter
+        from core.graph.semantic_view import php_array
+        reasons = Counter()
+        for root in graph.vs.select(array_data='items'):
+            reason = php_array(graph, root.index).reason
+            if reason:
+                reasons[reason] += 1
+        if reasons:
+            graph['semantic_unknowns'] = dict(reasons)
     # 仅构建时写入覆盖凭据，转存旧图不能补签。
     graph["applicable_files"] = applicable
     graph["incomplete_files"] = applicable - completed

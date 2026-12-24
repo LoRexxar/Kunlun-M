@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from core.graph.semantic_fields import TYPES, encode_types
+from core.graph.semantic_contract import validate_file
+
 __all__ = ["AstGraphBuilder", "GraphStructureError"]
 
 
@@ -84,8 +87,16 @@ class AstGraphBuilder:
                 attrs["file_path"] = location
                 node = dict(node, attrs=attrs)
             prepared.append(node)
-        remapped = [dict(edge, source=edge["source"] + offset, target=edge["target"] + offset)
-                    for edge in edges]
+        validate_file(path, prepared, edges)
+        typed = file_node.get("language") in (None, "python", "php")
+        if typed:
+            prepared = [dict(n, **{TYPES: encode_types(n.get("attrs", {}))}) for n in prepared]
+        remapped = []
+        for edge in edges:
+            mapped = dict(edge, source=edge["source"] + offset, target=edge["target"] + offset)
+            if typed:
+                mapped[TYPES] = encode_types(edge.get("attrs", {}))
+            remapped.append(mapped)
         self._nodes.extend(prepared)
         self._edges.extend(remapped)
         self._node_offset += count
@@ -131,7 +142,9 @@ class AstGraphBuilder:
         for n in self._nodes:
             attrs = dict(n.get("attrs", {}))
             for k in node_attr_keys:
-                if k == "label":
+                if k == TYPES:
+                    v_attrs[k].append(n.get(k))
+                elif k == "label":
                     v_attrs["label"].append(n.get("label", ""))
                 elif k == "name":
                     v_attrs["name"].append(str(n.get("name", "")))
@@ -172,7 +185,9 @@ class AstGraphBuilder:
 
                 e_extra = dict(e.get("attrs", {}))
                 for k in edge_attr_keys:
-                    if k == "label":
+                    if k == TYPES:
+                        e_attrs[k].append(e.get(k))
+                    elif k == "label":
                         e_attrs["label"].append(e.get("label", ""))
                     else:
                         e_attrs[k].append(str(e_extra.get(k, "")))

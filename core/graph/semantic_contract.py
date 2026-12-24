@@ -6,7 +6,7 @@ from core.graph.semantic_fields import decode_field
 from core.graph.node_edge_schema import PYTHON_COMPARISON_KINDS
 
 
-def _validate(path, index, node, links, stored):
+def _validate(path, index, node, links, stored, owners):
     from core.graph.graph_builder import GraphStructureError
 
     def fail(field, reason, link=None):
@@ -50,9 +50,12 @@ def _validate(path, index, node, links, stored):
         if data['label'] == 'own':
             roles['parameter'].append(link)
         else:
-            if not data.get('role'):
+            role = data.get('role')
+            if type(role) is not str or not role:
                 fail('role', 'missing_role', link)
-            roles[data['role']].append(link)
+            if stored:
+                value(data, 'role', link)
+            roles[role].append(link)
 
     language = node.get('language')
     raw = node.get('raw_type')
@@ -60,6 +63,11 @@ def _validate(path, index, node, links, stored):
         if roles.get('parameter'):
             ordered(roles['parameter'], 'index', len(roles['parameter']))
         if node['label'] == 'parameter':
+            if owners != 1:
+                fail('own', 'missing_role' if not owners else 'extra_role')
+            if value(node, 'parameter_kind') not in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD',
+                                                     'VAR_POSITIONAL', 'KEYWORD_ONLY', 'VAR_KEYWORD'):
+                fail('parameter_kind', 'missing_evidence')
             state = value(node, 'default_state')
             if state not in ('none', 'missing', 'expression'):
                 fail('default_state', 'missing_evidence')
@@ -68,14 +76,23 @@ def _validate(path, index, node, links, stored):
             count = number(node, 'item_count')
             require('value', count)
             ordered(roles['value'], 'index', count)
-        elif node.get('argument_format') == 'roots':
+        elif (node['label'] == 'operator' and raw == 'Call') or node.get('argument_format') == 'roots':
+            if value(node, 'argument_format') != 'roots':
+                fail('argument_format', 'missing_evidence')
+            require('callee', 1)
             count = number(node, 'argument_count')
             require('arg', count)
             args = roles['arg']
             ordered(args, 'arg_index', count)
+            for link in args:
+                kind = value(link[1], 'arg_kind', link)
+                if kind not in ('positional', 'keyword', 'star', 'double_star'):
+                    fail('arg_kind', 'missing_evidence', link)
+                if kind == 'keyword' and not value(link[1], 'keyword', link):
+                    fail('keyword', 'missing_evidence', link)
             if not all(value(link[1], 'syntax_index', link) == '' for link in args):
                 ordered(args, 'syntax_index', count)
-        elif raw == 'Compare':
+        elif node['label'] == 'operator' and raw == 'Compare':
             try:
                 ops = json.loads(value(node, 'comparison_ops'))
                 if not isinstance(ops, list) or not ops:
@@ -85,7 +102,9 @@ def _validate(path, index, node, links, stored):
                         fail('op_index', 'invalid_index')
                     if op['op_kind'] not in PYTHON_COMPARISON_KINDS:
                         fail('op_kind', 'invalid_operator')
-                    if op['guard'] != (None if not i else {'previous_true': i - 1}):
+                    guard = op['guard']
+                    if ((not i and guard is not None) or
+                            (i and (guard != {'previous_true': i - 1} or type(guard['previous_true']) is not int))):
                         fail('guard', 'invalid_guard')
             except (KeyError, TypeError, json.JSONDecodeError):
                 fail('comparison_ops', 'invalid_operator')
@@ -98,6 +117,13 @@ def _validate(path, index, node, links, stored):
             if len({e['target'] for _, e in operands}) != len(operands):
                 fail('operand_index', 'duplicate_operand')
     elif language == 'php':
+        # PHP 未支持的实参可能留出空位，只验证已记录的序号不重复。
+        seen_args = set()
+        for link in roles.get('arg', ()):
+            arg = number(link[1], 'arg_index', link)
+            if arg in seen_args:
+                fail('arg_index', 'duplicate_index', link)
+            seen_args.add(arg)
         if raw == 'Array' or node.get('array_data') == 'items':
             if value(node, 'array_data') != 'items':
                 fail('array_data', 'missing_evidence')
@@ -118,20 +144,26 @@ def validate_file(path, nodes, edges):
     if language not in ('python', 'php'):
         return
     grouped = defaultdict(list)
+    owners = defaultdict(int)
     for i, edge in enumerate(edges):
         if edge['label'] == 'ast' or (edge['label'] == 'own' and language == 'python'
                                       and nodes[edge['target']]['label'] == 'parameter'):
+            if edge['label'] == 'own':
+                owners[edge['target']] += 1
             grouped[edge['source']].append((i, {**edge.get('attrs', {}), **edge}))
     for i, node in enumerate(nodes):
-        _validate(path, i, {**node.get('attrs', {}), **node}, grouped.get(i, ()), False)
+        _validate(path, i, {**node.get('attrs', {}), **node}, grouped.get(i, ()), False, owners.get(i, 0))
 
 
 def stored_errors(graph):
     """重新检查图上实际关系。历史查看不改写任何属性或凭据。"""
     from core.graph.graph_builder import GraphStructureError
 
-    if not graph.vcount() or 'language' not in graph.vs.attributes():
+    if not graph.vcount():
         return []
+    if not {'language', 'label'} <= set(graph.vs.attributes()) or (
+            graph.ecount() and 'label' not in graph.es.attributes()):
+        return [dict(file='', field='label', reason='missing_evidence')]
     errors = []
     for vertex in graph.vs:
         lang = vertex['language']
@@ -140,12 +172,20 @@ def stored_errors(graph):
         node = vertex.attributes()
         path = node.get('file_path') or node.get('name', '')
         links = []
-        for edge in vertex.out_edges():
-            if edge['label'] == 'ast' or (edge['label'] == 'own' and lang == 'python'
-                                          and graph.vs[edge.target]['label'] == 'parameter'):
-                links.append((edge.index, dict(edge.attributes(), source=edge.source, target=edge.target)))
         try:
-            _validate(path, vertex.index, node, links, True)
+            owners = 0
+            if lang == 'python' and node['label'] == 'parameter':
+                owners = sum(e['label'] == 'own' for e in vertex.in_edges())
+            for edge in vertex.out_edges():
+                if edge['label'] not in ('ast', 'own'):
+                    continue
+                target = graph.vs[edge.target]
+                if node.get('file_path') and target['file_path'] != path:
+                    raise GraphStructureError(path, edge.index, dict(source=edge.source, target=edge.target),
+                                              'target', 'cross_file_endpoint')
+                if edge['label'] == 'ast' or (lang == 'python' and target['label'] == 'parameter'):
+                    links.append((edge.index, dict(edge.attributes(), source=edge.source, target=edge.target)))
+            _validate(path, vertex.index, node, links, True, owners)
         except GraphStructureError as exc:
             errors.append(exc.detail)
     return errors
