@@ -148,16 +148,14 @@ class ArchiveAndHistoryTests(TestCase):
 
     def _check_vendor(self, same):
         start = datetime(2026, 1, 10, tzinfo=utc_zone.utc)
-        clock = patch.object(ScanTask._meta.get_field('created_at'), 'get_default', return_value=start)
-        clock.start()
-        self.addCleanup(clock.stop)
+        later = start if same else start + timedelta(microseconds=1)
         project = Project.objects.create(project_name='组件历史',
                                          project_hash='vendor-history')
         versions = []
         ids = []
         for version in ('1', '2'):
             task = ScanTask.objects.create(
-                project_id=project.pk, task_name='任务' + version,
+                project_id=project.pk, task_name='任务' + version, created_at=later if ids else start,
                 target_path='vendor', parameter_config='[]',
                 is_finished=2)
             token = 'exec-' + version

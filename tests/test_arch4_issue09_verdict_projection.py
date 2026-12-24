@@ -19,11 +19,9 @@ class VerdictProjectionTests(TestCase):
 
     def _check_stale(self, same):
         start = datetime(2026, 1, 10, tzinfo=utc_zone.utc)
-        clock = patch.object(ScanTask._meta.get_field('created_at'), 'get_default', return_value=start)
-        clock.start()
-        self.addCleanup(clock.stop)
+        later = start if same else start + timedelta(microseconds=1)
         old = ScanTask.objects.create(task_name='旧', target_path='旧', parameter_config='[]',
-                                     is_finished=1)
+                                     is_finished=1, created_at=start)
         result = check_update_or_new_scanresult(
             old.pk, '9000', 'php', 'book:1', '书名', '说明')
         req = RequestFactory().post(
@@ -37,7 +35,7 @@ class VerdictProjectionTests(TestCase):
         self.assertEqual((result.verification_status, result.is_unconfirm),
                          ('stale', True))
         new = ScanTask.objects.create(task_name='旧', target_path='旧', parameter_config='[]',
-                                     is_finished=1)
+                                     is_finished=1, created_at=later)
         check_update_or_new_scanresult(new.pk, '9000', 'php', 'book:1', '书名', '说明')
         result.refresh_from_db()
         if same:
