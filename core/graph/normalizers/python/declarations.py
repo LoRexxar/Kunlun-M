@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from dataclasses import dataclass
 
 from core.graph.node_edge_schema import AstRole, NodeLabel
@@ -81,13 +82,48 @@ def read_parameters(graph, function_id: int) -> tuple[ParameterView, ...]:
     return tuple(sorted(result, key=lambda p: p.index))
 
 
+class _Writes(ast.NodeVisitor):
+    """统计一个词法作用域的写入，不进入内层定义。"""
+
+    def __init__(self, statements):
+        self.counts = Counter()
+        for stmt in statements:
+            self.visit(stmt)
+
+    def visit_Name(self, node):
+        if not isinstance(node.ctx, ast.Load):
+            self.counts[node.id] += 1
+
+    def visit_FunctionDef(self, node):
+        self.counts[node.name] += 1
+
+    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+
+    def visit_Lambda(self, node):
+        pass
+
+    def visit_alias(self, node):
+        self.counts[node.asname or node.name.split('.')[0]] += 1
+
+    def visit_ExceptHandler(self, node):
+        if node.name:
+            self.counts[node.name] += 1
+        self.generic_visit(node)
+
+    def visit_MatchAs(self, node):
+        if node.name:
+            self.counts[node.name] += 1
+        self.generic_visit(node)
+
+
 def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
-    """只追踪当前作用域内可确定的类、直接构造和简单别名。"""
+    """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
 
     class Scope(ast.NodeVisitor):
-        def __init__(self, names):
+        def __init__(self, names, deferred):
             self.names = names
+            self.deferred = deferred
 
         def kind(self, expr):
             if isinstance(expr, ast.Name):
@@ -102,23 +138,18 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
             self.generic_visit(node)
 
         def visit_ClassDef(self, node):
+            # 类体立即执行。方法的自由变量由外围函数或模块提供，跳过类属性。
+            Scope(self.names.copy(), self.deferred).body(node.body)
             self.names[node.name] = 'class'
-            Scope(self.names.copy()).body(node.body)
 
         def visit_FunctionDef(self, node):
-            self.names[node.name] = 'unknown'
-            local = self.names.copy()
-            for param in declarations(node.args):
-                local[param.arg.arg] = 'unknown'
-            Scope(local).body(node.body)
+            self.names.pop(node.name, None)
+            self.deferred.append(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_Lambda(self, node):
-            local = self.names.copy()
-            for param in declarations(node.args):
-                local[param.arg.arg] = 'unknown'
-            Scope(local).visit(node.body)
+            self.deferred.append(node)
 
         def visit_Assign(self, node):
             self.visit(node.value)
@@ -139,19 +170,62 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
             if not isinstance(node.ctx, ast.Load):
                 self.names.pop(node.id, None)
 
+        def visit_alias(self, node):
+            self.names.pop(node.asname or node.name.split('.')[0], None)
+
+        def branch(self, stmt):
+            self.visit(stmt.test)
+            exits = []
+            for arm in (stmt.body, stmt.orelse):
+                child = Scope(self.names.copy(), self.deferred)
+                if child.body(arm):
+                    exits.append(child.names)
+            if not exits:
+                return False
+            self.names = {key: value for key, value in exits[0].items()
+                          if all(other.get(key) == value for other in exits[1:])}
+            return True
+
         def body(self, statements):
             for stmt in statements:
-                # 分支或循环内的赋值无法证明在后续路径上一定成立。
-                if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While,
-                                     ast.Try, ast.Match, ast.With, ast.AsyncWith)):
-                    for child in ast.walk(stmt):
-                        if isinstance(child, ast.Name) and not isinstance(child.ctx, ast.Load):
-                            self.names.pop(child.id, None)
-                    Scope(self.names.copy()).visit(stmt)
+                if isinstance(stmt, ast.If):
+                    if not self.branch(stmt):
+                        return False
+                elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar,
+                                       ast.Match, ast.With, ast.AsyncWith)):
+                    # 不求循环不动点或异常发生位置。各段只继承未被改写的名字，
+                    # 并独立保留段内的直接赋值，不传播到其他出口。
+                    for name in _Writes([stmt]).counts:
+                        self.names.pop(name, None)
+                    if isinstance(stmt, ast.Match):
+                        arms = [case.body for case in stmt.cases]
+                    elif isinstance(stmt, (ast.Try, ast.TryStar)):
+                        arms = [stmt.body, *(h.body for h in stmt.handlers), stmt.orelse, stmt.finalbody]
+                    else:
+                        arms = [stmt.body, getattr(stmt, 'orelse', [])]
+                    for arm in arms:
+                        if arm:
+                            Scope(self.names.copy(), self.deferred).body(arm)
                 else:
                     self.visit(stmt)
+                    if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                        return False
+            return True
 
-    Scope({}).body(module.body)
+    def analyze(node, outer):
+        statements = [node.body] if isinstance(node, ast.Lambda) else node.body
+        writes = _Writes(statements).counts
+        if not isinstance(node, ast.Module):
+            writes.update(p.arg.arg for p in declarations(node.args))
+        scope = Scope({k: v for k, v in outer.items() if k not in writes}, [])
+        scope.body(statements)
+        # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
+        if scope.deferred:
+            stable = {k: v for k, v in scope.names.items() if writes[k] <= 1 and v != 'unknown'}
+            for function in scope.deferred:
+                analyze(function, stable)
+
+    analyze(module, {})
     return result
 
 

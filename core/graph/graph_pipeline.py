@@ -38,7 +38,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 3,  # 类与实例访问的接收者语义、仅限位置同名关键字归属
+    "python": 4,  # 接收者分支合流、闭包重绑和方法自由变量作用域
     "go": 1,
     "c": 1,
     "cpp": 1,
