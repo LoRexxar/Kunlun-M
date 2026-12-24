@@ -403,3 +403,21 @@ def test_mixed_path_cost(tmp_path):
         digest = pipeline.scan_input_digest(target, files, ctx)
         assert digest and pipeline.scan_input_digest(target, files, ctx) == digest
         assert real.call_count <= 1
+
+
+@pytest.mark.parametrize('body,stable', [
+    ('class Index:\n global R\n R=Book()\nanswer=R.show(31)', False),
+    ('def outer():\n R=Book\n class Index:\n  nonlocal R\n  R=Book()\n'
+     ' return R.show(31)\nanswer=outer()', False),
+    ('def outer():\n R=Book()\n class Index:\n  global R\n  R=Book\n'
+     ' return R.show(31)\nanswer=outer()', True),
+    ('S=Book()\nclass Index:\n S=Book\nanswer=S.show(31)', True),
+])
+def test_class_writeback(tmp_path, body, stable):
+    ns = {}
+    exec(BOOK + body, ns)
+    assert ns['answer'] == 31
+    g, _, _ = build(tmp_path, BOOK + body)
+    _, rows, edges = bindings(g)
+    assert (rows, edges) == (([('bound', {0: 'title'})], [('31', 'title')]) if stable else
+                             ([('unknown', {})], []))
