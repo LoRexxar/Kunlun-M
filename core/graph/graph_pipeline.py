@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 20,  # 声明与默认表达式凭据
+    "python": 21,  # 回调捕获与分支身份
     "go": 1,
     "c": 1,
     "cpp": 1,

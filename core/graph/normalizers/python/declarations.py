@@ -76,21 +76,8 @@ class _Writes(ast.NodeVisitor):
         self.counts = Counter()
         self.globals = set()
         self.nonlocals = set()
-        self.events = []
         for stmt in statements:
             self.visit(stmt)
-
-    def visit_Call(self, node):
-        self.generic_visit(node)
-        self.events.append(node)
-
-    def visit_Assign(self, node):
-        self.generic_visit(node)
-        self.events.append(node)
-
-    def visit_Return(self, node):
-        self.generic_visit(node)
-        self.events.append(node)
 
     def visit_Global(self, node):
         self.globals.update(node.names)
@@ -112,7 +99,6 @@ class _Writes(ast.NodeVisitor):
         self.counts[node.name] += 1
         for expr in node.decorator_list:
             self.visit(expr)
-        self.events.append(node)
 
     def visit_FunctionDef(self, node):
         self.decorated(node)
@@ -151,7 +137,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     effects = {}
     members = {}
     active = set()
-    captures = {}
+
+    class Function:
+        """每次定义产生独立值。默认值在定义时固定，自由变量在调用时取。"""
+        def __init__(self, node, defaults, closure):
+            self.node = node
+            self.defaults = defaults
+            self.closure = closure
 
     class Scope(ast.NodeVisitor):
         def __init__(self, names, deferred, locals_=frozenset()):
@@ -162,11 +154,16 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.invalidated = set()
             self.private = set()
             self.results = {}
+            self.replaying = False
+            self.returned = []
+
 
         def fork(self):
             child = Scope(self.names.copy(), self.deferred, self.locals)
             child.class_outer = self.class_outer
             child.private = self.private.copy()
+            child.replaying = self.replaying
+            child.returned = self.returned
             return child
 
         def invalidate(self, names):
@@ -183,16 +180,20 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             return scope
 
         def kind(self, expr):
+            if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
+                return ('truth', bool(expr.value))
+            if isinstance(expr, ast.NamedExpr):
+                return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
             if isinstance(expr, ast.Attribute):
                 owner = self.kind(expr.value)
                 if owner == 'builtins' and expr.attr in descriptors:
                     return expr.attr
-                if isinstance(owner, tuple):
+                if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
                     member = members.get(owner[1], {}).get(expr.attr)
-                    if member in effects and owner[0] == 'instance':
-                        return ('bound', member)
+                    if isinstance(member, Function) and owner[0] == 'instance':
+                        return ('bound', member, owner)
                     return member
             if isinstance(expr, ast.Call):
                 return self.results.get(expr, 'unknown')
@@ -200,72 +201,69 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         def visit_Call(self, node):
             self.visit(node.func)
-            if isinstance(node.func, ast.Attribute):
+            if not self.replaying and isinstance(node.func, ast.Attribute):
                 owner = self.kind(node.func.value)
                 result[node] = (owner[0] if isinstance(owner, tuple)
                                 and owner[0] in ('class', 'instance') else 'unknown')
             callee = self.kind(node.func)
-            for arg in (*node.args, *node.keywords):
+            args, named = [], {}
+            for arg in node.args:
                 self.visit(arg)
-            self.call(node, callee)
-
-        def call(self, node, callee):
-            args = [self.kind(arg) for arg in node.args]
-            named = {kw.arg: self.kind(kw.value) for kw in node.keywords if kw.arg}
+                args.append(self.kind(arg))
+            for kw in node.keywords:
+                self.visit(kw.value)
+                if kw.arg:
+                    named[kw.arg] = self.kind(kw.value)
             self.results[node] = self.apply_effects(callee, args, named)
 
-        def replay(self, writes):
-            # 只回放身份相关的语法事件，不执行源码。赋给局部名字本身不产生调用。
-            returns = []
-            for event in writes.events:
-                if isinstance(event, ast.Call):
-                    self.call(event, self.kind(event.func))
-                elif isinstance(event, ast.Assign):
-                    for target in event.targets:
-                        if isinstance(target, ast.Name):
-                            self.names[target.id] = self.kind(event.value)
-                elif isinstance(event, ast.Return):
-                    returns.append(self.kind(event.value))
-                else:
-                    value = event
-                    for expr in reversed(event.decorator_list):
-                        value = self.apply_effects(self.kind(expr), [value])
-                    self.names[event.name] = value
-            return returns
+        def visit_Return(self, node):
+            if node.value is not None:
+                self.visit(node.value)
+            self.returned.append(self.kind(node.value))
 
         def apply_effects(self, callee, args=(), named=None):
+            if isinstance(callee, frozenset):
+                # 互斥出口可以给同一个名字留下多个调用目标。
+                outcomes = set()
+                for possible in callee:
+                    child = self.fork()
+                    outcomes.add(child.apply_effects(possible, args, named))
+                    self.invalidate(child.invalidated)
+                return outcomes.pop() if len(outcomes) == 1 else 'unknown'
             if isinstance(callee, tuple):
                 if callee[0] == 'class':
                     return ('instance', callee[1])
                 if callee[0] == 'bound':
+                    args = [callee[2], *args]
                     callee = callee[1]
-                    args = ['unknown', *args]
-            if not isinstance(callee, (ast.FunctionDef, ast.AsyncFunctionDef)) or callee in active:
+            if not isinstance(callee, Function) or callee.node in active:
                 return 'unknown'
-            if callee not in effects:
-                effects[callee] = _Writes(callee.body)
-            writes = effects[callee]
-            active.add(callee)
+            node = callee.node
+            writes = effects[node]
+            params = [*node.args.posonlyargs, *node.args.args]
+            local = set(writes.counts) - writes.globals - writes.nonlocals
+            local.update(a.arg for a in (*params, *node.args.kwonlyargs))
+            env = self.free().names.copy()
+            if callee.closure is not None:
+                for key in callee.closure.locals:
+                    env[key] = callee.closure.names.get(key, 'unknown')
+            for key in local:
+                env.pop(key, None)
+            env.update(callee.defaults)
+            env.update((a.arg, v) for a, v in zip(params, args))
+            env.update(named or {})
+            frame = Scope(env, [], local)
+            frame.replaying = True
+            active.add(node)
             try:
-                params = [*callee.args.posonlyargs, *callee.args.args]
-                local = set(writes.counts) - writes.globals - writes.nonlocals
-                local.update(a.arg for a in (*params, *callee.args.kwonlyargs))
-                env = {k: v for k, v in self.free().names.items() if k not in local}
-                env.update(captures.get(callee, {}))
-                env.update((a.arg, v) for a, v in zip(params, args))
-                env.update(named or {})
-                frame = Scope(env, [], self.locals)
-                returned = frame.replay(writes)
+                frame.body(node.body)
                 invalid = (writes.globals - self.locals) | writes.nonlocals
                 self.invalidate(invalid.intersection(writes.counts) | frame.invalidated)
-                if len(returned) == 1 and isinstance(callee.body[-1], ast.Return):
-                    value = returned[0]
-                    if isinstance(value, ast.FunctionDef) and value in callee.body:
-                        captures[value] = {k: env[k] for k in local if k in env and env[k] is not value}
-                    return value
+                if len(frame.returned) == 1 and isinstance(node.body[-1], ast.Return):
+                    return frame.returned[0]
                 return 'unknown'
             finally:
-                active.remove(callee)
+                active.remove(node)
 
         def visit_ListComp(self, node):
             first = node.generators[0]
@@ -277,7 +275,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 self.deferred.append((node, free.names.copy(), kinds))
                 # 消费时点未知。即使生成器交给其他函数，也不能在外围断言旧身份。
                 pending = free.fork()
-                pending.backedge([node])
+                pending.comprehension(node, kinds.copy())
                 self.invalidate(pending.invalidated)
             else:
                 local = free.fork()
@@ -295,7 +293,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             # 每轮目标和显式赋值随后仍按执行顺序建立自己的身份。
             writes = _Writes(expressions)
             preview = self.fork()
-            preview.replay(writes)
+            preview.replaying = True
+            preview.body(expressions)
             self.invalidate(preview.invalidated | set(writes.counts))
 
         def comprehension(self, node, kinds):
@@ -357,41 +356,46 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         def visit_FunctionDef(self, node):
             values = self.decorators(node)
-            if methods is not None and values:
+            if not self.replaying and methods is not None and values:
                 kind = values[0] if len(values) == 1 else None
                 methods[node] = kind if kind in descriptors else 'unknown'
-            self.defaults(node.args)
-            effects[node] = _Writes(node.body)
-            self.names[node.name] = self.apply_decorators(values, node)
+            defaults = self.defaults(node.args)
+            if node not in effects:
+                effects[node] = _Writes(node.body)
+            value = Function(node, defaults, self if self.replaying and self.locals else None)
+            self.names[node.name] = self.apply_decorators(values, value)
             self.deferred.append(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def defaults(self, args):
-            for expr in (*args.defaults, *args.kw_defaults):
-                if expr is not None:
-                    self.visit(expr)
+            values = {}
+            for param in declarations(args):
+                if param.default is not None:
+                    self.visit(param.default)
+                    values[param.arg.arg] = self.kind(param.default)
+            return values
 
         def visit_Lambda(self, node):
             self.defaults(node.args)
             self.deferred.append(node)
 
         def visit_Assign(self, node):
+            if node.value is None:
+                return
             self.visit(node.value)
-            kind = self.kind(node.value)
-            for target in node.targets:
+            value = self.kind(node.value)
+            if isinstance(node, ast.NamedExpr):
+                self.results[node] = value
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
                     if self.class_outer is not None:
                         self.private.add(target.id)
-                    self.names[target.id] = kind
+                    self.names[target.id] = value
                 else:
                     self.visit(target)
 
-        def visit_AnnAssign(self, node):
-            if node.value:
-                self.visit(node.value)
-                if isinstance(node.target, ast.Name):
-                    self.names[node.target.id] = self.kind(node.value)
+        visit_AnnAssign = visit_NamedExpr = visit_Assign
 
         def visit_Name(self, node):
             if not isinstance(node.ctx, ast.Load):
@@ -418,18 +422,44 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         self.names.pop(name)
             self.generic_visit(node)
 
+        def visit_IfExp(self, node):
+            self.visit(node.test)
+            test = self.kind(node.test)
+            if isinstance(test, tuple) and test[0] == 'truth':
+                self.visit(node.body if test[1] else node.orelse)
+                return
+            for expr in (node.body, node.orelse):
+                child = self.fork()
+                child.visit(expr)
+                self.invalidate(child.invalidated | set(_Writes([expr]).counts))
+
+        def visit_BoolOp(self, node):
+            self.visit(node.values[0])
+            for expr in node.values[1:]:
+                child = self.fork()
+                child.visit(expr)
+                self.invalidate(child.invalidated | set(_Writes([expr]).counts))
+
         def branch(self, stmt):
             self.visit(stmt.test)
+            test = self.kind(stmt.test)
+            if isinstance(test, tuple) and test[0] == 'truth':
+                return self.body(stmt.body if test[1] else stmt.orelse)
             exits = []
             for arm in (stmt.body, stmt.orelse):
                 child = self.fork()
                 if child.body(arm):
-                    self.invalidated.update(child.invalidated)
                     exits.append(child.names)
+                self.invalidated.update(child.invalidated)
             if not exits:
                 return False
-            self.names = {key: value for key, value in exits[0].items()
-                          if all(other.get(key) == value for other in exits[1:])}
+            self.names = {}
+            for key in set().union(*exits):
+                options = set()
+                for branch in exits:
+                    value = branch.get(key, 'unknown')
+                    options.update(value if isinstance(value, frozenset) else [value])
+                self.names[key] = options.pop() if len(options) == 1 else frozenset(options)
             return True
 
         def body(self, statements):
