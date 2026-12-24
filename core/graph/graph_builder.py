@@ -8,7 +8,27 @@ from __future__ import annotations
 
 from typing import Any
 
-__all__ = ["AstGraphBuilder"]
+__all__ = ["AstGraphBuilder", "GraphStructureError"]
+
+
+class GraphStructureError(ValueError):
+    """边序号从零开始，端点保留出错时的局部值。"""
+
+    def __init__(self, path, index, edge, field, reason):
+        self.detail = dict(file=path, edge_index=index, source=edge.get("source"),
+                           target=edge.get("target"), field=field, reason=reason)
+        super().__init__(f"{path} 边 {index} {field}={edge.get(field)!r} ({reason})")
+
+
+def _check_edge(edge, count, index, path):
+    for key in ("source", "target"):
+        value = edge.get(key)
+        if type(value) is not int:
+            reason = "invalid_type" if key in edge else "missing"
+            raise GraphStructureError(path, index, edge, key, reason)
+        if not 0 <= value < count:
+            raise GraphStructureError(path, index, edge, key, "out_of_range")
+
 
 
 # ---------------------------------------------------------------------------
@@ -49,29 +69,26 @@ class AstGraphBuilder:
         """
         offset = self._node_offset
 
-        # File node becomes the first node for this file
-        self._nodes.append(file_node)
-        # Offset for child nodes: file_node is at `offset`, so child
-        # source/target values (0-based relative to file_node) need +offset
-        # 为子节点注入文件路径（供 scan 链路展示使用）
-        # 从 file_node 的 attrs.location 属性获取
-        file_loc = file_node.get("attrs", {}).get("location", "")
-        if file_loc:
-            for node in nodes:
-                if "attrs" not in node or not isinstance(node["attrs"], dict):
-                    node["attrs"] = {}
-                if "file_path" not in node["attrs"]:
-                    node["attrs"]["file_path"] = file_loc
-        self._nodes.extend(nodes)
+        location = file_node.get("attrs", {}).get("location", "")
+        path = location or file_node.get("name", "")
+        count = len(nodes) + 1
+        for index, edge in enumerate(edges):
+            _check_edge(edge, count, index, path)
 
-        # Remap edge source/target to global indices
-        for edge in edges:
-            edge["source"] = edge.get("source", 0) + offset
-            edge["target"] = edge.get("target", 0) + offset
-        self._edges.extend(edges)
-
-        # Update offset for next file
-        self._node_offset = len(self._nodes)
+        # 所有可能失败的转换都在追加前完成，仅复制需要改写的记录。
+        prepared = [file_node]
+        for node in nodes:
+            attrs = node.get("attrs")
+            if location and (not isinstance(attrs, dict) or "file_path" not in attrs):
+                attrs = attrs.copy() if isinstance(attrs, dict) else {}
+                attrs["file_path"] = location
+                node = dict(node, attrs=attrs)
+            prepared.append(node)
+        remapped = [dict(edge, source=edge["source"] + offset, target=edge["target"] + offset)
+                    for edge in edges]
+        self._nodes.extend(prepared)
+        self._edges.extend(remapped)
+        self._node_offset += count
 
     def build(self) -> Any:
         """Build the final igraph Graph from accumulated nodes and edges.
@@ -149,12 +166,9 @@ class AstGraphBuilder:
             e_list: list[tuple[int, int]] = []
             e_attrs: dict[str, list] = {k: [] for k in edge_attr_keys}
 
-            for e in self._edges:
-                src = e.get("source", 0)
-                tgt = e.get("target", 0)
-                if src >= n_count or tgt >= n_count:
-                    continue
-                e_list.append((src, tgt))
+            for index, e in enumerate(self._edges):
+                _check_edge(e, n_count, index, "全图")
+                e_list.append((e["source"], e["target"]))
 
                 e_extra = dict(e.get("attrs", {}))
                 for k in edge_attr_keys:
@@ -167,21 +181,19 @@ class AstGraphBuilder:
 
         # Release accumulated node/edge dicts — igraph now holds all data in C.
         # Keeping these alive until builder is GC'd wastes ~50MB on large graphs.
-        self._nodes = None
-        self._edges = None
-        self._node_offset = 0
+        self.clear()
 
         return g
 
     @property
     def node_count(self) -> int:
         """Number of accumulated nodes (including file nodes)."""
-        return len(self._nodes) if self._nodes is not None else 0
+        return len(self._nodes)
 
     @property
     def edge_count(self) -> int:
         """Number of accumulated edges."""
-        return len(self._edges) if self._edges is not None else 0
+        return len(self._edges)
 
     def clear(self) -> None:
         """Reset the builder, discarding all accumulated nodes and edges."""

@@ -48,6 +48,8 @@ _GRAPH_BUILD_VERSIONS = {
     "lua": 1,
 }
 _DEFAULT_GRAPH_BUILD_VERSION = 1
+# 跨语言的局部端点校验凭据，与语言输出语义版本分别演进。
+_STRUCTURE_VERSION = 1
 # 兼容旧属性名，值来自同一份构建兼容版本表。
 _PHP_OUTPUT_VERSION = _GRAPH_BUILD_VERSIONS["php"]
 
@@ -391,7 +393,7 @@ def build_ast_graph(
         logger.warning("[GraphPipeline] igraph not installed, skip graph building")
         return ig.Graph(directed=True)
 
-    from core.graph.graph_builder import AstGraphBuilder
+    from core.graph.graph_builder import AstGraphBuilder, GraphStructureError
 
     # 未指定 db_path 但有 scan_id → 使用 workspace 共享 DB
     if db_path is None and scan_id:
@@ -399,6 +401,16 @@ def build_ast_graph(
         db_path = get_workspace_db()
 
     builder = AstGraphBuilder()
+    structure_errors = []
+
+    def append_file(path, result):
+        try:
+            builder.add_file(*result)
+        except GraphStructureError as exc:
+            structure_errors.append(dict(exc.detail, file=path))
+            logger.warning("[GraphPipeline] %s 局部结构错误 %s", path, exc)
+            return False
+        return True
 
     # 语言 → Normalizer 缓存，避免反复查询 registry
     normalizer_cache: dict[str, object] = {}
@@ -540,8 +552,9 @@ def build_ast_graph(
                             skipped_empty_ast += 1
                             continue
 
-                        file_node, nodes, edges = result
-                        builder.add_file(file_node, nodes, edges)
+                        if not append_file(abs_filepath, result):
+                            errors += 1
+                            continue
                         processed_count += 1
                         completed += 1
                         if detected_lang == 'php':
@@ -615,8 +628,9 @@ def build_ast_graph(
                     skipped_empty_ast += 1
                     continue
 
-                file_node, nodes, edges = result
-                builder.add_file(file_node, nodes, edges)
+                if not append_file(filepath, result):
+                    errors += 1
+                    continue
                 processed_count += 1
                 if language in _CODE_EXT_MAP and (language != 'php' or php_ok):
                     completed += 1
@@ -635,6 +649,8 @@ def build_ast_graph(
     # 仅构建时写入覆盖凭据，转存旧图不能补签。
     graph["applicable_files"] = applicable
     graph["incomplete_files"] = applicable - completed
+    graph["structure_version"] = _STRUCTURE_VERSION
+    graph["structure_errors"] = structure_errors
     graph["edges_complete"] = False
     # 仅新建图标记版本。缓存转存不能给旧图补标，普通 PHP 文件也无需出现特定语法。
     built_languages = sorted({lang for lang, cls in normalizer_cache.items() if cls is not None})
@@ -682,7 +698,7 @@ def build_ast_graph(
 
     # ── 可选持久化 ──
 
-    if graph_dir and processed_count > 0:
+    if graph_dir and (processed_count or structure_errors):
         try:
             from core.graph.graph_io import AstGraphIO
             io = AstGraphIO(graph_dir)
@@ -707,8 +723,10 @@ def build_ast_graph(
             file_hash.ensure_tables()
 
             if pretreatment is not None:
-                # Legacy path: iterate pretreatment.pre_result
+                rejected = {error["file"] for error in structure_errors}
                 for filepath, file_data in pretreatment.pre_result.items():
+                    if filepath in rejected:
+                        continue
                     language = file_data.get("language", "")
                     norm_cls = normalizer_cache.get(language)
                     if norm_cls is None:
@@ -740,7 +758,7 @@ def build_ast_graph(
             logger.warning("[GraphPipeline] Failed to update SQLite index: %s", e)
 
     # 保存图到 workspace/<scan_id>/
-    if graph.vcount() > 0 and scan_id:
+    if (graph.vcount() or structure_errors) and scan_id:
         try:
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
             if input_digest is None and files:
@@ -776,10 +794,16 @@ def graph_build_issue(graph):
     for key in ("applicable_files", "incomplete_files"):
         if key not in attrs or type(graph[key]) is not int or graph[key] < 0:
             return "graph_coverage_unknown"
+    if "structure_errors" in attrs and graph["structure_errors"]:
+        return "structure_invalid"
     if graph["incomplete_files"]:
         return "parse_incomplete"
     if "edges_complete" not in attrs or graph["edges_complete"] is not True:
         return "edges_incomplete"
+    if ("structure_version" not in attrs or type(graph["structure_version"]) is not int
+            or graph["structure_version"] != _STRUCTURE_VERSION
+            or "structure_errors" not in attrs or graph["structure_errors"] != []):
+        return "structure_unverified"
     return None
 
 
