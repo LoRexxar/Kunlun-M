@@ -775,3 +775,39 @@ def test_callback_stable(tmp_path, action):
     assert (method, rows) == ('instance', [('bound', {0: 'self', 1: 'title'})])
     assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
 
+
+
+@pytest.mark.parametrize('write', [False, True])
+def test_callback_replay_count(write):
+    import sys
+    from core.graph.normalizers.python import declarations as decl
+    counts = []
+    for depth in (10, 12):
+        source = WRITER + 'def layer0():' + ('take()' if write else 'pass') + '\n'
+        source += ''.join(f'def layer{i}():\n layer{i-1}()\n layer{i-1}()\n' for i in range(1, depth + 1))
+        tree = ast.parse(source + f'layer{depth}()\nR.show(31)')
+        count = 0
+
+        def observe(frame, event, arg):
+            nonlocal count
+            if event == 'call' and frame.f_code.co_name == 'apply_effects' and frame.f_globals is vars(decl):
+                count += 1
+
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(observe)
+            result = decl.receiver_kinds(tree)
+        finally:
+            sys.setprofile(previous)
+        assert result[tree.body[-1].value] == ('unknown' if write else 'class')
+        counts.append(count)
+    assert 0 < counts[1] < min(1000, 2 * counts[0]), counts
+
+
+def test_callback_replay_arguments():
+    from core.graph.normalizers.python.declarations import receiver_kinds
+    tree = ast.parse(WRITER + 'def noop():pass\ndef repeat(fn):\n repeat(fn)\n fn()\n'
+                     'repeat(noop)\nR.show(Book(),31)\nrepeat(take)\nR.show(31)')
+    result = receiver_kinds(tree)
+    assert [result[tree.body[i].value] for i in (-3, -1)] == ['class', 'unknown']
+
