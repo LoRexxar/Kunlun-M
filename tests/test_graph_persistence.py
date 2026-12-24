@@ -248,3 +248,40 @@ def test_unknown_reason(tmp_path):
     assert 'semantic_unknowns' in g.attributes()
     assert g['semantic_unknowns'] == {'dynamic_key': 1}
     assert load(args)[0]['semantic_unknowns'] == g['semantic_unknowns']
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_cross_file_endpoint(tmp_path, lang):
+    args = inputs(tmp_path, lang, True)
+    g = pipeline.build_ast_graph(**args)
+    role = 'default' if lang == 'python' else 'key'
+    a, b = [e for e in g.es if e['label'] == 'ast' and e['role'] == role][::1 if lang == 'python' else 3]
+    # 全局端点合法，但首文件关系改指另一文件。使用新哈希正常保存。
+    source, target, attrs = a.source, b.target, a.attributes()
+    g.delete_edges([a.index])
+    g.add_edge(source, target, **attrs)
+    save(g, args, 714)
+    assert AstGraphIO(workspace.get_scan_dir(714)).load() is not None
+    cached, info = load(args)
+    assert cached is None and info['reason'] == 'structure_invalid'
+    assert info['structure_errors'][0]['reason'] == 'cross_file_endpoint'
+
+
+@pytest.mark.parametrize('kind', ['callee', 'parameter', 'types', 'argument_kind'])
+def test_missing_evidence(tmp_path, kind):
+    args = inputs(tmp_path, 'python')
+    g = pipeline.build_ast_graph(**args)
+    if kind == 'types':
+        del g.es['_semantic_types']
+    elif kind == 'argument_kind':
+        next(e for e in g.es if e['role'] == 'arg')['arg_kind'] = ''
+    else:
+        if kind == 'parameter':
+            edge = next(e for e in g.es if e['label'] == 'own' and g.vs[e.target]['name'] == 'qty')
+        else:
+            edge = next(e for e in g.es if e['role'] == 'callee')
+        g.delete_edges([edge.index])
+    save(g, args, 715)
+    hit, info = load(args)
+    assert hit is None and info['reason'] == 'structure_invalid'
+    assert info['structure_errors'][0]['file'] == args['files'][0][1]['list'][0]
