@@ -77,6 +77,8 @@ def test_books(tmp_path):
     print('完整图碰撞', collisions)
     assert graphs['0-0'] != graphs['0-1']
     assert graphs['10-0'] != graphs['10-1']
+    assert graphs['2-0'] != graphs['2-1']
+    assert graphs['3-0'] != graphs['3-1']
     assert set(collisions) <= {0, 2, 3, 10}
     a, b = (json.loads(graphs[f'1-{i}']) for i in range(2))
     print('比较差异', [(x, y) for x, y in zip(a['节点'], b['节点']) if x != y])
