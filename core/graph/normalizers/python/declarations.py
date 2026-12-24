@@ -230,7 +230,19 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 return {self.kind(item) for item in expr.elts}
             return set()
 
+        def backedge(self, expressions):
+            # 下一轮可见前一轮任一调用的写回。只撤销可能变化的名字，
+            # 每轮目标和显式赋值随后仍按执行顺序建立自己的身份。
+            calls = _Writes(expressions).calls
+            for callee in {self.names.get(name) for name in calls}:
+                self.apply_effects(callee)
+
         def comprehension(self, node, kinds):
+            # 第一项迭代对象在外层已求值，不属于重复执行的部分。
+            repeated = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+            repeated.extend(node.generators[0].ifs)
+            repeated.extend(node.generators[1:])
+            self.backedge(repeated)
             for gen in node.generators:
                 if gen is not node.generators[0]:
                     self.visit(gen.iter)
@@ -373,7 +385,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     # 并独立保留段内的直接赋值，不传播到其他出口。
                     if isinstance(stmt, (ast.For, ast.AsyncFor)):
                         self.visit(stmt.iter)
+                        kinds = self.iter_kinds(stmt.iter)
+                        self.backedge(stmt.body)
                     elif isinstance(stmt, ast.While):
+                        self.backedge([stmt.test, *stmt.body])
                         self.visit(stmt.test)
                     elif isinstance(stmt, ast.Match):
                         self.visit(stmt.subject)
@@ -391,6 +406,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     for arm in arms:
                         if arm:
                             child = self.fork()
+                            if (isinstance(stmt, ast.For) and arm is stmt.body
+                                    and isinstance(stmt.target, ast.Name) and len(kinds) == 1):
+                                child.names[stmt.target.id] = next(iter(kinds))
                             child.body(arm)
                             self.invalidate(child.invalidated)
                 else:
