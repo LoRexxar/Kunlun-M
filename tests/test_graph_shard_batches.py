@@ -19,6 +19,7 @@ class GraphShardBatchTests(TestCase):
         self.pk = self.task.pk
         self.receipts = {}
         self.between = []
+        self.aggregate = []
 
     def run_languages(self, data, *, fail=None, probe=False):
         # 保留实际 CLI 循环、生产登记、分片写入、汇总及结算。屏蔽所有扫描和文件操作。
@@ -45,6 +46,7 @@ class GraphShardBatchTests(TestCase):
             item.status.return_value = {}
             def receipt(*args):
                 if args:
+                    self.aggregate.append(args[0])
                     return
                 # 已退出本片生产者，尚未进入下一个分片。
                 if probe:
@@ -135,3 +137,52 @@ class GraphShardBatchTests(TestCase):
         self.assertFalse(TaskResultStage.objects.filter(published=True).exists())
         self.run_languages(data)
         self.assert_published(data)
+
+    def assert_conflict(self, changed):
+        before = list(TaskResultStage.objects.order_by('pk').values())
+        receipts = list(self.aggregate)
+        with self.assertRaisesRegex(RuntimeError, '冲突'):
+            self.run_languages(changed)
+        self.assertEqual(receipts, self.aggregate)
+        self.assertEqual(before, list(TaskResultStage.objects.order_by('pk').values()))
+        self.assertEqual(life.settle_success(self.pk).outcome, 'batch_pending')
+        self.assertFalse(ScanResultTask.objects.exists())
+        self.assertFalse(TaintChain.objects.exists())
+
+    def test_complete_roster_includes_empty_language(self):
+        data = {'甲': ['一', '二'], '乙': ['三'], '丙': []}
+        self.run_languages(data)
+        self.assertEqual(self.aggregate[-1]['code'], 1001)
+        for changed in ({'甲': data['甲']}, dict(data, 丁=[]),
+                        {'甲': data['甲'], '乙': data['乙']}, {}, dict(data, **{' 甲 ': []})):
+            with self.subTest(changed=changed):
+                self.assert_conflict(changed)
+        self.run_languages(dict(reversed(list(data.items()))))
+        self.assertEqual(len(self.aggregate[-1]['result']['vulnerabilities']), 3)
+        self.assert_published(data)
+
+    def test_normalized_duplicate_on_first_call(self):
+        self.assert_conflict({'ABC': [], ' abc ': []})
+        self.assertFalse(TaskWriteBatch.objects.exclude(producer='start').exists())
+
+    def test_failed_round_keeps_roster(self):
+        data = {'甲': ['一'], '乙': []}
+        with self.assertRaisesRegex(RuntimeError, '模拟'):
+            self.run_languages(data, fail='甲')
+        self.assert_conflict({'甲': ['一']})
+        self.run_languages({'乙': [], '甲': ['一']})
+        self.assert_published(data)
+
+    def test_legacy_group_without_roster_is_not_complete(self):
+        from web.write_batches import digest
+        TaskWriteBatch.objects.create(task_id=self.pk, producer='start', batch_key='all',
+                                      expected_rows=0, payload_digest=digest([]), state='READY')
+        self.assertEqual(life.settle_success(self.pk).outcome, 'batch_pending')
+        self.assert_conflict({'甲': []})
+
+    def test_standalone_producer_does_not_need_round(self):
+        @producing
+        def scan(a_sid, language):
+            return True
+        self.assertTrue(scan(self.pk, ['甲']))
+        self.assertTrue(life.settle_success(self.pk).ok)
