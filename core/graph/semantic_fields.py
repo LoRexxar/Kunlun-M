@@ -20,11 +20,12 @@ def encode_types(attrs):
     return json.dumps(tags, sort_keys=True, separators=(',', ':'))
 
 
-def decode_field(attrs, name):
+def decode_field(attrs, name, *, decode_types=None):
     """缺清单的历史记录只能展示旧值，不能由字符串推测其存在性或原类型。"""
     raw = attrs.get(name)
     try:
-        tags = json.loads(attrs[TYPES])
+        encoded = attrs[TYPES]
+        tags = decode_types(encoded) if decode_types and isinstance(encoded, str) else json.loads(encoded)
         if not isinstance(tags, dict):
             raise ValueError
         if name not in tags:

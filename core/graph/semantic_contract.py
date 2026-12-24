@@ -1,6 +1,7 @@
 """Python 与 PHP 已声明结构的局部约束。组图和缓存读取使用相同的基数与序号检查。"""
 import ast
 from collections import defaultdict
+from functools import lru_cache
 import json
 
 from core.graph.semantic_fields import decode_field
@@ -85,17 +86,16 @@ def _sequence_errors(members):
         done.update(active)
 
 
-def _validate(path, index, node, links, stored, owners, target_node, claimed):
-    from core.graph.graph_builder import GraphStructureError
-
+def _validate(path, index, node, links, decode_types, owners, target_node, claimed):
     def fail(field, reason, link=None):
+        from core.graph.graph_builder import GraphStructureError
         pos, edge = link if link is not None else (None, {'source': index})
         raise GraphStructureError(path, pos, edge, field, reason)
 
     def value(data, key, link=None):
-        if not stored:
+        if decode_types is None:
             return data.get(key)
-        decoded = decode_field(data, key)
+        decoded = decode_field(data, key, decode_types=decode_types)
         if not decoded.exact or not decoded.present:
             fail(key, 'missing_evidence', link)
         return decoded.value
@@ -132,7 +132,7 @@ def _validate(path, index, node, links, stored, owners, target_node, claimed):
             role = data.get('role')
             if type(role) is not str or not role:
                 fail('role', 'missing_role', link)
-            if stored:
+            if decode_types is not None:
                 value(data, 'role', link)
             roles[role].append(link)
 
@@ -286,7 +286,7 @@ def validate_file(path, nodes, edges):
     for i, node in enumerate(nodes):
         data = {**node.get('attrs', {}), **node}
         links = grouped.get(i, ())
-        _validate(path, i, data, links, False,
+        _validate(path, i, data, links, None,
                   owners.get(i, 0), nodes.__getitem__, claimed)
         if language == 'python' and is_sequence(data):
             members.extend((path, pos, e) for pos, e in links if e.get('role') == 'value')
@@ -308,11 +308,16 @@ def stored_errors(graph):
     if not {'language', 'label'} <= set(graph.vs.attributes()) or (
             graph.ecount() and 'label' not in graph.es.attributes()):
         return [dict(file='', field='label', reason='missing_evidence')]
+    # 类型清单仅在本轮复用。属性值、端点和归属仍从当前图逐条核验。
+    decode_types = lru_cache(maxsize=256)(json.loads)
+    vertices = graph.vs
+    labels = vertices['label']
+    paths = vertices['file_path'] if 'file_path' in vertices.attributes() else None
     errors = []
     claimed = set()
     unowned = []
     members = []
-    for vertex in graph.vs:
+    for vertex in vertices:
         lang = vertex['language']
         if lang not in ('python', 'php'):
             continue
@@ -322,7 +327,7 @@ def stored_errors(graph):
             # 某个根若提前校验失败，后续位置尚未登记。用实际入边确认孤立项。
             if vertex.index not in claimed and not any(
                     e['label'] == 'ast' and e.attributes().get('role') == 'item'
-                    and graph.vs[e.source]['language'] == 'php' for e in vertex.in_edges()):
+                    and vertices[e.source]['language'] == 'php' for e in vertex.in_edges()):
                 unowned.append((vertex.index, path))
         links = []
         try:
@@ -332,15 +337,18 @@ def stored_errors(graph):
             for edge in vertex.out_edges():
                 if edge['label'] not in ('ast', 'own'):
                     continue
-                target = graph.vs[edge.target]
-                if node.get('file_path') and target['file_path'] != path:
+                target = edge.target
+                if node.get('file_path') and paths[target] != path:
                     raise GraphStructureError(path, edge.index, dict(source=edge.source, target=edge.target),
                                               'target', 'cross_file_endpoint')
-                if edge['label'] == 'ast' or (lang == 'python' and target['label'] == 'parameter'):
-                    links.append((edge.index, dict(edge.attributes(), source=edge.source, target=edge.target)))
+                if edge['label'] == 'ast' or (lang == 'python' and labels[target] == 'parameter'):
+                    data = edge.attributes()
+                    data['source'] = vertex.index
+                    data['target'] = target
+                    links.append((edge.index, data))
             if lang == 'python' and is_sequence(node):
                 members.extend((path, pos, e) for pos, e in links if e.get('role') == 'value')
-            _validate(path, vertex.index, node, links, True, owners, graph.vs.__getitem__, claimed)
+            _validate(path, vertex.index, node, links, decode_types, owners, vertices.__getitem__, claimed)
         except GraphStructureError as exc:
             errors.append(exc.detail)
     for i, path in unowned:
