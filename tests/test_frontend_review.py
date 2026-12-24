@@ -470,3 +470,62 @@ def test_repeated_effects(tmp_path, body, exact):
     _, rows, edges = bindings(g)
     assert (rows, edges) == (([('bound', {0: 'title'})], [('31', 'title')]) if exact else
                              ([('unknown', {})], []))
+
+
+@pytest.mark.parametrize('language', ['python', 'php', 'java'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_files_only(tmp_path, language, reverse):
+    a, b = tmp_path / 'a.txt', tmp_path / 'b.txt'
+    for path in (a, b):
+        path.write_text('books')
+    target = str(tmp_path)
+    empty = [('.txt', {'list': []})]
+    assert pipeline.scan_input_digest(target, empty) is None
+    g = pipeline.build_ast_graph(files=empty, language=[language], target_directory=target)
+    assert not g.vcount() and not g.ecount() and not pipeline.graph_build_issue(g)
+    tasks = iter(range(1901, 1910))
+    digests = []
+    for paths in ([a], [a, b]):
+        once = [('.txt', {'list': list(map(str, paths))})]
+        repeated = [('.txt', {'list': [p.name for p in reversed(paths)]}), *once]
+        previous = None
+        for files in ([repeated, once] if reverse else [once, repeated]):
+            task = next(tasks)
+            with ParseContext(target) as ctx, patch.object(pipeline, '_parse_source', side_effect=AssertionError):
+                digest = pipeline.scan_input_digest(target, files, ctx)
+                if previous:
+                    assert digest == previous[0]
+                    for _ in range(2):
+                        hot, info = pipeline.load_cached_graph(target, language, digest)
+                        print(language, info)
+                        assert info['scan_id'] == task - 1 and info['file_count'] == 0
+                        assert facts(hot) == previous[1]
+                g = pipeline.build_ast_graph(files=files, language=[language], target_directory=target,
+                                             parse_context=ctx, input_digest=digest, scan_id=task)
+                assert g['applicable_files'] == g['incomplete_files'] == 0 and not pipeline.graph_build_issue(g)
+                assert g.vs['name'] == [p.name for p in paths] and g.ecount() == 0
+                if previous:
+                    assert facts(g) == previous[1]
+                previous = digest, facts(g)
+        digests.append(digest)
+    assert digests[0] != digests[1]
+
+
+def test_ordered_java(tmp_path):
+    a, b = tmp_path / 'A.java', tmp_path / 'B.java'
+    for file in (a, b):
+        file.write_text('class Shelf { int price=12; }')
+    target = str(tmp_path)
+    digests = []
+    for task, items in enumerate(([b, a], [a, b], [a, a, b]), 1951):
+        files = [('.java', {'list': list(map(str, items))})]
+        digest = pipeline.scan_input_digest(target, files)
+        digests.append(digest)
+        g = pipeline.build_ast_graph(files=files, language=['java'], target_directory=target,
+                                     input_digest=digest, scan_id=task)
+        assert [v['location'] for v in g.vs if v['label'].lower() == 'file'] == list(map(str, dict.fromkeys(items)))
+        for _ in range(2):
+            hot, info = pipeline.load_cached_graph(target, 'java', digest)
+            assert info['scan_id'] == task and info['file_count'] == 2
+            assert facts(hot) == facts(g)
+    assert digests[0] != digests[1] == digests[2]
