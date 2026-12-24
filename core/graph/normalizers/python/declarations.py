@@ -242,6 +242,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child = self.free().fork()
             child.class_outer = self.free()
             child.private = set()
+            # 显式 global/nonlocal 赋值不在类命名空间落地。类体中的自由读取
+            # 和类定义后的外围读取都不能沿用旧身份，模块写入不覆盖函数局部。
+            writes = _Writes(node.body)
+            exported = (writes.globals - self.locals) | writes.nonlocals
+            child.invalidated.update(exported.intersection(writes.counts))
             child.body(node.body)
             self.invalidate(child.invalidated)
             self.names[node.name] = 'class'
