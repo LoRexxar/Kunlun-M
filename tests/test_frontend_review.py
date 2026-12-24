@@ -206,3 +206,46 @@ def test_identity(tmp_path, lang, reverse):
                  groups([a.name], [str(tmp_path / 'sub' / '..' / a.name)])], 1)
     two = check([groups([str(b), str(a)]), groups([str(a)], [str(b), a.name])], 2)
     assert one != two
+
+
+@pytest.mark.parametrize('fault', [
+    'default_self', 'default_other', 'default_share', 'default_swap', 'default_ok',
+    'value_share', 'value_swap', 'key_swap', 'meta_key', 'meta_value', 'value_ok'])
+def test_ownership(tmp_path, fault):
+    py = fault.startswith('default')
+    lang = 'python' if py else 'php'
+    code = ('def leaf(qty=7,other=7): return qty\nleaf()\n0<n<=5' if py else
+            "<?php $k=['red'=>11,'blue'=>22,'red'=>11];")
+    g, _, digest = build(tmp_path, code, lang)
+    role = 'default' if py else 'key' if fault == 'key_swap' else 'value'
+    links = [(e.index, e.source, e.target, e.attributes()) for e in g.es
+             if e['label'] == 'ast' and e['role'] == role]
+    a, b = links[:2]
+    size = g.vcount(), g.ecount()
+    if fault.startswith('meta'):
+        item = g.vs[a[1]]
+        data = json.loads(item['array_data'])
+        data[2 if fault == 'meta_key' else 4] = 'green' if fault == 'meta_key' else 99
+        item['array_data'] = json.dumps(data)
+    elif not fault.endswith('ok'):
+        target = a[1] if fault.endswith('self') else b[1] if fault.endswith('other') else b[2]
+        swap = fault.endswith('swap')
+        g.delete_edges([a[0], b[0]] if swap else [a[0]])
+        g.add_edge(a[1], target, **a[3])
+        if swap:
+            g.add_edge(b[1], a[2], **b[3])
+    assert (g.vcount(), g.ecount()) == size
+    before = facts(g)
+    pipeline.save_scan_graph(g, 1701, str(tmp_path), [lang], digest, 1)
+    history = AstGraphIO(workspace.get_scan_dir(1701)).load()
+    hot, info = pipeline.load_cached_graph(str(tmp_path), lang, digest)
+    result = (view.python_parameters(history, history.vs.find(label='function').index) if py else
+              view.php_array(history, history.vs.find(raw_type='Array').index))
+    print(fault, info, result.precision, result.reason)
+    assert facts(history) == before
+    if fault.endswith('ok'):
+        assert hot is not None and result.exact
+    else:
+        assert hot is None and info['reason'] == pipeline.graph_build_issue(g) == 'structure_invalid'
+        assert info['structure_errors'][0]['file'] and info['structure_errors'][0]['field']
+        assert not result.exact and result.reason
