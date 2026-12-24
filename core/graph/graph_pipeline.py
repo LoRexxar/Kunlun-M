@@ -38,7 +38,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 2,  # 形参种类、位置序号、定义时默认表达式及实参对应关系
+    "python": 3,  # 类与实例访问的接收者语义、仅限位置同名关键字归属
     "go": 1,
     "c": 1,
     "cpp": 1,

@@ -16,7 +16,7 @@ import os
 import re
 from typing import Any
 
-from .declarations import declarations, display
+from .declarations import declarations, display, receiver_kinds
 from core.graph.node_edge_schema import (
     NodeLabel,
     EdgeLabel,
@@ -398,6 +398,7 @@ class Normalizer:
         self._ambiguous_execute = set()
         self._key_types = {}
         self._module_imports = {}
+        self._receiver_kinds = receiver_kinds(ast_nodes) if isinstance(ast_nodes, ast.Module) else {}
         if isinstance(ast_nodes, ast.Module):
             self._bound_text_calls = _bound_text_calls(ast_nodes)
             self._key_types = _direct_imports(ast_nodes, {'opaque_keys.edx.keys.CourseKey'}, 'from_string')
@@ -2088,6 +2089,7 @@ class Normalizer:
                 "type": op_type,
                 "callee": callee_name,
                 "raw_type": "Call",
+                "receiver_kind": self._receiver_kinds.get(node, ""),
                 "argument_count": len(node.args) + len(node.keywords),
                 "unpacked": (any(isinstance(a, ast.Starred) for a in node.args)
                              or any(k.arg is None for k in node.keywords)),

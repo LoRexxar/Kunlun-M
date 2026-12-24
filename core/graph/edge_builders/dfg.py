@@ -1378,11 +1378,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if self._language == "python" and param_map and arg_children:
             from core.graph.normalizers.python.declarations import bind_call
 
-            # 接收者来自方法声明，不依赖首个形参是否恰好取名 self。
-            method = _vattr(self.graph.vs[resolved_vid], "method_kind", "")
+            # 构造入口隐式传入实例，点调用由声明和接收者的语法信息决定。
             params = [param_map[i] for i in sorted(param_map)]
-            receiver = (is_ctor_call or is_method_call) and method in ("instance", "classmethod")
-            _, param_map = bind_call(self.graph, vid, params, receiver=receiver)
+            _, param_map = bind_call(self.graph, vid, params, receiver=True if is_ctor_call else None)
         elif is_ctor_call:
             # Fix 96d: __init__'s param 0 is `self` and the call args
             # do NOT include the receiver — drop self and shift the
@@ -1427,6 +1425,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         if not self._java_type_compatible(arg_jt, param_jt):
                             logger.debug("[DFG] overload skip: arg java_type=%s → param java_type=%s (mismatch)", arg_jt, param_jt)
                             continue  # Skip: type mismatch → wrong overload
+                # 构造入口在别名阶段可能再次解析到同一声明，避免重复写入同一实参关系。
+                if self._language == "python" and is_ctor_call and any(
+                    edge.target == param_vid and edge["label"] == EdgeLabel.DFG.value
+                    and edge["type"] == DfgType.FORWARD_SLICE.value
+                    for edge in self.graph.vs[arg_vid].out_edges()
+                ):
+                    continue
                 self._add_dfg_edge(arg_vid, param_vid, DfgType.FORWARD_SLICE.value)
 
     def _resolve_overload(self, call_vid: int, resolved_vid: int) -> int:
