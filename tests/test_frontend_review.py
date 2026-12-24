@@ -752,7 +752,7 @@ def test_callback_effect(tmp_path, action, decorated):
     graph = build(tmp_path, text)[0]
     method, rows, edges = bindings(graph)
     assert method == ('unknown' if decorated else 'instance')
-    assert graph.vs.find(label='operator', name='show')['receiver_kind'] == ('instance' if decorated else 'unknown')
+    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == ('instance' if decorated else 'unknown')
     assert rows == [('unknown', {})] and edges == []
 
 
