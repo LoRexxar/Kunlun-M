@@ -21,6 +21,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import warnings
 from typing import TYPE_CHECKING
 
 from utils.log import logger
@@ -771,15 +772,10 @@ def build_ast_graph(
 
 
 def get_source_registries() -> dict:
-    """获取最近一次 build_ast_graph 收集的 source_registries。
-
-    Returns:
-        dict[str, SourceRegistry] — 语言 → SourceRegistry 实例。
-        调用后自动清空（一次性读取）。
-    """
-    result = dict(_last_source_registries)
-    _last_source_registries.clear()
-    return result
+    """已弃用，保留一个兼容周期。每次返回独立空字典，不提供构建状态。"""
+    warnings.warn("get_source_registries 已弃用，仅返回独立空字典",
+                  DeprecationWarning, stacklevel=2)
+    return {}
 
 
 # ---------------------------------------------------------------------------
