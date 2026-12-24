@@ -353,3 +353,53 @@ def test_effect_receiver(tmp_path, body, known):
         assert (call['receiver_kind'], rows, edges) == ('instance', [('bound', {0: 'title'})], [('31', 'title')])
     else:
         assert (call['receiver_kind'], rows, edges) == ('unknown', [('unknown', {})], [])
+
+
+@pytest.mark.parametrize('lang,ext,src', [('python', '.py', 'price=31'), ('php', '.php', '<?php $price=31;')])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_mixed_manifest(tmp_path, lang, ext, src, reverse):
+    main = tmp_path / ('book' + ext)
+    main.write_text(src)
+    a, b = tmp_path / 'readme.txt', tmp_path / 'other.txt'
+    for path in (a, b):
+        path.write_text('shelf')
+    target = str(tmp_path)
+    tasks = iter(range(1710, 1720))
+    digests = []
+    for names in ([a], [a, b]):
+        plain = [(ext, {'list': [str(main)]}), ('.txt', {'list': [str(p) for p in names]})]
+        repeated = [('.txt', {'list': [p.name for p in reversed(names)]}), *plain, ('.txt', {'list': [str(a)]})]
+        previous = None
+        for files in ([repeated, plain] if reverse else [plain, repeated]):
+            task = next(tasks)
+            with ParseContext(target) as ctx, patch.object(pipeline, '_parse_source', wraps=pipeline._parse_source) as parse:
+                digest = pipeline.scan_input_digest(target, files, ctx)
+                if previous:
+                    assert digest == previous[0]
+                    for _ in range(2):
+                        hot, info = pipeline.load_cached_graph(target, lang, digest)
+                        print(lang, info, parse.call_count)
+                        assert info['scan_id'] == task - 1 and info['file_count'] == 1
+                        assert parse.call_count == 0 and facts(hot) == previous[1]
+                g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                             parse_context=ctx, scan_id=task, input_digest=digest)
+                print(task, digest, g.vcount(), g.ecount(), parse.call_count)
+                assert parse.call_count == g['applicable_files'] == 1
+                assert len(g.vs.select(label='file')) == len(names) + 1
+                if previous:
+                    assert previous[1] == facts(g)
+                previous = digest, facts(g)
+        digests.append(digest)
+    assert digests[0] != digests[1]
+
+
+def test_mixed_path_cost(tmp_path):
+    paths = [tmp_path / f'row{i}.py' for i in range(10)]
+    for file in paths:
+        file.write_text('book=1')
+    files = [('.py', {'list': list(map(str, paths))})]
+    target = str(tmp_path)
+    with ParseContext(target) as ctx, patch.object(os.path, 'realpath', wraps=os.path.realpath) as real:
+        digest = pipeline.scan_input_digest(target, files, ctx)
+        assert digest and pipeline.scan_input_digest(target, files, ctx) == digest
+        assert real.call_count <= 1
