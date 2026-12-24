@@ -88,7 +88,15 @@ def test_price(tmp_path, value):
         assert bound.arguments == ({'x': 9} if args else {})
         bound.apply_defaults()
         assert bound.arguments == {'x': price(*args)} == {'x': 9 if args else value}
-    assert relations(build(tmp_path, source + '\nprice(9)')) == [('9', 'x')]
+    from core.graph.normalizers.python.declarations import bind_call
+
+    combined = build(tmp_path, source + '\nprice(9)')
+    assert relations(combined) == [('9', 'x')]
+    definition = combined.vs.find(name='price', label='function')
+    parameter = params(combined, definition)[0][1]
+    omitted, explicit = sorted(combined.vs.select(label='operator', name='price'), key=lambda v: v['lineno'])
+    assert bind_call(combined, omitted.index, [parameter.index]) == ('bound', {})
+    assert bind_call(combined, explicit.index, [parameter.index]) == ('bound', {0: parameter.index})
 
 
 def mixed(a, /, b, *rest, c, **kw):
@@ -214,12 +222,16 @@ def test_versions(tmp_path, monkeypatch):
     files = [('.py', {'list': [str(tmp_path / 'book.py')]})]
     digest = pipeline.scan_input_digest(target, files)
     assert g['build_versions']['python'] > 1
+    unversioned = g.copy()
+    del unversioned['build_versions']
+    pipeline.save_scan_graph(unversioned, 1, target, ['python'], digest, 1)
+    assert pipeline.load_cached_graph(target, 'python', digest)[1]['reason'] == 'build_version_changed'
     old = g.copy()
     old['build_versions'] = {'python': 1}
-    pipeline.save_scan_graph(old, 1, target, ['python'], digest, 1)
-    assert AstGraphIO(workspace.get_scan_dir(1)).load()['build_versions'] == {'python': 1}
+    pipeline.save_scan_graph(old, 2, target, ['python'], digest, 1)
+    assert AstGraphIO(workspace.get_scan_dir(2)).load()['build_versions'] == {'python': 1}
     assert pipeline.load_cached_graph(target, 'python', digest)[1]['reason'] == 'build_version_changed'
-    pipeline.save_scan_graph(g, 2, target, ['python'], digest, 1)
+    pipeline.save_scan_graph(g, 3, target, ['python'], digest, 1)
 
     def book(a, /, b=2):
         return a, b
@@ -227,7 +239,7 @@ def test_versions(tmp_path, monkeypatch):
     with patch.object(pipeline, '_parse_source', side_effect=AssertionError('热载不得解析')):
         for _ in range(2):
             cached, info = pipeline.load_cached_graph(target, 'python', digest)
-            assert info['scan_id'] == 2 and info['reason'] is None
+            assert info['scan_id'] == 3 and info['reason'] is None
             a, b = check(cached, cached.vs.find(name='book'), book)
             assert a.default_id is None and cached.vs[b.default_id]['name'] == '2'
             assert relations(cached) == [('10', 'a')]
