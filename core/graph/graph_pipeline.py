@@ -38,7 +38,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 1,
+    "python": 2,  # 形参种类、位置序号、定义时默认表达式及实参对应关系
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -909,8 +909,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
                 info["language"] = lang
                 return None, info
         elif expected != _DEFAULT_GRAPH_BUILD_VERSION:
-            # 尚未写入版本表的旧产物只对仍未变更的语言保持可复用。
-            info["reason"] = "build_version_changed"
+            # 无版本表时保留已有覆盖或结构缺证原因，凭据齐全仍需拒用旧语义。
+            info["reason"] = graph_build_issue(graph) or "build_version_changed"
             info["language"] = lang
             return None, info
 

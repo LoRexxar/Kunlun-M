@@ -1375,7 +1375,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # 但调用参数中不包含 receiver（receiver 通过 member chain 传递）。
         # 因此 arg_index 需要 +1 来对齐函数定义的参数 index。
         is_method_call = self._vtype[vid] == OperatorType.METHOD_CALL.value
-        if is_ctor_call:
+        if self._language == "python" and param_map and arg_children:
+            from core.graph.normalizers.python.declarations import bind_call
+
+            # 接收者来自方法声明，不依赖首个形参是否恰好取名 self。
+            method = _vattr(self.graph.vs[resolved_vid], "method_kind", "")
+            params = [param_map[i] for i in sorted(param_map)]
+            receiver = (is_ctor_call or is_method_call) and method in ("instance", "classmethod")
+            _, param_map = bind_call(self.graph, vid, params, receiver=receiver)
+        elif is_ctor_call:
             # Fix 96d: __init__'s param 0 is `self` and the call args
             # do NOT include the receiver — drop self and shift the
             # remaining params down one so arg 0 ↔ param 1.  (The
@@ -1386,7 +1394,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 if first_param_vid is not None and self._vname[first_param_vid] in ("self", "cls", "this"):
                     param_map = {k - 1: v for k, v in param_map.items() if k > 0}
         # 检查第一个参数是否是 self/this（确认需要偏移）
-        if is_method_call and param_map:
+        if self._language != "python" and is_method_call and param_map:
             first_param_vid = param_map.get(0)
             if first_param_vid is not None:
                 first_param_name = self._vname[first_param_vid]

@@ -16,6 +16,7 @@ import os
 import re
 from typing import Any
 
+from .declarations import declarations, display
 from core.graph.node_edge_schema import (
     NodeLabel,
     EdgeLabel,
@@ -836,14 +837,19 @@ class Normalizer:
         is_async = isinstance(node, ast.AsyncFunctionDef)
 
         # Build signature
-        param_strs = self._build_param_strs(node.args)
-        signature = f"{name}({', '.join(param_strs)})"
+        params = declarations(node.args)
+        signature = f"{name}({display(params)})"
         if node.returns:
             ret_text = self._expr_text(node.returns)
             signature += f" -> {ret_text}"
 
         func_type = FunctionType.FUNCTION.value
         raw_type = "AsyncFunctionDef" if is_async else "FunctionDef"
+        method_kind = ""
+        if ctx_stack[-1][1] == NodeLabel.CLASS.value:
+            method_kind = next((d.id for d in node.decorator_list
+                                if isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod")),
+                               "instance")
 
         pos = add_node({
             "label": NodeLabel.FUNCTION.value,
@@ -855,6 +861,7 @@ class Normalizer:
                 "fullname": name,
                 "type": func_type,
                 "signature": signature,
+                "method_kind": method_kind,
                 "file_path": file_path,
                 "raw_type": raw_type,
             },
@@ -908,18 +915,7 @@ class Normalizer:
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
         # Parameters
-        params = self._flatten_args(node.args)
-        for idx, (pname, pnode) in enumerate(params):
-            p_pos = self._walk_parameter(pnode, add_node, file_path, pname)
-            if p_pos is not None:
-                add_edge({
-                    "label": EdgeLabel.OWN.value,
-                    "source": pos,
-                    "target": p_pos,
-                    "attrs": {"index": idx},
-                })
-
-        # Body
+        self._walk_parameters(params, pos, add_node, add_edge)
         body_offset = len(params)
         for child_idx, child in enumerate(node.body):
             self._walk_node(
@@ -938,8 +934,8 @@ class Normalizer:
                      ctx_stack, file_path, depth) -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
 
-        param_strs = self._build_param_strs(node.args)
-        name = f"<lambda>({', '.join(param_strs)})"
+        params = declarations(node.args)
+        name = f"<lambda>({display(params)})"
 
         pos = add_node({
             "label": NodeLabel.FUNCTION.value,
@@ -959,17 +955,7 @@ class Normalizer:
 
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
-        params = self._flatten_args(node.args)
-        for idx, (pname, pnode) in enumerate(params):
-            p_pos = self._walk_parameter(pnode, add_node, file_path, pname)
-            if p_pos is not None:
-                add_edge({
-                    "label": EdgeLabel.OWN.value,
-                    "source": pos,
-                    "target": p_pos,
-                    "attrs": {"index": idx},
-                })
-
+        self._walk_parameters(params, pos, add_node, add_edge)
         body_offset = len(params)
         self._walk_node(
             node.body, add_node, add_edge, ctx_stack, file_path, body_offset,
@@ -982,65 +968,42 @@ class Normalizer:
     # Parameter
     # ===================================================================
 
-    def _walk_parameter(self, param_node: ast.arg, add_node,
-                        file_path: str, name: str = "") -> int | None:
-        pname = name or param_node.arg
-        if not pname:
-            return None
-        lineno = param_node.lineno if hasattr(param_node, "lineno") else 0
-        annotation = self._expr_text(param_node.annotation) if param_node.annotation else ""
-
-        pos = add_node({
-            "label": NodeLabel.PARAMETER.value,
-            "name": pname,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type_hint": annotation,
-                "default_value": "",
-            },
-        })
-        return pos
-
-    def _build_param_strs(self, args: ast.arguments) -> list[str]:
-        """Build display strings for function parameters."""
-        strs: list[str] = []
-        for arg in args.args:
-            s = arg.arg
-            if arg.annotation:
-                s = f"{self._expr_text(arg.annotation)} {s}"
-            strs.append(s)
-        if args.vararg:
-            s = f"*{args.vararg.arg}"
-            if args.vararg.annotation:
-                s = f"*{self._expr_text(args.vararg.annotation)} {args.vararg.arg}"
-            strs.append(s)
-        for arg in args.kwonlyargs:
-            s = arg.arg
-            if arg.annotation:
-                s = f"{self._expr_text(arg.annotation)} {s}"
-            strs.append(s)
-        if args.kwarg:
-            s = f"**{args.kwarg.arg}"
-            if args.kwarg.annotation:
-                s = f"**{self._expr_text(args.kwarg.annotation)} {args.kwarg.arg}"
-            strs.append(s)
-        return strs
-
-    def _flatten_args(self, args: ast.arguments) -> list[tuple[str, ast.arg]]:
-        """Flatten all parameter groups into (name, ast.arg) pairs."""
-        result: list[tuple[str, ast.arg]] = []
-        for a in args.args:
-            result.append((a.arg, a))
-        for a in args.posonlyargs:
-            result.append((a.arg, a))
-        if args.vararg:
-            result.append((args.vararg.arg, args.vararg))
-        for a in args.kwonlyargs:
-            result.append((a.arg, a))
-        if args.kwarg:
-            result.append((args.kwarg.arg, args.kwarg))
-        return result
+    def _walk_parameters(self, params, owner, add_node, add_edge):
+        for index, param in enumerate(params):
+            arg, default = param.arg, param.default
+            text = ast.unparse(default) if default is not None else ""
+            pos = add_node({
+                "label": NodeLabel.PARAMETER.value,
+                "name": arg.arg,
+                "lineno": arg.lineno,
+                "end_lineno": arg.end_lineno,
+                "language": self.language,
+                "attrs": {
+                    "type_hint": self._expr_text(arg.annotation) if arg.annotation else "",
+                    "parameter_kind": param.kind,
+                    "default_state": param.default_state,
+                    "default_value": text,
+                },
+            })
+            add_edge({"label": EdgeLabel.OWN.value, "source": owner, "target": pos,
+                      "attrs": {"index": index}})
+            if default is None:
+                continue
+            # 默认项在定义处求值。保留原生表达式结构，不作为函数体或调用实参遍历。
+            expr = add_node({
+                "label": NodeLabel.DEFAULT_EXPRESSION.value,
+                "name": text,
+                "lineno": default.lineno,
+                "end_lineno": default.end_lineno,
+                "language": self.language,
+                "attrs": {
+                    "raw_type": type(default).__name__,
+                    "expression_ast": ast.dump(default),
+                    "col_offset": default.col_offset,
+                    "end_col_offset": default.end_col_offset,
+                },
+            })
+            self._ast_edge(add_edge, pos, expr, AstRole.DEFAULT.value)
 
     # ===================================================================
     # Import / ImportFrom
@@ -2125,6 +2088,9 @@ class Normalizer:
                 "type": op_type,
                 "callee": callee_name,
                 "raw_type": "Call",
+                "argument_count": len(node.args) + len(node.keywords),
+                "unpacked": (any(isinstance(a, ast.Starred) for a in node.args)
+                             or any(k.arg is None for k in node.keywords)),
                 **path_attrs,
             },
         })
@@ -2808,8 +2774,7 @@ class Normalizer:
         if isinstance(node, ast.NamedExpr):
             return f"{self._expr_text(node.target)} := {self._expr_text(node.value)}"
         if isinstance(node, ast.Lambda):
-            args = self._build_param_strs(node.args)
-            return f"lambda {', '.join(args)}: ..."
+            return f"lambda {display(declarations(node.args))}: ..."
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             elts = [self._expr_text(e) for e in node.elts]
             bracket = {

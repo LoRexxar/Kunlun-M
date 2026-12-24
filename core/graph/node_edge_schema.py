@@ -1,6 +1,6 @@
 """Unified node/edge schema for the AST graph engine.
 
-Defines 12 node labels, 7 edge labels, and their type enums.
+Defines 13 node labels, 7 edge labels, and their type enums.
 All enums inherit from str, Enum for serialization convenience.
 """
 
@@ -37,13 +37,13 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# Node Labels (12)
+# Node Labels (13)
 # ---------------------------------------------------------------------------
 
 class NodeLabel(str, Enum):
     """Unified AST graph node labels.
 
-    12 core labels covering file, type, function, expression, statement,
+    13 core labels covering file, type, function, expression, statement,
     and dependency concepts across all supported languages.
     """
 
@@ -51,6 +51,7 @@ class NodeLabel(str, Enum):
     CLASS = "class"
     FUNCTION = "function"
     PARAMETER = "parameter"
+    DEFAULT_EXPRESSION = "default_expression"
     RETURN = "return"
     IDENTIFIER = "identifier"
     CONST = "const"
@@ -223,6 +224,7 @@ class AstRole(str, Enum):
     LHS = "lhs"
     RHS = "rhs"
     ARG = "arg"
+    DEFAULT = "default"
     CALLEE = "callee"
     RECEIVER = "receiver"
     LEFT = "left"
