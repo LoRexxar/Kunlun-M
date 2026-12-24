@@ -347,3 +347,10 @@ def test_old_binding_cache(tmp_path, monkeypatch):
     assert AstGraphIO(workspace.get_scan_dir(5)).load()['build_versions'] == {'python': 2}
     cached, info = pipeline.load_cached_graph(target, 'python', digest)
     assert cached is None and info['reason'] == 'build_version_changed'
+
+
+def test_constructor_receiver(tmp_path):
+    source = ('class Rack:\n def __init__(rack, code, /, qty=4): rack.code = code\n'
+              'Rack(81, qty=32)')
+    graph = build(tmp_path, source)
+    assert relations(graph) == [('32', 'qty'), ('81', 'code')]
