@@ -307,3 +307,20 @@ def test_local_ownership(tmp_path, lang):
     hot, info = pipeline.load_cached_graph(target, lang, digest)
     assert hot is None and info['reason'] == 'structure_invalid'
     assert info['structure_errors'][0]['file'] == str(paths[0])
+
+
+@pytest.mark.parametrize('descriptor', ['staticmethod', 'classmethod'])
+@pytest.mark.parametrize('write', ['fixed', 'other'])
+def test_effect_descriptor(tmp_path, descriptor, write):
+    shadow = write == 'fixed'
+    args = 'self,title=4' if shadow or descriptor == 'classmethod' else 'title,qty=4'
+    text = (f'from builtins import {descriptor} as fixed\n'
+            f'def replace():\n global {write}\n {write}=lambda f:f\n'
+            '[replace() for _ in (1,)]\nclass Book:\n @fixed\n'
+            f' def show({args}):return title\nanswer=Book().show(23)')
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 23
+    g, _, _ = build(tmp_path, text)
+    assert bindings(g) == (('unknown', [('unknown', {})], []) if shadow else
+                           (descriptor, [('bound', {0: 'title'})], [('23', 'title')]))
