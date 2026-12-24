@@ -318,3 +318,23 @@ def test_abort_during_pre(tmp_path, monkeypatch):
     batch.init_pre(str(tmp_path), files)
     batch.pre_ast_all(['php'])
     assert batch.parse_context.counts('pre') == {'original': 1}
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_relative_identity(tmp_path, monkeypatch, lang):
+    root = tmp_path / 'shelf'
+    root.mkdir()
+    path, _ = book(root, lang)
+    monkeypatch.chdir(tmp_path)
+    files = [(path.suffix, {'list': [path.name]})]
+    batch = prepare(root, files, lang)
+    assert os.getcwd() == str(tmp_path)
+    assert list(batch.pre_result) == [str(path)]
+    path.write_bytes(path.read_bytes().replace(b'17', b'32'))
+    ctx = batch.parse_context
+    before = pipeline.scan_input_digest(str(root), files, ctx)
+    assert before != pipeline.scan_input_digest(str(root), files)
+    g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=str(root),
+                                 parse_context=ctx, scan_id=86, input_digest=before)
+    assert '17' in g.vs['name'] and '32' not in g.vs['name']
+    assert ctx.artifact(path, 'graph') is ctx.artifact(path, 'pre')
