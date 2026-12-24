@@ -137,6 +137,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     effects = {}
     members = {}
     active = set()
+    summaries = {}
+    cycles = 0
 
     class Function:
         """每次定义产生独立值。默认值在定义时固定，自由变量在调用时取。"""
@@ -236,7 +238,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 if callee[0] == 'bound':
                     args = [callee[2], *args]
                     callee = callee[1]
-            if not isinstance(callee, Function) or callee.node in active:
+            nonlocal cycles
+            if not isinstance(callee, Function):
+                return 'unknown'
+            if callee.node in active:
+                cycles += 1
                 return 'unknown'
             node = callee.node
             writes = effects[node]
@@ -252,16 +258,28 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             env.update(callee.defaults)
             env.update((a.arg, v) for a, v in zip(params, args))
             env.update(named or {})
+            # 仅在本次模块分析内复用。env 已合入定义时默认值、闭包、
+            # 隐式接收者及显式参数。闭包对象按创建身份区分。
+            key = (callee, frozenset(env.items()), frozenset(self.locals))
+            if key in summaries:
+                value, changed = summaries[key]
+                self.invalidate(changed)
+                return value
+            before = cycles
             frame = Scope(env, [], local)
             frame.replaying = True
             active.add(node)
             try:
                 frame.body(node.body)
                 invalid = (writes.globals - self.locals) | writes.nonlocals
-                self.invalidate(invalid.intersection(writes.counts) | frame.invalidated)
-                if len(frame.returned) == 1 and isinstance(node.body[-1], ast.Return):
-                    return frame.returned[0]
-                return 'unknown'
+                changed = invalid.intersection(writes.counts) | frame.invalidated
+                self.invalidate(changed)
+                value = (frame.returned[0] if len(frame.returned) == 1
+                         and isinstance(node.body[-1], ast.Return) else 'unknown')
+                # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
+                if cycles == before and not isinstance(value, Function):
+                    summaries[key] = value, changed
+                return value
             finally:
                 active.remove(node)
 
