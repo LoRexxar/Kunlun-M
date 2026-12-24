@@ -529,3 +529,41 @@ def test_ordered_java(tmp_path):
             assert info['scan_id'] == task and info['file_count'] == 2
             assert facts(hot) == facts(g)
     assert digests[0] != digests[1] == digests[2]
+
+
+@pytest.mark.parametrize('mode', ['java', 'mixed', 'shard', 'javascript', 'stable'])
+def test_consumed_snapshot(tmp_path, mode):
+    js = mode == 'javascript'
+    lang = 'javascript' if js else 'java'
+    f = tmp_path / ('title.js' if js else 'Price.java')
+    data = b'var before=17;\n' * 6 if js else b'class Price { int before=17; }'
+    f.write_bytes(data)
+    files = [(f.suffix, {'list': [str(f)]})]
+    langs = [lang]
+    if mode in ('mixed', 'shard'):
+        extra = tmp_path / 'title.py'
+        extra.write_bytes(b'price=10')
+        files.append(('.py', {'list': [str(extra)]}))
+        if mode == 'mixed':
+            langs.append('python')
+    root = str(tmp_path)
+    args = dict(files=files, language=langs, target_directory=root)
+    clean = pipeline.build_ast_graph(**args)
+    assert not pipeline.graph_build_issue(clean) and clean['applicable_files'] == len(langs)
+    with ParseContext(root) as ctx:
+        digest = pipeline.scan_input_digest(root, files, ctx)
+        if mode == 'shard':
+            pipeline.build_ast_graph(**dict(args, language=['python']), parse_context=ctx,
+                                     scan_id=2850, input_digest=digest)
+        if mode != 'stable':
+            f.write_bytes(data.replace(b'before=17', b'after=39'))
+        cold = pipeline.build_ast_graph(**args, parse_context=ctx, scan_id=2850, input_digest=digest)
+        f.write_bytes(data)
+    assert digest == pipeline.scan_input_digest(root, files)
+    assert facts(cold) == facts(clean)
+    with patch.object(pipeline, '_parse_source', side_effect=AssertionError):
+        for _ in range(2):
+            hot, info = pipeline.load_cached_graph(root, langs, digest)
+            print(mode, info)
+            assert info['scan_id'] == 2850 and info['file_count'] == len(langs)
+            assert facts(hot) == facts(clean)
