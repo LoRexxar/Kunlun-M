@@ -904,6 +904,7 @@ class Normalizer:
             "end_lineno": end_lineno,
             "language": self.language,
             "attrs": {
+                "syntax_origin": f"{node.lineno}:{node.col_offset}",
                 "fullname": name,
                 "type": func_type,
                 "signature": signature,
@@ -961,7 +962,7 @@ class Normalizer:
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
         # Parameters
-        self._walk_parameters(params, pos, add_node, add_edge)
+        self._walk_parameters(params, pos, add_node, add_edge, node)
         body_offset = len(params)
         for child_idx, child in enumerate(node.body):
             self._walk_node(
@@ -989,6 +990,7 @@ class Normalizer:
             "lineno": lineno,
             "language": self.language,
             "attrs": {
+                "syntax_origin": f"{node.lineno}:{node.col_offset}",
                 "fullname": name,
                 "type": FunctionType.LAMBDA.value,
                 "signature": name,
@@ -1001,7 +1003,7 @@ class Normalizer:
 
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
-        self._walk_parameters(params, pos, add_node, add_edge)
+        self._walk_parameters(params, pos, add_node, add_edge, node)
         body_offset = len(params)
         self._walk_node(
             node.body, add_node, add_edge, ctx_stack, file_path, body_offset,
@@ -1014,11 +1016,14 @@ class Normalizer:
     # Parameter
     # ===================================================================
 
-    def _walk_parameters(self, params, owner, add_node, add_edge):
+    def _walk_parameters(self, params, owner, add_node, add_edge, declaration):
         for index, param in enumerate(params):
             arg, default = param.arg, param.default
             text = ast.unparse(default) if default is not None else ""
             origin = f"{arg.lineno}:{arg.col_offset}" if default is not None else ""
+            expression = ast.dump(default) if default is not None else ""
+            span = (f"{default.lineno}:{default.col_offset}:{default.end_lineno}:{default.end_col_offset}"
+                    if default is not None else "")
             pos = add_node({
                 "label": NodeLabel.PARAMETER.value,
                 "name": arg.arg,
@@ -1027,6 +1032,10 @@ class Normalizer:
                 "language": self.language,
                 "attrs": {
                     "type_hint": self._expr_text(arg.annotation) if arg.annotation else "",
+                    "syntax_slot": f"{declaration.lineno}:{declaration.col_offset}:{index}:{arg.lineno}:{arg.col_offset}",
+                    "col_offset": arg.col_offset,
+                    "default_ast": expression,
+                    "default_span": span,
                     "parameter_kind": param.kind,
                     "default_state": param.default_state,
                     "default_origin": origin,
@@ -1046,7 +1055,7 @@ class Normalizer:
                 "language": self.language,
                 "attrs": {
                     "raw_type": type(default).__name__,
-                    "expression_ast": ast.dump(default),
+                    "expression_ast": expression,
                     "default_origin": origin,
                     "col_offset": default.col_offset,
                     "end_col_offset": default.end_col_offset,

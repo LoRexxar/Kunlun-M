@@ -773,6 +773,7 @@ class Normalizer:
         self._array_heads = _array_heads(ast_nodes, source_content)
         self._array_operands = {}
         self._array_occurrence = 0
+        self._array_serial = 0
         self._global_functions = not any(
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
@@ -1889,6 +1890,8 @@ class Normalizer:
         children = list(node.nodes)
         if children and children[-1] is None:
             children.pop()
+        origin = f"{lineno}:{self._array_serial}"
+        self._array_serial += 1
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": "array",
@@ -1897,7 +1900,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.CALL.value,
                 "callee": "array",
-                "raw_type": "Array", "array_data": "items", "item_count": len(children),
+                "raw_type": "Array", "syntax_origin": origin, "array_data": "items", "item_count": len(children),
             },
         })
 
@@ -1941,7 +1944,8 @@ class Normalizer:
             item = add_node({
                 "label": NodeLabel.ARRAY_ITEM.value, "name": "", "lineno": line,
                 "language": self.language,
-                "attrs": {"raw_type": "ArrayElement", "array_occurrence": occurrence, "source_offset": head[2] if head else "",
+                "attrs": {"raw_type": "ArrayElement", "array_occurrence": occurrence,
+                          "syntax_slot": f"{origin}:{index}:{line}:{head[2] if head else ''}:{occurrence}", "source_offset": head[2] if head else "",
                           "key_quote": token[0] if token else "", "key_end": head[2] + len(token) if token else "",
                           "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},

@@ -10,7 +10,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
-from core.graph.semantic_contract import comparison_position, decode_operand, is_sequence, operand_position, relation_error, valid_keyword
+from core.graph.semantic_contract import default_matches, valid_slot, comparison_position, decode_operand, is_sequence, operand_position, relation_error, valid_keyword
 
 
 def _edges(graph, parent, role):
@@ -73,18 +73,30 @@ def _missing_owner(graph, owner):
     cached = _parameter_index.get()
     if cached is None or cached[0]() is not graph or cached[1] != size:
         missing = {}
+        invalid_defaults = set()
         for v in graph.vs.select(label='parameter'):
             if v.attributes().get('language') != 'python':
                 continue
+            # 同文件的默认项共同使用定义时位置记录。出现正文矛盾后，
+            # 该文件带默认项的声明只能给出兼容投影，不再用于精确绑定。
+            attrs = v.attributes()
+            if attrs.get('default_ast'):
+                for edge in _edges(graph, v.index, 'default'):
+                    if not default_matches(attrs, graph.vs[edge.target]):
+                        invalid_defaults.add(attrs.get('file_path'))
             if sum(e['label'] == 'own' for e in v.in_edges()) != 1:
                 attrs = v.attributes()
                 missing.setdefault(attrs.get('file_path'), []).append(attrs.get('lineno') or 0)
         for lines in missing.values():
             lines.sort()
-        _parameter_index.set((ref(graph), size, missing))
+        _parameter_index.set((ref(graph), size, missing, invalid_defaults))
     else:
-        missing = cached[2]
+        missing, invalid_defaults = cached[2:]
     data = graph.vs[owner].attributes()
+    if data.get('file_path') in invalid_defaults and any(
+            e['label'] == 'own' and graph.vs[e.target].attributes().get('default_ast')
+            for e in graph.vs[owner].out_edges()):
+        return True
     lines = missing.get(data.get('file_path'))
     if not lines:
         return False
@@ -110,6 +122,8 @@ def python_parameters(graph, owner):
         return DeclarationView((), (), False, 'declaration_order')
     for index, edge in enumerate(edges):
         data = graph.vs[edge.target].attributes()
+        if not valid_slot(graph.vs[owner], data, index):
+            reason = 'parameter_owner_unknown'
         defaults = _edges(graph, edge.target, 'default')
         state = data.get('default_state')
         kind = data.get('parameter_kind')
@@ -211,6 +225,8 @@ def _array(graph, root: int) -> ArrayView:
                 for e in item.in_edges()) != 1:
             return ArrayView((), False, None, 'invalid_item_owner')
         source = item.attributes()
+        if not untyped and not valid_slot(attrs, source, len(items)):
+            return ArrayView((), False, None, 'array_owner_unknown')
         if source.get('_semantic_types') is None:
             untyped = True
         elif not semantic_attribute(item, 'array_data').exact:

@@ -91,6 +91,29 @@ def array_operand(occurrence, role, kind, value):
     return json.dumps([occurrence, role, kind, value], ensure_ascii=False, separators=(',', ':'))
 
 
+def valid_slot(parent, child, index, *, stored=True):
+    """文件内身份只依赖声明或数组的语法位置、项序号和子项出现位置。"""
+    try:
+        attrs = child if stored else child['attrs']
+        origin = parent['syntax_origin']
+        if not origin or not origin.startswith(f"{parent['lineno']}:"):
+            return False
+        prefix = f"{origin}:{index}:{child['lineno']}:"
+        if child['label'] == 'parameter':
+            return attrs['syntax_slot'] == prefix + str(attrs['col_offset'])
+        return attrs['syntax_slot'] == prefix + f"{attrs['source_offset']}:{attrs['array_occurrence']}"
+    except (KeyError, AttributeError, TypeError):
+        return False
+
+
+def default_matches(param, expr):
+    try:
+        return (param['default_ast'] == expr['expression_ast']
+                and param['default_span'] == f"{expr['lineno']}:{expr['col_offset']}:{expr['end_lineno']}:{expr['end_col_offset']}")
+    except KeyError:
+        return False
+
+
 def relation_error(source, target, role, fact, *, stored=True, decode_types=None):
     """局部建图、持久化复查与历史只读共用相同的归属证据。"""
     def field(row, name):
@@ -108,6 +131,8 @@ def relation_error(source, target, role, fact, *, stored=True, decode_types=None
         if not origin or origin != field(target, 'default_origin'):
             return 'default_owner_mismatch'
         expression = field(target, 'expression_ast')
+        if not default_matches(source, target if stored else {**target, **target['attrs']}):
+            return 'default_content_mismatch'
         if not expression or (fact == 'none') != (expression == 'Constant(value=None)'):
             return 'default_state_mismatch'
     else:
@@ -194,6 +219,10 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
     if language == 'python':
         if roles.get('parameter'):
             ordered(roles['parameter'], 'index', len(roles['parameter']))
+            for link in roles['parameter']:
+                if not valid_slot(node, target_node(link[1]['target']), link[1]['index'],
+                                  stored=decode_types is not None):
+                    fail('syntax_slot', 'parameter_owner_mismatch', link)
         if node['label'] == 'parameter':
             if owners != 1:
                 fail('own', 'missing_role' if not owners else 'extra_role')
@@ -297,6 +326,8 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                     fail('target', 'invalid_item', link)
                 if target in claimed:
                     fail('target', 'duplicate_item', link)
+                if not valid_slot(node, item, link[1]['index'], stored=decode_types is not None):
+                    fail('syntax_slot', 'array_owner_mismatch', link)
                 claimed.add(target)
         elif roles.get('item'):
             fail('source', 'invalid_array', roles['item'][0])
