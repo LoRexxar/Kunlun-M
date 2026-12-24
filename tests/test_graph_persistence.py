@@ -578,3 +578,19 @@ def test_recheck_same_size(tmp_path, fault):
     hot, info = load(args)
     assert hot is None and info['reason'] == 'structure_invalid'
     assert info['structure_errors'] == details['structure_errors']
+
+
+@pytest.mark.parametrize('lang,column', [('python', 'comparison_ops'), ('php', 'array_data')])
+def test_recheck_repeated_payload(tmp_path, lang, column):
+    from core.graph.semantic_contract import stored_errors
+    g = pipeline.build_ast_graph(**inputs(tmp_path, lang, True))
+    values = [v for v in g.vs[column] if v and v.startswith('[')]
+    assert values and len(values) == 2 * len(set(values))
+    original = json.loads
+    for _ in range(2):
+        with patch.object(json, 'loads', wraps=original) as loads:
+            assert not stored_errors(g)
+            counts = Counter(call.args[0] for call in loads.call_args_list if call.args[0] in values)
+            assert counts == Counter(set(values))
+    g.vs[g.vs[column].index(values[0])][column] = '[]'
+    assert stored_errors(g)[0]['file'] == str(tmp_path / ('book.py' if lang == 'python' else 'book.php'))
