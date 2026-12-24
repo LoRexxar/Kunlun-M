@@ -427,3 +427,87 @@ def test_unowned_item(tmp_path):
     assert hit is None and info['reason'] == 'structure_invalid'
     error, = info['structure_errors']
     assert error['target'] == target and error['reason'] == 'missing_owner'
+
+
+@pytest.mark.parametrize('fault', ['self', 'ancestor', 'shared', 'scalar', 'clean'])
+@pytest.mark.parametrize('cold', [True, False])
+def test_sequence_ownership(tmp_path, fault, cold):
+    args = inputs(tmp_path, 'python', True)
+    first, other = args['files'][0][1]['list']
+    (tmp_path / 'book.py').write_text('listbooks([11,[22]],count=5)')
+    args['input_digest'] = pipeline.scan_input_digest(str(tmp_path), args['files'])
+    cls = pipeline._try_get_normalizer('python')
+
+    def damage(edges, graph=None):
+        if fault == 'clean':
+            return
+        def members(i):
+            return sorted((e for e in edges if e['label'] == 'ast' and
+                           (e['attrs'] if cold else e)['role'] == 'value' and
+                           (e['source'] if cold else e.source) == i),
+                          key=lambda e: int((e['attrs'] if cold else e)['index']))
+        arg = next(e for e in edges if e['label'] == 'ast' and
+                   (e['attrs'] if cold else e)['role'] == 'arg')
+        outer = arg['target'] if cold else arg.target
+        a, b = members(outer)
+        inner = b['target'] if cold else b.target
+        leaf = a['target'] if cold else a.target
+        edge, dest = {'self': (b, outer), 'ancestor': (members(inner)[0], outer),
+                      'shared': (a, inner), 'scalar': (b, leaf)}[fault]
+        if cold:
+            edge['target'] = dest
+        else:
+            src, attrs = edge.source, edge.attributes()
+            graph.delete_edges([edge.index])
+            graph.add_edge(src, dest, **attrs)
+
+    class Broken(cls):
+        def normalize(self, tree, path, source=None):
+            result = super().normalize(tree, path, source)
+            if path == first:
+                damage(result[2])
+            return result
+
+    if cold:
+        with patch.object(pipeline, '_try_get_normalizer', return_value=Broken):
+            g = pipeline.build_ast_graph(**args, scan_id=781)
+        if fault != 'clean':
+            assert g['incomplete_files'] == 1 and g['applicable_files'] == 2
+            alone = pipeline.build_ast_graph(files=[('.py', {'list': [other]})],
+                                             language=['python'], target_directory=str(tmp_path))
+            assert facts(g) == facts(alone)
+    else:
+        g = pipeline.build_ast_graph(**args)
+        damage(g.es, g)
+        save(g, args, 781)
+
+    for task in (781, 782):
+        history = AstGraphIO(workspace.get_scan_dir(task)).load()
+        assert facts(history) == facts(g)
+        hit, info = load(args)
+        print('归属', fault, cold, task, info)
+        if not cold or fault == 'clean':
+            call = history.vs.find(file_path=first, raw_type='Call').index
+            original = view.python_items
+            seen = []
+            def bounded(graph, root):
+                seen.append(root)
+                assert len(seen) <= 8, seen
+                return original(graph, root)
+            with patch.object(view, 'python_items', bounded):
+                result = view.python_projection(history, call)
+            print('历史投影', seen, result)
+            if fault == 'clean':
+                assert [history.vs[i]['name'] for i in result.values] == ['11', '22', '5']
+            else:
+                assert result.precision == 'unknown' and result.reason and not result.values
+        if fault == 'clean':
+            assert hit is not None and info['scan_id'] == task and not pipeline.graph_build_issue(history)
+        else:
+            assert hit is None and info['reason'] == pipeline.graph_build_issue(history) == 'structure_invalid'
+            error = info['structure_errors'][0]
+            assert error['file'] == first and error['field'] == 'target' and error['reason']
+            assert type(error['edge_index']) is int
+        if task == 781:
+            save(history, args, 782)
+

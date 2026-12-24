@@ -81,8 +81,17 @@ CASES = [
      [('code', 'POSITIONAL_ONLY', 'missing'), ('qty', 'KEYWORD_ONLY', 'none')]),
     ('decl', 'def shelf(ref=None, /, *, count): pass',
      [('ref', 'POSITIONAL_ONLY', 'none'), ('count', 'KEYWORD_ONLY', 'missing')]),
-    ('args', 'book(1, qty=2)', [('positional', None, '1'), ('keyword', 'qty', '2')]),
-    ('args', 'shelf(*rows, **opts)', [('star', None, 'rows'), ('double_star', None, 'opts')]),
+    ('args', 'book(1, qty=2)', [('positional', None, '1', 0), ('keyword', 'qty', '2', 1)]),
+    ('args', 'shelf(*rows, **opts)', [('star', None, 'rows', 0), ('double_star', None, 'opts', 1)]),
+    ('args', 'book(qty=2, *rows)', [('keyword', 'qty', '2', 1), ('star', None, 'rows', 0)]),
+    ('args', 'book(1, *rows, qty=2, *more, **opts)',
+     [('positional', None, '1', 0), ('star', None, 'rows', 1), ('keyword', 'qty', '2', 3),
+      ('star', None, 'more', 2), ('double_star', None, 'opts', 4)]),
+    ('args', 'book(\n qty=2,\n *rows,\n code=3,\n **opts\n)',
+     [('keyword', 'qty', '2', 1), ('star', None, 'rows', 0), ('keyword', 'code', '3', 2),
+      ('double_star', None, 'opts', 3)]),
+    ('args', 'book(1, qty=2, **opts)',
+     [('positional', None, '1', 0), ('keyword', 'qty', '2', 1), ('double_star', None, 'opts', 2)]),
     ('array', "<?php $book=['a'=>1,2,'a'=>3];", [('a', 1), (None, 2), ('a', 3)]),
     ('array', "<?php $shelf=[4,'z'=>9,'z'=>7];", [(None, 4), ('z', 9), ('z', 7)]),
     ('seq', 'book([(),(3,3)])', ('list', [('tuple', []), ('tuple', ['3', '3'])])),
@@ -114,8 +123,8 @@ def native(kind, tree):
         return seq(n.args[0])
     if kind == 'args':
         a, b = n.args[0], n.keywords[0]
-        return [('star', None, a.value.id) if isinstance(a, ast.Starred) else ('positional', None, seq(a)),
-                ('keyword' if b.arg else 'double_star', b.arg, seq(b.value))]
+        return [('star', None, a.value.id, 0) if isinstance(a, ast.Starred) else ('positional', None, seq(a), 0),
+                ('keyword' if b.arg else 'double_star', b.arg, seq(b.value), 1)]
     return [literal(x) for x in [n.left, *n.comparators]], [type(x).__name__ for x in n.ops]
 
 
@@ -165,7 +174,7 @@ def raw(kind, vertices, edges, path=None):
         args = children(root, 'arg', 'syntax_index')
         assert [int(e['arg_index']) for e in args] == list(range(len(args)))
         out = seq(args[0]['target']) if kind == 'seq' else [
-            (e['arg_kind'], e.get('keyword') or None, seq(e['target'])) for e in args]
+            (e['arg_kind'], e.get('keyword') or None, seq(e['target']), int(e['arg_index'])) for e in args]
     return root, out
 
 
@@ -213,7 +222,7 @@ def readers(g, kind, root):
     assert call.exact
     if kind == 'args':
         assert (call.runtime_count is None) == any(i.kind == 'star' for i in call.items)
-        full = [(i.kind, i.keyword, g.vs[i.root_id]['name']) for i in call.items]
+        full = [(i.kind, i.keyword, g.vs[i.root_id]['name'], i.arg_index) for i in call.items]
     else:
         full = seq(call.items[0].root_id)
     return full, [g.vs[x]['name'] for x in view.python_values(g, root)]
@@ -261,7 +270,7 @@ def records(kind, data):
             if kind == 'projection':
                 emit('root', 'leaf', i, item)
                 continue
-            fields = dict(decl=['name', 'kind', 'default'], args=['kind', 'keyword', 'operand'],
+            fields = dict(decl=['name', 'kind', 'default'], args=['kind', 'keyword', 'operand', 'arg_index'],
                           array=['key', 'value'])[kind]
             child = emit('root', dict(decl='own', args='arg', array='item')[kind], i, kind)
             for key, value in zip(fields, item, strict=True):
@@ -414,3 +423,64 @@ def test_precisions(tmp_path):
     summary = view.php_projection(g, root)
     assert summary.precision == 'summary' and summary.reason
     assert [g.vs[i]['name'] for i in summary.values] == ['1', '2']
+
+
+@pytest.mark.parametrize('fault', ['count', 'duplicate', 'container', 'owner', 'clean'])
+def test_history_ownership(tmp_path, fault):
+    from core.graph.graph_io import AstGraphIO
+    from core.graph.semantic_contract import stored_errors
+    php = fault in ('count', 'duplicate')
+    if php:
+        g = build(tmp_path, "<?php $book=['red'=>12,'blue'=>31];", 'php')
+        root = g.vs.find(array_data='items')
+        a, b = sorted((e for e in root.out_edges() if e['role'] == 'item'), key=lambda e: int(e['index']))
+        attrs, dest = b.attributes(), a.target
+        g.delete_edges([b.index])
+        if fault == 'count':
+            del g.vs['item_count']
+        else:
+            g.add_edge(root.index, dest, **attrs)
+    else:
+        second = tmp_path / 'other.py'
+        second.write_text('def other(p): pass')
+        first = tmp_path / 'book.py'
+        first.write_text('def card(p,/,*,count=None): pass\ndef zero(): pass\ndef valid(x): pass\n'
+                         'card([11,[22]],count=5)\nvalid([[],(11,11),[*rows],()])\n0<n<5')
+        g = pipeline.build_ast_graph(files=[('.py', {'list': [str(first), str(second)]})],
+                                     language=['python'], target_directory=str(tmp_path))
+        if fault == 'owner':
+            g.delete_edges([next(e.index for e in g.vs.find(label='parameter', name='count').in_edges()
+                                 if e['label'] == 'own')])
+        if fault == 'container':
+            inner = next(e.source for e in g.vs.find(name='22').in_edges() if e['role'] == 'value')
+            g.vs[inner]['container_kind'] = ''
+    io = AstGraphIO(str(tmp_path / 'history'))
+    io.save(g)
+    g = io.load()
+    errors = stored_errors(g)
+    print('历史', fault, errors)
+    assert bool(errors) == (fault != 'clean')
+    if php:
+        array = view.php_array(g, root.index)
+        assert not array.exact and array.reason and array.final is None
+        assert view.php_projection(g, root.index).precision == 'unknown'
+        assert view.php_values(g, root.index) == ()
+        return
+    for name in ('zero', 'valid', 'other'):
+        assert view.python_parameters(g, g.vs.find(label='function', name=name).index).exact
+    calls = sorted(g.vs.select(raw_type='Call'), key=lambda v: int(v['lineno']))
+    assert [g.vs[i]['name'] for i in view.python_values(g, calls[1].index)] == ['11', '11', 'rows']
+    params = view.python_parameters(g, g.vs.find(label='function', name='card').index)
+    flat = view.python_projection(g, calls[0].index)
+    if fault == 'owner':
+        assert not params.exact and params.reason
+        assert bind_call(g, calls[0].index, list(params.ids)) == ('unknown', {})
+    elif fault == 'container':
+        assert not view.python_items(g, inner).exact
+        assert flat.precision == 'unknown' and flat.reason and not flat.values
+    else:
+        assert params.exact and bind_call(g, calls[0].index, list(params.ids))[0] == 'bound'
+        assert [g.vs[i]['name'] for i in flat.values] == ['11', '22', '5']
+        c = view.python_comparisons(g, g.vs.find(raw_type='Compare').index)
+        assert c.exact and c.operators[0].right_id == c.operators[1].left_id
+
