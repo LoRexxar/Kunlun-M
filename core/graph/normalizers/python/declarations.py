@@ -147,6 +147,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.defaults = defaults
             self.closure = closure
 
+    def reusable(value):
+        # 仅复用不携带本次调用新身份的抽象值。函数、实例、绑定方法
+        # 以及包含这些对象的出口必须各自保留捕获环境。
+        if isinstance(value, frozenset):
+            return all(reusable(option) for option in value)
+        return isinstance(value, str) or (isinstance(value, tuple) and value[0] == 'truth')
+
     def merge(values):
         options = set()
         for value in values:
@@ -329,7 +336,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 self.collect([frame])
                 value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
-                if cycles == before and isinstance(value, str):
+                if (cycles == before and reusable(value)
+                        and all(owner is not frame and reusable(new)
+                                for (owner, _), new in frame.changed.items())):
                     summaries[key] = value, changed, frame.changed
                 return value
             finally:
@@ -460,8 +469,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 # 跨作用域的接收者赋值不据此证明绑定方式；回调仍按对象传递。
                 self.write_cell(slot, 'unknown' if isinstance(value, tuple)
                                 and value[0] in ('class', 'instance') else value)
-            elif slot in self.cells and name not in self.private:
-                self.write_cell(slot, value)
+            elif name not in self.private:
+                if slot in self.cells or slot[0] is not self:
+                    # 分支内赋值要在汇合之前就能被其他词法帧读取。
+                    self.write_cell(slot, value)
+                elif name in self.locals and name in self.names:
+                    # 本地重新赋值也可能改变传给模块函数的回调捕获值。
+                    self.cells[slot] = value
             self.names[name] = value
 
         def visit_Assign(self, node):
