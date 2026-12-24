@@ -382,8 +382,13 @@ SHELF = 'class Shelf:\n def page(container, number=3,/,size=5):return number,siz
      ' return show()\nvalue=outer()', 'unknown', (11, 22)),
     ('ref=Shelf()\nclass Group:\n ref=Shelf\n def show(): return ref.page(11,22)\nvalue=Group.show()',
      'instance', (11, 22)),
+    ('ref=Shelf()\nfor flag in [False]:\n if flag:\n  ref=Shelf\n else:\n  value=ref.page(11,22)',
+     'unknown', (11, 22)),
+    ('ref=Shelf()\ntry:\n value=ref.page(11,22)\nexcept ValueError:\n pass', 'instance', (11, 22)),
+    ('ref=Shelf()\ntry:\n raise ValueError\n ref=Shelf\nexcept ValueError:\n value=ref.page(11,22)',
+     'unknown', (11, 22)),
 ], ids=['分支2', '分支3', '重绑4', '类体9', '互换', '嵌套', '稳定外层', '形参遮蔽',
-        '提前返回', '出口一致', '闭包重绑', '类体遮蔽'])
+        '提前返回', '出口一致', '闭包重绑', '类体遮蔽', '循环不确定', '稳定异常域', '异常路径'])
 def test_receiver_scope(tmp_path, monkeypatch, body, kind, value):
     from core.graph.normalizers.python.declarations import bind_call
 
