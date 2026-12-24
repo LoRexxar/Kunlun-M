@@ -249,3 +249,61 @@ def test_ownership(tmp_path, fault):
         assert hot is None and info['reason'] == pipeline.graph_build_issue(g) == 'structure_invalid'
         assert info['structure_errors'][0]['file'] and info['structure_errors'][0]['field']
         assert not result.exact and result.reason
+
+
+@pytest.mark.parametrize('body', [
+    'def change():\n global R\n R=Book()\ndef wrapper(): change()\nwrapper()\nR.show(31)',
+    'def outer():\n R=Book\n def change():\n  nonlocal R\n  R=Book()\n'
+    ' def wrapper(): change()\n wrapper()\n R.show(31)\nouter()'])
+def test_indirect_writes(tmp_path, body):
+    g, _, _ = build(tmp_path, BOOK + body)
+    _, rows, edges = bindings(g)
+    assert rows == [('unknown', {})] and not edges
+
+
+def test_unknown_key(tmp_path):
+    g, _, _ = build(tmp_path, r'<?php $row=["a\xff"=>3,"ab"=>9];', 'php')
+    result = view.php_array(g, g.vs.find(raw_type='Array').index)
+    assert not result.exact and result.final is None and result.reason == 'key_encoding_unknown'
+    assert result.items[0].key is None and result.items[1].key == 'ab'
+
+
+def test_untyped_array(tmp_path):
+    g, _, _ = build(tmp_path, "<?php $k=['red'=>11,'blue'=>22];", 'php')
+    del g.vs['_semantic_types']
+    result = view.php_array(g, g.vs.find(raw_type='Array').index)
+    assert not result.exact and result.final is None and result.reason
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_local_ownership(tmp_path, lang):
+    py = lang == 'python'
+    suffix = '.py' if py else '.php'
+    text = 'def leaf(a=7,b=8): return a' if py else "<?php $k=['red'=>11,'blue'=>22];"
+    paths = [tmp_path / (name + suffix) for name in ('book', 'other')]
+    for file in paths:
+        file.write_text(text)
+    target = str(tmp_path)
+    cls = pipeline._try_get_normalizer(lang)
+
+    class Broken(cls):
+        def normalize(self, tree, path, source=None):
+            result = super().normalize(tree, path, source)
+            if path == str(paths[0]):
+                a, b = [e for e in result[2] if e['label'] == 'ast' and
+                        e['attrs']['role'] == ('default' if py else 'value')]
+                a['target'], b['target'] = b['target'], a['target']
+            return result
+
+    files = [(suffix, {'list': list(map(str, paths))})]
+    digest = pipeline.scan_input_digest(target, files)
+    with patch.object(pipeline, '_try_get_normalizer', return_value=Broken):
+        g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                     scan_id=1711, input_digest=digest)
+    assert g['applicable_files'] == 2 and g['incomplete_files'] == 1
+    alone = pipeline.build_ast_graph(files=[(suffix, {'list': [str(paths[1])]})],
+                                     language=[lang], target_directory=target)
+    assert facts(g) == facts(alone)
+    hot, info = pipeline.load_cached_graph(target, lang, digest)
+    assert hot is None and info['reason'] == 'structure_invalid'
+    assert info['structure_errors'][0]['file'] == str(paths[0])
