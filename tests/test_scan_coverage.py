@@ -167,3 +167,15 @@ def test_shard_decision_order():
         assert [row['id'] for row in result['vulnerabilities']] == [1, 2, '旧']
         assert result['decisions'] == [{'code': 1}, {'code': 3}, None]
         assert 'decisions' not in result['coverage']
+
+
+def test_cache_roles_in_summary(run_scan, tmp_path):
+    path = tmp_path / 'books.php'
+    path.write_bytes(b'<?php $book = [$key => 1, 2];')
+    graph = pipeline.build_ast_graph(files=[('.php', {'list': [str(path)]})], language=['php'])
+    info = dict(scan_id=73, language='php')
+    summary = run_scan('good', cached=(graph, info))
+    assert summary['complete'] and summary.get('semantic_unknowns') == {'dynamic_key': 1}
+    next(e for e in graph.es if e['label'] == 'ast' and e['role'] == 'key')['role'] = ''
+    result = run_scan('good', cached=(graph, info))
+    assert not result['complete'] and result['graph_issue'] == 'structure_invalid'

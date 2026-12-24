@@ -204,3 +204,47 @@ def test_history_does_not_invent_types(tmp_path):
         item = view.semantic_attribute(entry, 'book')
         assert item.present is None and not item.exact and item.value == entry['book']
     assert facts(history) == facts(g)
+
+
+def test_repair_and_delivery(tmp_path, monkeypatch):
+    from core.pretreatment import Pretreatment
+    from core.parse_context import ParseArtifact
+    from pathlib import Path
+    args = inputs(tmp_path, 'php', True)
+    path = Path(args['files'][0][1]['list'][0])
+    path.write_bytes(b'<?php $book = new ($kind)(42);')
+    args['input_digest'] = pipeline.scan_input_digest(str(tmp_path), args['files'])
+    batch = Pretreatment()
+    batch.init_pre(str(tmp_path), args['files'])
+    batch.pre_ast_all(['php'])
+    record = batch.parse_context.artifact(path, 'pre')
+    assert record.mapping == 'unknown' and record.status == 'ok_repaired'
+    g = pipeline.build_ast_graph(**args, scan_id=710, parse_context=batch.parse_context)
+    assert pipeline.graph_build_issue(g) == 'parse_incomplete' and g['incomplete_files'] == 1
+    assert load(args)[0] is None
+    history = AstGraphIO(workspace.get_scan_dir(710)).load()
+    assert 'parse_notes' in history.attributes()
+    assert history['parse_notes'] == [dict(file='book.php', status='ok_repaired',
+                                           mapping='unknown', reason='pre_only_repair')]
+    batch.close()
+    args = inputs(tmp_path, 'python', True)
+    original = ParseArtifact.tree
+
+    def fail_one(artifact):
+        if artifact.file_id == 'book.py':
+            raise TypeError('交付中止')
+        return original(artifact)
+
+    monkeypatch.setattr(ParseArtifact, 'tree', fail_one)
+    g = pipeline.build_ast_graph(**args, scan_id=711)
+    assert g['incomplete_files'] == 1 and pipeline.graph_build_issue(g) == 'delivery_failed'
+    assert load(args)[1]['reason'] == 'delivery_failed'
+
+
+def test_unknown_reason(tmp_path):
+    args = inputs(tmp_path, 'php')
+    g = pipeline.build_ast_graph(**args, scan_id=712)
+    assert pipeline.graph_build_issue(g) is None and ordered(g, 'php')[1] == (1, 'dynamic', 2)
+    assert 'semantic_unknowns' in g.attributes()
+    assert g['semantic_unknowns'] == {'dynamic_key': 1}
+    assert load(args)[0]['semantic_unknowns'] == g['semantic_unknowns']
