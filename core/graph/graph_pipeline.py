@@ -37,11 +37,11 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 15,  # 隔离旧摘要与实际语法树可能不一致的缓存
+    "php": 16,  # 隔离路径改指或超限决定与摘要错配的旧图
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 7,  # 隔离旧摘要与实际语法树可能不一致的缓存
+    "python": 8,  # 隔离路径改指或超限决定与摘要错配的旧图
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -141,16 +141,23 @@ _MAX_GRAPH_FILE_SIZE = 512 * 1024
 _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
 
 
+def _input_path(target, path, parse_context):
+    if parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS:
+        return parse_context.resolve(target, path)
+    return _source_path(target, path)
+
+
 def scan_input_digest(target, files, parse_context=None):
     """将本次实际输入的文件名和内容一起纳入缓存校验。"""
     digest = hashlib.sha256()
-    paths = {_source_path(target, path) for _, group in files or []
+    paths = {_input_path(target, path, parse_context) for _, group in files or []
              for path in group.get("list", [])}
     for path in sorted(paths):
         try:
             shared = parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS
-            size = parse_context.size(path) if shared else os.path.getsize(path)
-            if size > _MAX_GRAPH_FILE_SIZE:
+            oversize = (parse_context.exceeds_limit(path, _MAX_GRAPH_FILE_SIZE) if shared
+                        else os.path.getsize(path) > _MAX_GRAPH_FILE_SIZE)
+            if oversize:
                 checksum = "oversize"
             elif shared:
                 checksum = parse_context.snapshot(path).checksum
@@ -257,7 +264,7 @@ def _parse_source(filepath: str, language: str, parse_context=None):
         with nullcontext(parse_context) if parse_context is not None else ParseContext(None) as context:
             try:
                 artifact = context.parse(filepath, language)
-                return artifact.tree() if artifact.status == 'ok' else None
+                return context.deliver('graph', filepath, artifact) if artifact.status == 'ok' else None
             except Exception as exc:
                 context.record('graph', filepath, 'failed', type(exc).__name__)
                 logger.debug('[GraphPipeline] %s: %s', filepath, exc)
@@ -439,6 +446,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     file_only_count = 0
     errors = 0
     parse_failures = {}
+    delivery_failures = 0
     status_counts = {}
     # 只有成功加入图的文件才从未完成数中扣除。
     php_incomplete = 0
@@ -470,7 +478,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             if not isinstance(file_data, dict) or "list" not in file_data:
                 continue
             for filepath in file_data["list"]:
-                abs_filepath = _source_path(target_directory, filepath)
+                abs_filepath = _input_path(target_directory, filepath, parse_context)
                 file_ext = os.path.splitext(abs_filepath)[1].lower()
 
                 shared = file_ext in _SNAPSHOT_EXTENSIONS
@@ -491,7 +499,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 # (.min.js / node_modules / jquery); 512KB keeps a guard
                 # against generated garbage without dropping real code.
                 try:
-                    if parse_context.size(abs_filepath) > _MAX_GRAPH_FILE_SIZE:
+                    oversize = (parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE) if shared
+                                else os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE)
+                    if oversize:
                         if shared:
                             parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
                         skipped_large += 1
@@ -560,7 +570,12 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         else:
                             ast_nodes = _parse_source(abs_filepath, detected_lang)
                         if ast_nodes is None:
-                            parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
+                            parsed = parse_context.artifact(abs_filepath, 'graph') if shared else None
+                            if parsed is not None and parsed.status == 'ok':
+                                delivery_failures += 1
+                                logger.warning('[GraphPipeline] %s 语法树交付失败', abs_filepath)
+                            else:
+                                parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
                             errors += 1
                             continue
 
@@ -628,6 +643,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     ast_nodes = _parse_source(filepath, language, parse_context)
                     if status == 'ok_repaired':
                         status = 'pre_only_repair'
+                    elif ast_nodes is None and status in ('ok', 'delivery_failed'):
+                        status = 'delivery_failed'
+                        delivery_failures += 1
                 else:
                     parse_context.record('graph', filepath, 'skipped', 'unprecom')
             if language == 'php' and not status:
@@ -691,6 +709,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     # 仅构建时写入覆盖凭据，转存旧图不能补签。
     graph["applicable_files"] = applicable
     graph["incomplete_files"] = applicable - completed
+    if delivery_failures:
+        graph["delivery_failed_files"] = delivery_failures
     graph["structure_version"] = _STRUCTURE_VERSION
     graph["structure_errors"] = structure_errors
     graph["edges_complete"] = False
@@ -848,6 +868,8 @@ def graph_build_issue(graph):
             return "graph_coverage_unknown"
     if "structure_errors" in attrs and graph["structure_errors"]:
         return "structure_invalid"
+    if "delivery_failed_files" in attrs and graph["delivery_failed_files"]:
+        return "delivery_failed"
     if graph["incomplete_files"]:
         return "parse_incomplete"
     if "edges_complete" not in attrs or graph["edges_complete"] is not True:

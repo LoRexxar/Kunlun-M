@@ -6,7 +6,7 @@ import hashlib
 import os
 import sys
 from collections import Counter
-from copy import deepcopy
+from copy import copy
 from dataclasses import dataclass, field, replace
 from importlib.metadata import version, PackageNotFoundError
 
@@ -56,6 +56,42 @@ def default_config(language):
     return ParseConfig(language, 'php', 'phply-' + release, 'tracking-v1')
 
 
+def _copy_tree(root):
+    """原生语法树是有向无环图。后序复制避免随表达式深度消耗调用栈。"""
+    from phply.phpast import Node
+
+    copies = {}
+    stack = [(root, False)]
+    while stack:
+        item, ready = stack.pop()
+        key = id(item)
+        if key in copies:
+            continue
+        if isinstance(item, (ast.AST, Node)):
+            children = vars(item).values()
+        elif isinstance(item, (list, tuple)):
+            children = item
+        elif isinstance(item, dict):
+            children = item.values()
+        elif item is None or item is Ellipsis or type(item) in (bool, int, float, complex, str, bytes):
+            copies[key] = item
+            continue
+        else:
+            raise TypeError(f'不支持的语法树字段类型 {type(item).__name__}')
+        if not ready:
+            stack.append((item, True))
+            stack.extend((child, False) for child in children if id(child) not in copies)
+        elif isinstance(item, (list, tuple)):
+            copies[key] = type(item)(copies[id(child)] for child in item)
+        elif isinstance(item, dict):
+            copies[key] = {name: copies[id(child)] for name, child in item.items()}
+        else:
+            node = copy(item)
+            vars(node).update((name, copies[id(child)]) for name, child in vars(item).items())
+            copies[key] = node
+    return copies[id(root)]
+
+
 @dataclass(frozen=True)
 class ParseArtifact:
     file_id: str
@@ -69,12 +105,14 @@ class ParseArtifact:
 
     def tree(self):
         # 预处理旧读者和归一化器都可能修改原生节点。
-        return deepcopy(self._tree)
+        return _copy_tree(self._tree)
 
 
 class ParseContext:
     def __init__(self, target):
         self.target = os.path.abspath(target or '.')
+        self._paths = {}
+        self._oversize = set()
         self._sources = {}
         self._failures = {}
         self._records = {}
@@ -90,22 +128,38 @@ class ParseContext:
         self.close()
 
     def close(self):
+        self._paths.clear()
+        self._oversize.clear()
         self._sources.clear()
         self._failures.clear()
         self._records.clear()
         self._artifacts.clear()
         self.closed = True
 
-    def snapshot(self, path):
+    def resolve(self, target, path):
+        """同一目标和输入只做一次路径选择，后续不再查询候选文件是否存在。"""
+        key = (os.path.normcase(os.path.abspath(target or self.target)), os.fspath(path))
+        if key not in self._paths:
+            self._paths[key] = source_path(target, path)
+        return self._paths[key]
+
+    def snapshot(self, path, *, limit=None):
         if self.closed:
             raise RuntimeError('构建已结束')
         key = os.path.normcase(os.path.abspath(path))
+        if key in self._oversize:
+            if limit is not None:
+                return None
+            raise OSError('本次构建已按大小跳过该输入')
         if key in self._failures:
             raise OSError(self._failures[key], '原始快照不可用', path)
         if key not in self._sources:
             try:
                 with open(path, 'rb') as stream:
-                    raw = stream.read()
+                    raw = stream.read() if limit is None else stream.read(limit + 1)
+                if limit is not None and len(raw) > limit:
+                    self._oversize.add(key)
+                    return None
             except OSError as exc:
                 self._failures[key] = exc.errno
                 raise
@@ -118,9 +172,28 @@ class ParseContext:
                                           hashlib.md5(raw).hexdigest(), len(raw), raw.decode('utf8', 'ignore'))
         return self._sources[key]
 
-    def size(self, path):
-        source = self._sources.get(os.path.normcase(os.path.abspath(path)))
-        return source.size if source else os.path.getsize(path)
+    def exceeds_limit(self, path, limit):
+        """先检查大小，超限只记标记。其余按实际读取的字节数决定准入。"""
+        key = os.path.normcase(os.path.abspath(path))
+        if key in self._oversize:
+            return True
+        if key in self._sources:
+            return self._sources[key].size > limit
+        try:
+            if os.path.getsize(path) > limit:
+                self._oversize.add(key)
+                return True
+        except OSError:
+            # 无法取得元数据时仍按上限读取，不能退回无界读取。
+            pass
+        return self.snapshot(path, limit=limit) is None
+
+    def deliver(self, stage, path, artifact):
+        try:
+            return artifact.tree()
+        except Exception as exc:
+            self.record(stage, path, 'delivery_failed', type(exc).__name__, artifact)
+            return None
 
     def record(self, stage, path, status, reason=None, artifact=None):
         key = (stage, os.path.normcase(os.path.abspath(path)))

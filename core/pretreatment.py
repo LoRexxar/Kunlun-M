@@ -22,7 +22,7 @@ from utils.file import un_zip
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from core.parse_context import ParseContext, source_path
+from core.parse_context import ParseContext
 
 import gc
 import os
@@ -173,12 +173,16 @@ class Pretreatment(object):
         self.target_queue = queue.Queue()
 
     def _pre_source(self, path, language):
-        path = source_path(self.target_directory, path)
+        path = self.parse_context.resolve(self.target_directory, path)
         artifact = self.parse_context.parse(path, language, stage='pre', skip=self.is_unprecom)
-        self.pre_result[path] = {
-            'language': language, 'ast_nodes': artifact.tree() if artifact.status in ('ok', 'ok_repaired') else [],
-            'parse_status': artifact.status,
-        }
+        status = artifact.status
+        nodes = []
+        if status in ('ok', 'ok_repaired'):
+            nodes = self.parse_context.deliver('pre', path, artifact)
+            if nodes is None:
+                status, nodes = 'delivery_failed', []
+                logger.warning('[AST] %s 语法树交付失败', path)
+        self.pre_result[path] = dict(language=language, ast_nodes=nodes, parse_status=status)
         if artifact.diagnostics:
             logger.warning('[AST] %s %s %s', path, artifact.status, artifact.diagnostics)
         return self.pre_result[path]
@@ -819,7 +823,7 @@ class Pretreatment(object):
                     try:
                         self._pre_source(filepath, 'python')
                     except OSError as exc:
-                        path = source_path(self.target_directory, filepath)
+                        path = self.parse_context.resolve(self.target_directory, filepath)
                         self.parse_context.record('pre', path, 'failed', type(exc).__name__)
                         self.pre_result[path] = dict(language='python', ast_nodes=[], parse_status='read_error')
                         logger.warning('[AST] %s %s', path, exc)
