@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 10,  # 按编码声明和 BOM 解释原始快照
+    "python": 11,  # 区分已证明的内置方法装饰器与未知装饰器
     "go": 1,
     "c": 1,
     "cpp": 1,

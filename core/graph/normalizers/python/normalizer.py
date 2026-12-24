@@ -444,7 +444,8 @@ class Normalizer:
         self._ambiguous_execute = set()
         self._key_types = {}
         self._module_imports = {}
-        self._receiver_kinds = receiver_kinds(ast_nodes) if isinstance(ast_nodes, ast.Module) else {}
+        self._methods = {}
+        self._receiver_kinds = receiver_kinds(ast_nodes, self._methods) if isinstance(ast_nodes, ast.Module) else {}
         if isinstance(ast_nodes, ast.Module):
             self._bound_text_calls = _bound_text_calls(ast_nodes)
             self._key_types = _direct_imports(ast_nodes, {'opaque_keys.edx.keys.CourseKey'}, 'from_string')
@@ -894,9 +895,7 @@ class Normalizer:
         raw_type = "AsyncFunctionDef" if is_async else "FunctionDef"
         method_kind = ""
         if ctx_stack[-1][1] == NodeLabel.CLASS.value:
-            method_kind = next((d.id for d in node.decorator_list
-                                if isinstance(d, ast.Name) and d.id in ("staticmethod", "classmethod")),
-                               "instance")
+            method_kind = self._methods.get(node, "unknown" if node.decorator_list else "instance")
 
         pos = add_node({
             "label": NodeLabel.FUNCTION.value,

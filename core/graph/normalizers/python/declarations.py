@@ -103,9 +103,10 @@ class _Writes(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
+def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
+    descriptors = {'staticmethod', 'classmethod'}
 
     class Scope(ast.NodeVisitor):
         def __init__(self, names, deferred):
@@ -115,13 +116,17 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
+            if (isinstance(expr, ast.Attribute) and expr.attr in descriptors
+                    and self.kind(expr.value) == 'builtins'):
+                return expr.attr
             if isinstance(expr, ast.Call) and self.kind(expr.func) == 'class':
                 return 'instance'
             return 'unknown'
 
         def visit_Call(self, node):
             if isinstance(node.func, ast.Attribute):
-                result[node] = self.kind(node.func.value)
+                kind = self.kind(node.func.value)
+                result[node] = kind if kind in ('class', 'instance') else 'unknown'
             self.generic_visit(node)
 
         def visit_ClassDef(self, node):
@@ -130,6 +135,9 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
             self.names[node.name] = 'class'
 
         def visit_FunctionDef(self, node):
+            if methods is not None and node.decorator_list:
+                kind = self.kind(node.decorator_list[0]) if len(node.decorator_list) == 1 else None
+                methods[node] = kind if kind in descriptors else 'unknown'
             self.names.pop(node.name, None)
             self.deferred.append(node)
 
@@ -157,8 +165,26 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
             if not isinstance(node.ctx, ast.Load):
                 self.names.pop(node.id, None)
 
-        def visit_alias(self, node):
-            self.names.pop(node.asname or node.name.split('.')[0], None)
+        def visit_Import(self, node):
+            for alias in node.names:
+                name = alias.asname or alias.name.split('.')[0]
+                self.names[name] = 'builtins' if alias.name == 'builtins' else 'unknown'
+
+        def visit_ImportFrom(self, node):
+            for alias in node.names:
+                if alias.name == '*':
+                    self.names.clear()
+                else:
+                    known = not node.level and node.module == 'builtins' and alias.name in descriptors
+                    self.names[alias.asname or alias.name] = alias.name if known else 'unknown'
+
+        def visit_Attribute(self, node):
+            if (not isinstance(node.ctx, ast.Load) and self.kind(node.value) == 'builtins'
+                    and node.attr in descriptors):
+                for name, kind in list(self.names.items()):
+                    if kind == 'builtins' or name == node.attr:
+                        self.names.pop(name)
+            self.generic_visit(node)
 
         def branch(self, stmt):
             self.visit(stmt.test)
@@ -204,7 +230,7 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
         writes = _Writes(statements).counts
         if not isinstance(node, ast.Module):
             writes.update(p.arg.arg for p in declarations(node.args))
-        scope = Scope({k: v for k, v in outer.items() if k not in writes}, [])
+        scope = Scope({k: v for k, v in outer.items() if isinstance(node, ast.Module) or k not in writes}, [])
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:
@@ -212,7 +238,7 @@ def receiver_kinds(module: ast.Module) -> dict[ast.Call, str]:
             for function in scope.deferred:
                 analyze(function, stable)
 
-    analyze(module, {})
+    analyze(module, {name: name for name in descriptors})
     return result
 
 
@@ -227,7 +253,7 @@ def _implicit_receiver(graph, call, parameter_id):
         if method == 'instance':
             kind = call.attributes().get('receiver_kind')
             return {'class': False, 'instance': True}.get(kind)
-        return method == 'classmethod'
+        return {'classmethod': True, 'staticmethod': False}.get(method)
     return None
 
 
