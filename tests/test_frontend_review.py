@@ -171,3 +171,38 @@ def test_keys(tmp_path, first, second, keys):
     assert arr.exact and [(v.key, v.value) for v in arr.items] == list(zip(keys, [3, 9]))
     assert dict(arr.final) == dict(zip(keys, [i.value_id for i in arr.items]))
     assert g.vs[arr.final[keys[-1]]]['name'] == '9'
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_identity(tmp_path, lang, reverse):
+    ext, text = ('.py', 'def page(n): return n\npage(12)') if lang == 'python' else (
+        '.php', "<?php $names=['red'=>11,'blue'=>22];")
+    a, b = [tmp_path / (name + ext) for name in ('book', 'shelf')]
+    a.write_text(text)
+    b.write_text(text)
+    target = str(tmp_path)
+    def groups(*rows):
+        return [(ext, {'list': list(row)}) for row in rows]
+    def check(sets, count):
+        before = None
+        for task, files in enumerate(reversed(sets) if reverse else sets, 1690):
+            with ParseContext(target) as ctx:
+                digest = pipeline.scan_input_digest(target, files, ctx)
+                if before:
+                    assert digest == before[0]
+                    hot, info = pipeline.load_cached_graph(target, lang, digest)
+                    assert info['scan_id'] == task - 1 and info['file_count'] == count
+                    assert facts(hot) == before[1]
+                g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                             parse_context=ctx, scan_id=task, input_digest=digest)
+                print(lang, count, digest, g.vcount(), g.ecount(), g['applicable_files'])
+                assert g['applicable_files'] == count and not pipeline.graph_build_issue(g)
+                if before:
+                    assert facts(g) == before[1]
+                before = digest, facts(g)
+        return digest
+    one = check([groups([str(a)]), groups([str(a), str(a)]),
+                 groups([a.name], [str(tmp_path / 'sub' / '..' / a.name)])], 1)
+    two = check([groups([str(b), str(a)]), groups([str(a)], [str(b), a.name])], 2)
+    assert one != two
