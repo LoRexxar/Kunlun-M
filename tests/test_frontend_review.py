@@ -154,7 +154,7 @@ def test_rebound(tmp_path, body):
     g, _, _ = build(tmp_path, BOOK + body)
     _, rows, edges = bindings(g)
     assert rows == [('unknown', {})] and not edges
-    assert g.vs.find(label='operator', name='show')['receiver_kind'] == 'unknown'
+    assert g.vs.select(label='operator', name='show')[0]['receiver_kind'] == 'unknown'
 
 
 @pytest.mark.parametrize('first,second,keys', [
