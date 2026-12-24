@@ -629,6 +629,9 @@ def _array_heads(roots, source):
         kind = token.type
         if frames and frames[-1] is not None:
             heads = lexical[frames[-1]][1]
+            if kind == 'DOUBLE_ARROW' and heads[-1] and heads[-1][1] in ('QUOTE', 'CONSTANT_ENCAPSED_STRING'):
+                start = heads[-1][2]
+                heads[-1] = (*heads[-1][:3], source[start:token.lexpos].rstrip())
             if kind == 'COMMA':
                 heads.append(None)
             elif kind not in ('RBRACKET', 'RPAREN') and heads[-1] is None:
@@ -671,6 +674,52 @@ def _array_heads(roots, source):
             continue
         matched[id(node)] = heads
     return matched
+
+
+def _quoted_key(token):
+    """从单个原始引号词法单元恢复 PHP 字节串。非 UTF-8 键不猜测。"""
+    quote = token[0]
+    if quote not in ("'", '"') or len(token) < 2 or token[-1] != quote:
+        raise ValueError
+    text = token[1:-1]
+    result = bytearray()
+    escapes = {'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', 'e': '\x1b', 'f': '\f', '$': '$'}
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if ch == quote:
+            raise ValueError
+        if ch != '\\':
+            result.extend(ch.encode())
+            continue
+        if i == len(text):
+            raise ValueError
+        ch = text[i]
+        i += 1
+        if ch in (quote, '\\'):
+            result.extend(ch.encode())
+        elif quote == "'":
+            result.extend(('\\' + ch).encode())
+        elif ch in escapes:
+            result.extend(escapes[ch].encode())
+        elif ch == 'u' and text.startswith('{', i):
+            end = text.index('}', i)
+            digits = text[i + 1:end]
+            if not re.fullmatch('[0-9a-fA-F]+', digits):
+                raise ValueError
+            result.extend(chr(int(digits, 16)).encode())
+            i = end + 1
+        elif ch in '01234567':
+            digits = re.match('[0-7]{1,3}', text[i - 1:i + 2])[0]
+            result.append(int(digits, 8) & 255)
+            i += len(digits) - 1
+        elif ch in 'xX' and (digits := re.match('[0-9a-fA-F]{1,2}', text[i:i + 2])):
+            result.append(int(digits[0], 16))
+            i += len(digits[0])
+        else:
+            result.extend(('\\' + ch).encode())
+    return result.decode('utf8')
 
 
 def _literal(expr):
@@ -1873,11 +1922,20 @@ class Normalizer:
             key_kind = "implicit" if key is None else {
                 "str": "string", "int": "integer", "null": "null", "dynamic": "dynamic",
             }.get(key_type, "conversion")
+            token = head[3] if head and len(head) == 4 else None
+            if key_type == "str":
+                try:
+                    if not token:
+                        raise ValueError
+                    key = key_value = _quoted_key(token)
+                except (ValueError, OverflowError):
+                    key_kind, key_value = "unresolved", None
             value_kind, literal = _literal(value)
             item = add_node({
                 "label": NodeLabel.ARRAY_ITEM.value, "name": "", "lineno": line,
                 "language": self.language,
                 "attrs": {"raw_type": "ArrayElement", "source_offset": head[2] if head else "",
+                          "key_quote": token[0] if token else "", "key_end": head[2] + len(token) if token else "",
                           "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
             })

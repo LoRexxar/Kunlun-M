@@ -223,6 +223,8 @@ def _array(graph, root: int) -> ArrayView:
         return ArrayView((), False, None, 'missing_item_count')
     if _index(graph.vs[root], 'item_count') != len(items):
         raise ValueError('数组项数不符')
+    if any(item.key_kind == 'unresolved' for item in items):
+        return ArrayView(tuple(items), False, None, 'key_encoding_unknown')
     final, reason = _final(items)
     return ArrayView(tuple(items), reason not in ('hole', 'ambiguous_reference'), final, reason)
 

@@ -255,10 +255,10 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 fail('array_data', 'missing_evidence')
             form, key_kind, key, kind, literal = data
             if (form not in ('item', 'reference', 'spread', 'hole', 'ambiguous_reference')
-                    or key_kind not in ('implicit', 'integer', 'string', 'dynamic', 'null', 'conversion')
+                    or key_kind not in ('implicit', 'integer', 'string', 'dynamic', 'null', 'conversion', 'unresolved')
                     or (key_kind == 'integer' and type(key) is not int)
                     or (key_kind == 'string' and type(key) is not str)
-                    or (key_kind in ('implicit', 'dynamic', 'null') and key is not None)
+                    or (key_kind in ('implicit', 'dynamic', 'null', 'unresolved') and key is not None)
                     or (form in ('spread', 'hole', 'ambiguous_reference') and key_kind != 'implicit')
                     or kind not in ('str', 'int', 'float', 'bool', 'true', 'false', 'dynamic', 'array', 'null')
                     or (kind in ('str', 'int', 'float', 'bool') and type(literal).__name__ != kind)
