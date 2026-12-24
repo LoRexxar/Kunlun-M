@@ -165,6 +165,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.replaying = False
             self.returned = []
             self.external = set()
+            # 名字只在所属的词法帧中唯一。分支沿用帧身份，调用创建新帧。
+            self.module = self
+            self.owners = dict.fromkeys(locals_, self)
+            self.cells = {}
+            self.changed = {}
 
         def fork(self):
             child = Scope(self.names.copy(), self.deferred, self.locals)
@@ -173,7 +178,29 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.replaying = self.replaying
             child.returned = self.returned
             child.external = self.external
+            child.module = self.module
+            child.owners = self.owners
+            child.cells = self.cells.copy()
             return child
+
+        def read_cell(self, slot):
+            owner, name = slot
+            return self.cells.get(slot, owner.names.get(name, 'unknown'))
+
+        def write_cell(self, slot, value):
+            owner, name = slot
+            self.cells[slot] = self.changed[slot] = value
+            if name not in self.private and self.owners.get(name, self.module) is owner:
+                self.names[name] = value
+
+        def collect(self, branches, *, optional=False):
+            # 汇合可能执行的写入。未写入的出口仍保留原来的可调用对象。
+            for slot in set().union(*(child.changed for child in branches)):
+                previous = self.read_cell(slot)
+                values = [child.changed.get(slot, previous) for child in branches]
+                if optional:
+                    values.append(previous)
+                self.write_cell(slot, merge(values))
 
         def invalidate(self, names):
             # 调用写回的是词法所有者。类属性和迭代变量只遮蔽当前读取。
@@ -186,12 +213,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 return self
             scope = self.class_outer.fork()
             scope.invalidate(self.invalidated)
+            scope.collect([self])
             return scope
 
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, (ast.NamedExpr, ast.IfExp, ast.Call)):
+            if isinstance(expr, (ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -238,12 +266,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 return (callee, args[0])
             if isinstance(callee, frozenset):
                 # 互斥出口可以给同一个名字留下多个调用目标。
-                outcomes, changed = set(), set()
+                outcomes, changed, branches = set(), set(), []
                 for possible in callee:
                     child = self.fork()
+                    branches.append(child)
                     outcomes.add(child.apply_effects(possible, args, named))
                     changed.update(child.invalidated)
                 self.invalidate(changed)
+                self.collect(branches)
                 return merge(outcomes)
             if isinstance(callee, tuple):
                 if callee[0] == 'class':
@@ -261,10 +291,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             params = [*node.args.posonlyargs, *node.args.args]
             local = set(writes.counts) - writes.globals - writes.nonlocals
             local.update(a.arg for a in (*params, *node.args.kwonlyargs))
-            env = self.free().names.copy()
-            if callee.closure is not None:
-                for key in callee.closure.locals:
-                    env[key] = callee.closure.names.get(key, 'unknown')
+            # 全局名从模块读取，嵌套函数只继承定义处可见的词法槽位。
+            owners = {k: owner for k, owner in callee.closure.items() if k not in writes.globals}
+            env = self.module.names.copy()
+            for (owner, name), value in self.cells.items():
+                if owner is self.module:
+                    env[name] = value
+            for name, owner in owners.items():
+                env[name] = self.read_cell((owner, name))
             for key in local:
                 env.pop(key, None)
             env.update(callee.defaults)
@@ -272,25 +306,31 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             env.update(named or {})
             # 仅在本次模块分析内复用。env 已合入定义时默认值、闭包、
             # 隐式接收者及显式参数。闭包对象按创建身份区分。
-            key = (callee, frozenset(env.items()), frozenset(self.locals))
+            key = (callee, frozenset(env.items()), frozenset(self.cells.items()))
             if key in summaries:
-                value, changed = summaries[key]
+                value, changed, updates = summaries[key]
                 self.invalidate(changed)
+                for slot, new in updates.items():
+                    self.write_cell(slot, new)
                 return value
             before = cycles
             frame = Scope(env, [], local)
             frame.replaying = True
-            frame.external = (writes.globals - self.locals) | writes.nonlocals
+            frame.module = self.module
+            frame.owners = {**owners, **frame.owners}
+            frame.cells = self.cells.copy()
+            frame.external = writes.globals | writes.nonlocals
             active.add(node)
             try:
                 if frame.body(node.body):
                     frame.returned.append('unknown')
                 changed = frame.invalidated
                 self.invalidate(changed)
+                self.collect([frame])
                 value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
                 if cycles == before and isinstance(value, str):
-                    summaries[key] = value, changed
+                    summaries[key] = value, changed, frame.changed
                 return value
             finally:
                 active.remove(node)
@@ -307,10 +347,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 pending = free.fork()
                 pending.comprehension(node, kinds.copy())
                 self.invalidate(pending.invalidated)
+                self.collect([pending], optional=True)
             else:
                 local = free.fork()
                 local.comprehension(node, kinds)
                 self.invalidate(local.invalidated)
+                self.collect([local], optional=False)
             self.invalidate(set(_Writes([node]).counts))
 
         def iter_kinds(self, expr):
@@ -326,6 +368,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             preview.replaying = True
             preview.body(expressions)
             self.invalidate(preview.invalidated | set(writes.counts))
+            self.collect([preview], optional=True)
 
         def comprehension(self, node, kinds):
             # 第一项迭代对象在外层已求值，不属于重复执行的部分。
@@ -381,6 +424,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.invalidated.update(exported.intersection(writes.counts))
             child.body(node.body)
             self.invalidate(child.invalidated)
+            self.collect([child])
             members[node] = {k: child.names[k] for k in writes.counts if k in child.names}
             self.bind(node.name, self.apply_decorators(values, ('class', node)))
 
@@ -392,7 +436,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             defaults = self.defaults(node.args)
             if node not in effects:
                 effects[node] = _Writes(node.body)
-            value = Function(node, defaults, self if self.replaying and self.locals else None)
+            value = Function(node, defaults, self.owners)
             self.bind(node.name, self.apply_decorators(values, value))
             self.deferred.append(node)
 
@@ -411,8 +455,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.deferred.append(node)
 
         def bind(self, name, value):
+            slot = self.owners.get(name, self.module), name
             if name in self.external:
-                self.invalidated.add(name)
+                # 跨作用域的接收者赋值不据此证明绑定方式；回调仍按对象传递。
+                self.write_cell(slot, 'unknown' if isinstance(value, tuple)
+                                and value[0] in ('class', 'instance') else value)
+            elif slot in self.cells and name not in self.private:
+                self.write_cell(slot, value)
             self.names[name] = value
 
         def visit_Assign(self, node):
@@ -435,7 +484,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def visit_Name(self, node):
             if not isinstance(node.ctx, ast.Load):
                 if node.id in self.external:
-                    self.invalidated.add(node.id)
+                    self.write_cell((self.owners.get(node.id, self.module), node.id), 'unknown')
                 self.names.pop(node.id, None)
 
         def visit_Import(self, node):
@@ -467,33 +516,52 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 self.visit(expr)
                 self.results[node] = self.kind(expr)
                 return
-            values, changed = [], set()
+            values, changed, branches = [], set(), []
             for expr in (node.body, node.orelse):
                 child = self.fork()
                 child.visit(expr)
+                branches.append(child)
                 values.append(child.kind(expr))
                 changed.update(child.invalidated | set(_Writes([expr]).counts))
             self.invalidate(changed)
+            self.collect(branches)
             self.results[node] = merge(values)
 
         def visit_BoolOp(self, node):
-            self.visit(node.values[0])
-            for expr in node.values[1:]:
-                child = self.fork()
-                child.visit(expr)
-                self.invalidate(child.invalidated | set(_Writes([expr]).counts))
+            continuing = isinstance(node.op, ast.And)
+            values = []
+            current = self
+            for expr in node.values:
+                current.visit(expr)
+                value = current.kind(expr)
+                if expr is node.values[-1]:
+                    values.append(value)
+                elif isinstance(value, tuple) and value[0] == 'truth':
+                    if value[1] != continuing:
+                        values.append(value)
+                        break
+                else:
+                    values.append(value)
+                    if current is self:
+                        current = self.fork()
+            if current is not self:
+                self.invalidate(current.invalidated | set(_Writes(node.values[1:]).counts))
+                self.collect([current], optional=True)
+            self.results[node] = merge(values)
 
         def branch(self, stmt):
             self.visit(stmt.test)
             test = self.kind(stmt.test)
             if isinstance(test, tuple) and test[0] == 'truth':
                 return self.body(stmt.body if test[1] else stmt.orelse)
-            exits = []
+            exits, branches = [], []
             for arm in (stmt.body, stmt.orelse):
                 child = self.fork()
+                branches.append(child)
                 if child.body(arm):
                     exits.append(child.names)
                 self.invalidated.update(child.invalidated)
+            self.collect(branches)
             if not exits:
                 return False
             self.names = {}
@@ -538,13 +606,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                                 child.names[stmt.target.id] = next(iter(kinds))
                             child.body(arm)
                             self.invalidate(child.invalidated)
+                            self.collect([child], optional=True)
                 else:
                     self.visit(stmt)
                     if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
                         return False
             return True
 
-    def analyze(node, outer):
+    def analyze(node, outer, module_names=None):
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
         assignments = _Writes(statements)
         writes = assignments.counts
@@ -552,6 +621,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             writes.update(p.arg.arg for p in declarations(node.args))
         locals_ = set() if isinstance(node, ast.Module) else set(writes) - assignments.globals - assignments.nonlocals
         scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
+        if module_names is not None:
+            scope.module = Scope(module_names, [])
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:
@@ -562,7 +633,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
                     Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
                 else:
-                    analyze(function, stable)
+                    analyze(function, stable, stable if module_names is None else module_names)
 
     analyze(module, {name: name for name in descriptors})
     return result
