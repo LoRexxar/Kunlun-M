@@ -502,7 +502,7 @@ def test_growth_during_admission(tmp_path, monkeypatch, lang):
         assert pipeline.scan_input_digest(str(tmp_path), files, ctx) == pipeline.scan_input_digest(str(tmp_path), files)
 
 
-@pytest.mark.parametrize('single', [False, True])
+@pytest.mark.parametrize('single', [False, True, 'relative'])
 def test_digest_path_work(tmp_path, monkeypatch, single):
     from core.parse_context import ParseContext
     path, files = book(tmp_path, 'python')
@@ -513,6 +513,8 @@ def test_digest_path_work(tmp_path, monkeypatch, single):
             files[0][1]['list'].append(str(other))
     paths = files[0][1]['list']
     target = str(path if single else tmp_path)
+    if single == 'relative':
+        files = [('.py', {'list': [path.name]})]
     expected = pipeline.scan_input_digest(target, files)
     calls = Counter()
     def trace(fn, key):
