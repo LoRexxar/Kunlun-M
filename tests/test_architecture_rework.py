@@ -19,7 +19,7 @@ from core import vendors
 from web.api import views
 from web.backend.views import exportresult
 from web.index import scan_dispatcher as dispatcher
-from web.index.models import (ArchivedResultReceipt, Project, ResultAiTriage, ResultAnalysis,
+from web.index.models import (ArchivedResultReceipt, Project, ResultAiTriage,
                               ScanResultTask, ScanSlot, ScanTask, TaskResultStage,
                               TaintChain, check_update_or_new_scanresult,
                               publish_task_results, result_identity,
@@ -277,6 +277,8 @@ class ArchiveTriageReworkTests(TestCase):
         report = import_export.import_project(old)
         for record in (preview, report):
             self.assertFalse(record['complete'])
+            self.assertTrue(record['incomplete'])
+            self.assertFalse(record['snapshot_complete'])
             self.assertFalse(record['history_complete'])
             self.assertTrue(record['missing_evidence'])
             self.assertEqual(record['receipts_missing'], 0 if pre_receipts else 1)

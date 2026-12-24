@@ -883,6 +883,27 @@ def validate_package_scope(meta, sections):
         require(int(r['scan_id']) in tasks,'工作区')
 
 
+def _scope_evidence(meta):
+    # 配对缺项由来源账合并，避免在归档范围和配对计划各计一次。
+    return [dict(item) if isinstance(item, dict) else {'reason': str(item)}
+            for item in meta.get('scope_issues') or []
+            if not isinstance(item, dict) or item.get('section') != 'receipts']
+
+
+def _identity_issues(meta, sections, conflicts=()):
+    """即使旧包没有配对节，也要单独检查能否还原每条结果的身份。"""
+    return {
+        row['id']: {
+            'result_id': row['id'],
+            'reason': '无法复算原始结果身份（正文、源位置或出现位置缺证）',
+            'old_vul_hash': row.get('vul_hash') or '',
+        }
+        for row in sections.get('results.json') or []
+        if row['scan_task_id'] not in conflicts
+        and not archive_evidence.exact_result(row, meta['project_id'])
+    }
+
+
 def _receipt_plan(meta, sections, summaries, project_id, *, maps=None, conflicts=()):
     """预览和缓存只读推演，导入时再用事务内实际编号核对。负编号代表尚待创建。"""
     receipts = sections.get('receipts.json', [])
@@ -1364,16 +1385,8 @@ def import_project(archive_path, force=False):
         missing_files = list(manifest.get("missing_graph_files") or [])
         warnings = []
         graph_unreadable = []
-        missing_evidence = []
+        missing_evidence = _scope_evidence(manifest)
         legacy_corrections = []
-        for issue in manifest.get('scope_issues') or []:
-            if isinstance(issue, dict) and issue.get('section') == 'receipts':
-                continue
-            if isinstance(issue, dict):
-                missing_evidence.append(dict(issue))
-            else:
-                missing_evidence.append({
-                    'reason': str(issue)})
         isolated_results = []
         verdict_events_imported = 0
         missing_history_refs = 0
@@ -1416,6 +1429,7 @@ def import_project(archive_path, force=False):
                             and old_batch.old_project_hash == old_project_hash):
                         cached_candidate = old_batch_report
         if (cached_candidate is not None and existing
+                and not _identity_issues(manifest, sections)
                 and not archive_evidence.ArchivedReceiptIssue.objects.filter(project_id=existing.id).exists()):
             # 缓存保存的是历史事实；命中前用同一只读决策器核验当前状态、
             # 归属和映射。只有全部任务均为当前相同终态才原报告只读返回。
@@ -1647,6 +1661,8 @@ def import_project(archive_path, force=False):
                         manifest, sections, task_decisions, new_project_id, conflicts=conflict_task_old_ids)
                     # 负编号表示预期新增。仅在源、目标均能唯一映射时复核隔离行。
                     repairable = {-rid for _, rid in planned if rid < 0}
+            identity_issues = _identity_issues(manifest, sections, conflict_task_old_ids)
+            missing_evidence.extend(identity_issues.values())
             # 5b. 导入 results
             result_fields = {f.name for f in ScanResultTask._meta.fields}
             results_imported = 0
@@ -1687,7 +1703,6 @@ def import_project(archive_path, force=False):
                 if (old_scan_id is not None
                         and int(old_scan_id) in conflict_task_old_ids):
                     continue
-                old_result_project = fields.get('scan_project_id') or old_project_id
                 if (fields.get('scan_project_id') not in (None, 0, old_project_id)):
                     missing_evidence.append({
                         'old_result_id': old_rid,
@@ -1696,14 +1711,8 @@ def import_project(archive_path, force=False):
                         'reason': '归档结果明确属于其他项目，未改挂到当前项目',
                     })
                     continue
-                old_hash = fields.get('vul_hash') or ''
-                exact_identity = archive_evidence.exact_result(fields, old_result_project)
+                exact_identity = old_rid not in identity_issues
                 if not exact_identity:
-                    missing_evidence.append({
-                        'result_id': old_rid,
-                        'reason': '项目编号变化后缺少完整原身份证据（截断正文或源位置）',
-                        'old_vul_hash': old_hash,
-                    })
                     new_hash = archive_evidence.isolated_key(new_project_id, archive_evidence.origin(manifest, r_data))
                 else:
                     new_hash = archive_evidence.result_key(fields, new_project_id)
@@ -2701,7 +2710,7 @@ def import_project(archive_path, force=False):
             or not base_counts_match)
         history_complete = bool(
             audit_history_included and events_counts_match
-            and missing_history_refs == 0 and not receipt_issues)
+            and missing_history_refs == 0 and not receipt_issues and not identity_issues)
         complete = snapshot_complete and history_complete
         if not counts_match:
             warnings.append('导入条数与归档清单不一致')
@@ -2804,15 +2813,19 @@ def preview_import_project(archive_path, force=False):
     tasks = [summary for _decision, summary in plans]
     if reuse_existing:
         archive_evidence.reuse_proofs(manifest, sections, project_id)
+    blocked = {s['old_task_id'] for decision, s in plans if decision['blocked']}
+    identity_issues = _identity_issues(manifest, sections, blocked)
     pairs, issues = _receipt_plan(manifest, sections, tasks, project_id if reuse_existing else 0)
     return {
         'preview': True,
         'receipts_expected': len(pairs) + len(issues),
         'receipts_missing': len(issues),
         'receipts_complete': not issues,
-        **({'complete': False, 'history_complete': False} if issues else {}),
+        **({'complete': False, 'incomplete': True, 'snapshot_complete': False, 'history_complete': False}
+           if issues or identity_issues else {}),
         'scope_issues': manifest.get('scope_issues',[]),
-        'missing_evidence': vendor_scope_issues(sections) + issues,
+        'missing_evidence': (_scope_evidence(manifest) + vendor_scope_issues(sections)
+                             + list(identity_issues.values()) + issues),
         'business_writes': 0,
         'archive_digest': archive_digest,
         'project_id': existing.id if existing else None,
