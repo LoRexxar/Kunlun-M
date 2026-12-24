@@ -4148,6 +4148,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         'pb_budget_tripped': budget_tripped,
         'analysis_warnings': sorted(analysis_warnings),
     }
+    if 'semantic_unknowns' in attrs:
+        coverage['semantic_unknowns'] = graph['semantic_unknowns']
+    if 'parse_notes' in attrs:
+        coverage['repaired_files'] = len(graph['parse_notes'])
     if decision_log:
         coverage['pending_count'] = sum(d['pending'] for d in decision_log)
     if php_entry_file:

@@ -858,7 +858,7 @@ def get_source_registries() -> dict:
 # load_cached_graph
 # ---------------------------------------------------------------------------
 
-def graph_build_issue(graph):
+def graph_build_issue(graph, *, details=None):
     """检查实际构建记录，历史查看不受限制。"""
     if graph is None:
         return "build_failed"
@@ -867,6 +867,8 @@ def graph_build_issue(graph):
         if key not in attrs or type(graph[key]) is not int or graph[key] < 0:
             return "graph_coverage_unknown"
     if "structure_errors" in attrs and graph["structure_errors"]:
+        if details is not None:
+            details["structure_errors"] = graph["structure_errors"]
         return "structure_invalid"
     if "delivery_failed_files" in attrs and graph["delivery_failed_files"]:
         return "delivery_failed"
@@ -878,6 +880,14 @@ def graph_build_issue(graph):
             or graph["structure_version"] != _STRUCTURE_VERSION
             or "structure_errors" not in attrs or graph["structure_errors"] != []):
         return "structure_unverified"
+    versions = graph["build_versions"] if "build_versions" in attrs else {}
+    if isinstance(versions, dict) and any(lang in versions for lang in ("python", "php")):
+        from core.graph.semantic_contract import stored_errors
+        errors = stored_errors(graph)
+        if errors:
+            if details is not None:
+                details["structure_errors"] = errors
+            return "structure_invalid"
     return None
 
 
@@ -973,31 +983,32 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     for lang in sorted(languages):
         expected = _graph_build_version(lang)
         if lang == "php":
-            # 兼容旧版仅写 php_output_version 的历史产物。
+            # 别名与语种版本表必须共同证明写入格式。历史产物仍可独立查看。
             legacy = graph["php_output_version"] if "php_output_version" in graph_attrs else None
             actual = build_versions.get(lang) if build_versions is not None else None
-            if ((legacy is not None and legacy != expected)
-                    or (legacy is None and actual != expected)
-                    or (actual is not None and actual != expected)):
-                info["reason"] = "php_output_version_changed"
+            if type(legacy) is not int or type(actual) is not int or legacy != expected or actual != expected:
+                info.update(reason="php_output_version_changed", expected_version=expected,
+                            actual_version=actual, php_output_version=legacy)
                 return None, info
         elif build_versions is not None:
-            if build_versions.get(lang) != expected:
+            if type(build_versions.get(lang)) is not int or build_versions.get(lang) != expected:
+                info.update(expected_version=expected, actual_version=build_versions.get(lang))
                 info["reason"] = "build_version_changed"
                 info["language"] = lang
                 return None, info
         elif expected != _DEFAULT_GRAPH_BUILD_VERSION:
             # 无版本表时保留已有覆盖或结构缺证原因，凭据齐全仍需拒用旧语义。
+            info.update(expected_version=expected, actual_version=None)
             info["reason"] = graph_build_issue(graph) or "build_version_changed"
             info["language"] = lang
             return None, info
 
-    if "php" in languages:
-        if ("php_output_version" not in graph_attrs
-                or graph["php_output_version"] != _PHP_OUTPUT_VERSION):
-            info["reason"] = "php_output_version_changed"
-            return None, info
+    reason = graph_build_issue(graph, details=info)
+    if reason in ("structure_invalid", "delivery_failed"):
+        info["reason"] = reason
+        return None, info
 
+    if "php" in languages:
         # 旧版图仍可直接查看。输入摘要和输出版本都不能证明解析完整。
         incomplete = graph["php_incomplete_files"] if "php_incomplete_files" in graph_attrs else None
         if type(incomplete) is not int or incomplete < 0:
@@ -1008,7 +1019,6 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             info["reason"] = "php_incomplete"
             return None, info
 
-    reason = graph_build_issue(graph)
     if reason:
         info["reason"] = reason
         return None, info
