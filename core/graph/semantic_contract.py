@@ -4,7 +4,7 @@ from collections import defaultdict
 from functools import lru_cache
 import json
 
-from core.graph.semantic_fields import decode_field
+from core.graph.semantic_fields import TYPES, decode_field
 from core.graph.node_edge_schema import PYTHON_COMPARISON_KINDS
 
 
@@ -23,8 +23,8 @@ def operand_position(encoded):
     return comparison_position([int(n) for n in encoded.split(',')] if encoded else None)
 
 
-def decode_operand(encoded):
-    data = json.loads(encoded)
+def decode_operand(encoded, loads=None):
+    data = (loads or json.loads)(encoded)
     if not isinstance(data, list) or len(data) != 2:
         raise ValueError('操作数记录无效')
     kind, value = data
@@ -150,7 +150,9 @@ def relation_error(source, target, role, fact, *, stored=True, decode_types=None
     return None
 
 
-def _validate(path, index, node, links, decode_types, owners, target_node, claimed):
+def _validate(path, index, node, links, decode_types, owners, target_node, claimed, cached_field=None):
+    loads = decode_types or json.loads
+
     def fail(field, reason, link=None):
         from core.graph.graph_builder import GraphStructureError
         pos, edge = link if link is not None else (None, {'source': index})
@@ -159,7 +161,11 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
     def value(data, key, link=None):
         if decode_types is None:
             return data.get(key)
-        decoded = decode_field(data, key, decode_types=decode_types)
+        tags, raw = data.get(TYPES), data.get(key)
+        if type(tags) is str and type(raw) is str:
+            decoded = cached_field(tags, key, raw)
+        else:
+            decoded = decode_field(data, key, decode_types=decode_types)
         if not decoded.exact or not decoded.present:
             fail(key, 'missing_evidence', link)
         return decoded.value
@@ -262,7 +268,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 ordered(args, 'syntax_index', count)
         elif node['label'] == 'operator' and raw == 'Compare':
             try:
-                ops = json.loads(value(node, 'comparison_ops'))
+                ops = loads(value(node, 'comparison_ops'))
                 if not isinstance(ops, list) or not ops:
                     fail('comparison_ops', 'missing_evidence')
                 for i, op in enumerate(ops):
@@ -291,7 +297,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 edge = link[1]
                 encoded = value(edge, 'operand_data', link)
                 try:
-                    decode_operand(encoded)
+                    decode_operand(encoded, loads)
                 except (ValueError, TypeError, OverflowError):
                     fail('operand_data', 'invalid_operand', link)
                 span = value(edge, 'span', link)
@@ -333,7 +339,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
             fail('source', 'invalid_array', roles['item'][0])
         elif node['label'] == 'array_item':
             try:
-                data = json.loads(value(node, 'array_data'))
+                data = loads(value(node, 'array_data'))
             except (TypeError, json.JSONDecodeError):
                 fail('array_data', 'missing_evidence')
             if not isinstance(data, list) or len(data) != 5:
@@ -395,8 +401,14 @@ def stored_errors(graph):
     if not {'language', 'label'} <= set(graph.vs.attributes()) or (
             graph.ecount() and 'label' not in graph.es.attributes()):
         return [dict(file='', field='label', reason='missing_evidence')]
-    # 类型清单仅在本轮复用。属性值、端点和归属仍从当前图逐条核验。
+    # 本轮相同的清单、比较记录和数组字面量只解码一次。字段还需同时
+    # 匹配原始类型清单、字段名和字符串值，端点与归属逐条重新核验。
     decode_types = lru_cache(maxsize=256)(json.loads)
+
+    @lru_cache(maxsize=512)
+    def cached_field(tags, key, raw):
+        return decode_field({TYPES: tags, key: raw}, key, decode_types=decode_types)
+
     vertices = graph.vs
     labels = vertices['label']
     paths = vertices['file_path'] if 'file_path' in vertices.attributes() else None
@@ -435,7 +447,7 @@ def stored_errors(graph):
                     links.append((edge.index, data))
             if lang == 'python' and is_sequence(node):
                 members.extend((path, pos, e) for pos, e in links if e.get('role') == 'value')
-            _validate(path, vertex.index, node, links, decode_types, owners, vertices.__getitem__, claimed)
+            _validate(path, vertex.index, node, links, decode_types, owners, vertices.__getitem__, claimed, cached_field)
         except GraphStructureError as exc:
             errors.append(exc.detail)
     for i, path in unowned:
