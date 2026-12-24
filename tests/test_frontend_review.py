@@ -637,3 +637,17 @@ def test_indirect_effects(tmp_path, body, stable):
         assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
     else:
         assert rows == [('unknown', {})] and not edges
+
+
+@pytest.mark.parametrize('pre', [False, True])
+@pytest.mark.parametrize('prefix,eol', [(b'', b'\r'), (b'#!book\r', b'\r'), (b'', b'\n'),
+                                         (b'#!book\r\n', b'\r\n')])
+def test_cookie_bytes(tmp_path, pre, prefix, eol):
+    raw = prefix + b'# coding: latin-1 # \xe9' + eol + b"title='caf\xe9'" + eol
+    expected = ast.parse(raw)
+    g, art, _ = build(tmp_path, raw, pre=pre)
+    assert art.raw_digest == hashlib.sha256(raw).hexdigest()
+    assert art.text_digest == hashlib.sha256(raw.decode('latin-1').encode()).hexdigest()
+    assert art.mapping == 'unknown'
+    assert ast.dump(art.tree(), include_attributes=True) == ast.dump(expected, include_attributes=True)
+    assert "'café'" in g.vs['name']
