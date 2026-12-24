@@ -80,3 +80,17 @@ def test_books(tmp_path):
     print('比较差异', [(x, y) for x, y in zip(a['节点'], b['节点']) if x != y])
     assert '0 < n < 5' in graphs['1-0'] and '0 < n <= 5' in graphs['1-1']
 
+
+def test_snapshot_preserves_parallel_edges(tmp_path):
+    import igraph
+
+    g = igraph.Graph(n=2, edges=[(0, 1), (0, 1), (1, 0)], directed=True)
+    g.es['index'] = [0, 0, 1]
+    original = snapshot(g, tmp_path)
+    assert json.loads(original)['边'] == [
+        [0, 1, {'index': 0}], [0, 1, {'index': 0}], [1, 0, {'index': 1}]]
+    reordered = igraph.Graph(n=2, edges=[(1, 0), (0, 1), (0, 1)], directed=True)
+    reordered.es['index'] = [1, 0, 0]
+    assert snapshot(reordered, tmp_path) == original
+    g.es[0]['index'] = 2
+    assert snapshot(g, tmp_path) != original

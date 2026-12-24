@@ -47,4 +47,3 @@ def test_interleaved(tmp_path):
     assert b == {}
     b['second'] = second
     assert a == {'first': first} and read() == {}
-

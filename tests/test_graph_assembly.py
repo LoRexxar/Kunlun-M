@@ -144,4 +144,3 @@ def test_failure_cache(tmp_path, monkeypatch, legacy):
     request(2)
     cached, info = pipeline.load_cached_graph(target, 'python', digest)
     assert cached is not None and info['scan_id'] == 2 and info['reason'] is None
-
