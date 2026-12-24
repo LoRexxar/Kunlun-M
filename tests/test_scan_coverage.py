@@ -102,12 +102,22 @@ def test_graph_evidence(run_scan, monkeypatch):
     assert run_scan('good', cached=rejected) == clean
     blank = run_scan('empty')
     assert blank['graph'] == 'nonempty' and blank['php_incomplete_files'] == 0
-    graph = igraph.Graph()
+    # 替身绕过实际加载器，覆盖汇总仍须独立检查结构凭据。
+    graph = igraph.Graph(directed=True)
     graph['applicable_files'] = graph['incomplete_files'] = 0
     graph['edges_complete'] = True
-    cached = (graph, dict(scan_id=7, language='php'))
-    assert run_scan(cached=cached) == dict(clean, graph='empty', analysis_state='skipped', graph_source='cache',
-                                           cache_scan_id=7, php_incomplete_files=None, applicable_files=0)
+    graph['structure_version'] = pipeline._STRUCTURE_VERSION
+    graph['structure_errors'] = []
+    info = dict(scan_id=7, language='php')
+    expected = dict(clean, graph='empty', analysis_state='skipped', graph_source='cache',
+                    cache_scan_id=7, php_incomplete_files=None, applicable_files=0)
+    assert run_scan(cached=(graph, info)) == expected
+
+    legacy = graph.copy()
+    del legacy['structure_version'], legacy['structure_errors']
+    assert run_scan(cached=(legacy, info)) == dict(expected, complete=False, graph_issue='structure_unverified')
+    graph['structure_errors'] = [dict(field='target', reason='out_of_range')]
+    assert run_scan(cached=(graph, info)) == dict(expected, complete=False, graph_issue='structure_invalid')
     monkeypatch.setattr(pipeline, 'build_ast_graph', Mock(side_effect=ValueError('private.php')))
     failed = run_scan('good')
     assert failed['graph'] == 'unavailable' and failed['graph_issue'] == 'build_failed'

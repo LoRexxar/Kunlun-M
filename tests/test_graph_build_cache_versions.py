@@ -3,6 +3,7 @@ import os
 
 import django
 import igraph as ig
+import pytest
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
 django.setup()
@@ -22,6 +23,32 @@ def _complete_graph():
 def _workspace(tmp_path, monkeypatch):
     monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'graphs'))
     return tmp_path
+
+
+@pytest.mark.parametrize('reason', [None, 'structure_unverified', 'structure_invalid'])
+def test_empty_graph_cache(tmp_path, monkeypatch, reason):
+    target = str(_workspace(tmp_path, monkeypatch))
+    sample = tmp_path / 'book.inc'
+    sample.write_text('普通书目', encoding='utf-8')
+    files = [('.inc', {'list': [str(sample)]})]
+    digest = pipeline.scan_input_digest(target, files)
+    graph = pipeline.build_ast_graph(files=files, language=['php'], target_directory=target)
+    assert graph.vcount() == graph.ecount() == graph['applicable_files'] == 0
+    if reason == 'structure_unverified':
+        del graph['structure_version'], graph['structure_errors']
+    elif reason == 'structure_invalid':
+        graph['structure_errors'] = [dict(field='target', reason='out_of_range')]
+
+    pipeline.save_scan_graph(graph, 1, target, ['php'], digest, 0)
+    stored = AstGraphIO(workspace.get_scan_dir(1)).load()
+    assert stored is not None and stored.vcount() == 0
+    assert pipeline.graph_build_issue(stored) == reason
+    cached, info = pipeline.load_cached_graph(target, 'php', digest)
+    assert info['reason'] == reason
+    if reason is None:
+        assert cached is not None and cached.vcount() == 0 and info['scan_id'] == 1
+    else:
+        assert cached is None
 
 
 def test_old_php_cache_is_readable_but_not_reused(tmp_path, monkeypatch):
