@@ -10,7 +10,9 @@ representation used by the AST graph engine.  Each PHP file produces:
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import hashlib
+import json
 import os
 import re
 from typing import Any
@@ -581,6 +583,56 @@ def _formatted_display(expr):
             return note
 
 
+def _array_heads(source):
+    """lphply 对引用和展开都写 is_ref，且后续项行号常指向前一个逗号。
+    按嵌套分隔符提取每项的首词，字符串和注释由 PHP 词法器处理。
+    """
+    from core.php_lexer import new_php_lexer
+
+    stream = new_php_lexer()
+    stream.input(source)
+    stack = []
+    arrays = []
+    previous = None
+    for token in iter(stream.token, None):
+        kind = token.type
+        if stack and stack[-1] is not None:
+            heads = stack[-1]
+            if kind == 'COMMA':
+                heads.append(None)
+            elif kind not in ('RBRACKET', 'RPAREN') and heads[-1] is None:
+                heads[-1] = (token.lineno, kind)
+        if kind in ('LBRACKET', 'LPAREN', 'LBRACE'):
+            if (kind == 'LPAREN' and previous == 'ARRAY') or (
+                    kind == 'LBRACKET' and previous not in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING')):
+                heads = [None]
+                arrays.append((token.lineno, heads))
+                stack.append(heads)
+            else:
+                stack.append(None)
+        elif stack and kind in ('RBRACKET', 'RPAREN', 'RBRACE'):
+            stack.pop()
+        previous = kind
+    grouped = defaultdict(deque)
+    for line, heads in arrays:
+        if heads[-1] is None:
+            heads.pop()
+        grouped[line, len(heads)].append(heads)
+    return grouped
+
+
+def _literal(expr):
+    if type(expr) in (str, int, float, bool):
+        return type(expr).__name__, expr
+    if isinstance(expr, phpast.Constant):
+        name = expr.name.lower()
+        if name in ('null', 'true', 'false'):
+            return name, {'null': None, 'true': True, 'false': False}[name]
+    if isinstance(expr, phpast.Array):
+        return 'array', None
+    return 'dynamic', None
+
+
 class Normalizer:
     """Converts phply AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -616,6 +668,8 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         # File node
+        self._array_source = source_content
+        self._array_heads = None
         self._global_functions = not any(
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
@@ -1734,7 +1788,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.CALL.value,
                 "callee": "array",
-                "raw_type": "Array",
+                "raw_type": "Array", "array_data": "items",
             },
         })
 
@@ -1744,32 +1798,52 @@ class Normalizer:
             add_edge({"label": EdgeLabel.OWN.value, "source": ctx[0], "target": pos,
                        "attrs": {"index": depth}})
 
-        # phply's ``Array`` node carries its elements in ``.nodes`` (a list of
-        # ArrayElement), not ``.children``.  Reading the wrong attribute meant
-        # every array literal collapsed to a bare ``array`` call node with no
-        # element children — Fix 21-1 (whitelist membership guards like
-        # in_array($x, array('File','Image')) lost the whitelist entirely).
-        children = getattr(node, "nodes", None)
-        if children is None:
-            children = getattr(node, "children", [])
-        if not isinstance(children, list):
-            children = list(children) if children else []
+        # 原生解析器可能为尾逗号保留一个空槽。
+        children = list(node.nodes)
+        if children and children[-1] is None:
+            children.pop()
+        if self._array_heads is None:
+            self._array_heads = _array_heads(self._array_source) if self._array_source else {}
+        matches = self._array_heads.get((lineno, len(children)))
+        heads = matches.popleft() if matches else [None] * len(children)
 
-        for idx, child in enumerate(children):
-            # phply wraps each literal element in ArrayElement(key, value,
-            # is_ref); unwrap so the inner value (e.g. 'File') becomes the
-            # ast/arg child of the array node.  ArrayElement itself has no
-            # walker — without this the whitelist elements vanish again.
-            if type(child).__name__ == "ArrayElement":
-                val = getattr(child, "value", None)
-                if val is None:
+        for index, (entry, head) in enumerate(zip(children, heads)):
+            key = getattr(entry, "key", None)
+            value = getattr(entry, "value", None)
+            line = head[0] if head else getattr(entry, "lineno", 0)
+            form = "item"
+            if entry is None:
+                form = "hole"
+            elif entry.is_ref:
+                if key is not None or (head and head[1] == "AND"):
+                    form = "reference"
+                elif head and head[1] == "ELLIPSIS":
+                    form = "spread"
+                else:
+                    form = "ambiguous_reference"
+            key_type, key_value = _literal(key)
+            key_kind = "implicit" if key is None else {
+                "str": "string", "int": "integer", "null": "null", "dynamic": "dynamic",
+            }.get(key_type, "conversion")
+            value_kind, literal = _literal(value)
+            item = add_node({
+                "label": NodeLabel.ARRAY_ITEM.value, "name": "", "lineno": line,
+                "language": self.language,
+                "attrs": {"raw_type": "ArrayElement", "array_data": json.dumps(
+                    [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
+            })
+            add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": item,
+                      "attrs": {"role": AstRole.ITEM.value, "index": index}})
+            for role, expr in ((AstRole.KEY, key), (AstRole.VALUE, value)):
+                if expr is None:
                     continue
-                child = val
-            child_pos = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
-            if child_pos is not None:
-                add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": child_pos,
-                           "attrs": {"role": AstRole.ARG.value, "arg_index": idx}})
-
+                target = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+                if target is None:
+                    target = add_node({"label": NodeLabel.UNKNOWN_EXPRESSION.value, "name": "",
+                                       "lineno": line, "language": self.language,
+                                       "attrs": {"raw_type": type(expr).__name__}})
+                add_edge({"label": EdgeLabel.AST.value, "source": item, "target": target,
+                          "attrs": {"role": role.value}})
         return pos
 
     def _walk_return(self, node, add_node, add_edge, ctx_stack, file_path, depth) -> int:
@@ -1902,7 +1976,8 @@ class Normalizer:
                 if arr:
                     arr_pos = self._walk_node(arr, add_node, add_edge, ctx_stack, file_path, 0)
                     # The index expression becomes the member
-                    idx_name = self._expr_text(idx_expr) if idx_expr else "?"
+                    idx_name = (str(idx_expr) if type(idx_expr) is int else
+                                self._expr_text(idx_expr) if idx_expr is not None else "?")
                     member_pos = self._emit_identifier(
                         add_node, name=idx_name, lineno=lineno,
                         id_type=IdentifierType.PROPERTY, file_path=file_path,
