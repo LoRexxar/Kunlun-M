@@ -7,27 +7,37 @@ import os
 import sys
 from collections import Counter
 from copy import copy
+from functools import cached_property
 from dataclasses import dataclass, field, replace
 from importlib.metadata import version, PackageNotFoundError
 
 
-def source_path(target, path):
+def source_path(target, path, *, cwd=None):
     if not target or os.path.isabs(path):
         return path
     for base in (target, os.path.dirname(target), ""):
         candidate = os.path.join(base, path)
-        if os.path.isfile(candidate):
+        if os.path.isfile(os.path.join(cwd, candidate) if cwd else candidate):
             return candidate
     return os.path.join(target, path)
 
 
 @dataclass(frozen=True)
 class Snapshot:
-    file_id: str
+    _path: str
+    _root: str
     raw_digest: str
     checksum: str
     size: int
     text: str = field(repr=False)
+
+    @cached_property
+    def file_id(self):
+        # 摘要只需原始字节。解析或交付首次请求身份时才生成相对名。
+        try:
+            return os.path.relpath(self._path, self._root)
+        except ValueError:  # Windows 跨盘符
+            return self._path
 
     @property
     def source(self):
@@ -110,7 +120,10 @@ class ParseArtifact:
 
 class ParseContext:
     def __init__(self, target):
+        self._cwd = os.getcwd()
         self.target = os.path.abspath(target or '.')
+        self._root = os.path.dirname(self.target) if os.path.isfile(self.target) else self.target
+        self._identities = {}
         self._paths = {}
         self._oversize = set()
         self._sources = {}
@@ -129,6 +142,7 @@ class ParseContext:
 
     def close(self):
         self._paths.clear()
+        self._identities.clear()
         self._oversize.clear()
         self._sources.clear()
         self._failures.clear()
@@ -138,15 +152,23 @@ class ParseContext:
 
     def resolve(self, target, path):
         """同一目标和输入只做一次路径选择，后续不再查询候选文件是否存在。"""
-        key = (os.path.normcase(os.path.abspath(target or self.target)), os.fspath(path))
+        # 摘要仍使用原路径拼写，文件访问固定在任务起始目录。
+        key = (target, path)
         if key not in self._paths:
-            self._paths[key] = source_path(target, path)
+            self._paths[key] = source_path(target, path, cwd=self._cwd)
         return self._paths[key]
+
+    def _identity(self, path):
+        name = os.fspath(path)
+        if name not in self._identities:
+            absolute = os.path.abspath(os.path.join(self._cwd, name))
+            self._identities[name] = os.path.normcase(absolute), absolute
+        return self._identities[name]
 
     def snapshot(self, path, *, limit=None):
         if self.closed:
             raise RuntimeError('构建已结束')
-        key = os.path.normcase(os.path.abspath(path))
+        key, absolute = self._identity(path)
         if key in self._oversize:
             if limit is not None:
                 return None
@@ -155,7 +177,7 @@ class ParseContext:
             raise OSError(self._failures[key], '原始快照不可用', path)
         if key not in self._sources:
             try:
-                with open(path, 'rb') as stream:
+                with open(absolute, 'rb') as stream:
                     raw = stream.read() if limit is None else stream.read(limit + 1)
                 if limit is not None and len(raw) > limit:
                     self._oversize.add(key)
@@ -163,30 +185,30 @@ class ParseContext:
             except OSError as exc:
                 self._failures[key] = exc.errno
                 raise
-            base = os.path.dirname(self.target) if os.path.isfile(self.target) else self.target
-            try:
-                file_id = os.path.relpath(path, base)
-            except ValueError:  # Windows 跨盘符
-                file_id = os.path.abspath(path)
-            self._sources[key] = Snapshot(file_id, hashlib.sha256(raw).hexdigest(),
+            self._sources[key] = Snapshot(absolute, self._root, hashlib.sha256(raw).hexdigest(),
                                           hashlib.md5(raw).hexdigest(), len(raw), raw.decode('utf8', 'ignore'))
         return self._sources[key]
 
     def exceeds_limit(self, path, limit):
+        return self.admitted_snapshot(path, limit) is None
+
+    def admitted_snapshot(self, path, limit):
         """先检查大小，超限只记标记。其余按实际读取的字节数决定准入。"""
-        key = os.path.normcase(os.path.abspath(path))
-        if key in self._oversize:
-            return True
+        key, absolute = self._identity(path)
         if key in self._sources:
-            return self._sources[key].size > limit
-        try:
-            if os.path.getsize(path) > limit:
-                self._oversize.add(key)
-                return True
-        except OSError:
-            # 无法取得元数据时仍按上限读取，不能退回无界读取。
-            pass
-        return self.snapshot(path, limit=limit) is None
+            source = self._sources[key]
+            return source if source.size <= limit else None
+        if key in self._oversize:
+            return None
+        if key not in self._failures:
+            try:
+                if os.path.getsize(absolute) > limit:
+                    self._oversize.add(key)
+                    return None
+            except OSError:
+                # 无法取得元数据时仍按上限读取，不能退回无界读取。
+                pass
+        return self.snapshot(path, limit=limit)
 
     def deliver(self, stage, path, artifact):
         try:
@@ -196,14 +218,14 @@ class ParseContext:
             return None
 
     def record(self, stage, path, status, reason=None, artifact=None):
-        key = (stage, os.path.normcase(os.path.abspath(path)))
+        key = (stage, self._identity(path)[0])
         self.events[key] = (status, reason)
         self._artifacts[key] = artifact
         return artifact
 
     def artifact(self, path, stage) -> ParseArtifact | None:
         """只读该阶段最近一次的解析记录，未取得文本或已经释放时返回空。"""
-        return self._artifacts.get((stage, os.path.normcase(os.path.abspath(path))))
+        return self._artifacts.get((stage, self._identity(path)[0]))
 
     def counts(self, stage):
         return Counter(status for (name, _), (status, _) in self.events.items() if name == stage)
@@ -220,7 +242,7 @@ class ParseContext:
             raise ValueError('语言、方言、解析器或配置不兼容')
         if config.feature_version is not None and language != 'python':
             raise ValueError('该方言不支持 feature_version')
-        key = (os.path.normcase(os.path.abspath(path)), source.raw_digest)
+        key = (self._identity(path)[0], source.raw_digest)
         records = self._records.setdefault(key, {})
         reason = None
         if skip:

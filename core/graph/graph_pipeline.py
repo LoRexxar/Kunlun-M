@@ -155,12 +155,11 @@ def scan_input_digest(target, files, parse_context=None):
     for path in sorted(paths):
         try:
             shared = parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS
-            oversize = (parse_context.exceeds_limit(path, _MAX_GRAPH_FILE_SIZE) if shared
-                        else os.path.getsize(path) > _MAX_GRAPH_FILE_SIZE)
-            if oversize:
+            if shared:
+                source = parse_context.admitted_snapshot(path, _MAX_GRAPH_FILE_SIZE)
+                checksum = source.checksum if source is not None else "oversize"
+            elif os.path.getsize(path) > _MAX_GRAPH_FILE_SIZE:
                 checksum = "oversize"
-            elif shared:
-                checksum = parse_context.snapshot(path).checksum
             else:
                 checksum = _compute_file_hash(path)
         except OSError:
