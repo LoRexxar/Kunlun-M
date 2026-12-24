@@ -313,7 +313,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             env.update(named or {})
             # 仅在本次模块分析内复用。env 已合入定义时默认值、闭包、
             # 隐式接收者及显式参数。闭包对象按创建身份区分。
-            key = (callee, frozenset(env.items()), frozenset(self.cells.items()))
+            # 形参可遮住当前调用的全局读取，却不遮住其调用的模块函数。
+            # 摘要中的写回也必须指向同一个模块帧。
+            hidden = frozenset((name, self.module.names[name]) for name in local | owners.keys()
+                               if name in self.module.names)
+            key = (callee, self.module, hidden, frozenset(env.items()), frozenset(self.cells.items()))
             if key in summaries:
                 value, changed, updates = summaries[key]
                 self.invalidate(changed)
@@ -627,7 +631,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         return False
             return True
 
-    def analyze(node, outer, module_names=None):
+    def analyze(node, outer, module_frame=None):
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
         assignments = _Writes(statements)
         writes = assignments.counts
@@ -635,19 +639,22 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             writes.update(p.arg.arg for p in declarations(node.args))
         locals_ = set() if isinstance(node, ast.Module) else set(writes) - assignments.globals - assignments.nonlocals
         scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
-        if module_names is not None:
-            scope.module = Scope(module_names, [])
+        if module_frame is not None:
+            scope.module = module_frame
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:
             stable = {k: v for k, v in scope.names.items() if writes[k] <= 1 and v != 'unknown'}
+            if module_frame is None:
+                # 延迟函数共享同一份稳定模块环境，写入只进入各自的槽位覆盖表。
+                module_frame = Scope(stable, [])
             for function in scope.deferred:
                 if isinstance(function, tuple):
                     gen, captured, kinds = function
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
                     Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
                 else:
-                    analyze(function, stable, stable if module_names is None else module_names)
+                    analyze(function, stable, module_frame)
 
     analyze(module, {name: name for name in descriptors})
     return result
