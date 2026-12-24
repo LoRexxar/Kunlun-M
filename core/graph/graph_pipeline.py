@@ -25,7 +25,7 @@ import re
 import sqlite3
 import tempfile
 import warnings
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 from utils.log import logger
 
@@ -142,11 +142,6 @@ _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
 _CODE_EXTENSIONS = frozenset().union(*_CODE_EXT_MAP.values())
 
 
-class _Manifest(NamedTuple):
-    paths: list[str]
-    shared: bool
-
-
 def _input_manifest(target, files, context):
     """文件节点和摘要使用同一份有序、按物理路径去重的输入。"""
     inputs = [path for _, group in files or () if isinstance(group, dict) for path in group.get('list', ())]
@@ -155,9 +150,9 @@ def _input_manifest(target, files, context):
             if any(os.path.splitext(p)[1].lower() in _CODE_EXTENSIONS for p in inputs):
                 # 非试点源码保留首次出现的顺序，顺序也是摘要的一部分。
                 paths = dict.fromkeys(current.canonical(target, p) for p in inputs)
-                return _Manifest(list(paths), False)
+                return list(paths)
         paths = current.canonical_many(target, inputs)
-    return _Manifest(sorted(paths), True)
+    return sorted(paths)
 
 
 def scan_input_digest(target, files, parse_context=None):
@@ -167,11 +162,10 @@ def scan_input_digest(target, files, parse_context=None):
 
 def _manifest_digest(manifest, parse_context):
     digest = hashlib.sha256()
-    paths = manifest.paths
+    paths = manifest
     for path in paths:
         try:
-            shared = parse_context is not None and manifest.shared
-            if shared:
+            if parse_context is not None:
                 source = parse_context.admitted_snapshot(path, _MAX_GRAPH_FILE_SIZE)
                 checksum = source.checksum if source is not None else "oversize"
             elif os.path.getsize(path) > _MAX_GRAPH_FILE_SIZE:
@@ -285,11 +279,9 @@ def _parse_source(filepath: str, language: str, parse_context=None):
                 logger.debug('[GraphPipeline] %s: %s', filepath, exc)
                 return None
 
-    import codecs
-
     try:
-        with codecs.open(filepath, "r", encoding="utf-8", errors="ignore") as f:
-            code = f.read()
+        with nullcontext(parse_context) if parse_context is not None else ParseContext(None) as context:
+            code = context.snapshot(filepath).text
     except OSError as e:
         logger.debug("[GraphPipeline] Parse OSError for %s: %s", filepath, e)
         return None
@@ -500,15 +492,13 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 code_ext_to_lang[ext] = lan
 
         manifest = _input_manifest(target_directory, files, parse_context)
-        for abs_filepath in manifest.paths:
+        for abs_filepath in manifest:
             file_ext = os.path.splitext(abs_filepath)[1].lower()
 
-            shared = manifest.shared and (file_ext in _SNAPSHOT_EXTENSIONS or file_ext not in code_ext_to_lang)
             # 跳过特殊文件（minified / vendor / bundled 等）
             _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
             if any(pat in abs_filepath for pat in _skip_patterns):
-                if shared:
-                    parse_context.record('graph', abs_filepath, 'skipped', 'special')
+                parse_context.record('graph', abs_filepath, 'skipped', 'special')
                 skipped_special += 1
                 continue
 
@@ -521,11 +511,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             # (.min.js / node_modules / jquery); 512KB keeps a guard
             # against generated garbage without dropping real code.
             try:
-                oversize = (parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE) if shared
-                            else os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE)
-                if oversize:
-                    if shared:
-                        parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
+                if parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE):
+                    parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
                     skipped_large += 1
                     continue
             except OSError:
@@ -540,29 +527,20 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
             detected_lang = code_ext_to_lang.get(file_ext)
 
-            source = None
-            if shared:
-                try:
-                    source = parse_context.snapshot(abs_filepath)
-                except OSError as exc:
-                    parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
-                content_hash = source.checksum if source else ''
-            else:
-                content_hash = _compute_file_hash(abs_filepath)
+            try:
+                source = parse_context.snapshot(abs_filepath)
+            except OSError as exc:
+                source = None
+                parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
+            content_hash = source.checksum if source else ''
 
             if detected_lang:
-                # JS/TS: 基于代码格式的启发式过滤（与 pretreatment 一致）
-                if detected_lang in ('javascript', 'typescript'):
-                    try:
-                        with open(abs_filepath, 'r', encoding='utf-8', errors='ignore') as _f:
-                            _code_sample = _f.read(10240)  # 只读前 10KB 判断
-                        _line_count = _code_sample.count('\n') + 1
-                        _avg_line_len = len(_code_sample) / max(_line_count, 1)
-                        if _avg_line_len > 500 or _line_count < 5:
-                            skipped_special += 1
-                            continue
-                    except (OSError, IOError):
-                        pass
+                if detected_lang in ('javascript', 'typescript') and source is not None:
+                    sample = source.source[:10240]
+                    lines = sample.count('\n') + 1
+                    if len(sample) / lines > 500 or lines < 5:
+                        skipped_special += 1
+                        continue
 
                 # Fix 41: PHP 数据文件守卫。TCPDF 等库把字形/CID 映射表存成
                 # PHP 数组形态（fonts/uni2cid_*.php、cid0*.php、
@@ -587,12 +565,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     skipped_no_normalizer += 1
                     continue
                 try:
-                    if shared:
-                        ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
-                    else:
-                        ast_nodes = _parse_source(abs_filepath, detected_lang)
+                    ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
-                        parsed = parse_context.artifact(abs_filepath, 'graph') if shared else None
+                        parsed = parse_context.artifact(abs_filepath, 'graph')
                         if detected_lang == 'php':
                             note_repair(abs_filepath)
                         if parsed is not None and parsed.status == 'ok':
@@ -604,16 +579,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         continue
 
                     normalizer = norm_cls()
-                    if source is not None:
-                        source_content = source.source
-                    else:
-                        try:
-                            with open(abs_filepath, "r", encoding="utf-8", errors="ignore") as f:
-                                source_content = f.read()
-                        except Exception:
-                            source_content = None
-
-                    result = normalizer.normalize(ast_nodes, abs_filepath, source_content)
+                    result = normalizer.normalize(ast_nodes, abs_filepath, source.source)
                     if result is None:
                         skipped_empty_ast += 1
                         continue
@@ -758,6 +724,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     built_languages = sorted({lang for lang, cls in normalizer_cache.items() if cls is not None})
     if manifest is not None and not {'python', 'php'}.intersection(built_languages):
         graph["ordered_manifest"] = True
+    if manifest is not None and set(built_languages) - {"python", "php"}:
+        graph["input_snapshot_version"] = 1
     if built_languages:
         # 随图持久化每种实际构建语言的版本；读取时逐语言核对，未变更语言互不影响。
         graph["build_versions"] = {
@@ -874,7 +842,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         try:
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
             inputs = files or getattr(pretreatment, 'file_list', None)
-            if inputs and any(lang in ('python', 'php') for lang in built_languages):
+            if inputs and (manifest is not None or any(lang in ('python', 'php') for lang in built_languages)):
                 actual = (_manifest_digest(manifest, parse_context) if manifest is not None
                           else scan_input_digest(scan_target, inputs, parse_context))
                 if not actual or (input_digest is not None and actual != input_digest):
@@ -1083,6 +1051,11 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     if reason:
         info["reason"] = reason
+        return None, info
+    # 旧版非试点解析器会重新打开磁盘文件，输入摘要不能证明实际消费的字节。
+    if (languages - {'python', 'php'} and graph['applicable_files']
+            and ('input_snapshot_version' not in graph_attrs or graph['input_snapshot_version'] != 1)):
+        info['reason'] = 'input_snapshot_unverified'
         return None, info
     if (not languages.intersection(('python', 'php'))
             and not ('ordered_manifest' in graph_attrs and graph['ordered_manifest'] is True)
