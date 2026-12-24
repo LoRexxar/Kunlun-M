@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
+import tokenize
 import os
 import sys
 from collections import Counter
@@ -30,7 +32,18 @@ class Snapshot:
     raw_digest: str
     checksum: str
     size: int
-    text: str = field(repr=False)
+    raw: bytes = field(repr=False)
+
+    @cached_property
+    def python_text(self):
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(self.raw).readline)
+        return self.raw.decode(encoding, 'strict')
+
+    @cached_property
+    def text(self):
+        if os.path.splitext(self._path)[1].lower() == '.py':
+            return self.python_text
+        return self.raw.decode('utf8', 'ignore')
 
     @cached_property
     def file_id(self):
@@ -196,7 +209,7 @@ class ParseContext:
                 self._failures[key] = exc.errno
                 raise
             self._sources[key] = Snapshot(absolute, self._root, hashlib.sha256(raw).hexdigest(),
-                                          hashlib.md5(raw).hexdigest(), len(raw), raw.decode('utf8', 'ignore'))
+                                          hashlib.md5(raw).hexdigest(), len(raw), raw)
         return self._sources[key]
 
     def exceeds_limit(self, path, limit):
@@ -262,7 +275,13 @@ class ParseContext:
         if config not in records:
             if records:
                 reason = 'configuration_changed'
-            records[config] = self._attempt(source, path, config, source.text, ())
+            try:
+                text = source.python_text if language == 'python' else source.text
+            except (SyntaxError, UnicodeError, LookupError) as exc:
+                records[config] = ParseArtifact(source.file_id, source.raw_digest, None, config,
+                                                'decode_error', (type(exc).__name__,), 'unknown', None)
+            else:
+                records[config] = self._attempt(source, path, config, text, ())
         result = records[config]
         if stage == 'pre' and result.status == 'syntax_error' and language == 'php':
             from core.pretreatment import Pretreatment

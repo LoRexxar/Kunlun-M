@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 9,  # 扩展属性类型与声明、序列、比较结构凭据
+    "python": 10,  # 按编码声明和 BOM 解释原始快照
     "go": 1,
     "c": 1,
     "cpp": 1,
