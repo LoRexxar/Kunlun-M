@@ -38,7 +38,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 4,  # 接收者分支合流、闭包重绑和方法自由变量作用域
+    "python": 5,  # 语法实参根、传递形式、容器类型与成员序号
     "go": 1,
     "c": 1,
     "cpp": 1,

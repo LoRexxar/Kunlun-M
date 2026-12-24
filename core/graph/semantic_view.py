@@ -92,3 +92,82 @@ def php_array(graph, root: int) -> ArrayView:
 def php_values(graph, root: int) -> tuple[int, ...]:
     """兼容汇总只投影书写值，保留每次出现。"""
     return tuple(i.value_id for i in php_array(graph, root).items if i.value_id is not None)
+
+
+@dataclass(frozen=True)
+class Slot:
+    root_id: int
+    index: int | None
+    kind: str
+    keyword: str | None
+    runtime_index: int | None
+    span: tuple[int, ...] | None
+    arg_index: int | None
+
+
+@dataclass(frozen=True)
+class SequenceView:
+    kind: str
+    items: tuple[Slot, ...]
+    exact: bool
+    runtime_count: int | None
+    reason: str | None
+
+
+def _sequence(graph, root, call):
+    attrs = graph.vs[root].attributes()
+    kind = 'call' if call else attrs.get('container_kind')
+    if not call and kind not in ('tuple', 'list'):
+        raise ValueError('该节点没有列表或元组结构')
+    edges = _edges(graph, root, 'arg' if call else 'value')
+    index_key = 'syntax_index' if call else 'index'
+    count = attrs.get('argument_count' if call else 'item_count')
+    legacy = call and attrs.get('argument_format') != 'roots'
+    known = not legacy and all(e[index_key] != '' for e in edges)
+    if known:
+        edges.sort(key=lambda e: int(e[index_key]))
+        if [int(e[index_key]) for e in edges] != list(range(int(count))):
+            raise ValueError('语法项序号或数量不完整')
+    elif call:
+        edges.sort(key=lambda e: int(e['arg_index']))
+
+    items = []
+    expanded = False
+    unsupported = False
+    for edge in edges:
+        data = edge.attributes()
+        form = data.get('arg_kind') or 'unknown'
+        index = int(data[index_key]) if known else None
+        span = tuple(map(int, data['span'].split(','))) if data.get('span') else None
+        expanded |= form in ('star', 'double_star')
+        unsupported |= graph.vs[edge.target]['label'] == 'unknown_expression'
+        runtime = index if not expanded and form in ('positional', 'value') else None
+        items.append(Slot(edge.target, index, form, data.get('keyword') or None,
+                          runtime, span, int(data['arg_index']) if call else None))
+    reason = ('legacy_roots_unknown' if legacy else 'order_unknown' if not known
+              else 'unsupported_expression' if unsupported else None)
+    return SequenceView(kind, tuple(items), reason is None,
+                        None if legacy or expanded else len(items), reason)
+
+
+def python_arguments(graph, call: int) -> SequenceView:
+    """书写项和绑定序号独立。历史图的扁平边只作汇总依据。"""
+    return _sequence(graph, call, True)
+
+
+def python_items(graph, container: int) -> SequenceView:
+    """成员序号从各自的容器根重新开始。"""
+    return _sequence(graph, container, False)
+
+
+def python_values(graph, call: int) -> tuple[int, ...]:
+    """按出现顺序投影叶项，不同时返回容器和其成员。展开只返回操作数一次。"""
+    def leaves(slot):
+        kind = graph.vs[slot.root_id].attributes().get('container_kind')
+        if kind in ('list', 'tuple') and slot.kind not in ('star', 'double_star'):
+            for child in python_items(graph, slot.root_id).items:
+                yield from leaves(child)
+        else:
+            yield slot.root_id
+
+    return tuple(v for arg in python_arguments(graph, call).items for v in leaves(arg))

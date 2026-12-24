@@ -37,6 +37,16 @@ from core.graph.node_edge_schema import (
 __all__ = ["Normalizer"]
 
 
+def _span(node):
+    coords = tuple(getattr(node, field, None) for field in
+                   ("lineno", "col_offset", "end_lineno", "end_col_offset"))
+    return coords if None not in coords else None
+
+
+def _encode_span(span):
+    return ",".join(map(str, span)) if span else ""
+
+
 # ---------------------------------------------------------------------------
 # ast node type → classification
 # ---------------------------------------------------------------------------
@@ -2090,6 +2100,7 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": "Call",
                 "receiver_kind": self._receiver_kinds.get(node, ""),
+                "argument_format": "roots",
                 "argument_count": len(node.args) + len(node.keywords),
                 "unpacked": (any(isinstance(a, ast.Starred) for a in node.args)
                              or any(k.arg is None for k in node.keywords)),
@@ -2146,42 +2157,39 @@ class Normalizer:
             if func_pos is not None:
                 self._ast_edge(add_edge, pos, func_pos, AstRole.CALLEE.value)
 
-        # Walk arguments → ast[role=arg, arg_index=N]
-        for idx, arg in enumerate(node.args):
-            # Fix 96c (CVE-2026-29080): tuple/list literal arguments
-            # (`row.append((key, value))`) hit the generic fallback which
-            # returns None — the call got NO ast[arg] edge and the tuple
-            # elements became edge-less orphans, so nothing appended ever
-            # carried taint.  Flatten: every element of a tuple/list
-            # literal argument becomes an indexed ast[arg] child of the
-            # call (all elements share the tuple's arg_index — element
-            # positions inside the container do not matter for taint).
-            _arg_targets = [arg]
-            if isinstance(arg, (ast.Tuple, ast.List)):
-                _arg_targets = list(arg.elts) or [arg]
-            for _at in _arg_targets:
-                arg_pos = self._walk_node(
-                    _at, add_node, add_edge, ctx_stack, file_path, idx,
-                )
-                if arg_pos is not None:
-                    self._ast_edge(
-                        add_edge, pos, arg_pos, AstRole.ARG.value,
-                        {"arg_index": idx},
-                    )
-
-        # Walk keyword arguments
-        for kw_idx, kw in enumerate(node.keywords):
-            kw_pos = self._walk_node(
-                kw.value, add_node, add_edge, ctx_stack, file_path,
-                len(node.args) + kw_idx,
-            )
-            if kw_pos is not None:
-                self._ast_edge(
-                    add_edge, pos, kw_pos, AstRole.ARG.value,
-                    {"arg_index": len(node.args) + kw_idx, "keyword": kw.arg},
-                )
+        # 保留原有绑定序号。原生 AST 将位置组和关键字组分开存放，
+        # 跨组书写顺序只能由语法位置恢复，不能从边插入顺序推断。
+        arguments = [*node.args, *node.keywords]
+        spans = [_span(a) for a in arguments]
+        starts = [span[:2] for span in spans if span]
+        known = len(set(starts)) == len(arguments)
+        order = sorted(range(len(arguments)), key=starts.__getitem__) if known else range(len(arguments))
+        for index, arg_index in enumerate(order):
+            arg = arguments[arg_index]
+            if isinstance(arg, ast.keyword):
+                kind = "keyword" if arg.arg is not None else "double_star"
+                operand = arg.value
+            elif isinstance(arg, ast.Starred):
+                kind, operand = "star", arg.value
+            else:
+                kind, operand = "positional", arg
+            root = self._expression_root(operand, add_node, add_edge, ctx_stack, file_path, arg_index)
+            attrs = {"arg_index": arg_index, "syntax_index": index if known else "",
+                     "arg_kind": kind, "span": _encode_span(spans[arg_index])}
+            if kind == "keyword":
+                attrs["keyword"] = arg.arg
+            self._ast_edge(add_edge, pos, root, AstRole.ARG.value, attrs)
 
         return pos
+
+    def _expression_root(self, expr, add_node, add_edge, ctx_stack, file_path, depth):
+        root = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, depth)
+        if root is not None:
+            return root
+        # 未支持的表达式仍占一个语法位置，不能让后续实参前移。
+        return add_node({"label": NodeLabel.UNKNOWN_EXPRESSION.value, "name": "",
+                         "language": self.language, "lineno": getattr(expr, "lineno", 0),
+                         "attrs": {"raw_type": type(expr).__name__}})
 
     # ===================================================================
     # Attribute → member edge pattern
@@ -2582,8 +2590,17 @@ class Normalizer:
         if len(name) > 30:
             name = name[:29] + "…"
 
-        pos = self._emit_const(add_node, name=name, lineno=lineno,
-                               const_type=ConstType.CONSTANT)
+        sequence = isinstance(node, (ast.List, ast.Tuple))
+        if sequence:
+            pos = add_node({
+                "label": NodeLabel.CONST.value, "name": name, "language": self.language,
+                "lineno": lineno, "end_lineno": end_lineno,
+                "attrs": {"type": ConstType.CONSTANT.value, "raw_type": type(node).__name__,
+                          "container_kind": type(node).__name__.lower(), "item_count": len(node.elts)},
+            })
+        else:
+            pos = self._emit_const(add_node, name=name, lineno=lineno,
+                                   const_type=ConstType.CONSTANT)
 
         # element expressions: Dict → keys+values (keys may be None for
         # ``{**src}`` unpacking); List/Tuple/Set → elts
@@ -2592,13 +2609,17 @@ class Normalizer:
         else:
             elements = [e for e in node.elts if e is not None]
 
-        for elt in elements:
-            elt_pos = self._walk_node(
-                elt, add_node, add_edge, ctx_stack, file_path, depth,
-            )
-            if elt_pos is None:
-                continue
-            self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value)
+        for index, elt in enumerate(elements):
+            if sequence:
+                elt_pos = self._expression_root(elt, add_node, add_edge, ctx_stack, file_path, depth)
+                attrs = {"index": index, "span": _encode_span(_span(elt)),
+                         "arg_kind": "star" if isinstance(elt, ast.Starred) else "value"}
+            else:
+                elt_pos = self._walk_node(elt, add_node, add_edge, ctx_stack, file_path, depth)
+                if elt_pos is None:
+                    continue
+                attrs = None
+            self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value, attrs)
             if ctx_stack:
                 self._own_edge(add_edge, ctx_stack, elt_pos, depth)
             if not isinstance(elt, ast.Constant):
@@ -2608,7 +2629,6 @@ class Normalizer:
                     "target": pos,
                 })
 
-        _ = end_lineno  # const node carries lineno only
         return pos
 
     # ===================================================================
