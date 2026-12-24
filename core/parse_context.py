@@ -7,6 +7,7 @@ import io
 import tokenize
 import os
 import sys
+import stat
 from collections import Counter
 from copy import copy
 from functools import cached_property
@@ -177,6 +178,42 @@ class ParseContext:
         if key not in self._paths:
             self._paths[key] = source_path(target, path, isfile=self._is_file)
         return self._paths[key]
+
+    def canonical_many(self, target, paths):
+        """同目录批量核实普通文件。目录别名、链接和无法确认的条目仍走物理路径解析。"""
+        pending = {}
+        selected = set()
+        for path in paths:
+            key, absolute = self._identity(self.resolve(target, path))
+            if key in self._canonical:
+                selected.add(self._canonical[key])
+            else:
+                directory, name = os.path.split(absolute)
+                pending.setdefault(directory, {})[name] = key
+        for directory, names in pending.items():
+            if len(names) > 1:
+                try:
+                    parent = os.path.realpath(directory)
+                    # 大目录内的稀疏输入限制枚举成本，余下路径逐个核实。
+                    budget = 4 * len(names)
+                    with os.scandir(directory) as entries:
+                        for i, entry in enumerate(entries):
+                            if not names or i >= budget:
+                                break
+                            if entry.name not in names or not entry.is_file(follow_symlinks=False):
+                                continue
+                            if os.name == 'nt' and (entry.stat(follow_symlinks=False).st_file_attributes
+                                                    & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                                continue
+                            physical = os.path.join(parent, entry.name)
+                            self._canonical[names.pop(entry.name)] = physical
+                            self._canonical[os.path.normcase(physical)] = physical
+                            selected.add(physical)
+                except OSError:
+                    pass
+            for name in names:
+                selected.add(self.canonical(target, os.path.join(directory, name)))
+        return selected
 
     def canonical(self, target, path):
         """固定首次选中的物理路径，同一文件的别名共用快照和图身份。"""

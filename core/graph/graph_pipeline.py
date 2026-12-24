@@ -25,7 +25,7 @@ import re
 import sqlite3
 import tempfile
 import warnings
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from utils.log import logger
 
@@ -37,7 +37,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 20,  # 数组键值语法归属
+    "php": 21,  # 混合文件清单去重
     "java": 1,
     "javascript": 1,
     "typescript": 1,
@@ -141,26 +141,19 @@ _MAX_GRAPH_FILE_SIZE = 512 * 1024
 _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
 
 
+class _Manifest(NamedTuple):
+    paths: list[str]
+    shared: bool
+
+
 def _input_manifest(target, files, context):
-    """两种试点语言共用有序文件身份，保留其他语种原有的分组和消费顺序。"""
-    sources = set()
-    other = []
-    for _, group in files or ():
-        if not isinstance(group, dict):
-            continue
-        rest = []
-        for path in group.get('list', ()):
-            if os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS:
-                selected = (context.canonical(target, path) if context is not None
-                            else os.path.realpath(_source_path(target, path)))
-                sources.add(selected)
-            else:
-                rest.append(_source_path(target, path))
-        if rest:
-            other.append(rest)
-    if sources:
-        other.append(sorted(sources))
-    return other
+    """试点分片内所有文件共用同一份物理路径清单，包括只产生文件节点的输入。"""
+    inputs = [path for _, group in files or () if isinstance(group, dict) for path in group.get('list', ())]
+    if not any(os.path.splitext(p)[1].lower() in _SNAPSHOT_EXTENSIONS for p in inputs):
+        return _Manifest([_source_path(target, path) for path in inputs], False)
+    with nullcontext(context) if context is not None else ParseContext(target) as current:
+        paths = current.canonical_many(target, inputs)
+    return _Manifest(sorted(paths), True)
 
 
 def scan_input_digest(target, files, parse_context=None):
@@ -170,10 +163,10 @@ def scan_input_digest(target, files, parse_context=None):
 
 def _manifest_digest(manifest, parse_context):
     digest = hashlib.sha256()
-    paths = {path for group in manifest for path in group}
-    for path in sorted(paths):
+    paths = manifest.paths if manifest.shared else sorted(set(manifest.paths))
+    for path in paths:
         try:
-            shared = parse_context is not None and os.path.splitext(path)[1].lower() in _SNAPSHOT_EXTENSIONS
+            shared = parse_context is not None and manifest.shared
             if shared:
                 source = parse_context.admitted_snapshot(path, _MAX_GRAPH_FILE_SIZE)
                 checksum = source.checksum if source is not None else "oversize"
@@ -503,154 +496,153 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 code_ext_to_lang[ext] = lan
 
         manifest = _input_manifest(target_directory, files, parse_context)
-        for group in manifest:
-            for abs_filepath in group:
-                file_ext = os.path.splitext(abs_filepath)[1].lower()
+        for abs_filepath in manifest.paths:
+            file_ext = os.path.splitext(abs_filepath)[1].lower()
 
-                shared = file_ext in _SNAPSHOT_EXTENSIONS
-                # 跳过特殊文件（minified / vendor / bundled 等）
-                _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
-                if any(pat in abs_filepath for pat in _skip_patterns):
-                    if shared:
-                        parse_context.record('graph', abs_filepath, 'skipped', 'special')
-                    skipped_special += 1
-                    continue
-
-                # 跳过过大文件（>512KB，通常是 minified/bundled 代码）。
-                # Fix 35: 100KB threshold silently skipped large
-                # hand-written sources -- c2pa-rs store.rs is 359KB of
-                # legitimate Rust and its skip hid the CVE-2026-95634
-                # SSRF sink (fetch_remote_manifest) entirely.  Minified
-                # bundles are still caught by the _skip_patterns above
-                # (.min.js / node_modules / jquery); 512KB keeps a guard
-                # against generated garbage without dropping real code.
-                try:
-                    oversize = (parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE) if shared
-                                else os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE)
-                    if oversize:
-                        if shared:
-                            parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
-                        skipped_large += 1
-                        continue
-                except OSError:
-                    pass
-
-                # Fix 49: Vue SFC —— .vue 由 pretreatment 拆解为同目录 tmp.js
-                # (script 块 + v-html 合成的 .innerHTML 语句),graph 侧跳过
-                # .vue 本体(file-only), 由 tmp.js 承载全部语义。
-                if file_ext == ".vue":
-                    file_only_count += 1
-                    continue
-
-                detected_lang = code_ext_to_lang.get(file_ext)
-
-                source = None
+            shared = manifest.shared and (file_ext in _SNAPSHOT_EXTENSIONS or file_ext not in code_ext_to_lang)
+            # 跳过特殊文件（minified / vendor / bundled 等）
+            _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
+            if any(pat in abs_filepath for pat in _skip_patterns):
                 if shared:
+                    parse_context.record('graph', abs_filepath, 'skipped', 'special')
+                skipped_special += 1
+                continue
+
+            # 跳过过大文件（>512KB，通常是 minified/bundled 代码）。
+            # Fix 35: 100KB threshold silently skipped large
+            # hand-written sources -- c2pa-rs store.rs is 359KB of
+            # legitimate Rust and its skip hid the CVE-2026-95634
+            # SSRF sink (fetch_remote_manifest) entirely.  Minified
+            # bundles are still caught by the _skip_patterns above
+            # (.min.js / node_modules / jquery); 512KB keeps a guard
+            # against generated garbage without dropping real code.
+            try:
+                oversize = (parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE) if shared
+                            else os.path.getsize(abs_filepath) > _MAX_GRAPH_FILE_SIZE)
+                if oversize:
+                    if shared:
+                        parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
+                    skipped_large += 1
+                    continue
+            except OSError:
+                pass
+
+            # Fix 49: Vue SFC —— .vue 由 pretreatment 拆解为同目录 tmp.js
+            # (script 块 + v-html 合成的 .innerHTML 语句),graph 侧跳过
+            # .vue 本体(file-only), 由 tmp.js 承载全部语义。
+            if file_ext == ".vue":
+                file_only_count += 1
+                continue
+
+            detected_lang = code_ext_to_lang.get(file_ext)
+
+            source = None
+            if shared:
+                try:
+                    source = parse_context.snapshot(abs_filepath)
+                except OSError as exc:
+                    parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
+                content_hash = source.checksum if source else ''
+            else:
+                content_hash = _compute_file_hash(abs_filepath)
+
+            if detected_lang:
+                # JS/TS: 基于代码格式的启发式过滤（与 pretreatment 一致）
+                if detected_lang in ('javascript', 'typescript'):
                     try:
-                        source = parse_context.snapshot(abs_filepath)
-                    except OSError as exc:
-                        parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
-                    content_hash = source.checksum if source else ''
-                else:
-                    content_hash = _compute_file_hash(abs_filepath)
-
-                if detected_lang:
-                    # JS/TS: 基于代码格式的启发式过滤（与 pretreatment 一致）
-                    if detected_lang in ('javascript', 'typescript'):
-                        try:
-                            with open(abs_filepath, 'r', encoding='utf-8', errors='ignore') as _f:
-                                _code_sample = _f.read(10240)  # 只读前 10KB 判断
-                            _line_count = _code_sample.count('\n') + 1
-                            _avg_line_len = len(_code_sample) / max(_line_count, 1)
-                            if _avg_line_len > 500 or _line_count < 5:
-                                skipped_special += 1
-                                continue
-                        except (OSError, IOError):
-                            pass
-
-                    # Fix 41: PHP 数据文件守卫。TCPDF 等库把字形/CID 映射表存成
-                    # PHP 数组形态（fonts/uni2cid_*.php、cid0*.php、
-                    # include/tcpdf_font_data.php：$x['k'] = array(32=>1,33=>2,...)
-                    # 单文件数万个字面量数组项）。这类文件零污点语义（无函数体、
-                    # 无 superglobal、无调用点），却把全库图撑到 92.8 万节点 /
-                    # 114 万边，use builder 单 pass 847s，全库扫描超时
-                    # （CVE-2026-111990 的 HMS 项目 1750s 超时现场）。跳过之。
-                    if detected_lang == 'php' and source is not None:
-                        prefix = source.source[:262144]
-                        if ((file_ext == '.inc' and not _INC_PHP_OPEN_RE.match(prefix))
-                                or _looks_like_php_data_file(prefix)):
-                            parse_context.record('graph', abs_filepath, 'skipped', 'php_data')
+                        with open(abs_filepath, 'r', encoding='utf-8', errors='ignore') as _f:
+                            _code_sample = _f.read(10240)  # 只读前 10KB 判断
+                        _line_count = _code_sample.count('\n') + 1
+                        _avg_line_len = len(_code_sample) / max(_line_count, 1)
+                        if _avg_line_len > 500 or _line_count < 5:
                             skipped_special += 1
                             continue
+                    except (OSError, IOError):
+                        pass
 
-                    applicable += 1
-                    if detected_lang == 'php':
-                        php_incomplete += 1
-                    norm_cls = normalizer_cache[detected_lang]
-                    if norm_cls is None:
-                        skipped_no_normalizer += 1
+                # Fix 41: PHP 数据文件守卫。TCPDF 等库把字形/CID 映射表存成
+                # PHP 数组形态（fonts/uni2cid_*.php、cid0*.php、
+                # include/tcpdf_font_data.php：$x['k'] = array(32=>1,33=>2,...)
+                # 单文件数万个字面量数组项）。这类文件零污点语义（无函数体、
+                # 无 superglobal、无调用点），却把全库图撑到 92.8 万节点 /
+                # 114 万边，use builder 单 pass 847s，全库扫描超时
+                # （CVE-2026-111990 的 HMS 项目 1750s 超时现场）。跳过之。
+                if detected_lang == 'php' and source is not None:
+                    prefix = source.source[:262144]
+                    if ((file_ext == '.inc' and not _INC_PHP_OPEN_RE.match(prefix))
+                            or _looks_like_php_data_file(prefix)):
+                        parse_context.record('graph', abs_filepath, 'skipped', 'php_data')
+                        skipped_special += 1
                         continue
-                    try:
-                        if shared:
-                            ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
-                        else:
-                            ast_nodes = _parse_source(abs_filepath, detected_lang)
-                        if ast_nodes is None:
-                            parsed = parse_context.artifact(abs_filepath, 'graph') if shared else None
-                            if detected_lang == 'php':
-                                note_repair(abs_filepath)
-                            if parsed is not None and parsed.status == 'ok':
-                                delivery_failures += 1
-                                logger.warning('[GraphPipeline] %s 语法树交付失败', abs_filepath)
-                            else:
-                                parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
-                            errors += 1
-                            continue
 
-                        normalizer = norm_cls()
-                        if source is not None:
-                            source_content = source.source
-                        else:
-                            try:
-                                with open(abs_filepath, "r", encoding="utf-8", errors="ignore") as f:
-                                    source_content = f.read()
-                            except Exception:
-                                source_content = None
-
-                        result = normalizer.normalize(ast_nodes, abs_filepath, source_content)
-                        if result is None:
-                            skipped_empty_ast += 1
-                            continue
-
-                        if not append_file(abs_filepath, result):
-                            errors += 1
-                            continue
-                        processed_count += 1
-                        completed += 1
+                applicable += 1
+                if detected_lang == 'php':
+                    php_incomplete += 1
+                norm_cls = normalizer_cache[detected_lang]
+                if norm_cls is None:
+                    skipped_no_normalizer += 1
+                    continue
+                try:
+                    if shared:
+                        ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
+                    else:
+                        ast_nodes = _parse_source(abs_filepath, detected_lang)
+                    if ast_nodes is None:
+                        parsed = parse_context.artifact(abs_filepath, 'graph') if shared else None
                         if detected_lang == 'php':
-                            php_incomplete -= 1
-
-                    except Exception as e:
-                        import traceback
-                        logger.warning(
-                            "[GraphPipeline] Failed to normalize %s (%s): %s\n%s",
-                            abs_filepath, detected_lang, e, traceback.format_exc(),
-                        )
+                            note_repair(abs_filepath)
+                        if parsed is not None and parsed.status == 'ok':
+                            delivery_failures += 1
+                            logger.warning('[GraphPipeline] %s 语法树交付失败', abs_filepath)
+                        else:
+                            parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
                         errors += 1
-                else:
-                    # Non-code file: File-only node (no AST children)
-                    file_node = {
-                        "label": "File",
-                        "name": os.path.basename(abs_filepath),
-                        "lineno": 0,
-                        "language": "",
-                        "attrs": {
-                            "location": abs_filepath,
-                            "content_hash": content_hash,
-                        },
-                    }
-                    builder.add_file(file_node, [], [])
-                    file_only_count += 1
+                        continue
+
+                    normalizer = norm_cls()
+                    if source is not None:
+                        source_content = source.source
+                    else:
+                        try:
+                            with open(abs_filepath, "r", encoding="utf-8", errors="ignore") as f:
+                                source_content = f.read()
+                        except Exception:
+                            source_content = None
+
+                    result = normalizer.normalize(ast_nodes, abs_filepath, source_content)
+                    if result is None:
+                        skipped_empty_ast += 1
+                        continue
+
+                    if not append_file(abs_filepath, result):
+                        errors += 1
+                        continue
+                    processed_count += 1
+                    completed += 1
+                    if detected_lang == 'php':
+                        php_incomplete -= 1
+
+                except Exception as e:
+                    import traceback
+                    logger.warning(
+                        "[GraphPipeline] Failed to normalize %s (%s): %s\n%s",
+                        abs_filepath, detected_lang, e, traceback.format_exc(),
+                    )
+                    errors += 1
+            else:
+                # Non-code file: File-only node (no AST children)
+                file_node = {
+                    "label": "File",
+                    "name": os.path.basename(abs_filepath),
+                    "lineno": 0,
+                    "language": "",
+                    "attrs": {
+                        "location": abs_filepath,
+                        "content_hash": content_hash,
+                    },
+                }
+                builder.add_file(file_node, [], [])
+                file_only_count += 1
 
     elif pretreatment is not None:
         # ── Legacy path: use pretreatment.pre_result ──
