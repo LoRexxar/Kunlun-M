@@ -101,10 +101,25 @@ class _Writes(ast.NodeVisitor):
         if not isinstance(node.ctx, ast.Load):
             self.counts[node.id] += 1
 
-    def visit_FunctionDef(self, node):
+    def decorated(self, node):
         self.counts[node.name] += 1
+        for expr in node.decorator_list:
+            self.visit(expr)
+            if isinstance(expr, ast.Name):
+                self.calls.add(expr.id)
 
-    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
+    def visit_FunctionDef(self, node):
+        self.decorated(node)
+        for expr in (*node.args.defaults, *node.args.kw_defaults):
+            if expr is not None:
+                self.visit(expr)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        self.decorated(node)
+        for expr in (*node.bases, *node.keywords):
+            self.visit(expr)
 
     def visit_Lambda(self, node):
         pass
@@ -235,9 +250,23 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
 
+        def decorators(self, node):
+            # 表达式按书写顺序求值。显式调用只在这里访问一次，
+            # 定义完成后应用的是该表达式返回的对象。
+            values = []
+            for expr in node.decorator_list:
+                values.append(self.kind(expr))
+                self.visit(expr)
+            return values
+
+        def apply_decorators(self, values):
+            for value in reversed(values):
+                self.apply_effects(value)
+
         def visit_ClassDef(self, node):
             # 类体立即执行。方法的自由变量由外围函数或模块提供，跳过类属性。
-            for expr in (*node.decorator_list, *node.bases, *node.keywords):
+            values = self.decorators(node)
+            for expr in (*node.bases, *node.keywords):
                 self.visit(expr)
             child = self.free().fork()
             child.class_outer = self.free()
@@ -249,15 +278,16 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.invalidated.update(exported.intersection(writes.counts))
             child.body(node.body)
             self.invalidate(child.invalidated)
+            self.apply_decorators(values)
             self.names[node.name] = 'class'
 
         def visit_FunctionDef(self, node):
-            if methods is not None and node.decorator_list:
-                kind = self.kind(node.decorator_list[0]) if len(node.decorator_list) == 1 else None
+            values = self.decorators(node)
+            if methods is not None and values:
+                kind = values[0] if len(values) == 1 else None
                 methods[node] = kind if kind in descriptors else 'unknown'
-            for decorator in node.decorator_list:
-                self.visit(decorator)
             self.defaults(node.args)
+            self.apply_decorators(values)
             writes = _Writes(node.body)
             # 记录可见的跨作用域写入，调用时撤回旧身份，不推测调用结果。
             effects[node] = (writes.globals.intersection(writes.counts),

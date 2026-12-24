@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 16,  # 调用写回、定义时求值与混合文件清单
+    "python": 17,  # 装饰器应用、循环入口与纯文件清单
     "go": 1,
     "c": 1,
     "cpp": 1,
