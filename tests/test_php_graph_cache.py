@@ -84,13 +84,13 @@ def test_cache_selection_receipt(build, tmp_path, monkeypatch, caplog):
 def test_nested_build_does_not_consume_outer_failures(build, tmp_path, monkeypatch, caplog):
     parse = pipeline._parse_source
 
-    def parse_with_nested_build(path, language):
+    def parse_with_nested_build(path, language, *args):
         if path.endswith('good.php'):
             inner, digest = build(1, 'empty')
             assert inner['php_incomplete_files'] == 0
             assert pipeline.load_cached_graph(str(tmp_path), 'php', digest)[0] is not None
             assert 'parse failures' not in caplog.text
-        return parse(path, language)
+        return parse(path, language, *args)
 
     monkeypatch.setattr(pipeline, '_parse_source', parse_with_nested_build)
     outer, digest = build(2, 'bad', 'good')

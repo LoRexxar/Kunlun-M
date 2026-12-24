@@ -152,3 +152,151 @@ def test_reinit(tmp_path):
     assert not batch.pre_result
     gc.collect()
     assert tree() is None
+
+
+def test_states(tmp_path, monkeypatch):
+    cases = [
+        ('plain.php', '<?php $title = 17;', 'ok', 'original'),
+        ('retry.php', '<?php $title = new ($kind)(42);', 'ok_repaired', 'repaired'),
+        ('bad.php', '<?php $title = ;', 'repair_noop', 'failed'),
+        ('skip.php', '<?php $title = 18;', 'unprecom', 'skipped'),
+    ]
+    from core.parse_context import ParseContext
+    with ParseContext(tmp_path) as ctx:
+        for name, code, status, state in cases:
+            path = tmp_path / name
+            path.write_bytes(code.encode())
+            art = ctx.parse(str(path), 'php', stage='pre', skip=state == 'skipped')
+            print(name, art)
+            assert (art.file_id, art.status) == (name, status)
+            assert art.raw_digest == hashlib.sha256(code.encode()).hexdigest()
+            if state == 'skipped':
+                assert art.text_digest is None and art.tree() is None
+            else:
+                actual = code.replace('($kind)', '$kind')
+                assert art.text_digest == hashlib.sha256(actual.encode()).hexdigest()
+            if state == 'repaired':
+                assert art.mapping == 'unknown' and art.diagnostics and art.tree()
+                assert pipeline._parse_source(str(path), 'php', ctx) is None
+                assert ('failed', 'pre_only_repair') in ctx.events.values()
+            if state == 'failed':
+                assert art.diagnostics and art.tree() is None
+        assert ctx.counts('pre') == Counter(original=1, repaired=1, failed=1, skipped=1)
+        path = tmp_path / 'template.inc'
+        path.write_bytes(b'<p>book</p>')
+        _, calls = observe(monkeypatch, path)
+        g = pipeline.build_ast_graph(files=[('.inc', {'list': [str(path)]})],
+                                     language=['php'], parse_context=ctx)
+        assert not calls and not g['applicable_files']
+        assert ctx.counts('graph') == Counter(failed=1, skipped=1)
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_isolation(tmp_path, lang):
+    from core.pretreatment import ast_object, pretreatment_scope
+    path, files = book(tmp_path, lang)
+    with pretreatment_scope() as outer:
+        ast_object.init_pre(str(tmp_path), files)
+        ast_object.pre_ast_all([lang])
+        first = outer.parse_context
+        held = weakref.ref(first.parse(str(path), lang))
+        nodes = outer.pre_result[str(path)]['ast_nodes']
+        if lang == 'php':
+            nodes.clear()
+        else:
+            nodes.body.clear()
+        with pytest.raises(RuntimeError, match='中止'):
+            with pretreatment_scope() as inner:
+                path.write_bytes(b'title =' if lang == 'python' else b'<?php }')
+                ast_object.init_pre(str(tmp_path), files)
+                ast_object.pre_ast_all([lang])
+                failed = inner.parse_context
+                assert failed.counts('pre') == {'failed': 1}
+                failed_ref = weakref.ref(failed.parse(str(path), lang))
+                raise RuntimeError('中止')
+        gc.collect()
+        assert failed.closed and failed_ref() is None and not inner.pre_result
+        assert ast_object.parse_context is first and held() is not None
+        with pretreatment_scope() as retry:
+            path.write_bytes(b'title = 32' if lang == 'python' else b'<?php $title = 32;')
+            retry.init_pre(str(tmp_path), files)
+            retry.pre_ast_all([lang])
+            assert retry.parse_context.counts('pre') == {'original': 1}
+            ref = weakref.ref(retry.parse_context.parse(str(path), lang))
+            graph = pipeline.build_ast_graph(retry)
+            assert '32' in graph.vs['name'] and '17' not in graph.vs['name']
+        assert ref() is None
+        original = pipeline.build_ast_graph(outer)
+        assert '17' in original.vs['name'] and '32' not in original.vs['name']
+    gc.collect()
+    assert first.closed and held() is None and not outer.pre_result
+
+
+def test_config(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from core.parse_context import ParseContext, default_config
+    path, _ = book(tmp_path, 'python', 'title = (n := 17)')
+    reads, calls = observe(monkeypatch, path)
+    current = default_config('python')
+    older = replace(current, feature_version=7)
+    with ParseContext(tmp_path) as ctx:
+        first = ctx.parse(str(path), 'python')
+        assert first.status == 'ok'
+        other = ctx.parse(str(path), 'python', config=older)
+        assert other.status == 'syntax_error'
+        assert ('failed', 'configuration_changed') in ctx.events.values()
+        assert ctx.parse(str(path), 'python') is first
+        assert ctx.parse(str(path), 'python', config=older) is other
+        for field in ('dialect', 'parser', 'options'):
+            with pytest.raises(ValueError, match='不兼容'):
+                ctx.parse(str(path), 'python', config=replace(current, **{field: 'other'}))
+        assert len(reads) == 1 and len(calls) == 2
+        print(first.config, other.config, other.diagnostics)
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_external_stale_digest(tmp_path, lang, caplog):
+    path, files = book(tmp_path, lang)
+    target = str(tmp_path)
+    old = pipeline.scan_input_digest(target, files)
+    path.write_bytes(path.read_bytes().replace(b'17', b'32'))
+    g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                 scan_id=84, input_digest=old)
+    assert '32' in g.vs['name']
+    assert '拒绝发布' in caplog.text
+    assert pipeline.load_cached_graph(target, lang, old)[0] is None
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_new_digest_cannot_publish_old_graph(tmp_path, lang, caplog):
+    path, files = book(tmp_path, lang)
+    batch = prepare(tmp_path, files, lang)
+    path.write_bytes(path.read_bytes().replace(b'17', b'32'))
+    target = str(tmp_path)
+    new = pipeline.scan_input_digest(target, files)
+    g = pipeline.build_ast_graph(batch, scan_id=85, input_digest=new)
+    assert '17' in g.vs['name'] and '32' not in g.vs['name']
+    assert '拒绝发布' in caplog.text
+    assert pipeline.load_cached_graph(target, lang, new)[0] is None
+
+
+def test_abort_during_pre(tmp_path, monkeypatch):
+    from core import pretreatment
+    path, files = book(tmp_path, 'php')
+    batch = Pretreatment()
+    batch.init_pre(str(tmp_path), files)
+    ctx = batch.parse_context
+    source = weakref.ref(ctx.snapshot(str(path)))
+
+    def interrupt():
+        raise RuntimeError('中止')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pretreatment, 'make_parser', interrupt)
+        with pytest.raises(RuntimeError, match='中止'):
+            batch.pre_ast_all(['php'])
+    gc.collect()
+    assert ctx.closed and source() is None and not batch.pre_result
+    batch.init_pre(str(tmp_path), files)
+    batch.pre_ast_all(['php'])
+    assert batch.parse_context.counts('pre') == {'original': 1}
