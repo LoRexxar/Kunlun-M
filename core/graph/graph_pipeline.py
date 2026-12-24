@@ -37,7 +37,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 22,  # 纯文件清单去重
+    "php": 23,  # 键的原始字节与换行
     "java": 1,
     "javascript": 1,
     "typescript": 1,
@@ -579,7 +579,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         continue
 
                     normalizer = norm_cls()
-                    result = normalizer.normalize(ast_nodes, abs_filepath, source.source)
+                    result = normalizer.normalize(ast_nodes, abs_filepath, source.normalizer_text(detected_lang))
                     if result is None:
                         skipped_empty_ast += 1
                         continue
@@ -670,7 +670,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 normalizer = norm_cls()
                 # PHP Normalizer 接口: normalize(ast_nodes, file_path, source_content=None)
                 if source is not None:
-                    source_content = source.source
+                    source_content = source.normalizer_text(language)
                 else:
                     try:
                         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
@@ -814,7 +814,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
                     try:
                         if language in ('python', 'php'):
-                            result = norm_cls().normalize(ast_nodes, filepath, parse_context.snapshot(filepath).source)
+                            result = norm_cls().normalize(ast_nodes, filepath, parse_context.snapshot(filepath).normalizer_text(language))
                         else:
                             result = norm_cls().normalize(ast_nodes, filepath)
                         if result is None:

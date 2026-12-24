@@ -782,7 +782,7 @@ class Normalizer:
             _local_property_labels(ast_nodes) if self._global_functions else (set(), set()))
         content_hash = ""
         if source_content:
-            content_hash = hashlib.md5(source_content.encode("utf-8", errors="ignore")).hexdigest()
+            content_hash = hashlib.md5(source_content.encode("utf-8", errors="surrogateescape")).hexdigest()
 
         file_node: dict[str, Any] = {
             "label": NodeLabel.FILE.value,

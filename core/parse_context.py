@@ -44,7 +44,14 @@ class Snapshot:
     def text(self):
         if os.path.splitext(self._path)[1].lower() == '.py':
             return self.python_text
-        return self.raw.decode('utf8', 'ignore')
+        return self.raw.decode('utf8', 'replace')
+
+    def normalizer_text(self, language):
+        # PHP 词法位置和键切片必须取自同一份未折叠换行的原文。代理转义
+        # 只交给词法适配器，非法字节不能与真正的 U+FFFD 混淆。
+        if language == 'php':
+            return self.raw.decode('utf8', 'surrogateescape') if '\ufffd' in self.text else self.text
+        return self.source
 
     @cached_property
     def file_id(self):
