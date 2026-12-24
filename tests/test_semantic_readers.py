@@ -122,9 +122,20 @@ def native(kind, tree):
     if kind == 'seq':
         return seq(n.args[0])
     if kind == 'args':
-        a, b = n.args[0], n.keywords[0]
-        return [('star', None, a.value.id, 0) if isinstance(a, ast.Starred) else ('positional', None, seq(a), 0),
-                ('keyword' if b.arg else 'double_star', b.arg, seq(b.value), 1)]
+        # 原生 AST 分栏存放，绑定编号先位置后关键字，书写次序取自各项起点。
+        rows = {}
+        for index, node in enumerate([*n.args, *n.keywords]):
+            pos = getattr(node, 'lineno', None), getattr(node, 'col_offset', None)
+            if None in pos or pos in rows:
+                raise ValueError('无法证明实参书写顺序')
+            if isinstance(node, ast.keyword):
+                row = ('keyword' if node.arg else 'double_star', node.arg, seq(node.value))
+            elif isinstance(node, ast.Starred):
+                row = ('star', None, seq(node.value))
+            else:
+                row = ('positional', None, seq(node))
+            rows[pos] = (*row, index)
+        return [rows[pos] for pos in sorted(rows)]
     return [literal(x) for x in [n.left, *n.comparators]], [type(x).__name__ for x in n.ops]
 
 
@@ -172,7 +183,8 @@ def raw(kind, vertices, edges, path=None):
             return data['container_kind'], [seq(e['target']) for e in links]
 
         args = children(root, 'arg', 'syntax_index')
-        assert [int(e['arg_index']) for e in args] == list(range(len(args)))
+        assert [int(e['syntax_index']) for e in args] == list(range(len(args)))
+        assert sorted(int(e['arg_index']) for e in args) == list(range(len(args)))
         out = seq(args[0]['target']) if kind == 'seq' else [
             (e['arg_kind'], e.get('keyword') or None, seq(e['target']), int(e['arg_index'])) for e in args]
     return root, out
@@ -221,7 +233,8 @@ def readers(g, kind, root):
     call = view.python_arguments(g, root)
     assert call.exact
     if kind == 'args':
-        assert (call.runtime_count is None) == any(i.kind == 'star' for i in call.items)
+        assert (call.runtime_count is None) == any(i.kind in ('star', 'double_star') for i in call.items)
+        assert [i.index for i in call.items] == list(range(len(call.items)))
         full = [(i.kind, i.keyword, g.vs[i.root_id]['name'], i.arg_index) for i in call.items]
     else:
         full = seq(call.items[0].root_id)
@@ -484,3 +497,24 @@ def test_history_ownership(tmp_path, fault):
         c = view.python_comparisons(g, g.vs.find(raw_type='Compare').index)
         assert c.exact and c.operators[0].right_id == c.operators[1].left_id
 
+
+
+def test_argument_difference(tmp_path):
+    kind, text, expected = next(row for row in CASES if row[1] == 'book(qty=2, *rows)')
+    tree = ast.parse(text)
+    wanted = records(kind, expected)
+    path = tmp_path / 'volume.py'
+    file, nodes, edges = pipeline._try_get_normalizer('python')().normalize(tree, str(path), text)
+    vertices = [dict(n, **n.get('attrs', {})) for n in [file, *nodes]]
+    links = [dict(e, **e.get('attrs', {})) for e in edges]
+    for edge in links:
+        if edge.get('role') == 'arg':
+            edge['arg_index'] = edge['syntax_index']
+    stages = [('原生', native(kind, tree)), ('归一化', raw(kind, vertices, links)[1])]
+    stage, diff = next((name, d) for name, rows in stages if any((d := delta(wanted, records(kind, rows))).values()))
+    print('异序首次差异', stage, diff)
+    assert stage == '归一化'
+    assert sorted(pair[0][3] for pair in diff['错配']) == ['root/arg[0]/arg_index[0]', 'root/arg[1]/arg_index[0]']
+    del tree.body[0].value.args[0].col_offset
+    with pytest.raises(ValueError, match='无法证明'):
+        native(kind, tree)
