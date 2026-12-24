@@ -784,14 +784,15 @@ def test_callback_stable(tmp_path, action):
 
 
 @pytest.mark.parametrize('write', [False, True])
-def test_callback_replay_count(write):
+@pytest.mark.parametrize('tail', ['', ' return True', ' return False', ' return 17'])
+def test_callback_replay_count(write, tail):
     import sys
     from core.graph.normalizers.python import declarations as decl
     counts = []
     for depth in (10, 12):
         source = WRITER + 'def layer0():' + ('take()' if write else 'pass') + '\n'
-        source += ''.join(f'def layer{i}():\n layer{i-1}()\n layer{i-1}()\n' for i in range(1, depth + 1))
-        tree = ast.parse(source + f'layer{depth}()\nR.show(31)')
+        source += ''.join(f'def layer{i}():\n layer{i-1}()\n layer{i-1}()\n{tail}\n' for i in range(1, depth + 1))
+        tree = ast.parse(source + f'layer{depth}()\n' + ('R.show(31)' if write else 'R.show(Book(),31)'))
         count = 0
 
         def observe(frame, event, arg):
@@ -882,3 +883,20 @@ def test_lexical_decorator(tmp_path, change):
     assert bindings(build(tmp_path, text)[0]) == (
         ('unknown', [('unknown', {})], []) if change else
         ('staticmethod', [('bound', {0: 'title'})], [('23', 'title')]))
+
+
+@pytest.mark.parametrize('which', ['a', 'b'])
+def test_distinct_returned_callback(tmp_path, which):
+    text = (WRITER + 'def noop():pass\n' + _SET +
+            ' def run(new=None):\n  if new:change(take)\n  else:click()\n return run\n'
+            'a=make(noop)\nb=make(noop)\na(True)\n' + which + '(False)\nanswer=' +
+            ('R.show(31)' if which == 'a' else 'R.show(Book(),31)'))
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 31
+    _, rows, edges = bindings(build(tmp_path, text)[0])
+    if which == 'a':
+        assert rows == [('unknown', {})] and not edges
+    else:
+        assert rows == [('bound', {0: 'self', 1: 'title'})]
+        assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
