@@ -2,7 +2,7 @@
 import io
 import json
 import tarfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -34,8 +34,10 @@ class ArchivedReceiptTests(TestCase):
     def source(self, shared=True, chain=False, keep=False):
         with transaction.atomic():
             project = Project.objects.create(pk=81, project_name='书库', project_hash='library')
+            created = datetime(2025, 1, 1, tzinfo=timezone.utc)
             for index in range(2 if shared else 1):
                 task = ScanTask.objects.create(pk=91 + index, project_id=project.pk,
+                                               created_at=created + timedelta(seconds=index),
                                                task_name='卷' + str(index), target_path='书库',
                                                parameter_config='[]', is_finished=2)
                 rows = []
