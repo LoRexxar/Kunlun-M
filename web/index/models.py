@@ -1010,6 +1010,29 @@ class ResultAiTriage(models.Model):
         indexes = [models.Index(fields=['task_id', 'result'], name='result_ai_task_idx')]
 
 
+class ArchivedResultIdentity(models.Model):
+    """归档的身份差量或隔离来源，不是执行凭据。"""
+    id = models.AutoField(primary_key=True)
+    project_id = models.IntegerField()
+    result_id = models.IntegerField()
+    evidence = models.TextField()
+
+    class Meta:
+        unique_together = (('project_id', 'result_id'),)
+
+
+class ArchivedReceiptIssue(models.Model):
+    """原始缺项保留在账，补证后仍可辨认旧包重放。"""
+    id = models.AutoField(primary_key=True)
+    project_id = models.IntegerField()
+    issue_key = models.CharField(max_length=64)
+    detail = models.TextField()
+    resolved = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = (('project_id', 'issue_key'),)
+
+
 class ArchivedResultReceipt(models.Model):
     """仅供归档往返的历史配对，不参与执行、暂存发布或写权限判断。"""
     id = models.AutoField(primary_key=True)

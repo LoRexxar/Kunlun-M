@@ -35,11 +35,12 @@ from utils.log import logger
 from web.index.models import (
     Project, ProjectVendors, ScanTask, ScanResultTask, ResultAnalysis,
     ResultAiTriage, NewEvilFunc, TaintChain, VerdictEvent, ImportBatch,
-    ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5, display_source,
-    result_identity, result_ai_evidence_version, task_run_time,
+    ImportTaskMap, TaskVendorSnapshot, MULTIPLE_ANALYSES, md5,
+    result_ai_evidence_version, task_run_time,
     resolve_tasks_project_ids_readonly, TaskResultStage, ArchivedResultReceipt,
     compare_task_source_time,
 )
+from core import archive_evidence
 from core.graph.workspace import WORKSPACE_ROOT
 
 
@@ -857,6 +858,7 @@ def validate_package_scope(meta, sections):
     for r in rows('scantasks'):
         require(r.get('project_id') in (pid,0,None),'任务')
     for r in rows('results'):
+        archive_evidence.validate_identity(meta, r)
         require(r['scan_task_id'] in tasks and r.get('scan_project_id') in (pid,None,0)
                 and (not r.get('ai_source_task_id') or r['ai_source_task_id'] in tasks),'结果')
         pairs.add((r['scan_task_id'],r['id']))
@@ -881,28 +883,19 @@ def validate_package_scope(meta, sections):
         require(int(r['scan_id']) in tasks,'工作区')
 
 
-def _result_key(row, pid):
-    return result_identity(pid, row.get('cvi_id', ''), row.get('language', ''),
-                           row.get('vulfile_path') or '', row.get('source_code') or '')
-
-
-def _exact_result(row, pid):
-    code = row.get('source_code') or ''
-    return (row.get('vul_hash') == _result_key(row, pid)
-            and code == display_source(code) and len(row.get('vulfile_path') or '') <= 200)
-
-
 def _receipt_plan(meta, sections, summaries, project_id, *, maps=None, conflicts=()):
     """预览和缓存只读推演，导入时再用事务内实际编号核对。负编号代表尚待创建。"""
     receipts = sections.get('receipts.json', [])
+    incoming = list(archive_evidence.inherited(meta))
     if not receipts:
-        return [], []
+        return [], archive_evidence.ledger(project_id, incoming, set(), apply=maps is not None)
     from collections import Counter
     tasks = {s['old_task_id']: s for s in summaries}
     blocked = set(conflicts) | {k for k, s in tasks.items() if not s['allowed_dependencies']}
     task_map = {k: s['local_task_id'] or -k for k, s in tasks.items()}
     results = {r['id']: r for r in sections['results.json']}
-    keys = {k: _result_key(row, project_id) for k, row in results.items()}
+    keys = {k: archive_evidence.result_key(row, project_id)
+            for k, row in results.items() if archive_evidence.exact_result(row, meta['project_id'])}
     key_counts = Counter(keys.values())
     origins = Counter(s['source_run_key'] for s in summaries if s['source_run_key'])
     matches = {}
@@ -922,14 +915,15 @@ def _receipt_plan(meta, sections, summaries, project_id, *, maps=None, conflicts
         return (k not in blocked and k in task_map and task_counts[task_map[k]] == 1
                 and origins[tasks[k]['source_run_key']] <= 1)
 
-    pairs, missing = [], []
+    pairs, verified = [], set()
     for row in receipts:
         tid, rid = row['task_id'], row['result_id']
         result = results[rid]
-        key = keys[rid]
+        key = keys.get(rid)
+        detail = archive_evidence.issue(meta, tid, tasks[tid]['source_run_key'], rid, result, '')
         if not valid_task(tid) or not valid_task(result['scan_task_id']):
             reason = '任务映射缺失、冲突或不唯一'
-        elif not _exact_result(result, meta['project_id']):
+        elif key is None:
             reason = '结果身份证据不足'
         elif (not result_map.get(rid) or result_counts[result_map[rid]] != 1
               or key_counts[key] != 1 or (project_id and matches.get(key) != result_map[rid]
@@ -937,14 +931,12 @@ def _receipt_plan(meta, sections, summaries, project_id, *, maps=None, conflicts
             reason = '结果映射缺失、越界或不唯一'
         else:
             pairs.append((task_map[tid], result_map[rid]))
+            if detail['source_run_key']:
+                verified.add(detail['issue_key'])
             continue
-        missing.append(dict(section='receipts', task_id=tid, result_id=rid, reason=reason))
-    return pairs, missing
-
-
-def _missing_receipts(meta):
-    return [x for x in meta.get('scope_issues') or []
-            if isinstance(x, dict) and x.get('section') == 'receipts']
+        detail['reason'] = reason
+        incoming.append(detail)
+    return pairs, archive_evidence.ledger(project_id, incoming, verified, apply=maps is not None)
 
 
 def _receipts_current(meta, sections, summaries, pid):
@@ -1100,17 +1092,8 @@ def export_project(project_id_or_name, output_dir=None):
                 else:
                     scope_issues.append(dict(section=label,id=x.pk,reason='归属或引用冲突'))
             return valid
-        receipt_pairs = set(TaskResultStage.objects.filter(
-            task_id__in=scan_ids, published=True, published_result_id__in=result_ids
-        ).values_list('task_id', 'published_result_id'))
-        archived = ArchivedResultReceipt.objects.filter(project_id=pid)
-        task_ids = set(scan_ids)
-        for row in archived:
-            if row.task_id in task_ids and row.result_id in seen_result_ids:
-                receipt_pairs.add((row.task_id, row.result_id))
-            else:
-                scope_issues.append(dict(section='receipts', id=row.pk, reason='历史配对无法在项目内重导'))
-        receipts = [dict(task_id=tk, result_id=rk) for tk, rk in sorted(receipt_pairs)]
+        result_rows = [_model_to_dict(r) for r in results]
+        receipts = archive_evidence.export_receipts(project, scantasks, result_rows, scope_issues)
         pairs = {(r.scan_task_id,r.id) for r in results}
         pairs.update((r['task_id'],r['result_id']) for r in receipts)
         analyses = keep(analyses,lambda x:x.task_id in scan_ids and x.result_id in seen_result_ids,'analyses')
@@ -1124,13 +1107,13 @@ def export_project(project_id_or_name, output_dir=None):
         ai_triages = keep(ai_triages, lambda x:(x.task_id,x.result_id) in pairs and
                           (not x.source_task_id or x.source_task_id in scan_ids),'ai_triages')
         valid_ai = {(x.result_id,x.task_id) for x in ai_triages}
-        for r in results:
+        for r, serialized in zip(results, result_rows):
             if ((r.ai_source_task_id and r.ai_source_task_id not in scan_ids) or
                     (r.id,r.scan_task_id) in recorded_ai-valid_ai):
                 scope_issues.append(dict(section='results',id=r.pk,reason='自动判定来源冲突'))
                 for field in r._meta.fields:
                     if field.name.startswith('ai_'):
-                        setattr(r,field.name,field.get_default())
+                        serialized[field.name] = field.get_default()
                 continue
             if r.ai_verdict and (r.id, int(r.scan_task_id)) not in recorded_ai:
                 ai_triages.append({
@@ -1254,7 +1237,7 @@ def export_project(project_id_or_name, output_dir=None):
         "project.json": [_model_to_dict(project)],
         "receipts.json": receipts,
         "scantasks.json": scantask_dicts,
-        "results.json": [_model_to_dict(r) for r in results],
+        "results.json": result_rows,
         "analyses.json": [_model_to_dict(a) for a in analyses],
         "ai_triages.json": [
             t if isinstance(t, dict) else _model_to_dict(t) for t in ai_triages],
@@ -1384,6 +1367,8 @@ def import_project(archive_path, force=False):
         missing_evidence = []
         legacy_corrections = []
         for issue in manifest.get('scope_issues') or []:
+            if isinstance(issue, dict) and issue.get('section') == 'receipts':
+                continue
             if isinstance(issue, dict):
                 missing_evidence.append(dict(issue))
             else:
@@ -1430,7 +1415,8 @@ def import_project(archive_path, force=False):
                             == archive_digest
                             and old_batch.old_project_hash == old_project_hash):
                         cached_candidate = old_batch_report
-        if cached_candidate is not None and existing:
+        if (cached_candidate is not None and existing
+                and not archive_evidence.ArchivedReceiptIssue.objects.filter(project_id=existing.id).exists()):
             # 缓存保存的是历史事实；命中前用同一只读决策器核验当前状态、
             # 归属和映射。只有全部任务均为当前相同终态才原报告只读返回。
             cached_plans, _ = _compute_import_task_decisions(
@@ -1653,6 +1639,14 @@ def import_project(archive_path, force=False):
                 scan_id_map[old_tid] for old_tid in conflict_task_old_ids
                 if old_tid in scan_id_map}
 
+            repairable = set()
+            if reuse_existing:
+                archive_evidence.reuse_proofs(manifest, sections, new_project_id)
+                if archive_evidence.ArchivedResultIdentity.objects.filter(project_id=new_project_id).exists():
+                    planned, _ = _receipt_plan(
+                        manifest, sections, task_decisions, new_project_id, conflicts=conflict_task_old_ids)
+                    # 负编号表示预期新增。仅在源、目标均能唯一映射时复核隔离行。
+                    repairable = {-rid for _, rid in planned if rid < 0}
             # 5b. 导入 results
             result_fields = {f.name for f in ScanResultTask._meta.fields}
             results_imported = 0
@@ -1703,19 +1697,20 @@ def import_project(archive_path, force=False):
                     })
                     continue
                 old_hash = fields.get('vul_hash') or ''
-                stored_path = fields.get('vulfile_path', '') or ''
-                exact_identity = _exact_result(fields, old_result_project)
+                exact_identity = archive_evidence.exact_result(fields, old_result_project)
                 if not exact_identity:
                     missing_evidence.append({
                         'result_id': old_rid,
                         'reason': '项目编号变化后缺少完整原身份证据（截断正文或源位置）',
                         'old_vul_hash': old_hash,
                     })
-                    new_hash = md5('unresolved-identity:{}:{}:{}:{}'.format(
-                        new_project_id, old_rid, old_hash, stored_path))
+                    new_hash = archive_evidence.isolated_key(new_project_id, archive_evidence.origin(manifest, r_data))
                 else:
-                    new_hash = _result_key(fields, new_project_id)
+                    new_hash = archive_evidence.result_key(fields, new_project_id)
                 if reuse_existing and old_rid is not None:
+                    if exact_identity and old_rid in repairable:
+                        archive_evidence.restore_isolated(
+                            manifest, r_data, new_project_id, scan_id_map.get(old_scan_id), new_hash)
                     matches = list(ScanResultTask.objects.filter(
                         scan_project_id=new_project_id, vul_hash=new_hash)[:2])
                     if len(matches) > 1:
@@ -1789,6 +1784,9 @@ def import_project(archive_path, force=False):
                                 'result_id': existing_result.id,
                                 'reason': '归档判定历史与本地当前判定冲突，保留本地判定',
                             })
+                        if not exact_identity:
+                            isolated_results.append(dict(old_result_id=old_rid, new_result_id=existing_result.pk,
+                                                         reason='identity_unresolved'))
                         result_id_map[int(old_rid)] = existing_result.id
                         imported_results[int(old_rid)] = existing_result
                         reused_result_old_ids.add(int(old_rid))
@@ -1916,11 +1914,11 @@ def import_project(archive_path, force=False):
                     project_id=new_project_id).exists() or ScanResultTask.objects.filter(
                     pk__in=list(result_id_map.values())).exclude(scan_project_id=new_project_id).exists():
                 raise ValueError('本地归档映射项目冲突')
+            archive_evidence.store_identities(manifest, results_data, result_id_map, new_project_id)
             receipt_pairs, receipt_issues = _receipt_plan(
                 manifest, sections, task_decisions, new_project_id,
                 maps=(scan_id_map, result_id_map), conflicts=conflict_task_old_ids)
             missing_evidence.extend(receipt_issues)
-            receipt_issues.extend(_missing_receipts(manifest))
             for task_id, result_id in receipt_pairs:
                 ArchivedResultReceipt.objects.get_or_create(
                     project_id=new_project_id, task_id=task_id, result_id=result_id)
@@ -2804,8 +2802,9 @@ def preview_import_project(archive_path, force=False):
         old_project_hash, reuse_existing, force_merge_origin,
         old_batch, archive_digest)
     tasks = [summary for _decision, summary in plans]
+    if reuse_existing:
+        archive_evidence.reuse_proofs(manifest, sections, project_id)
     pairs, issues = _receipt_plan(manifest, sections, tasks, project_id if reuse_existing else 0)
-    issues.extend(_missing_receipts(manifest))
     return {
         'preview': True,
         'receipts_expected': len(pairs) + len(issues),

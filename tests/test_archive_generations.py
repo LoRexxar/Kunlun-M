@@ -190,3 +190,51 @@ class ArchiveGenerationTests(TestCase):
         self.assertEqual(remaining[0]['result_id'], 999)
         archive.import_project(old, force=True)
         self.assertEqual(self.check_package(self.export(pid), ['书' * 201, '对照'], 1), remaining)
+
+    def test_unproven_identity_survives_reexport_and_late_proof(self):
+        long_text = '书' * 200 + '甲'
+        with transaction.atomic():
+            self.publish([long_text, '对照'])
+            clean = self.export(81)
+            TaskResultStage.objects.filter(published=True).update(params_json='{}')
+            path = self.export(81)
+            expected = self.check_package(path, ['对照'], 1)
+            transaction.set_rollback(True)
+        for step in (1, 2):
+            with transaction.atomic():
+                self.assertFalse(Project.objects.exists())
+                for op in (archive.preview_import_project, archive.import_project, archive.import_project):
+                    report = op(path, force=True)
+                    self.check_report(report, 1, 1)
+                pid = report['new_project_id']
+                path = self.export(pid)
+                self.assertEqual(self.check_package(path, ['对照'], 1), expected)
+                if step == 2:
+                    for op in (archive.preview_import_project, archive.import_project, archive.import_project):
+                        self.check_report(op(clean, force=True), 2, 0)
+                    self.assertEqual(ScanResultTask.objects.count(), 2)
+                    recovered = ScanResultTask.objects.get(vul_hash=self.key(pid, long_text))
+                    self.assertEqual(recovered.verification_status, 'fp')
+                    self.assertEqual(fold_status(recovered.pk), 'fp')
+                    self.check_package(self.export(pid), [long_text, '对照'], 0)
+                transaction.set_rollback(True)
+
+    def test_distinct_same_prefix_does_not_repair_gap(self):
+        with transaction.atomic():
+            self.publish(['书' * 200 + '甲', '对照'])
+            TaskResultStage.objects.filter(published=True).update(params_json='{}')
+            path = self.export(81)
+            expected = self.check_package(path, ['对照'], 1)
+            run = ScanTask.objects.get().source_run_id
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            self.publish(['书' * 200 + '乙', '对照'])
+            ScanTask.objects.update(source_run_id=run)
+            other = self.export(81)
+            transaction.set_rollback(True)
+        archive.import_project(path, force=True)
+        for op in (archive.preview_import_project, archive.import_project):
+            report = op(other, force=True)
+            self.check_report(report, 2, 1)
+        self.assertEqual([x for x in report['missing_evidence'] if x.get('section') == 'receipts'], expected)
+        self.assertEqual(ScanResultTask.objects.count(), 3)

@@ -99,7 +99,19 @@ def test_upgrade_0040():
                          state="READY", expected_rows=0, payload_digest=digest([]))
     prior = list(batch.objects.values())
     executor = MigrationExecutor(connection)
+    target = [("index", "0043_archived_result_receipt")]
+    executor.migrate(target)
+    history = executor.loader.project_state(target).apps.get_model("index", "ImportBatch")
+    detail = dict(section="receipts", id=713, reason="历史配对无法在项目内重导")
+    for digest_id in ("原包", "再次打包"):
+        history.objects.create(
+            target_project_id=project.pk, old_project_hash="旧来源", archive_digest=digest_id,
+            report_json=json.dumps(dict(old_project_id=81, missing_evidence=[detail], receipts_missing=1)),
+        )
+    reports = list(history.objects.order_by("pk").values())
+    executor = MigrationExecutor(connection)
     executor.migrate(executor.loader.graph.leaf_nodes())
+    assert list(history.objects.order_by("pk").values()) == reports
     assert list(batch.objects.values()) == prior
     assert before == state()
     from web.index import task_lifecycle, models
@@ -108,6 +120,10 @@ def test_upgrade_0040():
     ids = [r["id"] for r in task_rows(models.ScanTask.objects.get(pk=a.pk))]
     assert ids == [result.pk]
     assert not models.ArchivedResultReceipt.objects.exists()
+    assert not models.ArchivedResultIdentity.objects.exists()
+    gap = models.ArchivedReceiptIssue.objects.get()
+    assert gap.project_id == project.pk and not gap.resolved
+    assert json.loads(gap.detail) == dict(detail, issue_key=gap.issue_key)
     assert models.TaskWriteBatch.objects.get(task_id=legacy.pk).shard_manifest is None
     old_outcome = task_lifecycle.settle_success(legacy.pk).outcome
     assert old_outcome == "batch_pending"
@@ -115,7 +131,8 @@ def test_upgrade_0040():
     assert outcome == "batch_pending" and before == state()
     (d / "升级.json").write_text(
         json.dumps(
-            dict(升级前=before, 升级后=state(), 可见=ids, 结算=outcome, 旧批次=prior, 旧批次结算=old_outcome),
+            dict(升级前=before, 升级后=state(), 可见=ids, 结算=outcome, 旧批次=prior, 旧批次结算=old_outcome,
+                 原报告=reports, 升级后未决=json.loads(gap.detail)),
             default=str,
             ensure_ascii=False,
             indent=2,
