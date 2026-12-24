@@ -201,6 +201,8 @@ def _array(graph, root: int) -> ArrayView:
                                 'unknown', None, 'unknown', None) for e in args)
         return ArrayView(items, False, None, 'legacy_keys_unknown')
     items = []
+    attrs = graph.vs[root].attributes()
+    untyped = attrs.get('_semantic_types') is None
     for edge in _ordered(_edges(graph, root, 'item'), 'index'):
         node = edge.target
         item = graph.vs[node]
@@ -208,6 +210,11 @@ def _array(graph, root: int) -> ArrayView:
                 e['label'] == 'ast' and e.attributes().get('role') == 'item'
                 for e in item.in_edges()) != 1:
             return ArrayView((), False, None, 'invalid_item_owner')
+        source = item.attributes()
+        if source.get('_semantic_types') is None:
+            untyped = True
+        elif not semantic_attribute(item, 'array_data').exact:
+            return ArrayView((), False, None, 'invalid_array_data')
         data = json.loads(item['array_data'])
         keys = _edges(graph, node, 'key')
         values = _edges(graph, node, 'value')
@@ -215,19 +222,20 @@ def _array(graph, root: int) -> ArrayView:
                 or len(values) != (data[0] != 'hole')):
             raise ValueError('数组项序号或键值关系不完整')
         for role, links, fact in (('key', keys, data[1:3]), ('value', values, data[3:5])):
-            if links and item.attributes().get('_semantic_types') is not None:
-                error = relation_error(item.attributes(), graph.vs[links[0].target].attributes(), role, fact)
+            if links and source.get('_semantic_types') is not None:
+                error = relation_error(source, graph.vs[links[0].target].attributes(), role, fact)
                 if error:
                     return ArrayView((), False, None, error)
         items.append(ArrayItem(len(items), node, keys[0].target if keys else None,
                                values[0].target if values else None, *data))
-    attrs = graph.vs[root].attributes()
     if attrs.get('item_count') in (None, ''):
         if attrs.get('_semantic_types') is None:
             return ArrayView(tuple(items), False, None, 'legacy_count_unknown')
         return ArrayView((), False, None, 'missing_item_count')
     if _index(graph.vs[root], 'item_count') != len(items):
         raise ValueError('数组项数不符')
+    if untyped:
+        return ArrayView(tuple(items), False, None, 'legacy_operand_unknown')
     if any(item.key_kind == 'unresolved' for item in items):
         return ArrayView(tuple(items), False, None, 'key_encoding_unknown')
     final, reason = _final(items)
