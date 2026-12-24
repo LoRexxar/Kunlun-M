@@ -74,8 +74,22 @@ class _Writes(ast.NodeVisitor):
 
     def __init__(self, statements):
         self.counts = Counter()
+        self.globals = set()
+        self.nonlocals = set()
         for stmt in statements:
             self.visit(stmt)
+
+    def visit_Global(self, node):
+        self.globals.update(node.names)
+
+    def visit_Nonlocal(self, node):
+        self.nonlocals.update(node.names)
+
+    def visit_comprehension(self, node):
+        # 迭代目标属于推导式自身，赋值表达式仍可写入外围作用域。
+        self.visit(node.iter)
+        for cond in node.ifs:
+            self.visit(cond)
 
     def visit_Name(self, node):
         if not isinstance(node.ctx, ast.Load):
@@ -107,9 +121,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
     descriptors = {'staticmethod', 'classmethod'}
+    effects = {}
 
     class Scope(ast.NodeVisitor):
-        def __init__(self, names, deferred):
+        def __init__(self, names, deferred, locals_=frozenset()):
+            self.locals = locals_
             self.names = names
             self.deferred = deferred
 
@@ -127,18 +143,54 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if isinstance(node.func, ast.Attribute):
                 kind = self.kind(node.func.value)
                 result[node] = kind if kind in ('class', 'instance') else 'unknown'
+            callee = self.kind(node.func)
             self.generic_visit(node)
+            if callee in effects:
+                global_names, closure_names = effects[callee]
+                for key in (global_names - self.locals) | closure_names:
+                    self.names.pop(key, None)
+
+        def visit_ListComp(self, node):
+            first = node.generators[0]
+            self.visit(first.iter)
+            local = Scope(self.names.copy(), self.deferred, self.locals)
+            for gen in node.generators:
+                if gen is not first:
+                    local.visit(gen.iter)
+                if isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)):
+                    kinds = {local.kind(item) for item in gen.iter.elts}
+                else:
+                    kinds = set()
+                if isinstance(gen.target, ast.Name) and len(kinds) == 1 and not gen.is_async:
+                    local.names[gen.target.id] = kinds.pop()
+                else:
+                    local.visit(gen.target)
+                for cond in gen.ifs:
+                    local.visit(cond)
+            if isinstance(node, ast.DictComp):
+                local.visit(node.key)
+                local.visit(node.value)
+            else:
+                local.visit(node.elt)
+            for name in _Writes([node]).counts:
+                self.names.pop(name, None)
+
+        visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
 
         def visit_ClassDef(self, node):
             # 类体立即执行。方法的自由变量由外围函数或模块提供，跳过类属性。
-            Scope(self.names.copy(), self.deferred).body(node.body)
+            Scope(self.names.copy(), self.deferred, self.locals).body(node.body)
             self.names[node.name] = 'class'
 
         def visit_FunctionDef(self, node):
             if methods is not None and node.decorator_list:
                 kind = self.kind(node.decorator_list[0]) if len(node.decorator_list) == 1 else None
                 methods[node] = kind if kind in descriptors else 'unknown'
-            self.names.pop(node.name, None)
+            writes = _Writes(node.body)
+            # 记录可见的跨作用域写入，调用时撤回旧身份，不推测调用结果。
+            effects[node] = (writes.globals.intersection(writes.counts),
+                             writes.nonlocals.intersection(writes.counts))
+            self.names[node.name] = node
             self.deferred.append(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
@@ -190,7 +242,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.visit(stmt.test)
             exits = []
             for arm in (stmt.body, stmt.orelse):
-                child = Scope(self.names.copy(), self.deferred)
+                child = Scope(self.names.copy(), self.deferred, self.locals)
                 if child.body(arm):
                     exits.append(child.names)
             if not exits:
@@ -218,7 +270,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         arms = [stmt.body, getattr(stmt, 'orelse', [])]
                     for arm in arms:
                         if arm:
-                            Scope(self.names.copy(), self.deferred).body(arm)
+                            Scope(self.names.copy(), self.deferred, self.locals).body(arm)
                 else:
                     self.visit(stmt)
                     if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
@@ -227,10 +279,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
     def analyze(node, outer):
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
-        writes = _Writes(statements).counts
+        assignments = _Writes(statements)
+        writes = assignments.counts
         if not isinstance(node, ast.Module):
             writes.update(p.arg.arg for p in declarations(node.args))
-        scope = Scope({k: v for k, v in outer.items() if isinstance(node, ast.Module) or k not in writes}, [])
+        locals_ = set() if isinstance(node, ast.Module) else set(writes) - assignments.globals - assignments.nonlocals
+        scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:

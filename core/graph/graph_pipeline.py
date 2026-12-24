@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 11,  # 区分已证明的内置方法装饰器与未知装饰器
+    "python": 12,  # 推导式局部目标与跨作用域重绑
     "go": 1,
     "c": 1,
     "cpp": 1,

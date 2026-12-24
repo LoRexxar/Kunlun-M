@@ -2124,6 +2124,7 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": "Call",
                 "receiver_kind": self._receiver_kinds.get(node, ""),
+                "receiver_reason": "unproven_binding" if self._receiver_kinds.get(node) == "unknown" else "",
                 "argument_format": "roots",
                 "argument_count": len(node.args) + len(node.keywords),
                 "unpacked": (any(isinstance(a, ast.Starred) for a in node.args)
