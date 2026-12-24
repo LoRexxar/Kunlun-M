@@ -511,3 +511,19 @@ def test_sequence_ownership(tmp_path, fault, cold):
         if task == 781:
             save(history, args, 782)
 
+
+def test_legacy_array_without_count(tmp_path):
+    args = inputs(tmp_path, 'php')
+    g = pipeline.build_ast_graph(**args)
+    root = g.vs.find(array_data='items').index
+    del g.vs['item_count']
+    del g.vs['_semantic_types']
+    del g.es['_semantic_types']
+    io = AstGraphIO(str(tmp_path / 'old'))
+    io.save(g)
+    history = io.load()
+    array = view.php_array(history, root)
+    assert array.precision == 'summary' and array.reason == 'legacy_count_unknown'
+    assert array.final is None and [i.value for i in array.items] == [1, 2, 10]
+    assert [history.vs[i]['name'] for i in view.php_values(history, root)] == ['1', '2', '10']
+    assert pipeline.graph_build_issue(history) == 'structure_invalid'
