@@ -5,7 +5,6 @@ import ast
 from collections import Counter
 from dataclasses import dataclass
 
-from core.graph.node_edge_schema import AstRole, NodeLabel
 
 
 @dataclass(frozen=True)
@@ -66,20 +65,8 @@ class ParameterView:
 
 def read_parameters(graph, function_id: int) -> tuple[ParameterView, ...]:
     """按声明序号读取，默认表达式编号仅在当前图内有效。"""
-    result = []
-    for edge in graph.vs[function_id].out_edges():
-        v = graph.vs[edge.target]
-        if edge['label'] != 'own' or v['label'] != NodeLabel.PARAMETER.value:
-            continue
-        defaults = [e.target for e in v.out_edges() if e['label'] == 'ast'
-                    and e['role'] == AstRole.DEFAULT.value]
-        attrs = v.attributes()
-        state = attrs.get('default_state') or 'unknown'
-        if len(defaults) != (0 if state == 'missing' else 1):
-            state = 'unknown'
-        result.append(ParameterView(int(edge['index']), v['name'], attrs.get('parameter_kind') or 'unknown',
-                                    state, defaults[0] if len(defaults) == 1 else None))
-    return tuple(sorted(result, key=lambda p: p.index))
+    from core.graph.semantic_view import python_parameters
+    return python_parameters(graph, function_id).items
 
 
 class _Writes(ast.NodeVisitor):

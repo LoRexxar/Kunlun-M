@@ -12,7 +12,72 @@ from core.graph.semantic_contract import comparison_position, decode_operand, op
 
 def _edges(graph, parent, role):
     return [e for e in graph.vs[parent].out_edges()
-            if e['label'] == 'ast' and e['role'] == role]
+            if e['label'] == 'ast' and e.attributes().get('role') == role]
+
+
+def _index(row, key):
+    """新图校验精确类型，旧图仅接受约定的非负十进制序号。"""
+    attrs = row.attributes()
+    if attrs.get('_semantic_types') is not None:
+        item = semantic_attribute(row, key)
+        if not item.exact or type(item.value) is not int or item.value < 0:
+            raise ValueError(key)
+        return item.value
+    raw = attrs[key]
+    if type(raw) is int and raw >= 0:
+        return raw
+    if isinstance(raw, str) and re.fullmatch('0|[1-9][0-9]*', raw):
+        return int(raw)
+    raise ValueError(key)
+
+
+def _ordered(edges, key):
+    pairs = sorted(((_index(e, key), e) for e in edges), key=lambda pair: pair[0])
+    if any(i != n for n, (i, _) in enumerate(pairs)):
+        raise ValueError(key)
+    return [e for _, e in pairs]
+
+
+@dataclass(frozen=True)
+class DeclarationView:
+    items: tuple
+    ids: tuple[int, ...]
+    exact: bool
+    reason: str | None
+
+
+def python_parameters(graph, owner):
+    """声明序号与默认项的共同读取入口。保留历史可证字段。"""
+    from core.graph.normalizers.python.declarations import ParameterView
+    rows = []
+    ids = []
+    reason = None
+    edges = [e for e in graph.vs[owner].out_edges()
+             if e['label'] == 'own' and graph.vs[e.target]['label'] == 'parameter']
+    try:
+        edges = _ordered(edges, 'index')
+    except (ValueError, KeyError, TypeError):
+        return DeclarationView((), (), False, 'declaration_order')
+    for index, edge in enumerate(edges):
+        data = graph.vs[edge.target].attributes()
+        defaults = _edges(graph, edge.target, 'default')
+        state = data.get('default_state')
+        kind = data.get('parameter_kind')
+        if kind not in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD', 'VAR_POSITIONAL',
+                        'KEYWORD_ONLY', 'VAR_KEYWORD'):
+            kind = 'unknown'
+            reason = 'parameter_kind_unknown'
+        if state not in ('missing', 'none', 'expression'):
+            state = 'unknown'
+            reason = 'legacy_default_unknown'
+        elif len(defaults) != int(state != 'missing') or (defaults and
+                graph.vs[defaults[0].target]['label'] != 'default_expression'):
+            state = 'unknown'
+            reason = 'incomplete_default'
+        ids.append(edge.target)
+        rows.append(ParameterView(index, data['name'], kind, state,
+                                  defaults[0].target if len(defaults) == 1 else None))
+    return DeclarationView(tuple(rows), tuple(ids), reason is None, reason)
 
 
 @dataclass(frozen=True)
