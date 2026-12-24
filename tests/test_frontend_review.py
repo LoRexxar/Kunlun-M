@@ -155,3 +155,19 @@ def test_rebound(tmp_path, body):
     _, rows, edges = bindings(g)
     assert rows == [('unknown', {})] and not edges
     assert g.vs.find(label='operator', name='show')['receiver_kind'] == 'unknown'
+
+
+@pytest.mark.parametrize('first,second,keys', [
+    (r'"r\u{65}d"', '"red"', ['red', 'red']), (r'"a\142"', '"ab"', ['ab', 'ab']),
+    (r'"a\x62"', '"ab"', ['ab', 'ab']), (r"'a\142'", '"ab"', [r'a\142', 'ab']),
+    (r'"a\\142"', '"ab"', [r'a\142', 'ab']), (r"'can\'t'", '"can\'t"', ["can't", "can't"]),
+    (r'"\u{4e66}"', '"书"', ['书', '书']), ('"read"', '"red"', ['read', 'red'])])
+def test_keys(tmp_path, first, second, keys):
+    code = f'<?php $row=["shelf"=>[{first}=>3,{second}=>9]];'
+    g, _, _ = build(tmp_path, code, 'php')
+    outer = view.php_array(g, g.vs.find(raw_type='Array').index)
+    arr = view.php_array(g, outer.items[0].value_id)
+    print(first, [(v.key, v.value) for v in arr.items], arr.final)
+    assert arr.exact and [(v.key, v.value) for v in arr.items] == list(zip(keys, [3, 9]))
+    assert dict(arr.final) == dict(zip(keys, [i.value_id for i in arr.items]))
+    assert g.vs[arr.final[keys[-1]]]['name'] == '9'
