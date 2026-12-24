@@ -186,7 +186,7 @@ def test_identity(tmp_path, lang, reverse):
         return [(ext, {'list': list(row)}) for row in rows]
     def check(sets, count):
         before = None
-        for task, files in enumerate(reversed(sets) if reverse else sets, 1690):
+        for task, files in enumerate(reversed(sets) if reverse else sets, 1690 + count * 10):
             with ParseContext(target) as ctx:
                 digest = pipeline.scan_input_digest(target, files, ctx)
                 if before:
