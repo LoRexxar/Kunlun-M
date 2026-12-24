@@ -1019,6 +1019,7 @@ class TaskWriteBatch(models.Model):
     owner = models.CharField(max_length=32)
     expected_rows = models.IntegerField()
     payload_digest = models.CharField(max_length=64, default='')
+    shard_manifest = models.TextField(null=True)
 
     class Meta:
         unique_together = (('task_id','execution_attempt','producer','batch_key'),)

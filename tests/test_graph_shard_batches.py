@@ -118,10 +118,12 @@ class GraphShardBatchTests(TestCase):
         data = {'甲': ['一'], '乙': ['二']}
         self.run_languages(data)
         before = list(TaskResultStage.objects.values())
+        receipts = list(self.aggregate)
         for changed in (['不同'], ['二', '三']):
             with self.assertRaisesRegex(RuntimeError, '冲突'):
                 self.run_languages({'乙': changed, '甲': ['一']})
             self.assertEqual(life.settle_success(self.pk).outcome, 'batch_pending')
+            self.assertEqual(receipts, self.aggregate)
             self.assertEqual(before, list(TaskResultStage.objects.values()))
             self.assertFalse(ScanResultTask.objects.exists())
         self.run_languages(data)
@@ -186,3 +188,13 @@ class GraphShardBatchTests(TestCase):
             return True
         self.assertTrue(scan(self.pk, ['甲']))
         self.assertTrue(life.settle_success(self.pk).ok)
+
+    def test_zero_row_shard_requires_matching_write_key(self):
+        data = {'甲': ['一'], '乙': []}
+        self.run_languages(data)
+        empty = TaskWriteBatch.objects.get(producer='ordinary', expected_rows=0)
+        TaskWriteBatch.objects.filter(pk=empty.pk).update(batch_key='graph:["丙"]')
+        self.assertEqual(life.settle_success(self.pk).outcome, 'batch_pending')
+        self.assertFalse(ScanResultTask.objects.exists())
+        TaskWriteBatch.objects.filter(pk=empty.pk).update(batch_key=empty.batch_key)
+        self.assert_published(data)

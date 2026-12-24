@@ -88,20 +88,33 @@ def test_upgrade_0040():
             )
         }
 
+    legacy = create(2)
     before = state()
     executor = MigrationExecutor(connection)
+    target = [("index", "0041_write_batches")]
+    executor.migrate(target)
+    batch = executor.loader.project_state(target).apps.get_model("index", "TaskWriteBatch")
+    from web.write_batches import digest
+    batch.objects.create(task_id=legacy.pk, producer="start", batch_key="all",
+                         state="READY", expected_rows=0, payload_digest=digest([]))
+    prior = list(batch.objects.values())
+    executor = MigrationExecutor(connection)
     executor.migrate(executor.loader.graph.leaf_nodes())
+    assert list(batch.objects.values()) == prior
     assert before == state()
     from web.index import task_lifecycle, models
     from web.task_results import task_rows
 
     ids = [r["id"] for r in task_rows(models.ScanTask.objects.get(pk=a.pk))]
     assert ids == [result.pk]
+    assert models.TaskWriteBatch.objects.get(task_id=legacy.pk).shard_manifest is None
+    old_outcome = task_lifecycle.settle_success(legacy.pk).outcome
+    assert old_outcome == "batch_pending"
     outcome = task_lifecycle.settle_success(c.pk).outcome
     assert outcome == "batch_pending" and before == state()
     (d / "升级.json").write_text(
         json.dumps(
-            dict(升级前=before, 升级后=state(), 可见=ids, 结算=outcome),
+            dict(升级前=before, 升级后=state(), 可见=ids, 结算=outcome, 旧批次=prior, 旧批次结算=old_outcome),
             default=str,
             ensure_ascii=False,
             indent=2,

@@ -24,7 +24,7 @@ from prettytable import PrettyTable
 
 from .detection import Detection
 from .engine import scan, Running
-from web.write_batches import producing
+from web.write_batches import BatchConflict, freeze_roster, producing
 from .vendors import Vendors
 
 from core.pretreatment import ast_object
@@ -309,6 +309,11 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                 logger.debug('[CLI] framework detection failed: %s', _det_e)
                 main_framework = pa.language
 
+        _scan_langs = main_language if isinstance(main_language, (list, tuple)) else [main_language]
+        if a_sid:
+            freeze_roster(a_sid, _scan_langs)
+        else:
+            _scan_langs = [lang for lang in _scan_langs if lang] or main_language
         logger.info('[CLI] [STATISTIC] Language: {l} Framework: {f}'.format(l=",".join(main_language), f=main_framework))
         print('[CI] DEBUG: Detected languages: {}'.format(','.join(main_language)))
         logger.info('[CLI] [STATISTIC] Files: {fc}, Extensions:{ec}, Consume: {tc}'.format(fc=file_count,
@@ -352,8 +357,6 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         # 逐语言调用让每种语言只建自己的图：代价回到 Σ 子图，结果等于各单语
         # 言扫描的并集（实测 ci_cases：合并图 all 模式 >879s 仍未建完边，
         # 拆开 6 个语言全流程合计 647s）。
-        _scan_langs = main_language if isinstance(main_language, list) else [main_language]
-        _scan_langs = [l for l in _scan_langs if l] or main_language
         from core.graph.graph_pipeline import scan_input_digest
         input_digest = scan_input_digest(target_directory, files) if a_sid or not no_cache else None
         shards = []
@@ -371,6 +374,8 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                           auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file)
                 if ok is False:
                     error = '扫描返回失败'
+            except BatchConflict:
+                raise
             except Exception as exc:
                 logger.exception('[CLI] %s 分片异常', _sl)
                 error = str(exc) or type(exc).__name__
@@ -387,6 +392,8 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         if not skip_display:
             display_result(task_id)
 
+    except BatchConflict:
+        raise
     except Exception:
         if receipt is None:
             Running(s_sid).data({'code': 1002, 'msg': 'Exception'})
