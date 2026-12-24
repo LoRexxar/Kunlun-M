@@ -135,7 +135,8 @@ def test_incomplete(tmp_path):
     from core.graph.semantic_view import python_comparisons
 
     for field, broken in [('operand_index', ''), ('operand_index', '0'), ('role', 'left'),
-                          ('span', ''), ('operand_data', '')]:
+                          ('span', ''), ('span', 1), ('operand_data', ''),
+                          ('operand_data', '["Name",null]'), ('operand_data', '{"a":1,"b":2}')]:
         copy = g.copy()
         target = next(e for e in copy.vs[root.index].out_edges() if e['label'] == 'ast'
                       and e['operand_index'] == '1')
