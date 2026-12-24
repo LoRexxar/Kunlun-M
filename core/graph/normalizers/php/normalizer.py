@@ -10,7 +10,7 @@ representation used by the AST graph engine.  Each PHP file produces:
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 import hashlib
 import json
 import os
@@ -583,42 +583,94 @@ def _formatted_display(expr):
             return note
 
 
-def _array_heads(source):
-    """lphply 对引用和展开都写 is_ref，且后续项行号常指向前一个逗号。
-    按嵌套分隔符提取每项的首词，字符串和注释由 PHP 词法器处理。
-    """
+def _array_heads(roots, source):
+    """先按完整语法树路径对位，再由原生节点身份读取。默认值也占用自己的区间。"""
     from core.php_lexer import new_php_lexer
 
+    if not source:
+        return {}
+
+    # 路径由外层数组、所在项序号和该项内的数组序号组成。不能用归一化访问
+    # 次序代替原生结构，某些子树（例如形参默认值）并不生成图节点。
+    native = {}
+    counts = defaultdict(int)
+
+    def collect(node, parent=()):
+        if isinstance(node, list):
+            for child in node:
+                collect(child, parent)
+        elif isinstance(node, phpast.Array):
+            path = parent + (counts[parent],)
+            counts[parent] += 1
+            native[path] = node
+            for index, entry in enumerate(node.nodes):
+                collect(entry, path + (index,))
+        elif isinstance(node, phpast.Node):
+            fields = node.fields
+            if isinstance(node, phpast.AnonymousClass):
+                fields = ('params', 'nodes')
+            for field in fields:
+                collect(getattr(node, field), parent)
+
+    collect(roots)
+    if not native:
+        return {}
+
+    # lphply 将 & 和 ... 都存为 is_ref，只有词法首项能消除这个歧义。
     stream = new_php_lexer()
     stream.input(source)
-    stack = []
-    arrays = []
+    frames = []
+    active = []
+    lexical = {}
+    occurrences = defaultdict(int)
     previous = None
+    previous_line = None
     for token in iter(stream.token, None):
         kind = token.type
-        if stack and stack[-1] is not None:
-            heads = stack[-1]
+        if frames and frames[-1] is not None:
+            heads = lexical[frames[-1]][1]
             if kind == 'COMMA':
                 heads.append(None)
             elif kind not in ('RBRACKET', 'RPAREN') and heads[-1] is None:
-                heads[-1] = (token.lineno, kind)
+                heads[-1] = (token.lineno, kind, token.lexpos)
         if kind in ('LBRACKET', 'LPAREN', 'LBRACE'):
             if (kind == 'LPAREN' and previous == 'ARRAY') or (
                     kind == 'LBRACKET' and previous not in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING')):
-                heads = [None]
-                arrays.append((token.lineno, heads))
-                stack.append(heads)
+                parent = ()
+                if active:
+                    outer = active[-1]
+                    parent = outer + (len(lexical[outer][1]) - 1,)
+                path = parent + (occurrences[parent],)
+                occurrences[parent] += 1
+                lexical[path] = (previous_line if kind == "LPAREN" else token.lineno, [None])
+                frames.append(path)
+                active.append(path)
             else:
-                stack.append(None)
-        elif stack and kind in ('RBRACKET', 'RPAREN', 'RBRACE'):
-            stack.pop()
-        previous = kind
-    grouped = defaultdict(deque)
-    for line, heads in arrays:
+                frames.append(None)
+        elif frames and kind in ('RBRACKET', 'RPAREN', 'RBRACE'):
+            if frames.pop() is not None:
+                active.pop()
+        previous, previous_line = kind, token.lineno
+
+    matched = {}
+    for path, node in native.items():
+        if len(path) > 1 and id(native[path[:-2]]) not in matched:
+            continue
+        if path not in lexical or counts[path[:-1]] != occurrences[path[:-1]]:
+            continue
+        line, heads = lexical[path]
         if heads[-1] is None:
             heads.pop()
-        grouped[line, len(heads)].append(heads)
-    return grouped
+        size = len(node.nodes) - int(bool(node.nodes) and node.nodes[-1] is None)
+        if node.lineno != line or size != len(heads):
+            continue
+        # 无键项的引用标志必须与首词相符，结构有歧义时不借用其他项的位置。
+        if any(bool(entry.is_ref) != (head[1] in ('AND', 'ELLIPSIS'))
+               for entry, head in zip(node.nodes, heads)
+               if entry is not None and entry.key is None and head):
+            continue
+        matched[id(node)] = heads
+    return matched
 
 
 def _literal(expr):
@@ -668,8 +720,7 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         # File node
-        self._array_source = source_content
-        self._array_heads = None
+        self._array_heads = _array_heads(ast_nodes, source_content)
         self._global_functions = not any(
             type(n).__name__ in ('Namespace', 'UseDeclaration', 'UseDeclarations')
             for n in ast_nodes)
@@ -1802,10 +1853,7 @@ class Normalizer:
         children = list(node.nodes)
         if children and children[-1] is None:
             children.pop()
-        if self._array_heads is None:
-            self._array_heads = _array_heads(self._array_source) if self._array_source else {}
-        matches = self._array_heads.get((lineno, len(children)))
-        heads = matches.popleft() if matches else [None] * len(children)
+        heads = self._array_heads.get(id(node), [None] * len(children))
 
         for index, (entry, head) in enumerate(zip(children, heads)):
             key = getattr(entry, "key", None)
@@ -1829,7 +1877,8 @@ class Normalizer:
             item = add_node({
                 "label": NodeLabel.ARRAY_ITEM.value, "name": "", "lineno": line,
                 "language": self.language,
-                "attrs": {"raw_type": "ArrayElement", "array_data": json.dumps(
+                "attrs": {"raw_type": "ArrayElement", "source_offset": head[2] if head else "",
+                          "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
             })
             add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": item,
