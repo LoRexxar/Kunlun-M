@@ -44,8 +44,9 @@ def observe(monkeypatch, path):
         return original(file, *args, **kwargs)
 
     def parse(source, *args, **kwargs):
-        if isinstance(source, str) and 'title' in source:
-            calls.append(source)
+        observed = source.decode('utf8') if isinstance(source, bytes) and b'title' in source else source
+        if isinstance(observed, str) and 'title' in observed:
+            calls.append(observed)
         return python(source, *args, **kwargs)
 
     def parse_php(self, source, *args, **kwargs):

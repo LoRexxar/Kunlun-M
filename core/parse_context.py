@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
-import io
+import codecs
 import tokenize
 import os
 import sys
@@ -37,7 +37,17 @@ class Snapshot:
 
     @cached_property
     def python_text(self):
-        encoding, _ = tokenize.detect_encoding(io.BytesIO(self.raw).readline)
+        # 仅为展示文本读取 ASCII 编码声明。CPython 的字节解析器识别
+        # 三种物理换行，声明后的注释不必先满足 UTF-8。
+        header = self.raw.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+        lines = iter(header.split(b'\n', 2))
+
+        def readline():
+            line = next(lines, b'')
+            bom = codecs.BOM_UTF8 if line.startswith(codecs.BOM_UTF8) else b''
+            return bom + line[len(bom):].decode('ascii', 'replace').encode('ascii', 'replace') + b'\n'
+
+        encoding, _ = tokenize.detect_encoding(readline)
         return self.raw.decode(encoding, 'strict')
 
     @cached_property
@@ -372,7 +382,7 @@ class ParseContext:
         status = 'ok_repaired' if retry else 'ok'
         try:
             if config.language == 'python':
-                tree = ast.parse(text, filename=path, feature_version=config.feature_version)
+                tree = ast.parse(source.raw, filename=path, feature_version=config.feature_version)
             else:
                 tree = pre.make_parser().parse(text, debug=False, lexer=pre.new_php_lexer(), tracking=True)
         except Exception as exc:
