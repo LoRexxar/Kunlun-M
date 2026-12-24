@@ -708,3 +708,18 @@ def test_declaration_only(tmp_path, lang, source, only):
         pipeline.save_scan_graph(g, 2880, str(tmp_path), [lang], digest, 1)
         hot, info = pipeline.load_cached_graph(str(tmp_path), lang, digest)
         assert hot is None and info['reason'] == 'structure_invalid'
+
+
+def test_unverified_legacy_source(tmp_path):
+    from types import SimpleNamespace
+    f = tmp_path / 'Old.java'
+    f.write_bytes(b'class Old { int count=13; }')
+    files = [('.java', {'list': [str(f)]})]
+    root = str(tmp_path)
+    tree = pipeline._parse_source(str(f), 'java')
+    f.write_bytes(b'class Later { int count=27; }')
+    pre = SimpleNamespace(lan=['java'], target_directory=root, file_list=files,
+                          pre_result={str(f): dict(language='java', ast_nodes=tree)})
+    g = pipeline.build_ast_graph(pre, scan_id=2910, input_digest=pipeline.scan_input_digest(root, files))
+    assert g.vcount() and 'Old' in g.vs['name']
+    assert not list(tmp_path.rglob('*.pkz'))
