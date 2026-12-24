@@ -19,6 +19,7 @@ MODULES = [
     'tests.test_arch4_issue08_force_replay',
     'tests.test_archived_receipts',
     'tests.test_archive_generations',
+    'tests.test_architecture_rework.ArchiveTriageReworkTests',
     'tests.test_arch4_issue09_verdict_projection',
     'tests.test_arch4_issue10_vendor_sources',
     'tests.test_arch3_issue3_execution_lifecycle',

@@ -4,19 +4,22 @@ import os
 import tarfile
 import tempfile
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from django.db import transaction
 from django.test import RequestFactory, TestCase
 from django.utils import timezone
 
 from Kunlun_M.const import VulnerabilityResult
+from tests import test_archived_receipts as packages
 from core import import_export
 from core import vendors
 from web.api import views
 from web.backend.views import exportresult
 from web.index import scan_dispatcher as dispatcher
-from web.index.models import (Project, ResultAiTriage, ResultAnalysis,
+from web.index.models import (ArchivedResultReceipt, Project, ResultAiTriage, ResultAnalysis,
                               ScanResultTask, ScanSlot, ScanTask, TaskResultStage,
                               TaintChain, check_update_or_new_scanresult,
                               publish_task_results, result_identity,
@@ -256,6 +259,126 @@ class ArchiveTriageReworkTests(TestCase):
             self.assertEqual((again.verification_status, again.verification_notes),
                              ('fp', '人工保留'))
 
+    def import_without_proof(self, archive, root, *, pre_receipts=False):
+        # 旧包保留展示值、原摘要和判定，只缺发布时才有的差量。
+        def legacy(name, rows):
+            if name == 'db/results.json':
+                row, = rows
+                self.assertTrue(row.pop('identity_proof'))
+            if pre_receipts:
+                if name == 'manifest.json':
+                    rows.pop('receipt_count')
+                if name == 'db/receipts.json':
+                    return False
+
+        self.root = Path(root)
+        old = packages.ArchivedReceiptTests.variant(self, archive, '缺证旧包', legacy)
+        preview = import_export.preview_import_project(old)
+        report = import_export.import_project(old)
+        for record in (preview, report):
+            self.assertFalse(record['complete'])
+            self.assertFalse(record['history_complete'])
+            self.assertTrue(record['missing_evidence'])
+            self.assertEqual(record['receipts_missing'], 0 if pre_receipts else 1)
+        self.assertEqual(preview['missing_evidence'], report['missing_evidence'])
+        self.assertEqual(preview['receipts_expected'], report['receipts_expected'])
+        self.assertEqual(preview['receipts_complete'], report['receipts_complete'])
+        self.assertEqual(report['receipts_expected'], 0 if pre_receipts else 1)
+        self.assertFalse(report['snapshot_complete'])
+        self.assertEqual(report['receipts_imported'], 0)
+        self.assertEqual(len(report['isolated_results']), 1)
+        self.assertFalse(ArchivedResultReceipt.objects.filter(project_id=report['new_project_id']).exists())
+        isolated = ScanResultTask.objects.get(scan_project_id=report['new_project_id'])
+        self.assertNotEqual(isolated.vul_hash, result_identity(
+            report['new_project_id'], '1000', 'php', '普通.php:7', isolated.source_code))
+        return report
+
+    def test_legacy_display_without_receipt_section_has_no_identity_proof(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, patch.object(
+                import_export, 'WORKSPACE_ROOT', os.path.join(root, 'ws')):
+            project = Project.objects.create(project_name='旧来源', project_hash='old-source')
+            task = ScanTask.objects.create(project_id=project.pk, task_name='旧版',
+                                           target_path='target', is_finished=1)
+            check_update_or_new_scanresult(
+                task.pk, '1000', 'php', '普通.php:7', '第一行\n第二行', '说明')
+            archive = import_export.export_project(project.id, output_dir=root)
+            self.import_without_proof(archive, root, pre_receipts=True)
+
+    def check_single_roundtrip(self, text, plain, occurrence=None):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root, patch.object(
+                import_export, 'WORKSPACE_ROOT', os.path.join(root, 'ws')):
+            with transaction.atomic():
+                project = Project.objects.create(pk=81, project_name='发布', project_hash='published')
+                task = ScanTask.objects.create(pk=91, project_id=project.pk, task_name='原任务',
+                                               target_path='target', is_finished=1)
+                extra = {'occurrence': occurrence} if occurrence else {}
+                item = check_update_or_new_scanresult(
+                    task.pk, '1000', 'php', '普通.php:7', text, '说明', **extra)
+                stage = TaskResultStage.objects.get(task_id=task.pk, published=True,
+                                                    published_result_id=item.pk, batch__producer='single')
+                params = json.loads(stage.params_json)
+                self.assertEqual(params['source_code'], text)
+                self.assertEqual(params['occurrence'], list(occurrence) if occurrence else None)
+                self.assertEqual(item.vul_hash, result_identity(
+                    project.pk, '1000', 'php', '普通.php:7', text, occurrence))
+                ScanResultTask.objects.filter(pk=item.pk).update(
+                    verification_status='fp', verified_by='复核员', verification_notes='人工原判',
+                    ai_verdict='fp', ai_reasoning='自动原判')
+                package = import_export.export_project(project.pk, output_dir=root)
+                with tarfile.open(package) as tar:
+                    self.assertTrue(json.load(tar.extractfile('manifest.json'))['complete'])
+                    source, = json.load(tar.extractfile('db/results.json'))
+                    self.assertTrue(source['identity_proof'])
+                transaction.set_rollback(True)
+            self.assertFalse(Project.objects.exists())
+            preview = import_export.preview_import_project(package)
+            report = import_export.import_project(package)
+            for record in (preview, report):
+                self.assertEqual(record['receipts_expected'], 1)
+                self.assertTrue(record['receipts_complete'])
+                self.assertEqual(record['receipts_missing'], 0)
+                self.assertEqual(record['missing_evidence'], [])
+            for key in ('complete', 'snapshot_complete', 'history_complete'):
+                self.assertTrue(report[key], report)
+            self.assertFalse(report['incomplete'])
+            self.assertEqual(report['isolated_results'], [])
+            self.assertEqual(report['receipts_imported'], 1)
+            pid = report['new_project_id']
+            self.assertNotEqual(pid, project.pk)
+            owner = ScanTask.objects.get(project_id=pid)
+            saved = ScanResultTask.objects.get(scan_project_id=pid)
+            self.assertEqual(saved.scan_task_id, owner.pk)
+            self.assertNotEqual(saved.vul_hash, item.vul_hash)
+            self.assertEqual(saved.vul_hash, result_identity(
+                pid, '1000', 'php', '普通.php:7', text, occurrence))
+            self.assertFalse(TaskResultStage.objects.exists())
+            receipt = ArchivedResultReceipt.objects.get(project_id=pid)
+            self.assertEqual((receipt.task_id, receipt.result_id), (owner.pk, saved.pk))
+            later = ScanTask.objects.create(project_id=pid, task_name='后续',
+                                            target_path='target', is_finished=1)
+            new = check_update_or_new_scanresult(
+                later.pk, '1000', 'php', '普通.php:7', plain, '说明')
+            saved.refresh_from_db()
+            new.refresh_from_db()
+            self.assertNotEqual(saved.pk, new.pk)
+            self.assertEqual(new.vul_hash, result_identity(pid, '1000', 'php', '普通.php:7', plain))
+            self.assertEqual(ScanResultTask.objects.filter(scan_project_id=pid).count(), 2)
+            self.assertEqual((saved.verification_status, saved.verified_by, saved.verification_notes,
+                              saved.ai_verdict, saved.ai_reasoning), ('fp', '复核员', '人工原判', 'fp', '自动原判'))
+            self.assertEqual((new.verification_status, new.verified_by, new.verification_notes,
+                              new.ai_verdict, new.ai_reasoning), ('', '', '', '', ''))
+            self.assertEqual(ResultAiTriage.objects.get(result=saved, task_id=owner.pk).ai_verdict, 'fp')
+            self.assertFalse(ResultAiTriage.objects.filter(result=new).exists())
+
+    def test_single_proven_newline(self):
+        self.check_single_roundtrip('第一行\n第二行', '第一行 第二行')
+
+    def test_single_proven_truncation(self):
+        self.check_single_roundtrip('甲' * 200 + '尾', '甲' * 200)
+
+    def test_single_proven_position(self):
+        self.check_single_roundtrip('短文案', '短文案', ('line', '普通.php', 2, 0))
+
     def test_unreconstructable_identity_reports_missing_evidence(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
             ws = os.path.join(root, 'ws')
@@ -269,7 +392,7 @@ class ArchiveTriageReworkTests(TestCase):
                 task.pk, '1000', 'php', '普通.php:7', '第一行\n第二行', '说明')
             with patch.object(import_export, 'WORKSPACE_ROOT', ws):
                 archive = import_export.export_project(project.id, output_dir=root)
-                report = import_export.import_project(archive)
+                report = self.import_without_proof(archive, root)
             self.assertFalse(report['complete'], report)
             self.assertTrue(report['missing_evidence'])
             self.assertTrue(report['incomplete'])
@@ -294,7 +417,7 @@ class ArchiveTriageReworkTests(TestCase):
             before = list(ScanResultTask.objects.filter(pk=imported_source.pk).values())
             with patch.object(import_export, 'WORKSPACE_ROOT', ws):
                 archive = import_export.export_project(project.id, output_dir=root)
-                report = import_export.import_project(archive)
+                report = self.import_without_proof(archive, root)
             self.assertFalse(report['complete'], report)
             self.assertTrue(report['missing_evidence'])
             self.assertEqual(len(report['isolated_results']), 1)
@@ -334,7 +457,7 @@ class ArchiveTriageReworkTests(TestCase):
                 verification_status='fp', verified_by='只核对位置')
             with patch.object(import_export, 'WORKSPACE_ROOT', ws):
                 archive = import_export.export_project(project.id, output_dir=root)
-                report = import_export.import_project(archive)
+                report = self.import_without_proof(archive, root)
             self.assertFalse(report['complete'], report)
             self.assertTrue(report['isolated_results'])
             new_project_id = report['new_project_id']
