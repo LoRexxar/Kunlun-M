@@ -816,3 +816,69 @@ def test_callback_replay_arguments():
                      'repeat(noop)\nR.show(Book(),31)\nrepeat(take)\nR.show(31)')
     result = receiver_kinds(tree)
     assert [result[tree.body[i].value] for i in (-3, -1)] == ['class', 'unknown']
+
+
+_SET = ('def make(fn):\n def change(new):\n  nonlocal fn\n  fn=new\n'
+        ' def click():fn()\n')
+
+
+@pytest.mark.parametrize('body,changed', [
+    ('def run(R):take()\nrun(1)', True),
+    ('def run(shelf):take()\nrun(1)', True),
+    ('def inner():take()\ndef outer():\n take=noop\n inner()\nouter()', True),
+    ('def inner():noop()\ndef outer():\n noop=take\n inner()\nouter()', False),
+    ('def inner():edit()\nedit=noop\ndef outer():\n edit=take\n inner()\nedit=take\nouter()', True),
+    ('def run(flag):flag and take()\nrun(False)', False),
+    ('def run(flag):flag or take()\nrun(True)', False),
+    ('def run(flag):flag or take()\nrun(False)', True),
+    ('def run(flag):flag and take()\nrun(True)', True),
+    ('def run(flag):flag and take()\nrun(bool(1))', True),
+    ('def test():\n take()\n return False\ntest() and noop()', True),
+    (_SET + ' change(take)\n return click\nmake(noop)()', True),
+    (_SET + ' change(noop)\n return click\nmake(take)()', False),
+    (_SET + ' click()\n change(take)\n click()\nmake(noop)', True),
+    (_SET + ' change(noop)\n click()\n change(take)\n change(noop)\n click()\nmake(take)', False),
+    (_SET + ' if bool(1):change(take)\n return click\nmake(noop)()', True),
+    (_SET + ' change(fn)\n return click\nfirst=make(noop)\nsecond=make(take)\nfirst()', False),
+])
+def test_lexical_owner(tmp_path, body, changed):
+    call = 'R.show(31)' if changed else 'R.show(Book(),31)'
+    text = WRITER + 'def noop():pass\n' + body + '\nanswer=' + call
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 31 and isinstance(ns['R'], ns['Book']) == changed
+    graph = build(tmp_path, text)[0]
+    method, rows, edges = bindings(graph)
+    call, = graph.vs.select(label='operator', name='show')
+    assert method == 'instance'
+    if changed:
+        assert (call['receiver_kind'], rows, edges) == ('unknown', [('unknown', {})], [])
+    else:
+        assert (call['receiver_kind'], rows, sorted(edges)) == (
+            'class', [('bound', {0: 'self', 1: 'title'})], [('31', 'title'), ('Book', 'self')])
+
+
+def test_lexical_local_after_global(tmp_path):
+    text = WRITER + ('def outer():\n R=Book\n take()\n return R.show(Book(),42)\n'
+                     'answer=outer(),R.show(31)')
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == (42, 31)
+    method, rows, edges = bindings(build(tmp_path, text)[0])
+    assert rows == [('bound', {0: 'self', 1: 'title'}), ('unknown', {})]
+    assert sorted(edges) == [('42', 'title'), ('Book', 'self')]
+
+
+@pytest.mark.parametrize('change', [True, False])
+def test_lexical_decorator(tmp_path, change):
+    op, shadow = ('reset', 'noop') if change else ('noop', 'reset')
+    args = 'self,title=4' if change else 'title,qty=5'
+    text = ('from builtins import staticmethod as fixed\ndef reset():\n global fixed\n fixed=lambda x:x\n'
+            f'def noop():pass\ndef inner():{op}()\ndef outer(fixed):\n {op}={shadow}\n inner()\nouter(4)\n'
+            f'class Rack:\n @fixed\n def show({args}):return title\nanswer=Rack().show(23)')
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 23
+    assert bindings(build(tmp_path, text)[0]) == (
+        ('unknown', [('unknown', {})], []) if change else
+        ('staticmethod', [('bound', {0: 'title'})], [('23', 'title')]))
