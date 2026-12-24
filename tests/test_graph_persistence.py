@@ -190,3 +190,17 @@ def test_cache_adoption(tmp_path):
                 print(lang, task, info, parse.call_count)
                 if i == 1:
                     save(hit, args, 705)
+
+
+def test_history_does_not_invent_types(tmp_path):
+    import igraph
+    g = igraph.Graph(n=2, edges=[(0, 1)], directed=True)
+    g.vs['book'] = ['False', '']
+    g.es['book'] = ['0']
+    io = AstGraphIO(str(tmp_path / 'old'))
+    io.save(g)
+    history = io.load()
+    for entry in [*history.vs, *history.es]:
+        item = view.semantic_attribute(entry, 'book')
+        assert item.present is None and not item.exact and item.value == entry['book']
+    assert facts(history) == facts(g)

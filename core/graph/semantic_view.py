@@ -287,3 +287,9 @@ def python_comparisons(graph, root: int) -> ComparisonView:
     except (KeyError, TypeError, ValueError):
         return ComparisonView((), (), False, 'invalid_comparison')
     return ComparisonView(tuple(operands), tuple(steps), reason is None, reason)
+
+
+def semantic_attribute(record, name):
+    """读取归一化扩展属性。历史图缺少类型证据时仅提供兼容值。"""
+    from core.graph.semantic_fields import decode_field
+    return decode_field(record.attributes(), name)
