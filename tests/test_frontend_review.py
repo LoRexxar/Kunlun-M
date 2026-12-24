@@ -421,3 +421,29 @@ def test_class_writeback(tmp_path, body, stable):
     _, rows, edges = bindings(g)
     assert (rows, edges) == (([('bound', {0: 'title'})], [('31', 'title')]) if stable else
                              ([('unknown', {})], []))
+
+
+WRITER = BOOK + 'def take():\n global R\n R=Book()\n'
+
+
+@pytest.mark.parametrize('definition', ['def note(): pass', 'class Note: pass'])
+@pytest.mark.parametrize('action', ['take()', 'pass', 'replace'])
+def test_applied_decorator(tmp_path, definition, action):
+    if action == 'replace':
+        text = ('from builtins import staticmethod as fixed\ndef replace(obj):\n global fixed\n'
+                ' fixed=lambda f:f\n return obj\n@replace\n' + definition +
+                '\nclass Book:\n @fixed\n def show(self,title=4):return title\nanswer=Book().show(23)')
+    else:
+        text = WRITER + f'def wrap(obj):\n {action}\n return obj\n@wrap\n{definition}\n'
+        text += 'answer=R.show(Book(),41)' if action == 'pass' else 'answer=R.show(31)'
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == {'take()': 31, 'pass': 41, 'replace': 23}[action]
+    g, _, _ = build(tmp_path, text)
+    method, rows, edges = bindings(g)
+    if action == 'pass':
+        assert rows == [('bound', {0: 'self', 1: 'title'})]
+        assert sorted(edges) == [('41', 'title'), ('Book', 'self')]
+    else:
+        assert method == ('unknown' if action == 'replace' else 'instance')
+        assert rows == [('unknown', {})] and not edges
