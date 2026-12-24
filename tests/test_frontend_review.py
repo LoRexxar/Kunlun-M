@@ -125,3 +125,33 @@ def test_decorators(tmp_path, access, imports, decorator, kind):
         assert rows == [('unknown', {})] and not edges
     else:
         assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
+
+
+BOOK = 'class Book:\n def show(self,title=5): return title\nR=Book\n'
+
+
+@pytest.mark.parametrize('expr', [
+    '[R.show(31) for R in [Book()]]', '{R.show(31) for R in (Book(),)}',
+    '{n:R.show(31) for n in [1] for R in [Book()]}',
+    'tuple(R.show(31) for R in [Book()])',
+    '[[R.show(31) for R in [Book()]] for R in [Book]]',
+    '[R.show(31) for R in [R()] if R.show(32)]'])
+def test_scope(tmp_path, expr):
+    g, _, _ = build(tmp_path, BOOK + f'xs={expr}\nR.show(Book(),41)')
+    kind, rows, edges = bindings(g)
+    assert kind == 'instance' and rows[-1] == ('bound', {0: 'self', 1: 'title'})
+    assert rows[:-1] and all(row == ('bound', {0: 'title'}) for row in rows[:-1])
+    assert ('31', 'title') in edges and ('41', 'title') in edges and ('31', 'self') not in edges
+    if '32' in expr:
+        assert ('32', 'title') in edges
+
+
+@pytest.mark.parametrize('body', [
+    'def take():\n global R\n R=Book()\ntake()\nR.show(31)',
+    'def outer():\n R=Book\n def take():\n  nonlocal R\n  R=Book()\n take()\n R.show(31)\nouter()',
+    'flag and (R:=Book())\nR.show(31)'])
+def test_rebound(tmp_path, body):
+    g, _, _ = build(tmp_path, BOOK + body)
+    _, rows, edges = bindings(g)
+    assert rows == [('unknown', {})] and not edges
+    assert g.vs.find(label='operator', name='show')['receiver_kind'] == 'unknown'
