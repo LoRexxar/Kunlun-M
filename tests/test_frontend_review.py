@@ -690,3 +690,21 @@ def test_parent_slots(tmp_path, fault):
             assert hot is None and info['reason'] == 'structure_invalid'
             assert info['structure_errors'][0]['file']
             assert all(not r.exact and r.reason for r in results)
+
+
+@pytest.mark.parametrize('lang,source,only', [
+    ('python', 'class Catalog: pass', True), ('python', 'def catalog(): pass', True),
+    ('python', 'async def catalog(): pass', True), ('php', '<?php class Catalog {}', True),
+    ('php', '<?php class Catalog {public $count=1;}', True),
+    ('php', '<?php class Catalog {} $count=1;', False),
+    ('python', 'class Catalog: pass\ncount=1', False)])
+def test_declaration_only(tmp_path, lang, source, only):
+    g, _, digest = build(tmp_path, source, lang)
+    assert g['edges_complete'] and g['applicable_files'] == 1 and not g['incomplete_files']
+    if only:
+        assert g.ecount() == 1 and g.es[0]['label'] == 'own'
+    else:
+        del g.es['role']
+        pipeline.save_scan_graph(g, 2880, str(tmp_path), [lang], digest, 1)
+        hot, info = pipeline.load_cached_graph(str(tmp_path), lang, digest)
+        assert hot is None and info['reason'] == 'structure_invalid'
