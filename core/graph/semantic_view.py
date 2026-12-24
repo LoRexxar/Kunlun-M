@@ -174,3 +174,116 @@ def python_values(graph, call: int) -> tuple[int, ...]:
             yield slot.root_id
 
     return tuple(v for arg in python_arguments(graph, call).items for v in leaves(arg))
+
+
+@dataclass(frozen=True)
+class ComparisonOperand:
+    index: int
+    root_id: int
+    role: str
+    kind: str
+    value: object
+    span: tuple[int, ...] | None
+
+
+@dataclass(frozen=True)
+class ComparisonStep:
+    """guard 为必须先成立的比较序号，首段没有前置条件。"""
+    index: int
+    kind: str
+    left_id: int
+    right_id: int
+    guard: int | None
+    span: tuple[int, ...] | None
+
+
+@dataclass(frozen=True)
+class ComparisonView:
+    operands: tuple[ComparisonOperand, ...]
+    operators: tuple[ComparisonStep, ...]
+    exact: bool
+    reason: str | None
+
+
+def _comparison_position(coords):
+    if not coords:
+        return None
+    if (len(coords) != 4 or any(type(n) is not int for n in coords)
+            or coords[0] < 1 or min(coords[1], coords[3]) < 0 or coords[:2] >= coords[2:]):
+        raise ValueError('比较位置无效')
+    return tuple(coords)
+
+
+def _operand_value(data):
+    if not isinstance(data, dict):
+        return data
+    if 'bytes' in data:
+        return bytes.fromhex(data['bytes'])
+    if 'complex' in data:
+        return complex(*data['complex'])
+    if 'ellipsis' in data:
+        return Ellipsis
+    raise ValueError('未知字面值')
+
+
+def python_comparisons(graph, root: int) -> ComparisonView:
+    """读取结构化比较序列，不按边插入顺序、表达式文本或首符号补猜。"""
+    from core.graph.node_edge_schema import PYTHON_COMPARISON_KINDS
+
+    raw = graph.vs[root].attributes().get('comparison_ops')
+    if not raw:
+        return ComparisonView((), (), False, 'legacy_comparison_unknown')
+    operands = []
+    steps = []
+    reason = None
+    try:
+        ops = json.loads(raw)
+        edges = [e for e in graph.vs[root].out_edges() if e['label'] == 'ast']
+        if not isinstance(ops, list) or not ops or len(edges) != len(ops) + 1:
+            return ComparisonView((), (), False, 'comparison_arity')
+        if len({e.target for e in edges}) != len(edges):
+            return ComparisonView((), (), False, 'duplicate_operand')
+        for i, edge in enumerate(sorted(edges, key=lambda e: int(e['operand_index']))):
+            role = 'right' if i else 'left'
+            if edge['operand_index'] != str(i) or edge['role'] != role:
+                return ComparisonView((), (), False, 'operand_order')
+            data = json.loads(edge['operand_data'])
+            if not isinstance(data, list) or len(data) != 2:
+                raise ValueError('操作数记录无效')
+            kind, value = data
+            if not isinstance(kind, str) or not kind or isinstance(value, list):
+                raise ValueError('操作数类型无效')
+            if kind == 'Name' and (not isinstance(value, str) or not value):
+                raise ValueError('缺少标识符')
+            if kind not in ('Name', 'Constant') and value is not None:
+                raise ValueError('复合表达式应由节点表示')
+            encoded = edge['span']
+            if encoded and not isinstance(encoded, str):
+                raise ValueError('操作数位置无效')
+            span = _comparison_position([int(n) for n in encoded.split(',')] if encoded else None)
+            if not span:
+                reason = 'position_unknown'
+            if graph.vs[edge.target]['label'] == 'unknown_expression':
+                reason = 'unsupported_operand'
+            operands.append(ComparisonOperand(i, edge.target, role, kind, _operand_value(value), span))
+
+        for i, op in enumerate(ops):
+            if (type(op['op_index']) is not int or op['op_index'] != i
+                    or op['op_kind'] not in PYTHON_COMPARISON_KINDS):
+                return ComparisonView((), (), False, 'operator_order')
+            guard = op['guard']
+            if (i == 0 and guard is not None) or (i and (
+                    guard != {'previous_true': i - 1} or type(guard['previous_true']) is not int)):
+                return ComparisonView((), (), False, 'comparison_guard')
+            left, right = operands[i:i + 2]
+            span = _comparison_position(op['span'])
+            if not span:
+                reason = 'position_unknown'
+            elif ((left.span and left.span[2:] > span[:2])
+                  or (right.span and span[2:] > right.span[:2])):
+                return ComparisonView((), (), False, 'comparison_position')
+            steps.append(ComparisonStep(i, op['op_kind'], left.root_id, right.root_id,
+                                        guard['previous_true'] if guard else None, span))
+    except (KeyError, TypeError, ValueError):
+        return ComparisonView((), (), False, 'invalid_comparison')
+    return ComparisonView(tuple(operands), tuple(steps), reason is None, reason)

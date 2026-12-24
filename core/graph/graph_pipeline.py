@@ -38,7 +38,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 5,  # 语法实参根、传递形式、容器类型与成员序号
+    "python": 6,  # 有序比较操作数、操作符及短路依赖
     "go": 1,
     "c": 1,
     "cpp": 1,

@@ -26,6 +26,7 @@ __all__ = [
     "FrgType",
     "CgCallType",
     "AstRole",
+    "PYTHON_COMPARISON_KINDS",
     "DfgType",
     "CrgType",
     "MemberAccessType",
@@ -218,6 +219,12 @@ class CgCallType(str, Enum):
     STATIC = "static"
     METHOD = "method"
     DYNAMIC = "dynamic"
+
+
+# 与 Python 原生 ast.cmpop 类型名称一一对应。
+PYTHON_COMPARISON_KINDS = frozenset({
+    "Eq", "NotEq", "Lt", "LtE", "Gt", "GtE", "Is", "IsNot", "In", "NotIn",
+})
 
 
 class AstRole(str, Enum):

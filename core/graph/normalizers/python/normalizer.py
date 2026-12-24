@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import json
 import os
 import re
 from typing import Any
@@ -87,6 +88,38 @@ _COMPARE_SYMBOLS = {
     ast.Is: "is", ast.IsNot: "is not",
     ast.In: "in", ast.NotIn: "not in",
 }
+
+
+def _comparison_span(lines, left, right, op):
+    """cmpop 没有原生位置。只在相邻操作数间定位已由 AST 确认的符号。"""
+    if not lines or not left or not right or right[0] > len(lines):
+        return None
+    tokens = []
+    for line in range(left[2], right[0] + 1):
+        start = left[3] if line == left[2] else 0
+        end = right[1] if line == right[0] else None
+        gap = lines[line - 1][start:end].partition(b'#')[0]
+        for match in re.finditer(rb'[^()\s\\]+', gap):
+            tokens.append((match.group(), line, start + match.start(), start + match.end()))
+    if [t[0] for t in tokens] != _COMPARE_SYMBOLS[type(op)].encode().split():
+        return None
+    return tokens[0][1], tokens[0][2], tokens[-1][1], tokens[-1][3]
+
+
+def _operand_data(expr):
+    """标识符与字面值独立于展示名称，复合表达式由目标节点保留结构。"""
+    value = None
+    if isinstance(expr, ast.Name):
+        value = expr.id
+    elif isinstance(expr, ast.Constant):
+        value = expr.value
+        if isinstance(value, bytes):
+            value = {'bytes': value.hex()}
+        elif isinstance(value, complex):
+            value = {'complex': [value.real, value.imag]}
+        elif value is Ellipsis:
+            value = {'ellipsis': True}
+    return json.dumps([type(expr).__name__, value], ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +401,9 @@ class Normalizer:
             - nodes list (non-file node dicts)
             - edges list (label, source, target, attrs)
         """
+        self._comparison_source = source_content or ""
+        self._comparison_lines = None
+
         # File node
         content_hash = ""
         if source_content:
@@ -1722,25 +1758,21 @@ class Normalizer:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
-        # name must be the operator symbol for analyzer constraint checking
-        # full expression text goes in attrs.expr_text
-        op_sym = _COMPARE_SYMBOLS.get(type(node.ops[0]), "??") if node.ops else ""
-        expr_text = self._expr_text(node) if hasattr(self, '_expr_text') else ""
-        # For multi-compare like a < b < c, concatenate
-        name_parts = []
-        if node.left:
-            name_parts.append(self._expr_text(node.left))
-        for op in node.ops:
-            name_parts.append(_COMPARE_SYMBOLS.get(type(op), "???"))
-        if node.comparators:
-            name_parts.append(self._expr_text(node.comparators[0]))
-        name = op_sym  # Operator symbol, not full expression text
-        if not name:
-            name = " ".join(name_parts) if name_parts else "?"
-
+        # 兼容已有二元读者，首个符号及 left/right 边保持不变。
+        op_sym = _COMPARE_SYMBOLS[type(node.ops[0])]
+        operands = [node.left, *node.comparators]
+        spans = [_span(expr) for expr in operands]
+        if self._comparison_lines is None:
+            self._comparison_lines = self._comparison_source.encode().split(b'\n')
+        operators = [
+            {"op_index": i, "op_kind": type(op).__name__,
+             "guard": {"previous_true": i - 1} if i else None,
+             "span": _comparison_span(self._comparison_lines, spans[i], spans[i + 1], op)}
+            for i, op in enumerate(node.ops)
+        ]
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
-            "name": name,
+            "name": op_sym,
             "lineno": lineno,
             "end_lineno": end_lineno,
             "language": self.language,
@@ -1748,27 +1780,20 @@ class Normalizer:
                 "type": OperatorType.BINARY_OP.value,
                 "operator": op_sym,
                 "raw_type": "Compare",
-                "expr_text": expr_text,
+                "expr_text": self._expr_text(node),
+                "comparison_ops": json.dumps(operators, separators=(',', ':')),
             },
         })
-
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # left
-        left_pos = self._walk_node(
-            node.left, add_node, add_edge, ctx_stack, file_path, 0,
-        )
-        if left_pos is not None:
-            self._ast_edge(add_edge, pos, left_pos, AstRole.LEFT.value)
-
-        # comparators → RIGHT
-        for cmp_idx, comp in enumerate(node.comparators):
-            comp_pos = self._walk_node(
-                comp, add_node, add_edge, ctx_stack, file_path, cmp_idx,
-            )
-            if comp_pos is not None:
-                self._ast_edge(add_edge, pos, comp_pos, AstRole.RIGHT.value)
-
+        # 第 i 段使用序号 i 和 i+1 的操作数，公共中间项只遍历一次。
+        for i, expr in enumerate(operands):
+            target = self._expression_root(expr, add_node, add_edge, ctx_stack, file_path, max(0, i - 1))
+            role = AstRole.RIGHT if i else AstRole.LEFT
+            self._ast_edge(add_edge, pos, target, role.value, {
+                "operand_index": i, "span": _encode_span(spans[i]),
+                "operand_data": _operand_data(expr),
+            })
         return pos
 
     # ===================================================================
