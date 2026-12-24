@@ -1,13 +1,16 @@
 """普通程序图的只读结构视图。所有编号仅在当前图内有效。"""
 from __future__ import annotations
 
+from bisect import bisect_left
+from contextvars import ContextVar
 from dataclasses import dataclass
+from weakref import ref
 import json
 import re
 from types import MappingProxyType
 from typing import Mapping
 
-from core.graph.semantic_contract import comparison_position, decode_operand, operand_position, valid_keyword
+from core.graph.semantic_contract import comparison_position, decode_operand, is_sequence, operand_position, valid_keyword
 
 
 def _edges(graph, parent, role):
@@ -61,6 +64,38 @@ class DeclarationView(_Precision):
     reason: str | None
 
 
+# 只读阶段仅保留当前图的弱引用和缺失归属的位置。索引不写入图或缓存文件。
+_parameter_index = ContextVar('parameter_index', default=None)
+
+
+def _missing_owner(graph, owner):
+    size = graph.vcount(), graph.ecount()
+    cached = _parameter_index.get()
+    if cached is None or cached[0]() is not graph or cached[1] != size:
+        missing = {}
+        for v in graph.vs.select(label='parameter'):
+            if v.attributes().get('language') != 'python':
+                continue
+            if sum(e['label'] == 'own' for e in v.in_edges()) != 1:
+                attrs = v.attributes()
+                missing.setdefault(attrs.get('file_path'), []).append(attrs.get('lineno') or 0)
+        for lines in missing.values():
+            lines.sort()
+        _parameter_index.set((ref(graph), size, missing))
+    else:
+        missing = cached[2]
+    data = graph.vs[owner].attributes()
+    lines = missing.get(data.get('file_path'))
+    if not lines:
+        return False
+    # 没有归属边时仅按位置排除无关声明，不尝试恢复参数身份。
+    start, end = data.get('lineno'), data.get('end_lineno')
+    if not start or not end or not lines[0]:
+        return True
+    pos = bisect_left(lines, start)
+    return pos < len(lines) and lines[pos] <= end
+
+
 def python_parameters(graph, owner):
     """声明序号与默认项的共同读取入口。保留历史可证字段。"""
     from core.graph.normalizers.python.declarations import ParameterView
@@ -92,6 +127,8 @@ def python_parameters(graph, owner):
         ids.append(edge.target)
         rows.append(ParameterView(index, data['name'], kind, state,
                                   defaults[0].target if len(defaults) == 1 else None))
+    if _missing_owner(graph, owner):
+        reason = 'incomplete_declaration'
     return DeclarationView(tuple(rows), tuple(ids), reason is None, reason)
 
 
@@ -166,7 +203,12 @@ def _array(graph, root: int) -> ArrayView:
     items = []
     for edge in _ordered(_edges(graph, root, 'item'), 'index'):
         node = edge.target
-        data = json.loads(graph.vs[node]['array_data'])
+        item = graph.vs[node]
+        if item['label'] != 'array_item' or sum(
+                e['label'] == 'ast' and e.attributes().get('role') == 'item'
+                for e in item.in_edges()) != 1:
+            return ArrayView((), False, None, 'invalid_item_owner')
+        data = json.loads(item['array_data'])
         keys = _edges(graph, node, 'key')
         values = _edges(graph, node, 'value')
         if (int(edge['index']) != len(items) or len(keys) != (data[1] != 'implicit')
@@ -174,7 +216,12 @@ def _array(graph, root: int) -> ArrayView:
             raise ValueError('数组项序号或键值关系不完整')
         items.append(ArrayItem(len(items), node, keys[0].target if keys else None,
                                values[0].target if values else None, *data))
-    if graph.vs[root].attributes().get('item_count') not in (None, '') and _index(graph.vs[root], 'item_count') != len(items):
+    attrs = graph.vs[root].attributes()
+    if attrs.get('item_count') in (None, ''):
+        if attrs.get('_semantic_types') is None:
+            return ArrayView(tuple(items), False, None, 'legacy_count_unknown')
+        return ArrayView((), False, None, 'missing_item_count')
+    if _index(graph.vs[root], 'item_count') != len(items):
         raise ValueError('数组项数不符')
     final, reason = _final(items)
     return ArrayView(tuple(items), reason not in ('hole', 'ambiguous_reference'), final, reason)
@@ -255,6 +302,11 @@ def _read_sequence(graph, root, call):
     for edge in edges:
         data = edge.attributes()
         form = data.get('arg_kind') or 'unknown'
+        if not call and (edge.target == root or sum(
+                e['label'] == 'ast' and e.attributes().get('role') == 'value'
+                and is_sequence(graph.vs[e.source].attributes())
+                for e in graph.vs[edge.target].in_edges()) != 1):
+            return SequenceView(kind, (), False, None, 'invalid_member_owner')
         if not call and form not in ('star', 'value'):
             return SequenceView(kind, (), False, None, 'invalid_member')
         if call and not legacy and (form not in ('positional', 'keyword', 'star', 'double_star')
@@ -293,20 +345,27 @@ def python_projection(graph, call):
     arguments = python_arguments(graph, call)
     if not arguments.exact and not arguments.items:
         return ValueProjection((), arguments.reason, 'unknown')
-    pending = list(reversed(arguments.items))
+    pending = [(item, True) for item in reversed(arguments.items)]
+    visited = set()
     values = []
     reason = arguments.reason
     while pending:
-        slot = pending.pop()
+        slot, emit = pending.pop()
         attrs = graph.vs[slot.root_id].attributes()
-        if (attrs.get('container_kind') in ('list', 'tuple')
-                and slot.kind not in ('star', 'double_star')):
+        if is_sequence(attrs):
+            if slot.root_id in visited:
+                return ValueProjection((), 'sequence_cycle_or_reuse', 'unknown')
+            visited.add(slot.root_id)
             children = python_items(graph, slot.root_id)
             if not children.exact and not children.items:
                 return ValueProjection((), children.reason, 'unknown')
             reason = reason or children.reason
-            pending.extend(reversed(children.items))
-        else:
+            # 展开的操作数只投影一次，仍检查其子树的完整性。
+            if emit and slot.kind in ('star', 'double_star'):
+                values.append(slot.root_id)
+                emit = False
+            pending.extend((child, emit) for child in reversed(children.items))
+        elif emit:
             values.append(slot.root_id)
     return ValueProjection(tuple(values), reason or 'argument_boundaries_omitted')
 
