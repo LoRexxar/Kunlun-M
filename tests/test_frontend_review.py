@@ -348,7 +348,7 @@ def test_effect_receiver(tmp_path, body, known):
     assert ns['answer'] == 31
     g, _, _ = build(tmp_path, text)
     _, rows, edges = bindings(g)
-    call = g.vs.find(label='operator', name='show')
+    call, = g.vs.select(label='operator', name='show')
     if known:
         assert (call['receiver_kind'], rows, edges) == ('instance', [('bound', {0: 'title'})], [('31', 'title')])
     else:
@@ -385,7 +385,7 @@ def test_mixed_manifest(tmp_path, lang, ext, src, reverse):
                                              parse_context=ctx, scan_id=task, input_digest=digest)
                 print(task, digest, g.vcount(), g.ecount(), parse.call_count)
                 assert parse.call_count == g['applicable_files'] == 1
-                assert len(g.vs.select(label='file')) == len(names) + 1
+                assert sum(v['label'].lower() == 'file' for v in g.vs) == len(names) + 1
                 if previous:
                     assert previous[1] == facts(g)
                 previous = digest, facts(g)
