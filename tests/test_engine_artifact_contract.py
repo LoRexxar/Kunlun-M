@@ -461,3 +461,42 @@ def test_relative_retarget(tmp_path, lang):
             hot_twice(target, lang, expected, task, g)
             if task == 904:
                 assert pipeline.load_cached_graph(target, lang, after)[0] is None
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_delivery_error(tmp_path, monkeypatch, lang):
+    from core.parse_context import ParseArtifact, ParseContext
+    path, files = book(tmp_path, lang)
+
+    def broken(self):
+        raise TypeError('交付失败')
+
+    monkeypatch.setattr(ParseArtifact, 'tree', broken)
+    batch = prepare(tmp_path, files, lang)
+    assert batch.pre_result[str(path)]['parse_status'] == 'delivery_failed'
+    assert batch.parse_context.artifact(path, 'pre').status == 'ok'
+    with ParseContext(tmp_path) as ctx:
+        g = pipeline.build_ast_graph(files=files, language=[lang], parse_context=ctx)
+        assert ctx.artifact(path, 'graph').status == 'ok'
+        assert ctx.counts('graph') == {'delivery_failed': 1}
+        assert pipeline.graph_build_issue(g) == 'delivery_failed'
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_growth_during_admission(tmp_path, monkeypatch, lang):
+    from core.parse_context import ParseContext
+    path, files = book(tmp_path, lang)
+    original = os.path.getsize
+
+    def grow(name):
+        size = original(name)
+        if str(name) == str(path) and size < 512 * 1024:
+            path.write_bytes(path.read_bytes() + b' ' * (512 * 1024))
+        return size
+
+    with ParseContext(tmp_path) as ctx:
+        monkeypatch.setattr(os.path, 'getsize', grow)
+        g = pipeline.build_ast_graph(files=files, language=[lang], parse_context=ctx)
+        assert original(path) > 512 * 1024
+        assert g['applicable_files'] == 0 and ctx.counts('graph') == {'skipped': 1}
+        assert pipeline.scan_input_digest(str(tmp_path), files, ctx) == pipeline.scan_input_digest(str(tmp_path), files)
