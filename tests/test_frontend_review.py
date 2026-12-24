@@ -1,0 +1,90 @@
+﻿"""合并后二审。仅使用独立临时目录与手写书目程序。"""
+import ast
+import hashlib
+import json
+import os
+from collections import Counter
+from unittest.mock import patch
+
+import django
+import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
+
+from core.graph import graph_pipeline as pipeline, semantic_view as view, workspace
+from core.graph.graph_io import AstGraphIO
+from core.graph.normalizers.python.declarations import bind_call
+from core.parse_context import ParseContext
+from core.pretreatment import Pretreatment
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / 'cache'))
+
+
+def facts(g):
+    return ([v.attributes() for v in g.vs],
+            Counter((e.source, e.target, json.dumps(e.attributes(), sort_keys=True)) for e in g.es))
+
+
+def build(root, code, lang='python', pre=False, bad=False):
+    file = root / ('book.py' if lang == 'python' else 'book.php')
+    file.write_bytes(code if isinstance(code, bytes) else code.encode())
+    paths = [str(file)]
+    if bad:
+        other = root / 'other.py'
+        other.write_text('price=39')
+        paths.append(str(other))
+    files = [(file.suffix, {'list': paths})]
+    target = str(root)
+    if pre:
+        batch = Pretreatment()
+        batch.init_pre(target, files)
+        batch.pre_ast_all([lang])
+        ctx = batch.parse_context
+    else:
+        ctx = ParseContext(target)
+    with ctx, patch.object(pipeline, '_parse_source', wraps=pipeline._parse_source) as parse:
+        digest = pipeline.scan_input_digest(target, files, ctx)
+        g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                     input_digest=digest, scan_id=1681, parse_context=ctx)
+        artifact = ctx.artifact(file, 'graph')
+        assert artifact is not None
+        if pre:
+            assert ctx.artifact(file, 'pre') is artifact
+        assert parse.call_count == len(paths)
+        for _ in range(2):
+            hot, info = pipeline.load_cached_graph(target, lang, digest)
+            print(lang, info.get('scan_id'), info.get('reason'), parse.call_count, artifact.status)
+            assert parse.call_count == len(paths)
+            if bad:
+                assert hot is None and pipeline.graph_build_issue(g) == 'parse_incomplete'
+                assert '39' in g.vs['name'] and g['incomplete_files'] == 1
+            else:
+                assert info['scan_id'] == 1681 and not info['reason']
+                assert facts(hot) == facts(g)
+    assert ctx.closed
+    return g, artifact, digest
+
+
+@pytest.mark.parametrize('pre', [True, False])
+@pytest.mark.parametrize('data', [
+    "title='café'".encode(), "title='café'".encode('utf-8-sig'),
+    b"# coding: latin-1\ntitle='caf\xe9'", b"title='caf\xe9'", b"title='leaf'\r\n",
+    b"# coding: latin-1\ntitle='caf\xc3\xa9'", b"\xef\xbb\xbf# coding: latin-1\ntitle=1",
+    b"# coding: does-not-exist\ntitle=1", "# coding: cp1252\ntitle='€'".encode('cp1252')])
+def test_bytes(tmp_path, data, pre):
+    try:
+        expected = ast.parse(data)
+    except SyntaxError:
+        expected = None
+    g, art, _ = build(tmp_path, data, pre=pre, bad=expected is None)
+    assert art.raw_digest == hashlib.sha256(data).hexdigest()
+    if expected is None:
+        assert art.status == 'decode_error' and art.mapping == 'unknown' and art.diagnostics
+    else:
+        assert ast.dump(art.tree(), include_attributes=True) == ast.dump(expected, include_attributes=True)
+        assert repr(expected.body[0].value.value) in g.vs['name']
+        assert art.mapping == ('exact' if art.raw_digest == art.text_digest else 'unknown')
