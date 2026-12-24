@@ -527,3 +527,54 @@ def test_legacy_array_without_count(tmp_path):
     assert array.final is None and [i.value for i in array.items] == [1, 2, 10]
     assert [history.vs[i]['name'] for i in view.php_values(history, root)] == ['1', '2', '10']
     assert pipeline.graph_build_issue(history) == 'structure_invalid'
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_manifest_work(tmp_path, lang):
+    args = inputs(tmp_path, lang, True)
+    g = pipeline.build_ast_graph(**args, scan_id=804)
+    before = facts(g)
+    manifests = set(g.vs['_semantic_types'] + g.es['_semantic_types'])
+    original = json.loads
+    for _ in range(2):
+        counts = Counter()
+        def counted(text, *a, **kw):
+            if text in manifests:
+                counts[text] += 1
+            return original(text, *a, **kw)
+        with patch.object(json, 'loads', counted):
+            assert pipeline.graph_build_issue(g) is None
+        print(lang, '类型清单', sum(counts.values()), len(counts))
+        assert counts and max(counts.values()) == 1
+        assert facts(g) == before
+    hot, info = load(args)
+    assert info['scan_id'] == 804 and facts(hot) == before
+
+
+@pytest.mark.parametrize('fault', ['type', 'endpoint'])
+def test_recheck_same_size(tmp_path, fault):
+    args = inputs(tmp_path, 'python')
+    g = pipeline.build_ast_graph(**args)
+    assert not pipeline.graph_build_issue(g)
+    size = g.vcount(), g.ecount()
+    item = next(e for e in g.vs.find(container_kind='list').out_edges() if e['label'] == 'ast' and e['role'] == 'value')
+    if fault == 'type':
+        tags = json.loads(item['_semantic_types'])
+        tags['index'] = 's'
+        item['_semantic_types'] = json.dumps(tags)
+    else:
+        src, attrs = item.source, item.attributes()
+        g.delete_edges([item.index])
+        g.add_edge(src, src, **attrs)
+    assert (g.vcount(), g.ecount()) == size
+    evidence = facts(g)
+    details = {}
+    assert pipeline.graph_build_issue(g, details=details) == 'structure_invalid'
+    error = details['structure_errors'][0]
+    assert error['file'] == args['files'][0][1]['list'][0]
+    assert error['field'] == ('index' if fault == 'type' else 'target')
+    assert facts(g) == evidence
+    save(g, args, 805)
+    hot, info = load(args)
+    assert hot is None and info['reason'] == 'structure_invalid'
+    assert info['structure_errors'] == details['structure_errors']

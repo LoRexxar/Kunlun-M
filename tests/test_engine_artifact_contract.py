@@ -500,3 +500,68 @@ def test_growth_during_admission(tmp_path, monkeypatch, lang):
         assert original(path) > 512 * 1024
         assert g['applicable_files'] == 0 and ctx.counts('graph') == {'skipped': 1}
         assert pipeline.scan_input_digest(str(tmp_path), files, ctx) == pipeline.scan_input_digest(str(tmp_path), files)
+
+
+@pytest.mark.parametrize('single', [False, True])
+def test_digest_path_work(tmp_path, monkeypatch, single):
+    from core.parse_context import ParseContext
+    path, files = book(tmp_path, 'python')
+    if not single:
+        for name in ('chapter.py', 'shelf.py'):
+            other = tmp_path / name
+            other.write_bytes(path.read_bytes())
+            files[0][1]['list'].append(str(other))
+    paths = files[0][1]['list']
+    target = str(path if single else tmp_path)
+    expected = pipeline.scan_input_digest(target, files)
+    calls = Counter()
+    def trace(fn, key):
+        def count(*args, **kwargs):
+            if str(args[0]) == target or str(args[0]) in paths:
+                calls[key] += 1
+            return fn(*args, **kwargs)
+        return count
+    monkeypatch.setattr(os.path, 'isfile', trace(os.path.isfile, 'target'))
+    monkeypatch.setattr(os.path, 'relpath', trace(os.path.relpath, 'relative'))
+    monkeypatch.setattr(os.path, 'getsize', trace(os.path.getsize, 'size'))
+    monkeypatch.setattr(builtins, 'open', trace(builtins.open, 'open'))
+    with ParseContext(target) as ctx:
+        for _ in range(2):
+            assert pipeline.scan_input_digest(target, files, ctx) == expected
+        print('摘要路径', target, calls)
+        assert calls['open'] == calls['size'] == len(paths)
+        assert calls['target'] <= 1 and calls['relative'] == 0
+        assert ctx.snapshot(path).file_id == ctx.parse(str(path), 'python').file_id == path.name
+        assert calls['relative'] == 1
+
+
+def test_relative_target_cwd(tmp_path, monkeypatch):
+    from core.parse_context import ParseContext
+    for name, number in [('one', 31), ('two', 47)]:
+        folder = tmp_path / name / 'books'
+        folder.mkdir(parents=True)
+        book(folder, 'python', f'title = {number}')
+    files = [('.py', {'list': ['book.py']})]
+    monkeypatch.chdir(tmp_path / 'one')
+    first = pipeline.scan_input_digest('books', files)
+    with ParseContext('books') as ctx:
+        name = ctx.resolve('books', 'book.py')
+        monkeypatch.chdir(tmp_path / 'two')
+        assert pipeline.scan_input_digest('books', files, ctx) == first
+        assert ctx.snapshot(name).text == 'title = 31'
+        assert ctx.parse(name, 'python').file_id == 'book.py'
+    with ParseContext('books') as other:
+        assert pipeline.scan_input_digest('books', files, other) != first
+        assert other.snapshot(other.resolve('books', 'book.py')).text == 'title = 47'
+
+
+def test_missing_snapshot_stays_failed(tmp_path):
+    from core.parse_context import ParseContext
+    path = tmp_path / 'book.py'
+    files = [('.py', {'list': [str(path)]})]
+    with ParseContext(tmp_path) as ctx:
+        assert pipeline.scan_input_digest(str(tmp_path), files, ctx) is None
+        book(tmp_path, 'python')
+        assert pipeline.scan_input_digest(str(tmp_path), files, ctx) is None
+    with ParseContext(tmp_path) as ctx:
+        assert pipeline.scan_input_digest(str(tmp_path), files, ctx)
