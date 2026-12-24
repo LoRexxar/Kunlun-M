@@ -147,6 +147,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.defaults = defaults
             self.closure = closure
 
+    def merge(values):
+        options = set()
+        for value in values:
+            options.update(value if isinstance(value, frozenset) else [value])
+        return options.pop() if len(options) == 1 else frozenset(options)
+
     class Scope(ast.NodeVisitor):
         def __init__(self, names, deferred, locals_=frozenset()):
             self.locals = locals_
@@ -158,7 +164,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.results = {}
             self.replaying = False
             self.returned = []
-
+            self.external = set()
 
         def fork(self):
             child = Scope(self.names.copy(), self.deferred, self.locals)
@@ -166,6 +172,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.private = self.private.copy()
             child.replaying = self.replaying
             child.returned = self.returned
+            child.external = self.external
             return child
 
         def invalidate(self, names):
@@ -184,7 +191,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, ast.NamedExpr):
+            if isinstance(expr, (ast.NamedExpr, ast.IfExp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -194,11 +201,13 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     return expr.attr
                 if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
                     member = members.get(owner[1], {}).get(expr.attr)
+                    if isinstance(member, tuple) and member[0] == 'staticmethod':
+                        return member[1]
+                    if isinstance(member, tuple) and member[0] == 'classmethod':
+                        return ('bound', member[1], ('class', owner[1]))
                     if isinstance(member, Function) and owner[0] == 'instance':
                         return ('bound', member, owner)
                     return member
-            if isinstance(expr, ast.Call):
-                return self.results.get(expr, 'unknown')
             return 'unknown'
 
         def visit_Call(self, node):
@@ -224,21 +233,24 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.returned.append(self.kind(node.value))
 
         def apply_effects(self, callee, args=(), named=None):
+            nonlocal cycles
+            if callee in descriptors and len(args) == 1:
+                return (callee, args[0])
             if isinstance(callee, frozenset):
                 # 互斥出口可以给同一个名字留下多个调用目标。
-                outcomes = set()
+                outcomes, changed = set(), set()
                 for possible in callee:
                     child = self.fork()
                     outcomes.add(child.apply_effects(possible, args, named))
-                    self.invalidate(child.invalidated)
-                return outcomes.pop() if len(outcomes) == 1 else 'unknown'
+                    changed.update(child.invalidated)
+                self.invalidate(changed)
+                return merge(outcomes)
             if isinstance(callee, tuple):
                 if callee[0] == 'class':
                     return ('instance', callee[1])
                 if callee[0] == 'bound':
                     args = [callee[2], *args]
                     callee = callee[1]
-            nonlocal cycles
             if not isinstance(callee, Function):
                 return 'unknown'
             if callee.node in active:
@@ -268,16 +280,16 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             before = cycles
             frame = Scope(env, [], local)
             frame.replaying = True
+            frame.external = (writes.globals - self.locals) | writes.nonlocals
             active.add(node)
             try:
-                frame.body(node.body)
-                invalid = (writes.globals - self.locals) | writes.nonlocals
-                changed = invalid.intersection(writes.counts) | frame.invalidated
+                if frame.body(node.body):
+                    frame.returned.append('unknown')
+                changed = frame.invalidated
                 self.invalidate(changed)
-                value = (frame.returned[0] if len(frame.returned) == 1
-                         and isinstance(node.body[-1], ast.Return) else 'unknown')
+                value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
-                if cycles == before and not isinstance(value, Function):
+                if cycles == before and isinstance(value, str):
                     summaries[key] = value, changed
                 return value
             finally:
@@ -370,7 +382,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.body(node.body)
             self.invalidate(child.invalidated)
             members[node] = {k: child.names[k] for k in writes.counts if k in child.names}
-            self.names[node.name] = self.apply_decorators(values, ('class', node))
+            self.bind(node.name, self.apply_decorators(values, ('class', node)))
 
         def visit_FunctionDef(self, node):
             values = self.decorators(node)
@@ -381,7 +393,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if node not in effects:
                 effects[node] = _Writes(node.body)
             value = Function(node, defaults, self if self.replaying and self.locals else None)
-            self.names[node.name] = self.apply_decorators(values, value)
+            self.bind(node.name, self.apply_decorators(values, value))
             self.deferred.append(node)
 
         visit_AsyncFunctionDef = visit_FunctionDef
@@ -398,6 +410,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.defaults(node.args)
             self.deferred.append(node)
 
+        def bind(self, name, value):
+            if name in self.external:
+                self.invalidated.add(name)
+            self.names[name] = value
+
         def visit_Assign(self, node):
             if node.value is None:
                 return
@@ -409,7 +426,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 if isinstance(target, ast.Name):
                     if self.class_outer is not None:
                         self.private.add(target.id)
-                    self.names[target.id] = value
+                    self.bind(target.id, value)
                 else:
                     self.visit(target)
 
@@ -417,12 +434,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         def visit_Name(self, node):
             if not isinstance(node.ctx, ast.Load):
+                if node.id in self.external:
+                    self.invalidated.add(node.id)
                 self.names.pop(node.id, None)
 
         def visit_Import(self, node):
             for alias in node.names:
                 name = alias.asname or alias.name.split('.')[0]
-                self.names[name] = 'builtins' if alias.name == 'builtins' else 'unknown'
+                self.bind(name, 'builtins' if alias.name == 'builtins' else 'unknown')
 
         def visit_ImportFrom(self, node):
             for alias in node.names:
@@ -430,7 +449,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     self.names.clear()
                 else:
                     known = not node.level and node.module == 'builtins' and alias.name in descriptors
-                    self.names[alias.asname or alias.name] = alias.name if known else 'unknown'
+                    self.bind(alias.asname or alias.name, alias.name if known else 'unknown')
 
         def visit_Attribute(self, node):
             if (not isinstance(node.ctx, ast.Load) and self.kind(node.value) == 'builtins'
@@ -444,12 +463,18 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.visit(node.test)
             test = self.kind(node.test)
             if isinstance(test, tuple) and test[0] == 'truth':
-                self.visit(node.body if test[1] else node.orelse)
+                expr = node.body if test[1] else node.orelse
+                self.visit(expr)
+                self.results[node] = self.kind(expr)
                 return
+            values, changed = [], set()
             for expr in (node.body, node.orelse):
                 child = self.fork()
                 child.visit(expr)
-                self.invalidate(child.invalidated | set(_Writes([expr]).counts))
+                values.append(child.kind(expr))
+                changed.update(child.invalidated | set(_Writes([expr]).counts))
+            self.invalidate(changed)
+            self.results[node] = merge(values)
 
         def visit_BoolOp(self, node):
             self.visit(node.values[0])
@@ -473,11 +498,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 return False
             self.names = {}
             for key in set().union(*exits):
-                options = set()
-                for branch in exits:
-                    value = branch.get(key, 'unknown')
-                    options.update(value if isinstance(value, frozenset) else [value])
-                self.names[key] = options.pop() if len(options) == 1 else frozenset(options)
+                self.names[key] = merge(branch.get(key, 'unknown') for branch in exits)
             return True
 
         def body(self, statements):
