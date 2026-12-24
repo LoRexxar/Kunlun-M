@@ -523,7 +523,7 @@ def test_ordered_java(tmp_path):
         digests.append(digest)
         g = pipeline.build_ast_graph(files=files, language=['java'], target_directory=target,
                                      input_digest=digest, scan_id=task)
-        assert [v['location'] for v in g.vs if v['label'].lower() == 'file'] == list(map(str, dict.fromkeys(items)))
+        assert [v['name'] for v in g.vs if v['label'].lower() == 'file'] == [p.name for p in dict.fromkeys(items)]
         for _ in range(2):
             hot, info = pipeline.load_cached_graph(target, 'java', digest)
             assert info['scan_id'] == task and info['file_count'] == 2
