@@ -253,6 +253,7 @@ def test_array_identity(tmp_path, monkeypatch, prefix, reverse):
             assert view.reason == ('dynamic_value' if ref else 'unsupported_spread')
             assert g.vs[item.value_id]['name'] == ('$v' if ref else '$ls')
             assert g.vs[item.node_id]['lineno'] == source[:source.index(token)].count('\n') + 1
+            assert int(g.vs[item.node_id]['source_offset']) == source.index(token)
 
 
 @pytest.mark.parametrize('setup,argument,values,fixed', [
@@ -282,3 +283,16 @@ def test_fixed_array_reader(tmp_path, monkeypatch, setup, argument, values, fixe
         result = GraphAnalyzer(g, language='php')._array_literal_is_const_whitelist(call)
         print(argument, values, result)
         assert result is fixed and before == g.ecount()
+
+
+def test_nested_array_ranges(tmp_path, monkeypatch):
+    source = ('<?php $v=7; $ls=[31,32]; function keep($t=array([9])){} '
+              '$w=array([&$v],array(...$ls)); $v=8; echo json_encode($w);')
+    assert php_output(source) == [[8], [31, 32]]
+    for g in stages(tmp_path, monkeypatch, source, 'php'):
+        roots = g.vs.select(raw_type='Array')
+        outer = array(g, 2, roots[1].index)
+        for item, token, form in zip(outer.items, ('&$v', '...$ls'), ('reference', 'spread')):
+            nested = array(g, 1, item.value_id)
+            member, = nested.items
+            assert member.form == form and int(g.vs[member.node_id]['source_offset']) == source.index(token)
