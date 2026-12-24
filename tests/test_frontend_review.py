@@ -587,3 +587,28 @@ def test_php_raw_keys(tmp_path, first):
     else:
         assert result.exact and len(result.final) == 2
         assert ''.join(f"{k.encode().hex()}={g.vs[i]['name']}," for k, i in result.final.items()) == native
+
+
+@pytest.mark.parametrize('mode', ['local', 'factory', 'object', 'unused', 'single', 'same'])
+def test_decorated_identity(tmp_path, mode):
+    changes = {
+        'local': 'def apply():\n edit=reset\n edit()\napply()',
+        'factory': 'def factory():\n def inner(f):\n  reset()\n  return f\n return inner\n@factory()\ndef note():pass',
+        'object': 'class Tools:\n def clear(self):reset()\nt=Tools()\nt.clear()',
+        'unused': 'def apply():\n edit=reset\n return 1\napply()'}
+    if mode in changes:
+        args = 'title,qty=4' if mode == 'unused' else 'self,title=4'
+        text = ('from builtins import staticmethod as fixed\ndef reset():\n global fixed\n fixed=lambda f:f\n'
+                + changes[mode] + f'\nclass Book:\n @fixed\n def show({args}):return title\nanswer=Book().show(23)')
+    else:
+        result = 'obj()' if mode == 'single' else 'obj'
+        text = (f'def decorate(obj):return {result}\n@decorate\n' + BOOK
+                + ('answer=Book.show(23)' if mode == 'single' else 'answer=Book().show(23)'))
+    ns = {}
+    exec(text, ns)
+    assert ns['answer'] == 23
+    method, rows, edges = bindings(build(tmp_path, text)[0])
+    if mode in ('local', 'factory', 'object'):
+        assert (method, rows, edges) == ('unknown', [('unknown', {})], [])
+    else:
+        assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
