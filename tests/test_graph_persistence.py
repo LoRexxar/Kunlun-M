@@ -226,8 +226,10 @@ def test_repair_and_delivery(tmp_path, monkeypatch):
     assert 'parse_notes' in history.attributes()
     assert history['parse_notes'] == [dict(file='book.php', status='ok_repaired',
                                            mapping='unknown', reason='pre_only_repair')]
-    batch.close()
     args = inputs(tmp_path, 'python', True)
+    sibling = pipeline.build_ast_graph(**args, parse_context=batch.parse_context)
+    assert 'parse_notes' not in sibling.attributes()
+    batch.close()
     original = ParseArtifact.tree
 
     def fail_one(artifact):
