@@ -76,8 +76,14 @@ class _Writes(ast.NodeVisitor):
         self.counts = Counter()
         self.globals = set()
         self.nonlocals = set()
+        self.calls = set()
         for stmt in statements:
             self.visit(stmt)
+
+    def visit_Call(self, node):
+        if isinstance(node.func, ast.Name):
+            self.calls.add(node.func.id)
+        self.generic_visit(node)
 
     def visit_Global(self, node):
         self.globals.update(node.names)
@@ -146,8 +152,21 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             callee = self.kind(node.func)
             self.generic_visit(node)
             if callee in effects:
-                global_names, closure_names = effects[callee]
-                for key in (global_names - self.locals) | closure_names:
+                # 包装函数可能调用同一词法环境中的写入者。只撤回被影响的身份，
+                # 不根据调用结果构造新的接收者，也不修改图上的调用关系。
+                pending = [callee]
+                visited = set()
+                invalid = set()
+                while pending:
+                    fn = pending.pop()
+                    if fn in visited:
+                        continue
+                    visited.add(fn)
+                    global_names, closure_names, calls = effects[fn]
+                    invalid.update(global_names - self.locals)
+                    invalid.update(closure_names)
+                    pending.extend(self.names[name] for name in calls if self.names.get(name) in effects)
+                for key in invalid:
                     self.names.pop(key, None)
 
         def visit_ListComp(self, node):
@@ -189,7 +208,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             writes = _Writes(node.body)
             # 记录可见的跨作用域写入，调用时撤回旧身份，不推测调用结果。
             effects[node] = (writes.globals.intersection(writes.counts),
-                             writes.nonlocals.intersection(writes.counts))
+                             writes.nonlocals.intersection(writes.counts), writes.calls)
             self.names[node.name] = node
             self.deferred.append(node)
 

@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 14,  # 默认表达式语法归属
+    "python": 15,  # 默认表达式归属与跨作用域名称失效
     "go": 1,
     "c": 1,
     "cpp": 1,
