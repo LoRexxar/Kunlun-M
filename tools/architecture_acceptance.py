@@ -17,6 +17,7 @@ MODULES = [
     'tests.test_arch4_issue03_export_delivery',
     'tests.test_arch4_issue07_import_atomic',
     'tests.test_arch4_issue08_force_replay',
+    'tests.test_archived_receipts',
     'tests.test_arch4_issue09_verdict_projection',
     'tests.test_arch4_issue10_vendor_sources',
     'tests.test_arch3_issue3_execution_lifecycle',
