@@ -651,3 +651,42 @@ def test_cookie_bytes(tmp_path, pre, prefix, eol):
     assert art.mapping == 'unknown'
     assert ast.dump(art.tree(), include_attributes=True) == ast.dump(expected, include_attributes=True)
     assert "'café'" in g.vs['name']
+
+
+@pytest.mark.parametrize('fault', ['param', 'entry', 'expression', 'same_param', 'same_entry'])
+def test_parent_slots(tmp_path, fault):
+    py = not fault.endswith('entry')
+    lang = 'python' if py else 'php'
+    src = ('def one(count=7):return count\ndef two(count=7):return count\n0<mid()<9'
+           if py else "<?php $a=['red'=>7]; $b=['red'=>7];")
+    g, _, digest = build(tmp_path, src, lang)
+    links = [(e.source, e.target, e.attributes()) for e in g.es]
+    indices = [i for i, (_, target, attrs) in enumerate(links)
+               if (attrs['label'] == 'own' and g.vs[target]['label'] == 'parameter' if py else
+                   attrs['label'] == 'ast' and attrs['role'] == 'item')]
+    a, b = indices
+    if fault in ('param', 'entry'):
+        links[a], links[b] = (links[a][0], links[b][1], links[a][2]), (links[b][0], links[a][1], links[b][2])
+    if fault == 'expression':
+        g.vs.find(label='default_expression')['expression_ast'] = 'Constant(value=81)'
+    g.delete_edges(list(range(g.ecount())))
+    for u, v, data in reversed(links):
+        g.add_edge(u, v, **data)
+    for v in g.vs:
+        if v['label'] in ('const', 'default_expression'):
+            v['name'] = '_'
+    before = facts(g)
+    pipeline.save_scan_graph(g, 2860, str(tmp_path), [lang], digest, 1)
+    history = AstGraphIO(workspace.get_scan_dir(2860)).load()
+    read = view.python_parameters if py else view.php_array
+    results = [read(history, links[i][0]) for i in indices]
+    assert facts(history) == before
+    for _ in range(2):
+        hot, info = pipeline.load_cached_graph(str(tmp_path), lang, digest)
+        print(fault, info, results)
+        if fault.startswith('same'):
+            assert facts(hot) == before and all(r.exact for r in results)
+        else:
+            assert hot is None and info['reason'] == 'structure_invalid'
+            assert info['structure_errors'][0]['file']
+            assert all(not r.exact and r.reason for r in results)
