@@ -516,3 +516,53 @@ def test_mixed_receipts(tmp_path):
         if not i:
             first=result
         assert first==result
+
+@pytest.mark.parametrize('shrink',[False, True])
+def test_republish_without_catalog(tmp_path,shrink):
+    import json
+    import sqlite3
+    from core.graph.graph_io import AstGraphIO
+    target = str(tmp_path)
+    files = [('.py',dict(list=['book.py'])),('.txt',dict(list=['notes.txt']))]
+    book = tmp_path/'book.py'
+    book.write_text('def original():return 1')
+    (tmp_path/'notes.txt').write_text('note')
+    build(tmp_path,files,'python',990)
+    before=p.scan_input_digest(target,files)
+    revised=files[:1] if shrink else files
+    book.write_text('def revised():return 2')
+    now=p.scan_input_digest(target,revised)
+    g=build(tmp_path,revised,'python')
+    p.save_scan_graph(g,990,target,['python'],str(now),1)
+    io=AstGraphIO(workspace.get_scan_dir(990))
+    with sqlite3.connect(io.index_path) as c:
+        directory=json.loads(c.execute('SELECT data FROM catalog').fetchone()[0])
+    assert set(directory) <= set(now.catalog)
+    for _ in range(2):
+        for digest in (now,str(now),{'python':now}):
+            hot,info=p.load_cached_graph(target,None if isinstance(digest,dict) else 'python',digest)
+            assert hot is not None and 'revised' in hot.vs['name']
+    book.write_text('def original():return 1')
+    assert p.load_cached_graph(target,'python',before)[0] is None
+    assert p.load_cached_graph(target,None,{'python':now,'php':before})[0] is None
+    assert 'revised' in io.load().vs['name']
+    build(tmp_path,files,'python',990)
+    assert 'original' in p.load_cached_graph(target,'python',before)[0].vs['name']
+    assert p.load_cached_graph(target,'python',now)[0] is None
+
+
+def test_prior_hash_not_current_manifest(tmp_path):
+    from core.graph.sqlite_index import FileHash
+    from core.graph.graph_io import AstGraphIO
+    title=tmp_path/'title.py'
+    title.write_text('def first():return 1')
+    files=[('.py',dict(list=['title.py']))]
+    build(tmp_path,files,'python',991)
+    digest=p.scan_input_digest(str(tmp_path),files)
+    assert p.load_cached_graph(str(tmp_path),None,digest)[0] is not None
+    assert p.load_cached_graph(str(tmp_path),None,{'python':digest,'php':'a'})[0] is None
+    hashes=FileHash(workspace.get_workspace_db())
+    hashes.update_hash(str(title),p._compute_file_hash(str(title)),'python',991)
+    (tmp_path/'price.py').write_text('price=3')
+    assert p.load_cached_graph(str(tmp_path))[0] is None
+    assert 'first' in AstGraphIO(workspace.get_scan_dir(991)).load().vs['name']
