@@ -4157,6 +4157,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     }
     if scope is not None:
         coverage['scope'] = {k: v for k, v in scope.items() if k != 'files'}
+        if shape == 'files':
+            coverage['scope']['file_only'] = True
         coverage['scope']['state'] = ('failed' if scope['failed'] else
             'empty' if not scope['candidate'] else 'skipped' if not scope['selected'] else
             'partial' if scope['skipped'] else 'full')

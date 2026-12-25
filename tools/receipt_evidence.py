@@ -32,11 +32,14 @@ def signals(**layers):
         scope = data.get('scope')
         empty = (type(data.get('applicable_files')) is int and data['applicable_files'] == 0
                  and (not isinstance(scope, dict) or scope.get('selected') == 0))
+        file_only = (isinstance(scope, dict) and scope.get('file_only') is True
+                     and data.get('graph') == 'nonempty' and data.get('edges_complete') is True
+                     and data.get('applicable_files') == scope.get('selected') == scope.get('success'))
         optional = state == 'not_required' and data.get('graph_required') is False
         if state in ('failed', 'timeout', 'cancelled'):
             failed.append(level+'.analysis_state')
         elif ('analysis_state' in data and state != 'finished' and not optional
-              and not (state == 'skipped' and empty)):
+              and not (state == 'skipped' and (empty or file_only))):
             conflicts.append(level+'.analysis_state')
         for field in ('pb_budget_tripped', 'analysis_warnings'):
             if data.get(field):
@@ -286,6 +289,8 @@ def prepare(snapshot, tasks):
             task['_level'] = '实际交付'
             task['_scope'] = top.get('coverage_state', 'unknown') if not reasons else 'unknown'
             registered.setdefault(doc['project'], []).append((doc, index))
+            unanalyzed = {part['language'] for part in top['shards']
+                          if part['coverage'].get('analysis_state') == 'skipped'}
             accepted = []
             for entry in task['coverage']:
                 if entry.get('processed') is not True or entry.get('scan_task_id') != task['id']:
@@ -295,6 +300,8 @@ def prepare(snapshot, tasks):
                     reasons.extend(conflicts)
                     continue
                 record = comparable(entry, doc, index)
+                if record['language'] in unanalyzed:
+                    continue
                 source = doc['files'][record['file_id']]
                 if not source['reason'] and source['version'] and source['version'] == entry['version']:
                     accepted.append(record)
