@@ -224,10 +224,12 @@ def compare_project(snapshot, tasks, issues=None):
                 "success", "timeout", "failed", "incomplete", "cancelled", "unknown"):
             raise ValueError("任务 ID 重复或任务信息无效")
         export = export_state(task)
+        if '_delivery' in task and not task.get('_disputed'):
+            export = task['_delivery']
         complete, good = execution(task)
         if (issues is not None or good is not None) and export == "核验一致" and "task_id" not in task["export"]:
             export = "归属缺证"
-        states[tid] = {"状态": status, "导出": export, "有效覆盖条目": 0}
+        states[tid] = {"状态": status, "导出": task.get("_delivery", export), "有效覆盖条目": 0}
         if issues is not None:
             states[tid]["分片"] = task["unit"]
         reasons = task.get('_problems', [])
@@ -274,7 +276,8 @@ def compare_project(snapshot, tasks, issues=None):
             states[tid]["明细"] = states[tid]["导出"] = "身份冲突"
             continue
         states[tid]["明细"] = "已提供"
-        invalid = {pair for pair, row in zip(keys, rows) if not language_matches(pair[1], row, good)}
+        invalid = {pair for pair, row in zip(keys, rows) if not language_matches(pair[1], row, good)
+                   or row.get('language') in task.get('_disputed', ())}
         if invalid:
             complete = states[tid]["执行完整"] = False
         if complete:

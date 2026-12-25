@@ -158,13 +158,11 @@ def comparable(row, manifest, index):
     return dict(row, language=lang, file_id=key, vulfile_path=f"{lang}/{key}:{line}")
 
 
-def delivery(task):
-    """复核封存清单、实际 CSV、暂存原序号到库行的映射。"""
-    doc, proof, export = task['manifest'], task['proof'], task['export']
+def verified_manifest(task):
+    doc = task['manifest']
     if (doc['protocol'] != 1 or doc['task'] != task['id'] or not doc['attempt']
             or task['attempt'] != doc['attempt']
-            or task.get('execution_attempt', task['attempt']) != task['attempt'] or export['attempt'] != doc['attempt']
-            or export['task_id'] != task['id'] or export['status'] != 'delivered'
+            or task.get('execution_attempt', task['attempt']) != task['attempt']
             or doc['rejected']
             or doc['plan_digest'] != fingerprint('plan', doc['plan'])
             or doc['manifest_id'] != fingerprint('manifest', {k:v for k,v in doc.items() if k != 'manifest_id'})):
@@ -172,6 +170,26 @@ def delivery(task):
     index = alias_index(doc)
     if task['evidence_digest'] != seal(task):
         raise ValueError('delivery_binding')
+    return index
+
+
+DELIVERY_ERRORS = {
+    'no_export': '无导出', 'missing_csv': '实物缺失', 'pending': '待重试',
+    'wrong_owner': '归属冲突', 'csv_hash': '实物摘要不符', 'csv_header': '表头不符',
+    'delivery_count': '交付行数不符', 'csv_rows': '已写错行',
+}
+
+
+def delivery(task, index):
+    """按执行核对真实文件与行映射，返回有独立行差异的分片。"""
+    doc, proof, export = task['manifest'], task['proof'], task['export']
+    if not export:
+        raise ValueError('no_export')
+    if (export.get('attempt') != doc['attempt'] or export.get('task_id') != task['id']
+            or export.get('status') == 'superseded'):
+        raise ValueError('wrong_owner')
+    if export.get('status') != 'delivered':
+        raise ValueError('pending' if export.get('status') in ('pending', 'failed') else 'no_export')
     path = Path(export['path'])
     if not path.is_file():
         raise ValueError('missing_csv')
@@ -188,6 +206,7 @@ def delivery(task):
     pairs = {}
     ordinals = Counter()
     offsets = set()
+    mismatches = set()
     for obj, row, ref in zip(raw, task['rows'], proof):
         lang = ref['language']
         pos = ref['csv_index']
@@ -197,19 +216,21 @@ def delivery(task):
                 or ref['producer'] != 'ordinary'
                 or ref['batch_key'] != 'graph:' + json.dumps([lang.casefold()], ensure_ascii=False)
                 or ref['result_id'] != row['id'] or row['scan_task_id'] != task['id']
-                or ref['raw_digest'] != fingerprint('raw', obj)
-                or ref['csv_digest'] != fingerprint('csv', actual[pos])):
+                or ref['raw_digest'] != fingerprint('raw', obj)):
             raise ValueError('row_mapping')
         offsets.add(pos)
         ordinals[lang] += 1
         key, line = location(index, row['vulfile_path'])
         fields = dict(zip(HEADER, actual[pos], strict=True))
-        if (fields['analysis'] != str(obj.get('analysis') or '') or index.get(obj['file_path']) != key or obj['line_number'] != line
+        if (index.get(obj['file_path']) != key or obj['line_number'] != line
                 or str(obj['id']) != row['cvi_id'] or obj['code_content'] != row['source_code']
                 or language_key(row['language']) != language_key(lang) or row['version'] != doc['files'][key]['version']
-                or not row['version'] or doc['files'][key]['reason']
-                or any(fields[k] != str(obj[k]) for k in ('id','file_path','line_number','language','code_content'))):
+                or not row['version'] or doc['files'][key]['reason']):
             raise ValueError('row_identity')
+        if (ref['csv_digest'] != fingerprint('csv', actual[pos]) or len(actual[pos]) != len(HEADER)
+                or fields['analysis'] != str(obj.get('analysis') or '')
+                or any(fields[k] != str(obj[k]) for k in ('id','file_path','line_number','language','code_content'))):
+            mismatches.add(lang)
         signature = fingerprint('identity', [key, line, row['source_code'], lang, row['cvi_id'], row.get('occurrence')])
         if ref['disposition'] != ('same_identity' if signature in pairs else 'original'):
             raise ValueError('deduplication')
@@ -217,7 +238,7 @@ def delivery(task):
             raise ValueError('result_id')
     if len(set(pairs.values())) != len(pairs) or len(pairs) != export['in_db']:
         raise ValueError('identity_collision')
-    return index
+    return mismatches
 
 
 def seal(task):
@@ -239,6 +260,8 @@ def prepare(snapshot, tasks):
     tasks = deepcopy(tasks)
     registered = {}
     for task in tasks:
+        task.pop('_delivery', None)
+        task.pop('_disputed', None)
         task['_level'] = '旧摘要'
         reasons = task['_problems'] = []
         task['_executed'] = False
@@ -249,14 +272,19 @@ def prepare(snapshot, tasks):
             continue
         try:
             doc = task['manifest']
-            index = delivery(task)
+            index = verified_manifest(task)
             reasons.extend(audit(task))
             if task['expected_shards'] != doc['plan']:
                 reasons.append('manifest_plan')
-            task['_executed'] = not reasons
+            result = task['result']
+            top = result['coverage']
+            task['_executed'] = (task.get('code') == 1001 and top.get('execution_complete') is True
+                                 and not signals(task=task, result=result, coverage=top)[0]
+                                 and all(p.get('code') == 1001 and p.get('complete') is True
+                                         and not signals(shard=p, coverage=p['coverage'])[0]
+                                         for p in top['shards']))
             task['_level'] = '实际交付'
-            task['_scope'] = task['result']['coverage'].get('coverage_state', 'unknown')
-            task['rows'] = [comparable(r, doc, index) for r in task['rows']]
+            task['_scope'] = top.get('coverage_state', 'unknown') if not reasons else 'unknown'
             registered.setdefault(doc['project'], []).append((doc, index))
             accepted = []
             for entry in task['coverage']:
@@ -285,10 +313,20 @@ def prepare(snapshot, tasks):
                     mapped[key] = fact
                 if mapped.keys() != applicable(doc, part['language']):
                     reasons.append('scope_members')
+                if any(e.startswith('scope_') for e in reasons):
+                    task['_scope'] = 'unknown'
                 part['scope_files'] = {part['language']+'/'+k:v for k,v in mapped.items()}
+            disputed = delivery(task, index)
+            task['rows'] = [comparable(r, doc, index) for r in task['rows']]
+            if disputed:
+                reasons.append('csv_rows')
+                task['_delivery'] = DELIVERY_ERRORS['csv_rows']
+                task['_disputed'] = disputed
+                task['_level'] = '部分行冲突'
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, csv.Error) as exc:
             reasons.append(str(exc) or '交付冲突')
-            task.update(rows=[], coverage=[], export=None, result={})
+            task['_delivery'] = DELIVERY_ERRORS.get(str(exc), '凭据不符')
+            task.update(rows=[], coverage=[])
             task['_level'] = '交付未证'
     result = []
     for row in snapshot:
