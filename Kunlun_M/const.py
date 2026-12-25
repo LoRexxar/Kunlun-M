@@ -268,13 +268,8 @@ class VulnerabilityResult:
             except UnicodeDecodeError:
                 code = str(code)
         path = self.file_path or ''
-        if target_directory and path:
-            root = os.path.normpath(target_directory)
-            if os.path.normcase(os.path.normpath(path)) == os.path.normcase(root):
-                path = os.path.basename(root)
-            elif (path.startswith(target_directory) and
-                  (target_directory.endswith(('/', '\\')) or path[len(target_directory):].startswith(('/', '\\')))):
-                path = path[len(target_directory):]
+        from tools.input_manifest import db_path
+        path = db_path(path, target_directory)
         trigger = '{}:{}'.format(path, int(float(self.line_number or 0)))
 
         return {

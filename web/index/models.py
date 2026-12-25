@@ -2418,3 +2418,17 @@ class AiConfig(models.Model):
     def save(self, *args, **kwargs):
         self.id = 1
         super().save(*args, **kwargs)
+
+class TaskInputManifest(models.Model):
+    """逐次执行的不可变输入。历史任务不回填，发布指针由后续阶段负责。"""
+    id = models.AutoField(primary_key=True)
+    task_id = models.IntegerField()
+    execution_attempt = models.CharField(max_length=64)
+    manifest_id = models.CharField(max_length=64, unique=True)
+    plan_digest = models.CharField(max_length=64)
+    document = models.TextField()
+    receipt = models.TextField(null=True)
+
+    class Meta:
+        unique_together = (('task_id', 'execution_attempt'),)
+

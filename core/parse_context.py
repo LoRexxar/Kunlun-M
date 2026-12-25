@@ -171,6 +171,7 @@ class SourceIndex:
     target: str
     names: tuple
     entries: object
+    manifest_id: str = None
 
     def __bool__(self):
         return bool(self.entries)
@@ -212,6 +213,10 @@ class ParseContext:
         self._build = object()
         self._manifest = None
 
+    @property
+    def logical_root(self):
+        return self._root
+
     def register_manifest(self, target, files):
         if self._identity(target or '.')[0] == self._target_key:
             self._manifest = (files, _manifest_names(files))
@@ -225,6 +230,7 @@ class ParseContext:
 
     def source_index(self, files, evidence=None):
         """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
+        from tools.input_manifest import aliases
         index = {}
         for _, group in files or ():
             for name in group.get('list', ()):
@@ -237,10 +243,12 @@ class ParseContext:
                         fact = evidence.get(physical, {})
                         if fact.get('status') != 'success' or fact.get('digest') != source.raw_digest:
                             continue
-                    for alias in (name, path, physical):
-                        index[alias] = source
+                    for alias in aliases(name, path, physical, self._root, self.target):
+                        if index.setdefault(alias, source) is not source:
+                            index[alias] = None
         from types import MappingProxyType
-        return SourceIndex(self._build, self._target_key, _manifest_names(files), MappingProxyType(index))
+        return SourceIndex(self._build, self._target_key, _manifest_names(files), MappingProxyType(index),
+                           getattr(self, "manifest_id", None))
 
     def __enter__(self):
         self._source_token = _active_source.set(ref(self))

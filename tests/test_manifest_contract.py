@@ -81,3 +81,56 @@ def test_legacy_hit(tmp_path):
     task['export'].update(raw_rows=1, unique=1, in_db=1)
     assert command(tmp_path, row, task)['逐项'][0]['结果'] == '仍见'
 
+
+
+def test_input_identity(tmp_path):
+    from tools.input_manifest import alias_index, file_key, freeze, location
+    outside = tmp_path/'elsewhere'
+    outside.write_bytes(b'x')
+    roots = [tmp_path/'left', tmp_path/'right']
+    for root in roots:
+        names = ['books/card.py', 'other/card.py']
+        for name in names:
+            path = root/name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'# coding: latin-1\nprice("\xe9")\n')
+        files = [('.py', dict(list=names + [str(root/names[0]), str(outside)]))]
+        with ParseContext(str(root)) as ctx:
+            first = ctx.snapshot(str(root/names[0]))
+            (root/names[0]).write_bytes(b'changed')
+            data = freeze(ctx, files, 1, 5, 'owner', ['python'])
+            assert len(data['files']) == 2 and data['rejected']
+            index = alias_index(data)
+            key, line = location(index, str(root/names[0])+':2')
+            assert line == 2 and key == file_key(1, names[0])
+            assert key != file_key(2, names[0])
+            assert data['files'][key]['version'] == first.raw_digest
+            with pytest.raises(ValueError):
+                location(index, 'card.py:2')
+            for rec in data['files'].values():
+                rec['aliases'].append('dup')
+            with pytest.raises(ValueError):
+                location(alias_index(data), 'dup:2')
+    assert file_key(1, 'A.py') != file_key(1, 'a.py')
+    with pytest.raises(ValueError):
+        file_key(1, '../card.py')
+
+
+def test_derived_version(tmp_path):
+    from tools.input_manifest import freeze, file_key
+    origin = tmp_path/'book.class'
+    origin.write_bytes(b'book')
+    generated = tmp_path/'book.java'
+    generated.write_bytes(b'notes')
+    items = [('.java', dict(list=[str(generated)])), ('.class', dict(list=[str(origin)]))]
+    def obtain(inputs):
+        with ParseContext(str(tmp_path)) as context:
+            return freeze(context, inputs, 1, 1, 'owner', ['java'],
+                          {str(generated):dict(source=str(origin), step='generate')})
+    first = obtain(items)
+    generated.write_bytes(b'other')
+    assert first['manifest_id'] != obtain(items)['manifest_id']
+    key = file_key(1, generated.name)
+    assert first['files'][key]['derived']['version'] == hashlib.sha256(b'book').hexdigest()
+    assert obtain(items[:1])['files'][key]['reason'] == 'derived_source_unknown'
+

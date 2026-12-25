@@ -101,6 +101,17 @@ def persist_results(
         return []
     from web.write_batches import write_batch
 
+    if producer == 'ordinary' and batch_key and batch_key.startswith('graph:'):
+        from web.index.models import TaskInputManifest, current_execution_attempt
+        from web.write_batches import BatchConflict
+        attempt = current_execution_attempt(task_id)
+        if attempt:
+            registered = TaskInputManifest.objects.filter(
+                task_id=task_id, execution_attempt=attempt).values_list('manifest_id', flat=True).first()
+            if registered and (getattr(sources, 'manifest_id', None) != registered
+                               or not sources.matches(target, source_files)):
+                raise BatchConflict('暂存结果来源与执行清单不符')
+
     def prepare():
         positions = locate()
         if chain_writer is not None:

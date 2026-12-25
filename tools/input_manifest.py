@@ -1,0 +1,108 @@
+"""不依赖框架的文件身份与冻结清单。路径仅在生产端解析一次。"""
+import hashlib
+import json
+import os
+import re
+
+
+def fingerprint(kind, value):
+    data = json.dumps([1, kind, value], sort_keys=True, ensure_ascii=False,
+                      allow_nan=False, separators=(',', ':'))
+    return hashlib.sha256(data.encode('utf8')).hexdigest()
+
+
+def file_key(project, relative):
+    if (type(project) is not int or project <= 0 or not relative
+            or any(x in ('', '.', '..') for x in relative.split('/'))):
+        raise ValueError('缺项目或路径越界')
+    return fingerprint('file', [project, relative])
+
+
+def db_path(path, target):
+    """保持历史展示及主键的路径拼写。"""
+    if target and path:
+        root = os.path.normpath(target)
+        if os.path.normcase(os.path.normpath(path)) == os.path.normcase(root):
+            return os.path.basename(root)
+        if (path.startswith(target) and
+                (target.endswith(('/', '\\')) or path[len(target):].startswith(('/', '\\')))):
+            return path[len(target):]
+    return path
+
+
+def aliases(name, path, physical, root, target):
+    names = {os.fspath(name), path, physical, db_path(path, target), db_path(physical, target)}
+    for entry in (path, physical):
+        try:
+            rel = os.path.relpath(entry, root)
+        except ValueError:
+            continue
+        if '..' not in rel.split(os.sep):
+            names.update((rel, os.sep + rel))
+    if os.name == 'nt':
+        names.update(s.replace('\\', '/') for s in tuple(names))
+    return names
+
+
+def freeze(context, files, project, task, attempt, plan, derived=None):
+    if not attempt or not task or not plan or len(plan) != len(set(plan)):
+        raise ValueError('执行或计划无效')
+    derived = derived or {}
+    root = os.path.realpath(context.logical_root)
+    records, rejected = {}, []
+    for ext, group in files:
+        for name in group['list']:
+            physical = context.canonical(context.target, name)
+            try:
+                rel = os.path.relpath(physical, root).replace(os.sep, '/')
+                key = file_key(project, rel)
+            except ValueError:
+                rejected.append([str(name), 'outside_root'])
+                continue
+            if key not in records:
+                try:
+                    data = context.admitted_snapshot(physical, 512 * 1024)
+                    reason = None if data else 'oversize'
+                except OSError:
+                    data, reason = None, 'unreadable'
+                records[key] = dict(path=rel, physical=physical, aliases=[], groups=[],
+                                    version=data.raw_digest if data else None, reason=reason)
+            rec = records[key]
+            names = aliases(name, context.resolve(context.target, name), physical, root, context.target)
+            rec['aliases'] = sorted(set(rec['aliases']) | names)
+            rec['groups'] = sorted(set(rec['groups']) | {ext})
+            if name in derived:
+                rec['derived'] = derived[name]
+    origins = alias_index(dict(project=project, files=records))
+    for rec in records.values():
+        if 'derived' in rec:
+            step = rec['derived'] = dict(rec['derived'])
+            origin = origins.get(step.get('source'))
+            step.update(file_id=origin, version=records[origin]['version'] if origin else None)
+            if not step['version'] or not step.get('step'):
+                rec['reason'] = 'derived_source_unknown'
+    index = dict(protocol=1, project=project, task=task, attempt=attempt, root=root,
+                 plan=sorted(plan), plan_digest=fingerprint('plan', sorted(plan)),
+                 files=records, rejected=sorted(rejected), policy='source-v1')
+    return dict(index, manifest_id=fingerprint('manifest', index))
+
+
+def alias_index(manifest):
+    result = {}
+    for key, record in manifest['files'].items():
+        if key != file_key(manifest['project'], record['path']):
+            raise ValueError('文件身份不一致')
+        for name in record['aliases']:
+            if result.setdefault(name, key) != key:
+                result[name] = None
+    return result
+
+
+def location(index, position):
+    name, _, line = position.rpartition(':')
+    if not re.fullmatch('[1-9][0-9]*', line) or name not in index:
+        raise ValueError('位置缺证')
+    if index[name] is None:
+        raise ValueError('别名歧义')
+    return index[name], int(line)
+
