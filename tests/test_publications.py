@@ -1076,6 +1076,30 @@ class PublicationTests(TestCase):
             self.assertEqual(reads.call_count, 1)
         self.assertEqual(before, self.private_state())
 
+    def test_column_order_retry(self):
+        import igraph
+        from web import graph_publication as pub
+        with patch.object(pub, 'stage'):
+            graph = self.part('python')
+        graph['input_catalog'] = self.digest.catalog
+        # 两个进程根据不同哈希顺序建立同一组列，行序和有向边必须保持。
+        other = igraph.Graph(graph.vcount(), graph.get_edgelist(), graph.is_directed(),
+                             {k: graph[k] for k in graph.attributes()},
+                             {k: graph.vs[k] for k in reversed(graph.vs.attributes())},
+                             {k: graph.es[k] for k in reversed(graph.es.attributes())})
+        self.assertNotEqual(graph.vs.attributes(), other.vs.attributes())
+        args = self.ctx, self.pk, 'python'
+        with patch.object(type(self.doc), 'save', side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            pub.stage(*args, graph, self.digest)
+        before = self.private_state()[1]
+        with patch.object(AstGraphIO, 'save', side_effect=AssertionError):
+            pub.stage(*args, other, self.digest)
+            pub.stage(*args, graph, self.digest)
+            other.es[0]['label'] = 'changed'
+            with self.assertRaises(BatchConflict):
+                pub.stage(*args, other, self.digest)
+        self.assertEqual(before, self.private_state()[1])
+
     def test_switch_origin(self):
         import json
         from web import graph_publication as pub
