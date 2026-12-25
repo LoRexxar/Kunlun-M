@@ -207,6 +207,7 @@ class ParseContext:
         self._failures = {}
         self._records = {}
         self._artifacts = {}
+        self.verified_parts = {}
         self._configs = {}
         self.events = {}
         self.closed = False
@@ -282,6 +283,7 @@ class ParseContext:
         self._failures.clear()
         self._records.clear()
         self._artifacts.clear()
+        self.verified_parts.clear()
         self.closed = True
 
     def resolve(self, target, path):

@@ -62,10 +62,15 @@ def activate(row, task, context, digest):
 
 
 def verify(graph, lang):
-    from core.graph.graph_pipeline import graph_build_issue, _graph_build_version, parser_identity
+    from core.graph.graph_pipeline import graph_build_issue
     issue = graph_build_issue(graph)
     if issue:
         raise BatchConflict(issue)
+    _check_environment(graph, lang)
+
+
+def _check_environment(graph, lang):
+    from core.graph.graph_pipeline import _graph_build_version, parser_identity
     attrs = graph.attributes()
     if graph['applicable_files'] or 'build_versions' in attrs:
         if 'build_versions' not in attrs or graph['build_versions'].get(lang) != _graph_build_version(lang):
@@ -111,6 +116,16 @@ def index(version):
     return plan
 
 
+class _VerifiedPart(NamedTuple):
+    owner: tuple
+    publication: str
+    index_digest: str
+    digest: str
+    dependency: str
+    payload: str
+    metadata: str
+
+
 def cached(context, language, digest):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
@@ -128,6 +143,10 @@ def cached(context, language, digest):
             if ref['dependency'] == dependency:
                 graph = read_part(ref, lang)
                 graph['input_catalog'] = digest.catalog
+                # 只保留最近一次通过结构校验的投影摘要，不保留图、可变引用或目录。
+                context.verified_parts[lang] = _VerifiedPart(
+                    context.publication, version.pk, version.index_digest, str(digest), dependency,
+                    _payload(graph), checksum(AstGraphIO(ref['path']).meta_path))
                 return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
                                    node_count=graph.vcount(), edge_count=graph.ecount(), created_at=version.created_at,
                                    language=lang, file_count=graph['applicable_files'], reason=None)
@@ -168,29 +187,52 @@ def _private_part(root, owner, lang, graph, dependency, payload):
                 source_task=task, source_manifest=manifest, payload=payload)
 
 
+def _source_reference(context, source, lang, digest, dependency, payload):
+    proof = context.verified_parts.get(lang)
+    if (not proof or proof.owner != context.publication or proof.publication != source.get('publication')
+            or source.get('language') != lang or proof.digest != digest or proof.dependency != dependency
+            or proof.payload != payload):
+        raise BatchConflict('来源或提交内容不符')
+    project = proof.owner[3]
+    origin = TaskPublication.objects.defer('evidence').filter(
+        pk=proof.publication, task_id=source.get('scan_id'), index_digest=proof.index_digest,
+        task_id__in=ScanTask.objects.filter(project_id=project).values('id')).first()
+    if not origin:
+        raise BatchConflict('来源版本失效')
+    try:
+        original = index(origin)['parts'].get(lang)
+        if not original or source.get('ref') != original or original['dependency'] != dependency:
+            raise BatchConflict('来源版本冲突')
+        io = AstGraphIO(original['path'])
+        if (Path(io.index_path).exists() or checksum(io.graph_path) != original['sha256']
+                or checksum(io.meta_path) != proof.metadata):
+            raise BatchConflict('来源文件已变更')
+    except (OSError, ValueError, KeyError) as exc:
+        raise BatchConflict('来源不可用') from exc
+    return dict(original, parent=origin.pk)
+
+
 def stage(context, pk, language, graph, digest, source=None):
     from web.index.models import current_execution_attempt
+    if context.closed or not context.publication:
+        raise BatchConflict('执行已失效')
     owner = context.publication
     task, attempt, manifest, project = owner
     lang = language_key(language)
-    verify(graph, lang)
     dependency = digest.dependency(lang)
-    if 'input_catalog' in graph.attributes() and encode(graph['input_catalog']) != encode(digest.catalog):
-        raise BatchConflict('图目录不符')
-    graph['input_catalog'] = digest.catalog
-    payload = _payload(graph)
+    if 'input_catalog' in graph.attributes() and graph['input_catalog'] != digest.catalog:
+        if encode(graph['input_catalog']) != encode(digest.catalog):
+            raise BatchConflict('图目录不符')
     ref = None
-    if source:
-        origin = current(source['scan_id'], source['publication'])
-        original = index(origin)['parts'].get(lang)
-        if (not original or source['ref'] != original or original['dependency'] != dependency
-                or not ScanTask.objects.filter(pk=origin.task_id, project_id=project).exists()):
-            raise BatchConflict('来源版本冲突')
-        saved = read_part(original, lang)
-        saved['input_catalog'] = digest.catalog
-        if _payload(saved) != payload:
-            raise BatchConflict('来源内容不符')
-        ref = dict(original, parent=origin.pk)
+    if source is not None:
+        # 先比较收到的完整投影，不能先覆盖已被改动或移除的属性。
+        payload = _payload(graph)
+        ref = _source_reference(context, source, lang, digest, dependency, payload)
+        _check_environment(graph, lang)
+    else:
+        verify(graph, lang)
+        graph['input_catalog'] = digest.catalog
+        payload = _payload(graph)
 
     def checked(lock=False):
         tasks, rows = ScanTask.objects, TaskInputManifest.objects
@@ -229,10 +271,17 @@ def stage(context, pk, language, graph, digest, source=None):
         if expected != payload:
             raise BatchConflict('分片内容已变化')
 
-    _, initial, prior = checked()
-    if prior:
-        replay(initial, prior)
-        return
+    def register(row, plan, part):
+        plan.setdefault('submissions', {})[lang] = payload
+        plan['parts'][lang] = part
+        row.graph_plan = encode(plan)
+        row.save(update_fields=['graph_plan'])
+
+    if ref is None:
+        _, initial, prior = checked()
+        if prior:
+            replay(initial, prior)
+            return
     # 同一清单共享一个计划字段。用文件排他锁跨进程串行认领，进程退出自动释放。
     # 先取文件锁再复核，图写入期间不持有数据库事务。
     root = Path(workspace.WORKSPACE_ROOT)
@@ -241,22 +290,27 @@ def stage(context, pk, language, graph, digest, source=None):
     with guard.open('ab') as stream:
         if not locks.lock(stream, locks.LOCK_EX):
             raise BatchConflict('无法认领图分片')
+        if ref is not None:
+            # 只登记已核验的引用，不写私有图。重放读回在事务外完成。
+            with transaction.atomic():
+                row, plan, prior = checked(lock=True)
+                if not prior:
+                    register(row, plan, ref)
+                    return
+            replay(plan, prior)
+            return
         _, plan, prior = checked()
         if plan['publication'] != initial['publication']:
             raise BatchConflict('发布计划已替换')
         if prior:
             replay(plan, prior)
             return
-        if ref is None:
-            ref = _private_part(root, owner, lang, graph, dependency, payload)
+        ref = _private_part(root, owner, lang, graph, dependency, payload)
         with transaction.atomic():
             row, final, prior = checked(lock=True)
             if final != plan:
                 raise BatchConflict('发布计划已改变')
-            final.setdefault('submissions', {})[lang] = payload
-            final['parts'][lang] = ref
-            row.graph_plan = encode(final)
-            row.save(update_fields=['graph_plan'])
+            register(row, final, ref)
 
 
 class PreparedPublication(NamedTuple):
