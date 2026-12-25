@@ -116,7 +116,7 @@
   <details>
     <summary>本任务说明（{{ taskresults|length }} 条结果）</summary>
     <table class="table table-sm">
-      <thead><tr><th>规则</th><th>位置</th><th>本任务说明</th><th>项目确认状态</th></tr></thead>
+      <thead><tr><th>规则</th><th>位置</th><th>本任务说明</th><th>项目确认状态（当前）</th></tr></thead>
       <tbody>
       {% for item in taskresults %}
         <tr><td>{{ item.rule_name }}</td><td>{{ item.vulfile_path }}</td>
@@ -124,7 +124,16 @@
             {% if item.chain_nodes %}<details><summary>关联步骤</summary><ol>
               {% for node in item.chain_nodes %}<li>{{ node.content }} {{ node.path }} {{ node.lineno }}</li>{% endfor %}
             </ol></details>{% endif %}{% for text in item.analyses %}<div>{{ text|default:"（空说明）" }}</div>{% endfor %}</td>
-          <td>{{ item.verification_status|default:"未确认" }}</td></tr>
+          <td>{{ item.verification_status|default:"未确认" }}
+            {% if item.verification_status %}
+              <div>{{ item.verified_by }} {{ item.verification_notes }}</div>
+              {% if item.verified_at %}
+                <div>当前复核时间 {{ item.verified_at|date:"c" }}
+                  {% if item.reviewed_after_publication == True %}（晚于本次发布）{% elif item.reviewed_after_publication == False %}（早于或等于本次发布）{% endif %}
+                </div>
+              {% endif %}
+            {% endif %}
+          </td></tr>
       {% endfor %}
       </tbody>
     </table>

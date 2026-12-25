@@ -86,12 +86,14 @@ def task_rows(task):
             version = current(task.pk, task.current_publication_id)
             data = snapshot(version)
         details = [dict(row) for row in data['details']]
-        reviews = {pk:(status, at) for pk, status, at in ScanResultTask.objects.filter(
-            pk__in=[r['id'] for r in details], scan_project_id=task.project_id
-        ).values_list('id', 'verification_status', 'verified_at')}
+        reviews = {pk: (status, at, actor, notes)
+                   for pk, status, at, actor, notes in ScanResultTask.objects.filter(
+                       pk__in=[r['id'] for r in details], scan_project_id=data['manifest']['project']
+                   ).values_list('id', 'verification_status', 'verified_at', 'verified_by', 'verification_notes')
+                   if status}
         for row in details:
-            status, at = reviews.get(row['id'], (None, None))
-            row.update(verification_status=status, verified_at=at,
+            status, at, actor, notes = reviews.get(row['id'], ('', None, '', ''))
+            row.update(verification_status=status, verified_at=at, verified_by=actor, verification_notes=notes,
                        reviewed_after_publication=at > version.created_at if at else None)
         return details
     rows = list(task_queryset(task).values())
