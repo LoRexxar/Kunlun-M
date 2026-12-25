@@ -112,6 +112,21 @@ class PublicationTests(TestCase):
                 self.assertEqual((c['execution_attempt'], c['ordinal'], c['step_order'], c['vid']),
                                  (v.execution_attempt, 0, i, None))
 
+    def test_r5(self):
+        from web.graph_publication import snapshot
+        graph = pipeline.build_ast_graph(files=self.files, language=['python'],
+                                         target_directory=self.target)
+        local = graph.vs.find(name='title').index
+        version = self.issue('书目', 'python', local)
+        merged = AstGraphIO(version.directory).load()
+        first, end = snapshot(version)['chains']
+        self.assertEqual(first['vid'], merged.vs.find(name='title').index)
+        self.assertEqual((first['local_vid'], first['shard']), (local, 'python'))
+        self.assertIsNone(end['vid'])
+        self.restart()
+        with self.assertRaises(BatchConflict):
+            self.issue('越界', 'python', graph.vcount())
+
     def test_archive(self):
         import json
         import tarfile
