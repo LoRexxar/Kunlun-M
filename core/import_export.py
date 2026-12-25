@@ -1175,7 +1175,7 @@ def export_project(project_id_or_name, output_dir=None):
     graph_files_to_copy = []
     from web.graph_publication import current, index, checksum, snapshot
     from core.graph.graph_io import AstGraphIO
-    from core.archive_graph import history, source_map, restored_plan, states
+    from core.archive_graph import history, source_map, restored_plan, states, check_origins
     from web.index.models import ArchivedGraphGap
     gaps = {}
     for item in ArchivedGraphGap.objects.filter(project_id=pid, repaired_by='').order_by('pk'):
@@ -1185,6 +1185,13 @@ def export_project(project_id_or_name, output_dir=None):
     for st in scantasks:
         sid = st.pk
         ws_dir = os.path.join(WORKSPACE_ROOT, str(sid))
+        if str(sid) in gaps:
+            check_origins(sid, gaps[str(sid)])
+            if st.current_publication_id or st.execution_attempt or history(st):
+                raise ValueError(f'归档任务 {sid} 仍有未结缺口，不能无损导出')
+            missing_graph_files.extend(sorted({f'workspace/{sid}/{leaf}' for gap in gaps[str(sid)]
+                                               for leaf in gap['missing']}))
+            continue
         if st.current_publication_id:
             version = current(sid, st.current_publication_id)
             plan = index(version)
@@ -1198,10 +1205,6 @@ def export_project(project_id_or_name, output_dir=None):
                     or os.path.exists(io.index_path)):
                 raise ValueError('当前图损坏')
         elif st.execution_attempt:
-            continue
-        elif str(sid) in gaps and not history(st):
-            missing_graph_files.extend(sorted({f'workspace/{sid}/{leaf}' for gap in gaps[str(sid)]
-                                               for leaf in gap['missing']}))
             continue
         elif (saved := history(st)):
             data = versions[str(sid)] = saved['snapshot']
@@ -1270,7 +1273,7 @@ def export_project(project_id_or_name, output_dir=None):
         "graph_files": len(workspace_files),
         "graph_scan_dirs": graph_scan_dirs,
         "workspace_files": workspace_files,
-        "graph_gaps": {key:value for key,value in gaps.items() if key not in versions},
+        "graph_gaps": gaps,
         "publication_sources": sources,
         "publication_count": len(sources),
         "missing_graph_files": missing_graph_files,
@@ -1472,7 +1475,7 @@ def import_project(archive_path, force=False):
                             == archive_digest
                             and old_batch.old_project_hash == old_project_hash):
                         cached_candidate = old_batch_report
-        if (cached_candidate is not None and existing and not sections.get('publications.json')
+        if (cached_candidate is not None and existing and not archive_missing and not sections.get('publications.json')
                 and not _identity_issues(manifest, sections)
                 and not archive_evidence.ArchivedReceiptIssue.objects.filter(project_id=existing.id).exists()):
             # 缓存保存的是历史事实；命中前用同一只读决策器核验当前状态、
@@ -1495,6 +1498,14 @@ def import_project(archive_path, force=False):
                 return current_report
         import_atomic = transaction.atomic()
         import_atomic.__enter__()
+        if force and existing and (sections.get('publications.json') or manifest.get('publication_sources')
+                                   or manifest.get('graph_gaps') or archive_missing):
+            from core.archive_graph import check_import_sources
+            existing = Project.objects.select_for_update().get(pk=existing.pk)
+            source_plans, _ = _compute_import_task_decisions(
+                manifest, scantasks_data, existing.pk, old_project_id, old_project_hash,
+                True, True, old_batch, archive_digest)
+            check_import_sources(manifest, sections, source_plans, archive_missing)
         if existing:
             if not force and manifest.get("version") != EXPORT_VERSION:
                 raise ValueError(
@@ -2892,6 +2903,8 @@ def preview_import_project(archive_path, force=False):
         old_batch, archive_digest)
     tasks = [summary for _decision, summary in plans]
     if reuse_existing:
+        from core.archive_graph import check_import_sources
+        check_import_sources(manifest, sections, plans, archive_missing)
         archive_evidence.reuse_proofs(manifest, sections, project_id)
     blocked = {s['old_task_id'] for decision, s in plans if decision['blocked']}
     identity_issues = _identity_issues(manifest, sections, blocked)

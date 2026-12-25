@@ -112,6 +112,47 @@ def check_graph(data, blobs):
     return plan
 
 
+def publication_origin(data):
+    return dict(project=data['manifest']['project'], task=data['id'],
+                publication=data['publication_id'], snapshot=fingerprint('archive-snapshot', data))
+
+
+def check_origins(task_id, origins):
+    """缺口可以来自不同的包，但同一任务只承接一个可证明的发布。"""
+    identities = {(r.get('project'), r.get('task'), r.get('publication'),
+                   r.get('snapshot')) for r in origins}
+    if len(identities) > 1:
+        raise ValueError(f'归档任务 {task_id} 发布来源冲突，不能无损处理')
+
+
+def check_import_sources(meta, sections, plans, missing):
+    from web.index.models import ArchivedGraphGap
+    from web.graph_publication import current, snapshot
+    for decision, summary in plans:
+        task = decision.get('local_task')
+        if not task:
+            continue
+        sid = str(summary['old_task_id'])
+        data = sections.get('publications.json', {}).get(sid)
+        ref = references(meta, sid, data) if data else meta.get('publication_sources', {}).get(sid)
+        origins = list(meta.get('graph_gaps', {}).get(sid, []))
+        if ref:
+            origins.append(dict(project=ref['project'], task=ref['task'],
+                                publication=ref.get('publication'), snapshot=ref.get('digest')))
+        if not origins:
+            if f'workspace/{sid}/db/publications.json' not in missing:
+                continue
+            origins.append({})
+        origins.extend(json.loads(r.origin) for r in ArchivedGraphGap.objects.filter(
+            task_id=task.pk, project_id=task.project_id, repaired_by=''))
+        saved = history(task)
+        if saved:
+            origins.append(publication_origin(saved['snapshot']))
+        if task.current_publication_id:
+            origins.append(publication_origin(snapshot(current(task.pk, task.current_publication_id))))
+        check_origins(task.pk, origins)
+
+
 def inspect_archive(tar, meta, sections):
     tasks = {str(t['id']):t for t in sections['scantasks.json']}
     versions = sections.get('publications.json', {})
@@ -134,6 +175,7 @@ def inspect_archive(tar, meta, sections):
         if sid in gaps:
             require(not names and not items and sid not in versions and sid not in refs
                     and gaps[sid], '缺件任务混入实物')
+            check_origins(sid, gaps[sid])
             for gap in gaps[sid]:
                 require(gap['missing'] and gap['archive'] and gap['task'] and gap['project']
                         and set(gap['missing']) <= FILES | {'db/publications.json'}, '缺件成员')
@@ -265,15 +307,18 @@ def retain_gaps(meta, sections, scan_map, project, missing, digest, conflicts):
                          publication=ref.get('publication'), snapshot=ref.get('digest'),
                          archive=digest, missing=leaves, reason='归档成员缺失')]
         if gaps:
+            from web.index.models import ScanTask
+            task = ScanTask.objects.get(pk=pk, project_id=project)
+            saved = history(task)
+            if saved or task.current_publication_id:
+                if saved:
+                    check_origins(pk, [*gaps, publication_origin(saved['snapshot'])])
+                continue
             for gap in gaps:
                 ArchivedGraphGap.objects.get_or_create(
                     task_id=pk, project_id=project, identity=fingerprint('graph-gap', gap),
                     defaults=dict(origin=json.dumps(gap, ensure_ascii=False, sort_keys=True)))
         elif data and ArchivedPublication.objects.filter(task_id=pk, project_id=project).exists():
             pending = ArchivedGraphGap.objects.filter(task_id=pk, project_id=project, repaired_by='')
-            for row in pending:
-                gap = json.loads(row.origin)
-                require(gap['snapshot'] and gap['snapshot'] == ref['digest']
-                        and gap['publication'] == ref['publication'] and gap['project'] == ref['project']
-                        and gap['task'] == ref['task'], '补证来源')
+            check_origins(pk, [publication_origin(data), *(json.loads(row.origin) for row in pending)])
             pending.update(repaired_by=digest)
