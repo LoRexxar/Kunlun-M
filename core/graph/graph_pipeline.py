@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 25,  # 展开实参来源及统一绑定
+    "python": 26,  # 字典展开非字符串键凭据
     "go": 1,
     "c": 1,
     "cpp": 1,

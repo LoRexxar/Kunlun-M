@@ -975,9 +975,11 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
     args = [Source(None, None, None, None, 'receiver')] if receiver else []
     named = {}
     unknown = None
+    minimum = len(args)
     for slot in sorted(arguments.items, key=lambda a: a.arg_index):
         source = Source(slot.root_id, slot.arg_index, None, slot.span)
         if slot.kind == 'positional':
+            minimum += 1
             if unknown != 'position':
                 args.append(source)
             continue
@@ -985,14 +987,18 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
             seq = python_items(graph, slot.root_id)
             if not seq.exact or seq.runtime_count is None:
                 unknown = 'position'
-            elif unknown != 'position':
-                args.extend(Source(v.root_id, slot.arg_index, v.index, v.span) for v in seq.items)
+            else:
+                minimum += len(seq.items)
+                if unknown != 'position':
+                    args.extend(Source(v.root_id, slot.arg_index, v.index, v.span) for v in seq.items)
             continue
         if slot.kind == 'keyword':
             values = {slot.keyword: source}
         else:
             values = {}
             data = graph.vs[slot.root_id].attributes()
+            if data.get('mapping_invalid') == 'non_string_key':
+                return Binding('invalid', reason='non_string_key')
             try:
                 size = int(data.get('mapping_count'))
                 members = {}
@@ -1018,6 +1024,10 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
 
     signature = [(p.name, p.kind) for p in params]
     if unknown:
+        # 未知包只能增加位置或关键字，不能撤销已写明的超量或重赋。
+        # 暂许所有空位缺省，最小实参集仍冲突时，不存在合法展开。
+        if _match(signature, [None] * minimum, named, dict.fromkeys(p.name for p in params)) is None:
+            return Binding('invalid', reason='explicit_conflict')
         # 仅保留可定位的显式前缀。兼容读者继续不为不确定调用连边。
         fixed = [vid for vid, p in zip(parameter_ids, params)
                  if p.kind in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD')]
