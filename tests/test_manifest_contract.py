@@ -134,3 +134,23 @@ def test_derived_version(tmp_path):
     assert first['files'][key]['derived']['version'] == hashlib.sha256(b'book').hexdigest()
     assert obtain(items[:1])['files'][key]['reason'] == 'derived_source_unknown'
 
+
+
+@pytest.mark.parametrize('fault', ['success', 'candidate', 'failed_file', 'duplicate', 'negative', 'boolean'])
+def test_inconsistent_scope(fault, tmp_path):
+    _, task = sample(tmp_path)
+    part = task['result']['coverage']['shards'][0]
+    cov = part['coverage']
+    if fault in ('success', 'candidate'):
+        cov['scope'][fault] = 0
+    elif fault == 'failed_file':
+        part['scope_files']['lost.py'] = dict(status='failed')
+    elif fault == 'negative':
+        cov['scope']['skipped'] = -1
+    elif fault == 'boolean':
+        cov['scope']['success'] = True
+    payload = dict(code=1001, result=dict(vulnerabilities=[], coverage=cov, scope_files=part['scope_files']))
+    result = aggregate_receipts([('python', payload, None)] * (2 if fault == 'duplicate' else 1),
+                                1, 1, str(tmp_path))
+    assert not result['result']['coverage']['complete']
+
