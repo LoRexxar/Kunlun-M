@@ -404,6 +404,19 @@ def legacy_delivery(version, export):
             export['status'] = 'superseded'
 
 
+def verified_graph(version):
+    """目录和会话在给定的正式版本上核对同一组文件。"""
+    plan = index(version)
+    if plan.get('graph'):
+        io = AstGraphIO(version.directory)
+        if (checksum(io.graph_path) != plan['graph'] or checksum(io.meta_path) != plan['meta']
+                or Path(io.index_path).exists()):
+            raise BatchConflict('当前图损坏')
+    elif plan['parts']:
+        raise BatchConflict('缺少整图声明')
+    return plan
+
+
 def resolve(pk):
     """有受管记录时只能读取业务库指向的整版。独立解释器允许无任务表。"""
     from django.db import connection
@@ -411,13 +424,9 @@ def resolve(pk):
     if TaskPublication._meta.db_table in connection.introspection.table_names():
         version = current(pk)
         if version:
-            plan = index(version)
+            plan = verified_graph(version)
             if not plan.get('graph'):
                 raise BatchConflict('本次未要求图')
-            io = AstGraphIO(version.directory)
-            if (checksum(io.graph_path) != plan['graph'] or checksum(io.meta_path) != plan['meta']
-                    or Path(io.index_path).exists()):
-                raise BatchConflict('当前图损坏')
             return version.directory, version.pk, ','.join(sorted(plan['parts']))
         if TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists():
             raise BatchConflict('尚无已提交版本')

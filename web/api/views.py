@@ -798,21 +798,29 @@ class GraphScansApiView(View):
                 gp = s_.get("graph_path") or ""
                 s_["graph_exists"] = bool(gp) and os.path.isfile(gp)
 
-            from web.graph_publication import current, index, checksum
+            from web.graph_publication import current, verified_graph
+            from web.write_batches import BatchConflict
+            from web.index.models import TaskPublication
             from web.index.models import TaskInputManifest
             from core.graph.graph_io import AstGraphIO
             ids = set(TaskInputManifest.objects.filter(graph_plan__isnull=False).values_list('task_id', flat=True))
             scans = [row for row in scans if row['id'] not in ids]
             for task in ScanTask.objects.filter(current_publication_id__isnull=False):
-                version = current(task.pk, task.current_publication_id)
-                plan = index(version)
-                if 'graph' in plan:
-                    path = AstGraphIO(version.directory).graph_path
-                    scans.append(dict(id=task.pk, language=','.join(plan['parts']),
-                        target=task.target_path, graph_path=path, generation=version.pk,
-                        file_count=len(plan['catalog']), created_at=version.created_at,
-                        graph_exists=os.path.isfile(path) and checksum(path)==plan['graph'],
-                        **plan['size']))
+                item = dict(id=task.pk, target=task.target_path, generation=task.current_publication_id,
+                            graph_exists=False, graph_path='', language='', node_count=0, edge_count=0, file_count=0)
+                try:
+                    version = current(task.pk, task.current_publication_id)
+                    plan = verified_graph(version)
+                    item.update(language=','.join(plan['parts']), file_count=len(plan['catalog']),
+                                created_at=version.created_at)
+                    if plan.get('graph'):
+                        item.update(graph_path=AstGraphIO(version.directory).graph_path,
+                                    graph_exists=True, **plan['size'])
+                    else:
+                        item['reason'] = '本次未要求图'
+                except (BatchConflict, OSError, ValueError, KeyError, TaskPublication.DoesNotExist) as exc:
+                    item['reason'] = str(exc)
+                scans.append(item)
             scans.sort(key=lambda item:item['id'], reverse=True)
             # 反查 project_id（scan_id 即 ScanTask.id）
             scan_ids = [s["id"] for s in scans if s.get("id")]
