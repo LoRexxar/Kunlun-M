@@ -105,4 +105,3 @@ def location(index, position):
     if index[name] is None:
         raise ValueError('别名歧义')
     return index[name], int(line)
-

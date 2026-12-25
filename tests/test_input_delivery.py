@@ -390,4 +390,3 @@ class DeliveryTests(TestCase):
         self.assertEqual(TaskInputManifest.objects.get(task_id=pk).manifest_id, task['manifest']['manifest_id'])
         self.assertEqual(task['rows'][0]['occurrence'], ['line','title(7)',1,0])
         self.assertEqual(compare(task['rows'], [task])['逐项'][0]['结果'], '仍见')
-

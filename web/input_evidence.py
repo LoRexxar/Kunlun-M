@@ -5,10 +5,11 @@ from django.db import transaction
 
 from tools.input_manifest import freeze
 from web.index.models import TaskInputManifest, TaskWriteBatch, current_execution_attempt
-from web.write_batches import BatchConflict, lock_task
+from web.write_batches import BatchConflict, lock_task, graph_batch_key
 
 
 def register_input(pk, project, context, files, derived=None):
+    pk = int(pk)
     attempt = current_execution_attempt(pk)
     if not attempt:
         raise BatchConflict('缺执行归属')
@@ -62,6 +63,7 @@ def comparison_task(task_id):
     from web.index.models import ScanTask, TaskResultStage, ScanResultTask, result_identity
 
     task = ScanTask.objects.get(pk=task_id, is_finished=1)
+    task_id = task.pk
     attempt = task.settled_execution_attempt
     record = TaskInputManifest.objects.get(task_id=task_id, execution_attempt=attempt)
     doc = json.loads(record.document)
@@ -88,7 +90,6 @@ def comparison_task(task_id):
     rows, proof, seen = [], [], set()
     ordinal = Counter()
     for n, obj in enumerate(raw):
-        from web.write_batches import graph_batch_key
         lang = obj['language']
         slot = graph_batch_key(lang), ordinal[lang]
         ordinal[lang] += 1
@@ -130,4 +131,3 @@ def comparison_task(task_id):
                     rows=rows, export=export)
     envelope['evidence_digest'] = seal(envelope)
     return envelope
-

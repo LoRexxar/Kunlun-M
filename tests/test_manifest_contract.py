@@ -188,4 +188,3 @@ def test_platform_aliases(tmp_path):
     assert index[str(path)] == index[path.as_posix()]
     if os.name != 'nt':
         assert index[str(lower)] != index[str(path)]
-

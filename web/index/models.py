@@ -2431,4 +2431,3 @@ class TaskInputManifest(models.Model):
 
     class Meta:
         unique_together = (('task_id', 'execution_attempt'),)
-
