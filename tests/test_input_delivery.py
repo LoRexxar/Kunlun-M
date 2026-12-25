@@ -383,14 +383,44 @@ class DeliveryTests(TestCase):
             with self.assertRaises(BatchConflict):
                 register_graph_input(pk, self.project.pk, context, [('.py', dict(list=[path.name]))])
 
+    def test_registration_paths(self):
+        from web.input_evidence import register_graph_input
+        for size in (100, 1000):
+            root = self.base/str(size)
+            root.mkdir()
+            names = [str(root/f'title{i}.py') for i in range(size)]
+            for name in names:
+                Path(name).write_bytes(b'book(1)')
+            files = [('.py', dict(list=names))]
+            pk = ScanTask.objects.create(project_id=self.project.pk, target_path=str(root),
+                                         parameter_config='[]', is_finished=3).pk
+            set_execution_attempt(pk, start_task(pk).execution_attempt)
+            self.addCleanup(clear_execution_attempt, pk)
+            begin_batch(pk, 'start', 'all', 0, marker=True)
+            freeze_roster(pk, ['python'])
+            with self.subTest(size=size), ParseContext(str(root)) as ctx, patch.object(
+                    os.path, 'realpath', wraps=os.path.realpath) as paths, patch(
+                    'core.parse_context.open', wraps=open) as reads:
+                row, digest = register_graph_input(pk, self.project.pk, ctx, files)
+                self.assertEqual(len(json.loads(row.document)['files']), size)
+                self.assertEqual(set(digest.catalog), set(names))
+                self.assertEqual(reads.call_count, size)
+                self.assertLessEqual(paths.call_count, 2)
+
     def test_two_shard_digest(self):
+        self._two_shard_digest(100)
+
+    def test_thousand_paths(self):
+        self._two_shard_digest(1000)
+
+    def _two_shard_digest(self, size):
         from contextlib import ExitStack
         from unittest.mock import Mock
         from core import cli
         from web import graph_publication as pub
         from web.write_batches import producing
 
-        names = [f'book{i}.py' for i in range(99)]
+        names = [f'book{i}.py' for i in range(size - 1)]
         files = [('.py', dict(list=names)), ('.php', dict(list=['card.php']))]
         for name in names:
             (self.base/name).write_bytes(b'title(7)')
@@ -433,16 +463,19 @@ class DeliveryTests(TestCase):
         with ExitStack() as stack:
             for name in ('load_kunlunmignore', 'Vendors', 'Directory', 'Detection', 'stage_task_export'):
                 stack.enter_context(patch.object(cli, name))
-            cli.Directory.return_value.collect_files.return_value = (files, 100, 0)
+            cli.Directory.return_value.collect_files.return_value = (files, size, 0)
             cli.Detection.return_value.language = ['python', 'php']
             cli.Detection.return_value.framework = []
             stack.enter_context(patch.object(cli, 'scan', scan))
             stack.enter_context(patch.object(cli, 'Running', running))
             stack.enter_context(patch.object(graph_pipeline, '_manifest_digest', measure))
             reads = stack.enter_context(patch('core.parse_context.open', wraps=open))
+            paths = stack.enter_context(patch.object(os.path, 'realpath', wraps=os.path.realpath))
             cli.start(target, 'csv', str(self.base/'books.csv'), None, a_sid=str(pk),
                       language='all', no_cache=True, skip_display=True)
-        self.assertEqual(reads.call_count, 100)
+        self.assertEqual(reads.call_count, size)
+        members = {str(self.base/name) for name in names + ['card.php']}
+        self.assertEqual(sum(str(c.args[0]) in members for c in paths.call_args_list), 0)
         self.assertTrue(settle_success(pk, attempt).ok)
         self.assertEqual(len(digests), 2)
         self.assertIs(digests[0], digests[1])
