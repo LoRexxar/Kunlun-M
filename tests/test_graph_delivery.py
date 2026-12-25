@@ -153,3 +153,55 @@ p.build_ast_graph(files=[('.py',{'list':['title.py']})], language=['python'],
     monkeypatch.setattr(AstGraphIO, 'load', lambda reader: None)
     assert m.get_session(913) is None and m.session_info()['errors'][913]
     m.release_session(913)
+
+
+@pytest.mark.parametrize('call,targets', [('edit(stay)', ['apply']), ('edit(*(stay,))', ['apply']),
+    ("edit(**{'apply':stay})", ['apply']), ('edit(*(stay,stay))', ['apply','other']),
+    ('edit(stay,**opts)', []), ("edit(stay,**{'apply':stay})", [])])
+def test_bindings(tmp_path, call, targets):
+    from core.graph.normalizers.python.declarations import bind_call
+    from core.graph.semantic_view import python_parameters
+    (tmp_path / 'book.py').write_text('def stay():pass\ndef edit(apply,other=None):pass\n'+call)
+    files = [('.py', {'list':['book.py']})]
+    graph = build(tmp_path, files, 'python', 915)
+    for _ in range(3):
+        fn, = graph.vs.select(label='function', name='edit')
+        op, = graph.vs.select(label='operator', name='edit')
+        ids = python_parameters(graph, fn.index).ids
+        edges = sorted(graph.vs[e.target]['name'] for e in graph.es if e['label']=='dfg'
+                       and e.target in ids and graph.vs[e.source]['name']=='stay')
+        assert edges == targets
+        status, mapping = bind_call(graph, op.index, list(ids))
+        assert status == ('bound' if targets else 'unknown' if 'opts' in call else 'invalid')
+        if len(targets) == 1:
+            assert mapping == {0:ids[0]}
+        graph, info = p.load_cached_graph(str(tmp_path), 'python', p.scan_input_digest(str(tmp_path),files))
+        assert info['scan_id']==915
+
+
+def test_catalogue(tmp_path):
+    from core.graph.graph_io import AstGraphIO
+    names = {'book.py':'def shelf():return 1', 'list.php':'<?php function inventory(){return 2;}', 'note.txt':'old'}
+    files = []
+    for name, text in names.items():
+        (tmp_path / name).write_text(text)
+        files.append((os.path.splitext(name)[1], {'list':[name]}))
+    for lang in ('python','php'):
+        build(tmp_path, files, lang, 914)
+    io = AstGraphIO(workspace.get_scan_dir(914))
+    graph = io.load()
+    assert sorted(n['name'] for n in graph.vs if n['label'].lower()=='file') == sorted(names)
+    assert io.get_meta()['node_count']==graph.vcount()
+    for name, expected in [('note.txt',(True,True)),('book.py',(False,True)),('list.php',(False,False))]:
+        (tmp_path/name).write_text('changed')
+        d = p.scan_input_digest(str(tmp_path),files)
+        assert tuple(p.load_cached_graph(str(tmp_path),lang,d)[0] is not None
+                     for lang in ('python','php')) == expected
+
+
+def test_ci_path():
+    from pathlib import Path
+    workflow = (Path(__file__).parents[1]/'.github/workflows/architecture-acceptance.yml').read_text()
+    assert 'tools/graph_acceptance.py' in workflow
+    assert 'push:' in workflow and 'pull_request:' in workflow
+
