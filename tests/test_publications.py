@@ -321,6 +321,92 @@ class PublicationTests(TestCase):
                         self.assertNotContains(html, '晚于本次发布')
                     self.assertEqual(TaskPublication.objects.get(pk=version.pk).evidence, version.evidence)
 
+    def test_graph_selection(self):
+        import json
+        from django.test import RequestFactory
+        from web.api import graph_session_manager as manager, views
+        self.addCleanup(manager._release_all)
+        first = self.issue('旧册')
+        (self.root/'book.py').write_text('def revised():return 7')
+        self.restart()
+        latest = self.issue('新册')
+
+        def post(view, data, suffix=''):
+            req = RequestFactory().post('/books/'+suffix, data)
+            req.user = self.request().user
+            return json.loads(view.as_view()(req).content)
+
+        load, release = views.GraphLoadApiView, views.GraphReleaseApiView
+        base = dict(scan_id=self.pk)
+        self.assertEqual(post(load, base)['generation'], latest.pk)
+        for bad in (first.pk, '', '0'*32):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(post(load, dict(base, publication_id=bad))['code'], 200)
+            with self.subTest(release=bad):
+                self.assertNotEqual(post(release, dict(base, publication_id=bad))['code'], 200)
+                self.assertEqual(manager.session_info()['loaded'][0]['generation'], latest.pk)
+        self.assertNotEqual(post(release, dict(publication_id=latest.pk))['code'], 200)
+        self.assertNotEqual(post(release, dict(base, publication_id=latest.pk),
+                                 '?publication_id='+first.pk)['code'], 200)
+        self.assertNotEqual(post(load, base, '?scan_id=999')['code'], 200)
+        self.assertNotEqual(post(load, dict(scan_id=self.pk+1, publication_id=latest.pk))['code'], 200)
+        for view in (views.GraphQueryApiView, views.GraphNodeSourceApiView, views.GraphSubgraphApiView,
+                     views.GraphChainSubgraphApiView, views.GraphNodeVulnsApiView, views.GraphStatusApiView):
+            for key in (latest.pk, 'unknown', ''):
+                req = self.request(scan_id=self.pk, publication_id=key, vid=1, vids='1,2',
+                                   query_type='search', label='function')
+                response = json.loads(view.as_view()(req).content)
+                if key == latest.pk:
+                    self.assertEqual(response['code'], 200, response)
+                    self.assertEqual(response['generation'], latest.pk)
+                    if view == views.GraphQueryApiView:
+                        self.assertIn('revised', [r['name'] for r in response['data']])
+                else:
+                    self.assertNotEqual(response['code'], 200)
+        self.assertEqual(post(release, dict(base, publication_id=latest.pk))['code'], 200)
+        self.assertFalse(manager.session_info()['loaded'])
+
+    def test_generation_barrier(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from web.api import graph_session_manager as m
+        from core.graph.session import AstGraphSession
+        self.addCleanup(m._release_all)
+        first = self.issue('旧册')
+        with m.borrow(self.pk, load=True) as old, patch.object(old, 'close', wraps=old.close) as closed:
+            (self.root/'book.py').write_text('def changed():return 8')
+            self.restart()
+            latest = self.issue('新册')
+            ready, proceed = Event(), Event()
+            original = AstGraphSession.load
+
+            def paused(obj):
+                original(obj)
+                ready.set()
+                assert proceed.wait(15)
+
+            with patch('web.graph_publication.resolve', return_value=(latest.directory, latest.pk, 'php,python')), \
+                    patch.object(AstGraphSession, 'load', paused), ThreadPoolExecutor(1) as pool:
+                with self.assertRaises(RuntimeError):
+                    with m.borrow(self.pk, expected=first.pk):
+                        self.fail('过期借用')
+                future = pool.submit(m.load_session, self.pk, expected=latest.pk)
+                try:
+                    self.assertTrue(ready.wait(10))
+                    m.release_session(self.pk, expected=first.pk)
+                    self.assertIn('title', old.graph.vs['name'])
+                    closed.assert_not_called()
+                finally:
+                    proceed.set()
+                fresh, error = future.result(timeout=15)
+                self.assertIsNone(error)
+                self.assertEqual(fresh.generation, latest.pk)
+                self.assertIn('changed', fresh.graph.vs['name'])
+                self.assertFalse(m.release_session(self.pk, expected=first.pk))
+                self.assertTrue(m.release_session(self.pk, expected=latest.pk))
+                self.assertFalse(m.release_session(self.pk, expected=latest.pk))
+        closed.assert_called_once()
+
     def test_archive(self):
         import json
         import tarfile
