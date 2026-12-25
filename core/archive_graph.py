@@ -6,7 +6,7 @@ import json
 import pickle
 from pathlib import Path
 
-from tools.input_manifest import fingerprint, language_key
+from tools.input_manifest import alias_index, fingerprint, language_key
 from tools.receipt_evidence import seal
 
 FILES = {'publication.json', 'meta.json', 'graph.pkz'}
@@ -92,9 +92,14 @@ def check_graph(data, blobs):
                   for k in ('candidate', 'selected', 'skipped', 'success', 'failed', 'directory')}
         totals['files'] = {k:r['scope_evidence']['files'] for k,r in shards.items()}
         require(graph['scope_evidence'] == totals, '整图覆盖')
+    aliases = alias_index(doc)
     for item in data['chains']:
         vid = item.get('vid')
         require(vid is None or (type(vid) is int and 0 <= vid < size['node_count']), '关联顶点')
+        if vid is not None:
+            path = graph['file_nodes'].get(vid) or graph.vs[vid].attributes().get('file_path')
+            require(item['shard'] in parts and aliases.get(path)
+                    and aliases[path] == aliases.get(item['file_path']), '关联文件')
     return plan
 
 
@@ -102,6 +107,12 @@ def inspect_archive(tar, meta, sections):
     tasks = {str(t['id']):t for t in sections['scantasks.json']}
     versions = sections.get('publications.json', {})
     require(isinstance(versions, dict) and versions.keys() <= tasks.keys(), '任务清单')
+    refs = meta.get('publication_sources', {})
+    require(refs.keys() <= tasks.keys() and len(refs) == meta.get('publication_count', len(refs)),
+            '发布来源范围')
+    if 'publication_count' in meta:
+        require(versions.keys() <= refs.keys(), '缺少发布来源')
+    results = {r['id']:r for r in sections.get('results.json', [])}
     members = {m.name for m in tar if m.isfile() and m.name.startswith('workspace/')}
     missing = set(meta.get('missing_graph_files') or [])
     for sid, task in tasks.items():
@@ -109,12 +120,27 @@ def inspect_archive(tar, meta, sections):
         names = {p[len(prefix):] for p in members if p.startswith(prefix)}
         items = [x for x in meta.get('workspace_files') or [] if str(x['scan_id']) == sid]
         declared = {x['path']:x for x in items}
+        if sid in refs and sid not in versions:
+            missing.add(prefix+'db/publications.json')
+            continue
         if sid not in versions:
             if 'publication.json' in names or 'publication.json' in declared:
                 missing.add(prefix+'db/publications.json')
+            missing.update(prefix+leaf for leaf in declared.keys()-names)
             continue
         data = versions[sid]
-        validate_snapshot(data, task['id'], meta['project_id'])
+        ref = references(meta, sid, data)
+        validate_snapshot(data, ref['task'], ref['project'])
+        mapping = ref['results']
+        require(ref == source_map(data, task['id'], meta['project_id'], mapping)
+                and set(mapping) == {str(d['id']) for d in data['details']}
+                and len(set(mapping.values())) == len(mapping), '来源映射')
+        if sid not in refs:
+            require(data['id'] == task['id'] and data['manifest']['project'] == meta['project_id'], '原始来源')
+        for detail in data['details']:
+            local = results.get(mapping[str(detail['id'])])
+            require(local and all(local[k] == detail[k] for k in ('cvi_id','language','source_code','vulfile_path')),
+                    '结果内容')
         require(not task.get('settled_execution_attempt') or task['settled_execution_attempt'] == data['attempt'],
                 '执行号')
         required = FILES if any(v != 'not_required' for v in states(data).values()) else set()
@@ -140,3 +166,62 @@ def restored_plan(directory, data, items):
     for item in items:
         require(hashlib.sha256(blobs[item['path']]).hexdigest() == item['sha256'], '落盘摘要')
     return check_graph(data, blobs)
+
+def source_map(data, task_id, project_id, results):
+    return dict(task=data['id'], project=data['manifest']['project'], publication=data['publication_id'],
+                target_task=task_id, target_project=project_id, results=results,
+                digest=fingerprint('archive-snapshot', data))
+
+
+def references(meta, sid, data):
+    # 没有重映射表的第一版归档，源编号就是包内编号。
+    original = {str(d['id']):d['id'] for d in data['details']}
+    return meta.get('publication_sources', {}).get(sid, source_map(data, int(sid), meta['project_id'], original))
+
+
+def record(meta, sections, scan_map, result_map, project, excluded, digest):
+    from web.index.models import ArchivedPublication, ScanTask
+    for sid, data in sections.get('publications.json', {}).items():
+        if int(sid) in excluded:
+            continue
+        pk = scan_map[int(sid)]
+        task = ScanTask.objects.get(pk=pk, project_id=project)
+        require(not task.current_publication_id and not task.execution_attempt, '本地任务已有发布或正在执行')
+        mapping = {k:result_map[v] for k,v in references(meta, sid, data)['results'].items()}
+        payload = dict(snapshot=data, results=mapping,
+                       files=[x for x in meta['workspace_files'] if str(x['scan_id']) == sid])
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        row, created = ArchivedPublication.objects.get_or_create(task_id=pk, defaults=dict(
+            project_id=project, source_id=data['publication_id'], archive_digest=digest, payload=raw,
+            checksum=fingerprint('archived-publication', [pk, project, digest, raw])))
+        if not created:
+            prior = history(task)
+            require(prior and prior['snapshot'] == data and prior['results'] == mapping, '既有归档冲突')
+
+
+def history(task):
+    from web.index.models import ArchivedPublication, ScanResultTask
+    row = ArchivedPublication.objects.filter(task_id=task.pk).first()
+    if not row:
+        return None
+    require(task.project_id == row.project_id and row.checksum == fingerprint(
+        'archived-publication', [task.pk, task.project_id, row.archive_digest, row.payload]), '历史归属')
+    payload = json.loads(row.payload)
+    data = payload['snapshot']
+    require(row.source_id == data['publication_id'], '历史版本')
+    ids = set(payload['results'].values())
+    require(ScanResultTask.objects.filter(pk__in=ids, scan_project_id=task.project_id).count() == len(ids),
+            '本地映射')
+    return payload
+
+
+def projected(task, payload):
+    """只转换详情读者使用的编号，不改变源快照或本机发布指针。"""
+    from copy import deepcopy
+    data = deepcopy(payload['snapshot'])
+    mapping = payload['results']
+    for item in data['details']:
+        item.update(id=mapping[str(item['id'])], scan_task_id=task.pk, scan_project_id=task.project_id)
+    for chain in data['chains']:
+        chain.update(scan_task=task.pk, vul_result=mapping[str(chain['vul_result'])])
+    return data

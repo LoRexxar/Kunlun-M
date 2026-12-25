@@ -96,10 +96,10 @@ def exportresult(req, task_id):
     task = read_task(req, task_id)
     if not task:
         return HttpResponse("找不到对应任务版本。", status=404)
-    if task.is_finished != 1 and not task.current_publication_id:
+    if task.is_finished != 1 and not task.display_publication_id:
         return HttpResponse("任务未成功完成，无法下载完整报告。", status=409)
     fmt = (req.GET.get("format", "json") or "json").lower()
-    download_headers = {'X-Publication-Id': task.current_publication_id} if task.current_publication_id else {}
+    download_headers = {'X-Publication-Id': task.display_publication_id} if task.display_publication_id else {}
     rows = task_rows(task)
     if fmt in ('csv', 'html', 'md') and any('analyses' in r for r in rows):
         for r in rows:

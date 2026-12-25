@@ -509,6 +509,13 @@ def update_and_new_vendor_vuln(vendor, vuln):
 
 class ScanTask(models.Model):
     current_publication_id = models.CharField(max_length=32, null=True)
+
+    @property
+    def display_publication_id(self):
+        if hasattr(self, '_publication'):
+            return self._publication[1]['publication_id']
+        return self.current_publication_id
+
     project_id = models.IntegerField(default=0)
     task_name = models.CharField(max_length=200)
     target_path = models.CharField(max_length=300)
@@ -1032,6 +1039,16 @@ class ArchivedReceiptIssue(models.Model):
 
     class Meta:
         unique_together = (('project_id', 'issue_key'),)
+
+
+class ArchivedPublication(models.Model):
+    """外来发布原文与本库编号对照。没有执行、缓存或交付权限。"""
+    task = models.OneToOneField(ScanTask, primary_key=True, on_delete=models.CASCADE)
+    project_id = models.IntegerField()
+    source_id = models.CharField(max_length=32, db_index=True)
+    archive_digest = models.CharField(max_length=64)
+    payload = models.TextField()
+    checksum = models.CharField(max_length=64)
 
 
 class ArchivedResultReceipt(models.Model):

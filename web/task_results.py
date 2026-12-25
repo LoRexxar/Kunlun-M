@@ -50,12 +50,27 @@ def read_task(request, pk=None):
     version = None
     if key is not None:
         version = TaskPublication.objects.filter(pk=key).first()
-        if not version or (pk is not None and str(version.task_id) != str(pk)):
-            return None
-        pk = version.task_id
+        if pk is None:
+            from web.index.models import ArchivedPublication
+            choices = list(ArchivedPublication.objects.filter(source_id=key).values_list('task_id', flat=True)[:2])
+            if version:
+                choices.append(version.task_id)
+            if len(choices) != 1:
+                return None
+            pk = choices[0]
+        if version and str(version.task_id) != str(pk):
+            version = None
     if not str(pk).isdecimal():
         return None
     task = ScanTask.objects.filter(pk=pk).first()
+    if task and not version and (key is not None or not task.current_publication_id):
+        from core.archive_graph import history, projected
+        saved = history(task)
+        if saved and key in (None, saved['snapshot']['publication_id']):
+            task._publication = None, projected(task, saved)
+            return task
+        if key is not None:
+            return None
     if task and (version or task.current_publication_id):
         version = version or TaskPublication.objects.filter(
             pk=task.current_publication_id, task_id=task.pk).first()
@@ -68,7 +83,7 @@ def read_task(request, pk=None):
 
 def task_chains(task, ids):
     from types import SimpleNamespace
-    if task.current_publication_id:
+    if hasattr(task, '_publication') or task.current_publication_id:
         selected = set(ids)
         return [SimpleNamespace(**c) for c in task._publication[1]['chains']
                 if c['vul_result'] in selected]
@@ -77,6 +92,8 @@ def task_chains(task, ids):
 
 
 def task_rows(task):
+    if hasattr(task, '_publication') and task._publication[0] is None:
+        return [dict(r) for r in task._publication[1]['details']]
     if getattr(task, 'current_publication_id', None):
         from web.graph_publication import current, snapshot
         from web.index.models import ScanResultTask
@@ -105,7 +122,7 @@ def task_rows(task):
 
 def task_row(task, result_id):
     """按任务和结果编号读取一行，保持与任务列表相同的归属与说明规则。"""
-    if getattr(task, 'current_publication_id', None):
+    if hasattr(task, '_publication') or getattr(task, 'current_publication_id', None):
         return next((r for r in task_rows(task) if str(r['id']) == str(result_id)), None)
     row = task_queryset(task).filter(pk=result_id).values().first()
     if not row:

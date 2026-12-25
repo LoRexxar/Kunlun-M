@@ -1011,6 +1011,8 @@ def _verify_archive(path,manifest,sections):
     import hashlib
     with tarfile.open(path,'r:gz') as tar:
         meta, data = validate_tar_scope(tar)
+        from core.archive_graph import inspect_archive
+        inspect_archive(tar, meta, data)
         names = {'manifest.json'} | {'db/'+k for k in sections}
         for section,key in [('scantasks','scan_count'), ('results','result_count'),
                 ('analyses','analyses_count'), ('ai_triages','ai_triages_count'),
@@ -1173,14 +1175,17 @@ def export_project(project_id_or_name, output_dir=None):
     graph_files_to_copy = []
     from web.graph_publication import current, index, checksum, snapshot
     from core.graph.graph_io import AstGraphIO
+    from core.archive_graph import history, source_map, restored_plan, states
     versions = {}
+    sources = {}
     for st in scantasks:
         sid = st.pk
         ws_dir = os.path.join(WORKSPACE_ROOT, str(sid))
         if st.current_publication_id:
             version = current(sid, st.current_publication_id)
             plan = index(version)
-            versions[str(sid)] = snapshot(version)
+            data = versions[str(sid)] = snapshot(version)
+            sources[str(sid)] = source_map(data, sid, pid, {str(d['id']):d['id'] for d in data['details']})
             if not plan.get('graph'):
                 continue
             ws_dir = version.directory
@@ -1190,6 +1195,12 @@ def export_project(project_id_or_name, output_dir=None):
                 raise ValueError('当前图损坏')
         elif st.execution_attempt:
             continue
+        elif (saved := history(st)):
+            data = versions[str(sid)] = saved['snapshot']
+            sources[str(sid)] = source_map(data, sid, pid, saved['results'])
+            if all(v == 'not_required' for v in states(data).values()):
+                continue
+            restored_plan(ws_dir, data, saved['files'])
         if not os.path.isdir(ws_dir):
             continue
         files_here = []
@@ -1251,6 +1262,8 @@ def export_project(project_id_or_name, output_dir=None):
         "graph_files": len(workspace_files),
         "graph_scan_dirs": graph_scan_dirs,
         "workspace_files": workspace_files,
+        "publication_sources": sources,
+        "publication_count": len(sources),
         "missing_graph_files": missing_graph_files,
         "audit_history_included": True,
         "scope_issues": scope_issues,
@@ -2602,7 +2615,9 @@ def import_project(archive_path, force=False):
             new_sid = scan_id_map[old_sid]
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
-            if str(old_sid) in missing_by_scan and str(old_sid) in sections.get('publications.json', {}):
+            if str(old_sid) in missing_by_scan and (
+                    str(old_sid) in sections.get('publications.json', {})
+                    or f'workspace/{old_sid}/db/publications.json' in archive_missing):
                 continue
             if os.path.isdir(src_dir):
                 _mkdir_tracked(dst_dir, created_workspace_dirs)
@@ -2703,6 +2718,9 @@ def import_project(archive_path, force=False):
                     missing_files.append('workspace/{}/{}'.format(old_sid, missing))
 
         logger.info("[IMPORT]   Copied {} workspace files".format(graphs_copied))
+        from core.archive_graph import record
+        record(manifest, sections, scan_id_map, result_id_map, new_project_id,
+               conflict_task_old_ids | {int(i) for i in missing_by_scan if i.isdecimal()}, archive_digest)
         # 报告构造、最终有效批次凭据与可见数据在同一事务内提交。
         base_counts_match = (
             results_imported == len(results_data)
@@ -2741,7 +2759,7 @@ def import_project(archive_path, force=False):
             or missing_chain_refs or missing_evidence or warnings
             or not base_counts_match)
         history_complete = bool(
-            audit_history_included and events_counts_match
+            not archive_missing and audit_history_included and events_counts_match
             and missing_history_refs == 0 and not receipt_issues and not identity_issues)
         complete = snapshot_complete and history_complete
         if not counts_match:

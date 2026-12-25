@@ -555,6 +555,27 @@ class PublicationTests(TestCase):
     def test_book_without_graph(self):
         self.check_book_history(False)
 
+    def test_book_mixed_import(self):
+        from core import import_export as ie
+        from web.index.models import ArchivedPublication
+        legacy = ScanTask.objects.create(project_id=self.task.project_id, task_name='旧书',
+                                         target_path=self.target, parameter_config='[]', is_finished=1)
+        pipeline.build_ast_graph(files=self.files, language=['python'],
+                                 target_directory=self.target, scan_id=legacy.pk)
+        source, version = self.book_archive()
+        before = ScanTask.objects.count()
+        with patch('core.archive_graph.record', side_effect=RuntimeError('落盘故障')):
+            with self.assertRaisesRegex(RuntimeError, '落盘故障'):
+                ie.import_project(source)
+        self.assertEqual(ScanTask.objects.count(), before)
+        report = ie.import_project(source)
+        self.assertTrue(report['complete'])
+        tasks = ScanTask.objects.filter(project_id=report['new_project_id'])
+        self.assertEqual(tasks.count(), 2)
+        self.assertEqual(ArchivedPublication.objects.get(task__in=tasks).source_id, version.pk)
+        for task in tasks:
+            self.assertIsNotNone(AstGraphIO(workspace.get_scan_dir(task.pk)).load())
+
     def test_archive(self):
         import json
         import tarfile

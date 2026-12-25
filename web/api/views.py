@@ -107,10 +107,10 @@ class TaskResultApiView(View):
     def get(request, task_id):
         scantask = _read_task(request, task_id)
 
-        if not scantask or (scantask.is_finished != 1 and not scantask.current_publication_id):
+        if not scantask or (scantask.is_finished != 1 and not scantask.display_publication_id):
             return _unavailable(scantask)
 
-        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask), "publication_id":scantask.current_publication_id,
+        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask), "publication_id":scantask.display_publication_id,
                              "scope_note": SCOPE_NOTE,
                              "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
                              "verification_scope": "项目当前人工判定（同一结果跨任务共享）",
@@ -126,13 +126,13 @@ class TaskResultDetailApiView(View):
         task_id = task_id if task_id is not None else request.GET.get('task_id')
         if task_id not in (None, '') or 'publication_id' in request.GET:
             task = _read_task(request, task_id or None)
-            if not task or (task.is_finished != 1 and not task.current_publication_id):
+            if not task or (task.is_finished != 1 and not task.display_publication_id):
                 return _unavailable(task)
             row = task_row(task, result_id)
             if row is None:
                 return JsonResponse({"code": 403, "status": False,
                                      "message": "TaskResult {} not exist.".format(result_id)})
-            return JsonResponse({"code": 200, "status": True, "message": [row], "publication_id": task.current_publication_id})
+            return JsonResponse({"code": 200, "status": True, "message": [row], "publication_id": task.display_publication_id})
 
         srt = ScanResultTask.objects.filter(id=result_id, is_active=1).values().first()
 
@@ -173,9 +173,9 @@ class TaskTaintChainApiView(View):
     @api_token_required
     def get(request, task_id):
         scantask = _read_task(request, task_id)
-        if not scantask or (not scantask.current_publication_id and scantask.is_finished != 1):
+        if not scantask or (not scantask.display_publication_id and scantask.is_finished != 1):
             return _unavailable(scantask)
-        ids = ([r['id'] for r in scantask._publication[1]['details']] if scantask.current_publication_id
+        ids = ([r['id'] for r in scantask._publication[1]['details']] if scantask.display_publication_id
                else task_queryset(scantask).values_list('id', flat=True))
         chains = task_chains(scantask, ids)
         result_list = []
@@ -192,7 +192,7 @@ class TaskTaintChainApiView(View):
                 "node_vid": tc.vid,
             })
         return JsonResponse({"code": 200, "status": True, "message": result_list,
-                             "publication_id": scantask.current_publication_id})
+                             "publication_id": scantask.display_publication_id})
 
 
 class TaskTaintChainDetailApiView(View):
@@ -206,9 +206,9 @@ class TaskTaintChainDetailApiView(View):
             pk = ScanResultTask.objects.filter(pk=result_id, is_active=True).values_list(
                 'scan_task_id', flat=True).first()
         scantask = _read_task(request, pk)
-        if not scantask or (not scantask.current_publication_id and scantask.is_finished != 1):
+        if not scantask or (not scantask.display_publication_id and scantask.is_finished != 1):
             return _unavailable(scantask)
-        if scantask.current_publication_id:
+        if scantask.display_publication_id:
             if str(result_id) != str(vul_id) or not any(
                     str(row['id']) == str(result_id) for row in scantask._publication[1]['details']):
                 return _unavailable(None)
@@ -230,7 +230,7 @@ class TaskTaintChainDetailApiView(View):
                 "node_vid": tc.vid,
             })
         return JsonResponse({"code": 200, "status": True, "message": result_list,
-                             "publication_id": scantask.current_publication_id})
+                             "publication_id": scantask.display_publication_id})
 
 
 class TaskVendorsApiView(View):
@@ -1097,7 +1097,7 @@ class GraphNodeVulnsApiView(View):
             task = _read_task(request, scan_id)
             if task is None and 'publication_id' in request.GET:
                 return _unavailable(None)
-            if task and task.current_publication_id:
+            if task and task.display_publication_id:
                 chains = [r for r in task._publication[1]['chains'] if r.get('vid') == vid][:20]
             else:
                 chains = TaintChain.objects.filter(scan_task=scan_id, vid=vid).values(
@@ -1116,7 +1116,7 @@ class GraphNodeVulnsApiView(View):
                 "node_type": tc.get("node_label", ""),
             })
 
-        generation = task.current_publication_id if task else None
+        generation = task.display_publication_id if task else None
         return JsonResponse({"code": 200, "data": vulns, "publication_id": generation, "generation": generation})
 
 

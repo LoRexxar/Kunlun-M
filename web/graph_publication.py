@@ -28,7 +28,11 @@ def checksum(path):
 
 def guard_standalone(pk):
     from django.db import connection
-    if (TaskPublication._meta.db_table in connection.introspection.table_names()
+    from web.index.models import ArchivedPublication
+    tables = connection.introspection.table_names()
+    if ArchivedPublication._meta.db_table in tables and ArchivedPublication.objects.filter(task_id=pk).exists():
+        raise BatchConflict('归档图只允许历史读取')
+    if (TaskPublication._meta.db_table in tables
             and TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists()):
         raise BatchConflict('受管执行缺少图上下文')
 
@@ -442,6 +446,18 @@ def resolve(pk):
             if not plan.get('graph'):
                 raise BatchConflict('本次未要求图')
             return version.directory, version.pk, ','.join(sorted(plan['parts']))
+        from web.index.models import ArchivedPublication
+        if ArchivedPublication._meta.db_table in connection.introspection.table_names():
+            task = ScanTask.objects.filter(pk=pk).first()
+            from core.archive_graph import history, restored_plan, states
+            saved = history(task) if task else None
+            if saved:
+                data = saved['snapshot']
+                if all(v == 'not_required' for v in states(data).values()):
+                    raise BatchConflict('本次未要求图')
+                path = workspace.get_scan_dir(pk)
+                plan = restored_plan(path, data, saved['files'])
+                return path, data['publication_id'], ','.join(sorted(plan['parts']))
         if TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists():
             raise BatchConflict('尚无已提交版本')
     path = workspace.get_scan_dir(pk)
