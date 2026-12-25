@@ -654,6 +654,22 @@ class PublicationTests(TestCase):
                     out.addfile(member, src.extractfile(member))
         self.assertEqual(ie.import_project(str(path))['missing_files'], [missing])
 
+    def test_archive_repeated_in_fresh_project(self):
+        from core import import_export as ie
+        from web.index.models import ArchivedPublication, ScanResultTask
+        source, version = self.book_archive()
+        Project.objects.filter(pk=self.task.project_id).update(project_hash='different')
+        first = ie.import_project(source)
+        pid = first['new_project_id']
+        local = ScanTask.objects.get(project_id=pid)
+        self.assertNotEqual(self.pk, local.pk)
+        self.assertTrue(first['complete'])
+        before = list(ScanResultTask.objects.filter(scan_project_id=pid).values_list('pk', flat=True))
+        self.assertTrue(ie.import_project(source, force=True)['complete'])
+        self.assertEqual(ScanTask.objects.get(project_id=pid).pk, local.pk)
+        self.assertEqual(ArchivedPublication.objects.get(task=local).source_id, version.pk)
+        self.assertEqual(list(ScanResultTask.objects.filter(scan_project_id=pid).values_list('pk', flat=True)), before)
+
     def test_archive(self):
         import json
         import tarfile
