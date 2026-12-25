@@ -45,18 +45,24 @@ class PublicationTests(TestCase):
         self.doc = register_input(self.pk, self.task.project_id, self.ctx, self.files, graph_protocol=True)
         self.parts = []
 
-    def part(self, lang):
+    def part(self, lang, result=False):
         batch = begin_batch(self.pk, 'scan', graph_batch_key(lang), 0, marker=True)
         graph = pipeline.build_ast_graph(files=self.files, language=[lang], target_directory=self.target,
                                          scan_id=self.pk, input_digest=self.digest, parse_context=self.ctx)
         scope = dict(graph['scope_evidence'])
         files = scope.pop('files')
         scope.update(state='full')
-        data = dict(coverage=dict(complete=True, graph_required=True, scope=scope),
-                    scope_files=files, vulnerabilities=[], language=lang)
-        self.parts.append((lang, dict(code=1001, result=data), None))
+        from Kunlun_M.const import VulnerabilityResult
         from web.result_occurrences import persist_results
-        persist_results(self.pk, self.target, [], None, batch_key=graph_batch_key(lang),
+        objects = []
+        if result:
+            item = VulnerabilityResult.from_match((next(iter(files)), 1, 'book'), '42', lang)
+            item.analysis = '书目' + self.attempt
+            objects.append(item)
+        data = dict(coverage=dict(complete=True, graph_required=True, scope=scope),
+                    scope_files=files, vulnerabilities=[x.__dict__ for x in objects], language=lang)
+        self.parts.append((lang, dict(code=1001, result=data), None))
+        persist_results(self.pk, self.target, objects, None, batch_key=graph_batch_key(lang),
                         source_files=self.files, sources=self.ctx.source_index(self.files, files))
         commit_batch(batch, [])
         return graph
@@ -64,6 +70,71 @@ class PublicationTests(TestCase):
     def finish(self):
         record_receipt(self.doc, aggregate_receipts(self.parts, 3, 3, self.target), self.target)
         commit_batch(self.master, [])
+
+    def test_archive(self):
+        import json
+        import tarfile
+        from core.import_export import export_project
+        from web.graph_publication import current
+        from web.task_results import task_rows
+        from web.index.models import ScanResultTask
+        from web.api.views import GraphLoadApiView
+        from django.test import RequestFactory
+        from types import SimpleNamespace
+        from web.api import graph_session_manager as manager
+        self.part('php', result=True)
+        self.part('python')
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.task.refresh_from_db()
+        version = current(self.pk)
+        request = RequestFactory().post('/books/', {'scan_id': self.pk})
+        request.user = SimpleNamespace(is_authenticated=True)
+        self.addCleanup(manager._release_all)
+        for _ in range(2):
+            response = GraphLoadApiView.as_view()(request)
+            self.assertEqual(json.loads(response.content)['generation'], version.pk)
+        archive = export_project(self.task.project_id, str(self.root))
+        with tarfile.open(archive) as tar:
+            data = json.load(tar.extractfile('db/publications.json'))[str(self.pk)]
+            self.assertEqual(data['publication_id'], version.pk)
+            folder = self.root/'read'
+            folder.mkdir()
+            for name in ('graph.pkz','meta.json'):
+                (folder/name).write_bytes(tar.extractfile(f'workspace/{self.pk}/{name}').read())
+            graph = AstGraphIO(str(folder)).load()
+            self.assertEqual(graph['applicable_files'], 2)
+            with manager.borrow(self.pk) as session:
+                self.assertEqual(graph.get_edgelist(), session.graph.get_edgelist())
+                self.assertEqual(graph['shard_attributes'], session.graph['shard_attributes'])
+        ScanResultTask.objects.filter(pk=data['proof'][0]['result_id']).update(result_type='后来',scan_task_id=654)
+        self.assertEqual(task_rows(self.task)[0]['result_type'], '书目'+self.attempt)
+        Path(version.directory,'graph.pkz').write_bytes(b'bad')
+        self.assertIsNone(manager.get_session(self.pk))
+        self.assertIn(self.pk, manager.session_info()['errors'])
+
+    def test_rollback(self):
+        from web import graph_publication as pub
+        from web.index.models import ScanResultTask
+        self.part('php', result=True)
+        self.part('python')
+        self.finish()
+        call = pub.commit
+        def fail(*args):
+            call(*args)
+            raise RuntimeError('故障')
+        with patch.object(pub,'commit',fail), self.assertRaises(RuntimeError):
+            settle_success(self.pk,self.attempt)
+        self.assertIsNone(pub.current(self.pk))
+        self.assertFalse(ScanResultTask.objects.exists())
+        with self.captureOnCommitCallbacks(execute=True), patch.object(pub,'register_index',side_effect=OSError):
+            self.assertTrue(settle_success(self.pk,self.attempt).ok)
+        version = pub.current(self.pk)
+        self.assertEqual(pub.resolve(self.pk)[1],version.pk)
+        self.assertFalse(settle_success(self.pk,self.attempt).ok)
+        self.assertEqual(ScanResultTask.objects.count(),1)
+        pub.register_index(version)
+        pub.register_index(version)
 
     def test_private(self):
         self.assertIsNone(pipeline.graph_build_issue(self.part('python')))
@@ -198,3 +269,113 @@ class LeaseTests(TestCase):
                 resume.set()
             self.assertEqual(future.result(), (None, 'released'))
             self.assertIsNone(self.m.get_session(809))
+
+    def test_processes(self):
+        import sys
+        import subprocess
+        result = subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c',
+            SETUP + "\nfrom tests.test_publications import publish_books\npublish_books()",
+            str(self.root_db())], check=True, timeout=100)
+
+    def root_db(self):
+        return Path(mkdtemp())/'books.sqlite3'
+
+
+SETUP = """
+import django, sys, json
+from django.conf import settings
+settings.DATABASES['default']['NAME'] = sys.argv[1]
+django.setup()
+"""
+
+OBSERVER = """
+from web.graph_publication import current, resolve, snapshot, index
+from web.index.models import ScanTask
+from core.graph.graph_io import AstGraphIO
+from core.graph import workspace
+from web.task_results import task_rows
+for line in sys.stdin:
+    pk, store = json.loads(line)
+    workspace.WORKSPACE_ROOT = store
+    v = current(pk)
+    out = None
+    if v:
+        plan = index(v)
+        path, key, langs = resolve(pk)
+        g = AstGraphIO(path).load()
+        detail = snapshot(v)
+        rows = task_rows(ScanTask.objects.get(pk=pk))
+        assert len(rows)==len(detail['proof'])==1
+        assert rows[0]['id']==detail['proof'][0]['result_id']
+        assert rows[0]['result_type']=='书目'+v.execution_attempt
+        out = [key, v.execution_attempt, v.manifest_id, plan['digest'], plan['parts'],
+               sorted(n['name'] for n in g.vs if n['label']=='function'),
+               sorted((e.source,e.target,e['label']) for e in g.es), g['applicable_files'],
+               rows[0]['id'], rows[0]['result_type']]
+    print(json.dumps(out),flush=True)
+"""
+
+
+def publish_books():
+    import sys
+    import json
+    import subprocess
+    from django.core.management import call_command
+    from web import graph_publication as pub
+    call_command('migrate', interactive=False, verbosity=0)
+    with subprocess.Popen([sys.executable, '-B','-X','utf8','-c', SETUP+OBSERVER, sys.argv[1]],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf8') as child:
+        try:
+            for order in [('python','php'),('php','python')]:
+                case = PublicationTests()
+                case.setUp()
+                try:
+                    expected = None
+
+                    def check(label, version=None):
+                        child.stdin.write(json.dumps([case.pk, workspace.WORKSPACE_ROOT])+'\n')
+                        child.stdin.flush()
+                        seen = json.loads(child.stdout.readline())
+                        print(label, case.attempt, json.dumps(seen, ensure_ascii=False), flush=True)
+                        if not version:
+                            assert seen == expected
+                        else:
+                            assert seen[:3]==[version.pk,case.attempt,case.doc.manifest_id]
+                            assert seen[5]==sorted(names) and seen[7]==2
+                        return seen
+
+                    def barrier(fn, label):
+                        def wrapped(*args):
+                            value = fn(*args)
+                            check(label)
+                            return value
+                        return wrapped
+
+                    observed = []
+                    def registered(v):
+                        observed.append(check('提交后登记前', v))
+                        pub_index(v)
+                    pub_index = pub.register_index
+                    for edition in (1,2):
+                        if edition==2:
+                            ScanTask.objects.filter(pk=case.pk).update(is_finished=3, started_at=None)
+                            (case.root/'book.py').write_text('def second():return 2')
+                            (case.root/'card.php').write_text('<?php function nextprice(){return 7;}')
+                            case.start()
+                        names = ['title','price'] if edition==1 else ['second','nextprice']
+                        case.part(order[0], result=True)
+                        check('首片')
+                        case.part(order[1])
+                        case.finish()
+                        with patch.object(pub,'prepare',barrier(pub.prepare,'封存')), \
+                             patch.object(pub,'commit',barrier(pub.commit,'事务内')), \
+                             patch.object(pub,'register_index',registered):
+                            assert settle_success(case.pk,case.attempt).ok
+                        expected = observed[-1]
+                        check('登记后')
+                finally:
+                    case.doCleanups()
+                    Project.objects.filter(pk=case.task.project_id).update(project_hash='done'+str(case.pk))
+        finally:
+            child.stdin.close()
+            assert child.wait(10)==0
