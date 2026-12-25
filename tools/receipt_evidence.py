@@ -7,9 +7,9 @@ from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .input_manifest import alias_index, fingerprint, location, file_key
+    from .input_manifest import alias_index, applicable, fingerprint, location, file_key
 else:
-    from input_manifest import alias_index, fingerprint, location, file_key
+    from input_manifest import alias_index, applicable, fingerprint, location, file_key
 
 
 HEADER = ('target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_path',
@@ -220,6 +220,8 @@ def prepare(snapshot, tasks):
                             not record['version'] or record['reason'] or record['version'] != fact.get('digest')):
                         reasons.append('scope_version')
                     mapped[key] = fact
+                if mapped.keys() != applicable(doc, part['language']):
+                    reasons.append('scope_members')
                 part['scope_files'] = {part['language']+'/'+k:v for k,v in mapped.items()}
         except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, csv.Error) as exc:
             reasons.append(str(exc) or '交付冲突')

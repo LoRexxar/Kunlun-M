@@ -107,10 +107,25 @@ def persist_results(
         attempt = current_execution_attempt(task_id)
         if attempt:
             registered = TaskInputManifest.objects.filter(
-                task_id=task_id, execution_attempt=attempt).values_list('manifest_id', flat=True).first()
-            if registered and (getattr(sources, 'manifest_id', None) != registered
-                               or not sources.matches(target, source_files)):
-                raise BatchConflict('暂存结果来源与执行清单不符')
+                task_id=task_id, execution_attempt=attempt).first()
+            if registered:
+                import json
+                from tools.input_manifest import alias_index, applicable, language_key
+                from web.write_batches import graph_batch_key
+                doc = json.loads(registered.document)
+                lang = next((name for name in doc['plan'] if graph_batch_key(name) == batch_key), None)
+                if (not lang or getattr(sources, 'manifest_id', None) != registered.manifest_id
+                        or not sources.matches(target, source_files)):
+                    raise BatchConflict('暂存结果来源与执行清单不符')
+                index = alias_index(doc)
+                members = applicable(doc, lang)
+                for row in findings:
+                    key = index.get(row.file_path)
+                    source = sources.entries.get(row.file_path)
+                    if (key not in members or not source or language_key(row.language) != language_key(lang)
+                            or doc['files'][key]['version'] != source.raw_digest
+                            or doc['files'][key]['reason']):
+                        raise BatchConflict('结果文件或版本不属于冻结分片')
 
     def prepare():
         positions = locate()

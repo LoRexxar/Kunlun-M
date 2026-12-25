@@ -228,12 +228,20 @@ class ParseContext:
             return None
         return self.source_index(files)
 
+    def bind_input(self, doc):
+        from tools.input_manifest import alias_index
+        self.manifest_id = doc['manifest_id']
+        self._frozen_names = alias_index(doc)
+
     def source_index(self, files, evidence=None):
         """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
         from tools.input_manifest import aliases
         index = {}
+        manifest_id = getattr(self, 'manifest_id', None)
         for _, group in files or ():
             for name in group.get('list', ()):
+                if manifest_id and not self._frozen_names.get(os.fspath(name)):
+                    manifest_id = None
                 path = self.resolve(self.target, name)
                 key = self._identity(path)[0]
                 physical = self._canonical.get(key, path)
@@ -248,7 +256,7 @@ class ParseContext:
                             index[alias] = None
         from types import MappingProxyType
         return SourceIndex(self._build, self._target_key, _manifest_names(files), MappingProxyType(index),
-                           getattr(self, "manifest_id", None))
+                           manifest_id)
 
     def __enter__(self):
         self._source_token = _active_source.set(ref(self))

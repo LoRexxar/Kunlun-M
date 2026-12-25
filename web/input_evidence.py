@@ -30,7 +30,7 @@ def register_input(pk, project, context, files, derived=None):
                           document=json.dumps(doc, ensure_ascii=False, sort_keys=True)))
         if row.manifest_id != doc['manifest_id'] or json.loads(row.document) != doc:
             raise BatchConflict('本次输入清单已冻结')
-    context.manifest_id = row.manifest_id
+    context.bind_input(doc)
     return row
 
 

@@ -5,6 +5,43 @@ import os
 import re
 
 
+_CODE_EXT_MAP = {
+    "php": {".php", ".php3", ".php4", ".php5", ".php7", ".pht", ".phs", ".phtml", ".inc"},
+    "java": {".java"},
+    "javascript": {".js"},
+    "typescript": {".ts", ".tsx"},
+    "python": {".py"},
+    "go": {".go"},
+    "c": {".c", ".h"},
+    "cpp": {".cpp", ".cc", ".cxx", ".hpp"},
+    "ruby": {".rb"},
+    "rust": {".rs"},
+    "csharp": {".cs"},
+    "kotlin": {".kt", ".kts"},
+    "lua": {".lua"},
+}
+
+# Language aliases: user-facing name → internal normalizer name
+_LANG_ALIASES = {
+    "js": "javascript",
+    "ts": "typescript",
+    "py": "python",
+    "rb": "ruby",
+    "cs": "csharp",
+    "kt": "kotlin",
+}
+
+def language_key(name):
+    key = name.strip().casefold()
+    return _LANG_ALIASES.get(key, key)
+
+
+def applicable(doc, language):
+    extensions = _CODE_EXT_MAP.get(language_key(language), ())
+    return {key for key, rec in doc['files'].items()
+            if os.path.splitext(rec['path'])[1].lower() in extensions}
+
+
 def fingerprint(kind, value):
     data = json.dumps([1, kind, value], sort_keys=True, ensure_ascii=False,
                       allow_nan=False, separators=(',', ':'))

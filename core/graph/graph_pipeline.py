@@ -105,35 +105,11 @@ def _try_get_normalizer(language: str):
 # 含 CVE-2026-111215 的 exec sink interfaces.inc:3379）、phpMyAdmin libraries 等
 # 都用它；不在扩展集内 = 文件发现层静默丢弃整个库。但 .inc 也被模板系统用作
 # HTML 片段（phplist ui/*/footer.inc），故配套内容甄别（见 _INC_PHP_OPEN_RE）。
-_CODE_EXT_MAP = {
-    "php": {".php", ".php3", ".php4", ".php5", ".php7", ".pht", ".phs", ".phtml", ".inc"},
-    "java": {".java"},
-    "javascript": {".js"},
-    "typescript": {".ts", ".tsx"},
-    "python": {".py"},
-    "go": {".go"},
-    "c": {".c", ".h"},
-    "cpp": {".cpp", ".cc", ".cxx", ".hpp"},
-    "ruby": {".rb"},
-    "rust": {".rs"},
-    "csharp": {".cs"},
-    "kotlin": {".kt", ".kts"},
-    "lua": {".lua"},
-}
+from tools.input_manifest import _CODE_EXT_MAP, _LANG_ALIASES
 
 # Fix 120: .inc 内容甄别——仅 PHP 开标签（<?php / <?= / <?，容忍 BOM 与前导空白）
 # 开头的 .inc 才按 PHP 收录；HTML 模板片段 .inc 跳过（skipped_special）。
 _INC_PHP_OPEN_RE = re.compile(r"^(?:\ufeff|\s)*<\?")
-
-# Language aliases: user-facing name → internal normalizer name
-_LANG_ALIASES = {
-    "js": "javascript",
-    "ts": "typescript",
-    "py": "python",
-    "rb": "ruby",
-    "cs": "csharp",
-    "kt": "kotlin",
-}
 
 _MAX_GRAPH_FILE_SIZE = 512 * 1024
 
