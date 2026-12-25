@@ -134,6 +134,74 @@ class AstGraphIO:
             parts = conn.execute('SELECT scope,digest,directory FROM parts ORDER BY scope').fetchall()
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
+    @staticmethod
+    def merge(parts, doc=None):
+        """按语种收合已证明相同的文件根，保留每个处理单元的原始统计。"""
+        import igraph as ig
+        from tools.input_manifest import alias_index
+        aliases = alias_index(doc) if doc else {}
+        paths, metadata = {}, {}
+        graphs = [parts[k] for k in sorted(parts)]
+        merged = ig.disjoint_union(graphs)
+        for name in merged.attributes():
+            del merged[name]
+        # 仅收合同一物理文件的语法根，保留所有有向边、平行边和自环。
+        seen, mapping, offset = {}, [], 0
+        semantic_roots = {}
+        for scope, part in sorted(parts.items()):
+            roots = part['file_nodes'] if 'file_nodes' in part.attributes() else {}
+            for index in range(part.vcount()):
+                path = roots.get(index)
+                if path is not None and doc:
+                    key = aliases.get(path)
+                    if not key:
+                        raise ValueError('根不属于清单')
+                    paths[key] = path
+                    path = key
+                if path is not None and part.vs[index]['label'] == 'file':
+                    semantic_roots[path] = part.vs[index].attributes()
+                if path is not None and path in seen:
+                    mapping.append(seen[path])
+                else:
+                    if path is not None:
+                        seen[path] = offset
+                    mapping.append(offset)
+                    offset += 1
+            metadata[scope] = {k: part[k] for k in part.attributes()}
+            metadata[scope]['file_nodes'] = {mapping[len(mapping)-part.vcount()+i]: p for i,p in roots.items()}
+        if offset != merged.vcount():
+            merged.contract_vertices(mapping, combine_attrs='first')
+            # 非所属分片中的目录占位不能覆盖源码根的语种及属性。
+            for path, attrs in semantic_roots.items():
+                merged.vs[seen[path]].update_attributes(attrs)
+        merged['file_nodes'] = {idx: paths.get(path, path) for path, idx in seen.items()}
+        merged['shard_attributes'] = metadata
+        merged['directory_files'] = len(doc['files']) if doc else len(seen)
+        records = list(metadata.values())
+        for key in ('applicable_files', 'incomplete_files'):
+            if all(type(r.get(key)) is int and r[key] >= 0 for r in records):
+                merged[key] = sum(r[key] for r in records)
+        for key in ('structure_version', 'input_snapshot_version', 'ordered_manifest', 'php_output_version'):
+            values = [r[key] for r in records if key in r]
+            if values and all(x == values[0] for x in values) and (
+                    key != 'structure_version' or len(values) == len(records)):
+                merged[key] = values[0]
+        if all('structure_errors' in r for r in records):
+            merged['structure_errors'] = [v for r in records for v in r['structure_errors']]
+        merged['edges_complete'] = all(r.get('edges_complete') is True for r in records)
+        for key in ('delivery_failed_files', 'php_incomplete_files'):
+            if any(key in r for r in records):
+                merged[key] = sum(r.get(key, 0) for r in records)
+        for key in ('build_versions', 'parser_identity'):
+            if any(key in r for r in records):
+                merged[key] = {k: v for r in records for k, v in r.get(key, {}).items()}
+        if all('scope_evidence' in r for r in records):
+            scopes = [r['scope_evidence'] for r in records]
+            merged['scope_evidence'] = dict(
+                {k: sum(x[k] for x in scopes) for k in ('candidate','selected','skipped','success','failed','directory')},
+                files=[item for x in scopes for item in x['files']])
+        return merged
+
     def load(self) -> "igraph.Graph | None":  # type: ignore[name-defined]
         """从文件加载图。
 
@@ -150,9 +218,9 @@ class AstGraphIO:
         if os.path.isfile(self.index_path):
             import igraph as ig
             with sqlite3.connect(self.index_path) as conn:
-                rows = conn.execute("SELECT directory FROM parts ORDER BY rowid").fetchall()
+                rows = conn.execute("SELECT scope,directory FROM parts ORDER BY scope").fetchall()
             graphs = []
-            for (directory,) in rows:
+            for scope, directory in rows:
                 graph = AstGraphIO(os.path.join(self.graph_dir, directory)).load()
                 if graph is None:
                     return None
@@ -161,30 +229,7 @@ class AstGraphIO:
                 return None
             if len(graphs) == 1:
                 return graphs[0]
-            merged = ig.disjoint_union(graphs)
-            # 仅收合同一物理文件的语法根，保留所有有向边、平行边和自环。
-            seen, mapping, offset = {}, [], 0
-            semantic_roots = {}
-            for part in graphs:
-                roots = part['file_nodes'] if 'file_nodes' in part.attributes() else {}
-                for index in range(part.vcount()):
-                    path = roots.get(index)
-                    if path is not None and part.vs[index]['label'] == 'file':
-                        semantic_roots[path] = part.vs[index].attributes()
-                    if path is not None and path in seen:
-                        mapping.append(seen[path])
-                    else:
-                        if path is not None:
-                            seen[path] = offset
-                        mapping.append(offset)
-                        offset += 1
-            if offset != merged.vcount():
-                merged.contract_vertices(mapping, combine_attrs='first')
-                # 非所属分片中的目录占位不能覆盖源码根的语种及属性。
-                for path, attrs in semantic_roots.items():
-                    merged.vs[seen[path]].update_attributes(attrs)
-            merged['file_nodes'] = {idx: path for path, idx in seen.items()}
-            return merged
+            return self.merge(dict(zip([scope for scope, _ in rows], graphs)))
 
         if not self.exists():
             return None

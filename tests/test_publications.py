@@ -55,6 +55,9 @@ class PublicationTests(TestCase):
         data = dict(coverage=dict(complete=True, graph_required=True, scope=scope),
                     scope_files=files, vulnerabilities=[], language=lang)
         self.parts.append((lang, dict(code=1001, result=data), None))
+        from web.result_occurrences import persist_results
+        persist_results(self.pk, self.target, [], None, batch_key=graph_batch_key(lang),
+                        source_files=self.files, sources=self.ctx.source_index(self.files, files))
         commit_batch(batch, [])
         return graph
 

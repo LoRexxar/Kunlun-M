@@ -192,7 +192,8 @@ def prepare(pk, attempt):
         io = AstGraphIO(str(path))
         io.save(graph)
         plan['graph'] = checksum(io.graph_path)
-        if io.load() is None:
+        from core.graph.graph_pipeline import graph_build_issue
+        if graph_build_issue(io.load()):
             raise BatchConflict('整图回读失败')
     file = path/'publication.json'
     file.write_text(encode(plan), encoding='utf8')
