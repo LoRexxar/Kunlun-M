@@ -687,3 +687,76 @@ def test_unpack_receiver(tmp_path, target, method, receiver):
     assert [[(s.origin, t) for s, t in r.pairs] for r in results] == [
         [], [('receiver', ids[0]), ('argument', ids[1])],
         [('receiver', ids[0]), ('argument', ids[1]), ('default', ids[2])]]
+
+
+@pytest.mark.parametrize('signature,arguments,status,expected', [
+    ('sku, qty', '*rows, **{"sku":8}', 'invalid', []),
+    ('sku, qty', '*rows, **{**{**{"sku":8}}}', 'invalid', []),
+    ('sku, qty', '*rows, **{**{"qty":8}}', 'unknown', []),
+    ('sku, qty', '*rows, **{**{"sku":8}, **opts}', 'unknown', []),
+    ('sku, qty', '*rows, **{**{"sku":8}, **opts}, sku=3', 'invalid', []),
+    ('sku, qty', '*rows, **{**opts, **{"sku":8}}, sku=3', 'invalid', []),
+    ('sku, qty', '**{**{"sku":8, "qty":5}}, **{"sku":3}', 'invalid', []),
+    ('*, qty', '**{**{**{}}}', 'invalid', []),
+    ('*, qty=None', '**{**{}}', 'bound', [('qty', None, None, 'None')]),
+    ('*, qty', '**{**{"qty":14}}', 'bound', [('qty', 0, 'qty', '14')]),
+    ('sku, /, **extras', '9, **{**{"sku":14}}', 'bound',
+     [('sku', 0, None, '9'), ('extras', 1, 'sku', '14')]),
+    ('sku, /', '*rows, **{**{"sku":14}}, **opts', 'invalid', []),
+    ('**extras', '**{**{**{3:14}}, **opts}', 'invalid', []),
+    ('**extras', '**{**opts, **{None:14}}', 'invalid', []),
+    ('**extras', '**{**{"sku":14}, **opts}', 'unknown', []),
+    ('**extras', '**{**opts, **{"sku":14}}', 'unknown', []),
+    ('**extras', '**{**{"sku":14, "qty":12}, "sku":15}', 'bound',
+     [('extras', 0, 'sku', '15'), ('extras', 0, 'qty', '12')]),
+    ('**extras', '**{"sku":15, **{**{"qty":12, "sku":14}}}', 'bound',
+     [('extras', 0, 'sku', '14'), ('extras', 0, 'qty', '12')]),
+    ('sku', '{**{3:14}}', 'bound', [('sku', 0, None, '{**{3:14}}')]),
+])
+def test_nested_keyword_sources(tmp_path, signature, arguments, status, expected):
+    import ast
+    from core.graph.normalizers.python.declarations import binding, bind_call, receiver_kinds
+    from core.graph.semantic_view import python_parameters
+    source = f"""class Book:
+    def show(self): pass
+current = Book
+def record({signature}):
+    global current
+    current = Book()
+record({arguments})
+current.show()
+"""
+    tree = ast.parse(source)
+    observed = receiver_kinds(tree)[tree.body[-1].value]
+    assert observed == ('class' if status == 'invalid' else 'instance')
+    (tmp_path/'card.py').write_text(source)
+    files = [('.py', dict(list=['card.py']))]
+    graph = build(tmp_path, files, 'python', 996)
+    digest = p.scan_input_digest(str(tmp_path), files)
+    for step in range(3):
+        if step:
+            graph, info = p.load_cached_graph(str(tmp_path), 'python', digest)
+            assert info['scan_id'] == 996
+        fn, = graph.vs.select(label='function', name='record')
+        call, = graph.vs.select(label='operator', name='record')
+        ids = python_parameters(graph, fn.index).ids
+        result = binding(graph, call.index, ids)
+        assert result.status == bind_call(graph, call.index, ids)[0] == status
+        assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == observed
+        assert len(result.pairs) == len(expected)
+        for (s, target), (name, arg, member, text) in zip(result.pairs, expected, strict=True):
+            assert (graph.vs[target]['name'], s.argument, s.member) == (name, arg, member)
+            if s.origin == 'argument':
+                line, start, end_line, end = s.span
+                assert line == end_line == 7
+                assert source.splitlines()[6][start:end] == text
+                if member is not None:
+                    assert graph.vs[s.node]['name'] == text
+                else:
+                    from core.graph.semantic_view import python_arguments
+                    assert python_arguments(graph, call.index).items[arg].root_id == s.node
+                assert len(graph.es.select(_source=s.node, _target=target, label='dfg')) == 1
+            else:
+                assert s.origin == 'default' and graph.vs[s.node]['name'] == text
+        if status != 'bound':
+            assert not [e for e in graph.es if e['label'] == 'dfg' and e.target in ids]
