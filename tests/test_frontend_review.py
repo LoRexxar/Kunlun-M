@@ -906,3 +906,49 @@ def test_distinct_returned_callback(tmp_path, which):
     else:
         assert rows == [('bound', {0: 'self', 1: 'title'})]
         assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
+
+
+@pytest.mark.parametrize('identity, expected', [
+    ('mirror=lambda obj:obj', 'instance'),
+    ('def mirror(obj):return obj', 'instance'),
+    ('def mirror(obj):return other(obj)', 'unknown'),
+    ('def mirror(obj):touch();return obj', 'unknown'),
+])
+def test_identity_proof(tmp_path, identity, expected):
+    text = identity + '\nclass Book:\n @mirror\n def show(this,title=0):return title\nBook().show(47)'
+    graph = build(tmp_path, text)[0]
+    method, rows, edges = bindings(graph)
+    assert method == expected
+    if expected == 'instance':
+        assert (rows, edges) == ([('bound', {0: 'title'})], [('47', 'title')])
+    else:
+        assert (rows, edges) == ([('unknown', {})], [])
+
+
+@pytest.mark.parametrize('body, expected', [
+    ('def choose(b):\n if b:take()\n else:take()\nchoose(flag)', 'instance'),
+    ('def choose(b):\n if b:return\n take()\nchoose(flag)', 'unknown'),
+    ('def choose(b):\n if b:take();return\n take()\nchoose(flag)', 'instance'),
+    ('def choose(b):\n if b:take()\n else:pass\nchoose(flag)', 'unknown'),
+    ('def go(cb=take):cb()\ngo()', 'instance'),
+    ('def go(cb=take):cb()\ngo(noop)', 'class'),
+    ('def go():\n for x in []:take()\ngo()', 'class'),
+    ('[take() for x in []]', 'class'),
+    ('def later():\n take()\n yield 1\nlater()', 'class'),
+    ('def make(cb):\n def run():cb()\n return run\na=make(noop)\nb=make(take)\na()\nb()', 'instance'),
+    ('def make(cb):\n def run():cb()\n return run\na=make(noop)\nb=make(take)\na()', 'class'),
+])
+def test_receiver_exit_proof(tmp_path, body, expected):
+    text = WRITER + 'def noop():pass\n' + body
+    graph = build(tmp_path, text + ('\nR.show(Book(),47)' if expected == 'class' else '\nR.show(47)'))[0]
+    assert graph.vs.find(label='operator', name='show')['receiver_kind'] == expected
+    method, rows, edges = bindings(graph)
+    assert method == 'instance'
+    if expected == 'unknown':
+        assert (rows, edges) == ([('unknown', {})], [])
+    elif expected == 'class':
+        assert rows == [('bound', {0: 'self', 1: 'title'})]
+        assert sorted(edges) == [('47', 'title'), ('Book', 'self')]
+    else:
+        assert (rows, edges) == ([('bound', {0: 'title'})], [('47', 'title')])
+
