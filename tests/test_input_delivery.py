@@ -653,3 +653,12 @@ class DeliveryTests(TestCase):
                     self.assertNotIn('attribute', str(item['理由']))
                     if lost:
                         self.assertIn('missing_csv', item['理由'])
+
+    def test_missing_and_null_coverage(self):
+        for fields, code, state in [({}, 1001, 'unknown'), ({'coverage':None}, 1002, 'incomplete'),
+                                    ({'coverage':[]}, 1002, 'incomplete')]:
+            with self.subTest(fields=fields):
+                data = dict(code=1001, result=dict(vulnerabilities=[], **fields))
+                receipt = aggregate_receipts([('python', data, None)], 0, 0, '')
+                self.assertEqual(receipt['code'], code)
+                self.assertEqual(receipt['result']['coverage']['coverage_state'], state)
