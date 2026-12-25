@@ -41,6 +41,15 @@ def record_receipt(row, receipt, target, positions=()):
     if not attempt or attempt != row.execution_attempt:
         raise BatchConflict('回执归属不符')
     from tools.receipt_evidence import position_errors
+    from tools.input_manifest import alias_index, applicable
+    doc = json.loads(row.document)
+    aliases = alias_index(doc)
+    for part in receipt['result']['coverage']['shards']:
+        files = part.get('scope_files')
+        if part.get('complete') and isinstance(files, dict):
+            members = {aliases.get(name) for name in files}
+            if len(members) != len(files) or members != applicable(doc, part['language']):
+                raise BatchConflict('scope_members: '+part['language'])
     bound = []
     for position in positions:
         entry = dict(position)

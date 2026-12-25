@@ -267,7 +267,7 @@ class ParseContext:
         self.close()
 
     def close(self):
-        self._manifest = None
+        self._manifest = self.manifest_id = self._frozen_names = None
         self._paths.clear()
         self._canonical.clear()
         self._identities.clear()
