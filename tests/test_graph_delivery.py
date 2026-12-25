@@ -667,3 +667,23 @@ R.show(31)
         if status != 'bound':
             assert result.reason and bind_call(g, op.index, ids) == (status, {})
             assert not [e for e in g.es if e['label'] == 'dfg' and e.target in ids]
+
+
+@pytest.mark.parametrize('target,method,receiver', [
+    ('Book', '__init__', True), ('Book().edit', 'edit', None),
+])
+def test_unpack_receiver(tmp_path, target, method, receiver):
+    from core.graph.normalizers.python.declarations import binding
+    from core.graph.semantic_view import python_parameters
+    (tmp_path/'card.py').write_text(
+        f'class Book:\n def {method}(owner, price, /, *, note=None): pass\n'
+        f'{target}(**opts)\n{target}(4, **opts)\n{target}(*(4,))\n')
+    g = build(tmp_path, [('.py', dict(list=['card.py']))], 'python')
+    fn, = g.vs.select(label='function', name=method)
+    ids = python_parameters(g, fn.index).ids
+    calls = g.vs.select(label='operator', name='Book' if receiver else 'edit')
+    results = [binding(g, op.index, ids, receiver=receiver) for op in calls]
+    assert [r.status for r in results] == ['invalid', 'unknown', 'bound']
+    assert [[(s.origin, t) for s, t in r.pairs] for r in results] == [
+        [], [('receiver', ids[0]), ('argument', ids[1])],
+        [('receiver', ids[0]), ('argument', ids[1]), ('default', ids[2])]]

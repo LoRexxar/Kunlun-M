@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 26,  # 字典展开非字符串键凭据
+    "python": 27,  # 位置可行区间、展开键凭据及回放写回
     "go": 1,
     "c": 1,
     "cpp": 1,

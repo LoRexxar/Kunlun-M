@@ -2632,8 +2632,16 @@ class Normalizer:
             isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys)
         invalid_key = isinstance(node, ast.Dict) and any(
             isinstance(k, ast.Constant) and not isinstance(k.value, str) for k in node.keys)
-        if mapping or invalid_key:
-            proof = {'mapping_invalid': 'non_string_key'} if invalid_key else {'mapping_count': len(node.keys)}
+        required = ([k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
+                    if isinstance(node, ast.Dict) and not mapping else [])
+        if mapping or invalid_key or required:
+            if invalid_key:
+                proof = {'mapping_invalid': 'non_string_key'}
+            elif required:
+                # 后续展开可能改写值，但已有字符串键仍然存在。
+                proof = {'mapping_required': json.dumps(required)}
+            else:
+                proof = {'mapping_count': len(node.keys)}
             pos = add_node({"label": NodeLabel.CONST.value, "name": name, "language": self.language,
                             "lineno": lineno, "end_lineno": end_lineno,
                             "attrs": {"type": ConstType.CONSTANT.value, **proof}})

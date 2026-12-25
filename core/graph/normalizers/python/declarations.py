@@ -137,6 +137,45 @@ class _Writes(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _unpack_conflict(signature, defaults, minimum, unknown_pos, named, unknown_keys):
+    """位置实参数必须是连续前缀。求合法长度区间，不推断未知项的来源。"""
+    keys = named.keys()
+    lower = minimum
+    upper = None if unknown_pos else minimum
+    allowed = set()
+    varargs = kwargs = missing_keyword = False
+    count = 0
+    for name, kind in signature:
+        if kind == 'VAR_POSITIONAL':
+            varargs = True
+            continue
+        if kind == 'VAR_KEYWORD':
+            kwargs = True
+            continue
+        positional_only = kind == 'POSITIONAL_ONLY'
+        if not positional_only:
+            allowed.add(name)
+        if kind == 'KEYWORD_ONLY':
+            if name not in defaults and name not in keys and not unknown_keys:
+                missing_keyword = True
+            continue
+        if not positional_only and name in keys:
+            # 给第 i 槽具名传值后，任何位置来源都不能跨过它。
+            upper = count if upper is None else min(upper, count)
+        elif name not in defaults and (positional_only or not unknown_keys):
+            lower = max(lower, count + 1)
+        count += 1
+    if not varargs:
+        upper = count if upper is None else min(upper, count)
+    if (not kwargs and keys - allowed) or (upper is not None and minimum > upper):
+        return 'explicit_conflict'
+    if missing_keyword:
+        return 'missing_keyword_only'
+    if upper is not None and lower > upper:
+        return 'position_interval'
+    return None
+
+
 def _match(signature, args, named, defaults):
     """语法回放和图读取共用的确定参数绑定。值可为抽象对象或来源记录。"""
     options = dict(named or {})
@@ -350,13 +389,15 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 else:
                     self.visit(key)
                     self.visit(expr)
-                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    if isinstance(key, ast.Constant):
                         segment = {key.value: self.kind(expr)}
                     else:
                         segment = {spread: ambiguous}
-                # 字典内部允许后写覆盖，未知键可能替换此前任一值。
+                # 后续未知键能覆盖此前的值，但无法消除已经存在的键。
                 if spread in segment:
-                    values.clear()
+                    for name in values:
+                        if name is not spread:
+                            values[name] = merge([values[name], ambiguous])
                 values.update(segment)
             self.results[node] = ('options', tuple(values.items()))
 
@@ -422,20 +463,21 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             # 只用确定的前缀和具名项覆盖默认值。未知长度之后的项可能
             # 位移，关键字展开不能覆盖仅限位置或已显式提供的形参。
             sig = callee.node.args
+            signature = [(p.arg.arg, p.kind) for p in declarations(sig)]
             if spread not in args and spread not in (named or {}):
-                return _match(((p.arg.arg, p.kind) for p in declarations(sig)),
-                              args, named, callee.defaults)
+                return _match(signature, args, named, callee.defaults)
             params = sig.posonlyargs + sig.args
             prefix = args.index(spread) if spread in args else len(args)
             options = dict(named or {})
             unknown_keys = options.pop(spread, None) is not None
+            if _unpack_conflict(signature, callee.defaults, len(args) - args.count(spread),
+                                prefix < len(args), options, unknown_keys):
+                return None
             bound = {}
             for i, param in enumerate(params + sig.kwonlyargs):
                 name = param.arg
                 keyword = i >= len(sig.posonlyargs)
                 if i < len(params) and i < prefix:
-                    if keyword and name in options:
-                        return None
                     bound[name] = args[i]
                 elif keyword and name in options:
                     bound[name] = options.pop(name)
@@ -449,14 +491,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     return None
             if sig.vararg:
                 bound[sig.vararg.arg] = ('items', tuple(args[min(prefix, len(params)):]))
-            elif len(args) - args.count(spread) > len(params):
-                return None
             if sig.kwarg:
                 if unknown_keys:
                     options[spread] = ambiguous
                 bound[sig.kwarg.arg] = ('options', tuple(options.items()))
-            elif options:
-                return None
             return bound
 
         def visit_Return(self, node):
@@ -476,6 +514,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         def apply_effects(self, callee, args=(), named=None, *, consuming=False):
             nonlocal cycles, uncertain_calls
+            if named and any(k is not spread and not isinstance(k, str) for k in named):
+                return 'unknown'
             if callee is ambiguous:
                 # 调用者可把本地闭包交给模块函数。仅追溯可见回调的实际
                 # 外写槽位，既不按调用点同名变量猜所有者，也不缓存这种结果。
@@ -974,23 +1014,38 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
                 return Binding('unknown', reason='receiver')
     args = [Source(None, None, None, None, 'receiver')] if receiver else []
     named = {}
-    unknown = None
+    unknown_pos = unknown_keys = False
     minimum = len(args)
     for slot in sorted(arguments.items, key=lambda a: a.arg_index):
         source = Source(slot.root_id, slot.arg_index, None, slot.span)
         if slot.kind == 'positional':
             minimum += 1
-            if unknown != 'position':
+            if not unknown_pos:
                 args.append(source)
             continue
         if slot.kind == 'star':
-            seq = python_items(graph, slot.root_id)
-            if not seq.exact or seq.runtime_count is None:
-                unknown = 'position'
-            else:
-                minimum += len(seq.items)
-                if unknown != 'position':
-                    args.extend(Source(v.root_id, slot.arg_index, v.index, v.span) for v in seq.items)
+            # 嵌套星号只展开序列本身。未知项后仍累计可证下界，不猜成员位置。
+            pending = [slot]
+            seen = set()
+            offset = 0
+            while pending:
+                item = pending.pop()
+                if item.kind == 'star':
+                    if item.root_id in seen:
+                        return Binding('unknown', reason='invalid_member_owner')
+                    seen.add(item.root_id)
+                    seq = python_items(graph, item.root_id)
+                    if not seq.exact:
+                        if seq.kind in ('list', 'tuple') or seq.reason == 'invalid_container':
+                            return Binding('unknown', reason=seq.reason)
+                        unknown_pos = True
+                    else:
+                        pending.extend(reversed(seq.items))
+                else:
+                    minimum += 1
+                    if not unknown_pos:
+                        args.append(Source(item.root_id, slot.arg_index, offset, item.span))
+                    offset += 1
             continue
         if slot.kind == 'keyword':
             values = {slot.keyword: source}
@@ -1000,7 +1055,16 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
             if data.get('mapping_invalid') == 'non_string_key':
                 return Binding('invalid', reason='non_string_key')
             try:
-                size = int(data.get('mapping_count'))
+                if data.get('mapping_count') in ('', None):
+                    unknown_keys = True
+                    required = json.loads(data.get('mapping_required') or '[]')
+                    if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+                        raise ValueError
+                    if any(k in named for k in required):
+                        return Binding('invalid', reason='duplicate_keyword')
+                    named.update(dict.fromkeys(required))
+                    continue
+                size = int(data['mapping_count'])
                 members = {}
                 for edge in graph.vs[slot.root_id].out_edges():
                     attrs = edge.attributes()
@@ -1016,24 +1080,22 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
                     raise ValueError
                 values.update(members[i] for i in range(size))
             except (ValueError, KeyError, TypeError):
-                unknown = unknown or 'keywords'
-                continue
+                return Binding('unknown', reason='mapping')
         if named.keys() & values.keys():
             return Binding('invalid', reason='duplicate_keyword')
         named.update(values)
 
     signature = [(p.name, p.kind) for p in params]
-    if unknown:
-        # 未知包只能增加位置或关键字，不能撤销已写明的超量或重赋。
-        # 暂许所有空位缺省，最小实参集仍冲突时，不存在合法展开。
-        if _match(signature, [None] * minimum, named, dict.fromkeys(p.name for p in params)) is None:
-            return Binding('invalid', reason='explicit_conflict')
+    defaults = {p.name: Source(p.default_id, None, None, None, 'default')
+                for p in params if p.default_state != 'missing'}
+    if unknown_pos or unknown_keys:
+        conflict = _unpack_conflict(signature, defaults, minimum, unknown_pos, named, unknown_keys)
+        if conflict:
+            return Binding('invalid', reason=conflict)
         # 仅保留可定位的显式前缀。兼容读者继续不为不确定调用连边。
         fixed = [vid for vid, p in zip(parameter_ids, params)
                  if p.kind in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD')]
-        return Binding('unknown', tuple(zip(args, fixed)), unknown)
-    defaults = {p.name: Source(p.default_id, None, None, None, 'default')
-                for p in params if p.default_state != 'missing'}
+        return Binding('unknown', tuple(zip(args, fixed)), 'position' if unknown_pos else 'keywords')
     bound = _match(signature, args, named, defaults)
     if bound is None:
         return Binding('invalid', reason='signature')
