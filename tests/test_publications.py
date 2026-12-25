@@ -1130,6 +1130,51 @@ class PublicationTests(TestCase):
         with self.assertRaises(BatchConflict):
             pub.stage(self.ctx,self.pk,'php',graph,pipeline.InputDigest('bad',self.digest.catalog))
 
+    def test_history_query(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from web import graph_publication as pub
+        versions = []
+        original = pipeline.InputDigest.dependency
+
+        def lookup(lang, digest, expected, count):
+            with self.subTest(language=lang, size=len(versions), version=expected and expected.pk):
+                with CaptureQueriesContext(connection) as queries, patch.object(
+                        pipeline.InputDigest, 'dependency', autospec=True, side_effect=original) as calls:
+                    graph, info = pub.cached(self.ctx, lang, digest)
+                if expected:
+                    self.assertEqual((info['publication'], info['scan_id']), (expected.pk, self.pk))
+                    ref = pub.index(expected)['parts'][info['language']]
+                    self.assertEqual(info['ref'], ref)
+                    stored = pub.read_part(ref, info['language'])
+                    self.assertEqual(graph.get_edgelist(), stored.get_edgelist())
+                    self.assertEqual([v.attributes() for v in graph.vs], [v.attributes() for v in stored.vs])
+                else:
+                    self.assertIsNone(graph)
+                    self.assertEqual(info['reason'], 'no_record')
+                self.assertEqual(len(queries), 1)
+                self.assertEqual((calls.call_count, '"evidence"' in queries[0]['sql']), (count, False))
+
+        for i in range(12):
+            if i:
+                (self.root/'book.py').write_text(f'def title():return {i+1}')
+                self.restart()
+            versions.append((self.issue(), self.digest))
+            if not i:
+                lookup('python', self.digest, versions[0][0], 1)
+        for i in (11, 5, 0):
+            lookup('Python', versions[i][1], versions[i][0], 1)
+        lookup('java', self.digest, None, 0)
+        (self.root/'book.py').write_text('def missing():return 42')
+        with ParseContext(self.target) as context:
+            lookup('python', pipeline.scan_input_digest(self.target, self.files, context), None, 1)
+        lookup('php', self.digest, versions[-1][0], 1)
+        with patch.object(self.ctx, 'publication', (*self.ctx.publication[:3], -1)):
+            lookup('php', self.digest, None, 0)
+        pub.TaskPublication.objects.filter(pk=versions[-1][0].pk).update(index_digest='bad')
+        lookup('php', self.digest, versions[-2][0], 1)
+        lookup('python', self.digest, None, 1)
+
     def test_dependencies(self):
         from web import graph_publication as pub
         from web.input_evidence import comparison_task
