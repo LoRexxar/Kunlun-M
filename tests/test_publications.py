@@ -670,6 +670,36 @@ class PublicationTests(TestCase):
         self.assertEqual(ArchivedPublication.objects.get(task=local).source_id, version.pk)
         self.assertEqual(list(ScanResultTask.objects.filter(scan_project_id=pid).values_list('pk', flat=True)), before)
 
+    def test_missing_history(self):
+        import tarfile
+        from core import import_export as ie
+        source, version = self.book_archive()
+        Project.objects.filter(pk=self.task.project_id).update(project_hash='另一个项目')
+        for i, leaf in enumerate(('graph.pkz', 'meta.json', 'publication.json', 'db/publications.json')):
+            with self.subTest(leaf=leaf):
+                name = leaf if leaf.startswith('db/') else f'workspace/{self.pk}/{leaf}'
+                path = self.root/f'缺件{i}.tar.gz'
+                with tarfile.open(source) as src, tarfile.open(path, 'w:gz') as out:
+                    for m in src:
+                        if m.name != name:
+                            out.addfile(m, src.extractfile(m))
+                report = ie.import_project(str(path))
+                pid = report['new_project_id']
+                local = ScanTask.objects.get(project_id=pid)
+                self.assertFalse(report['complete'])
+                self.assertFalse(ie.import_project(str(path), force=True)['complete'])
+                again = ie.export_project(pid, self.target)
+                self.assertEqual(ie.preview_import_project(again)['missing_graph_files'],
+                                 [f'workspace/{local.pk}/{leaf}'])
+                self.assertTrue(ie.import_project(source, force=True)['complete'])
+                self.assertEqual(ScanTask.objects.get(project_id=pid).pk, local.pk)
+                self.assertEqual(ie.preview_import_project(ie.export_project(pid, self.target))['missing_graph_files'], [])
+                Project.objects.filter(pk=pid).update(project_hash=f'独立书架{i}')
+                second = ie.import_project(again)
+                self.assertFalse(second['complete'])
+                Project.objects.filter(pk=second['new_project_id']).update(
+                    project_hash=f'归档{i}')
+
     def test_archive(self):
         import json
         import tarfile
