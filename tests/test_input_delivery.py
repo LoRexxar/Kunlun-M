@@ -238,3 +238,53 @@ class DeliveryTests(TestCase):
                         self.assertEqual(item['匹配任务及ID'], [[task['id'],task['rows'][0]['id']]])
             self.assertEqual(results[:1], results[1:])
 
+
+    def test_evidence_boundaries(self):
+        old, task = self.produce('editions')
+        for name in ('missing_scope', 'scope_unknown', 'bool_count', 'missing_detail', 'unknown',
+                     'execution', 'mixed', 'duplicate', 'empty_position', 'wrong_version'):
+            with self.subTest(name=name):
+                other = deepcopy(task)
+                top = other['result']['coverage']
+                part = top['shards'][0]
+                if name == 'missing_scope':
+                    part['coverage'].pop('scope')
+                elif name == 'scope_unknown':
+                    part['coverage']['scope']['state'] = 'unknown'
+                elif name == 'bool_count':
+                    part['count'] = False
+                elif name == 'missing_detail':
+                    part.pop('scope_files')
+                elif name == 'unknown':
+                    top['coverage_state'] = 'unknown'
+                elif name == 'execution':
+                    top['execution_complete'] = 1
+                elif name == 'mixed':
+                    other['result']['language'] += ',php'
+                elif name == 'duplicate':
+                    top['shards'].append(part)
+                elif name == 'empty_position':
+                    other['coverage'] = []
+                else:
+                    other['coverage'][0]['version'] = 'c'*64
+                other['evidence_digest'] = seal(other)
+                self.assertEqual(compare([old], [other])['逐项'][0]['结果'], '缺覆盖证据')
+
+    def test_independent_hit_and_manifest_reference(self):
+        old, task = self.produce('editions', 'positive')
+        task['expected_shards'] = ['php','python']
+        report = compare([old], [task])
+        self.assertEqual(report['逐项'][0]['结果'], '仍见')
+        self.assertFalse(report['任务'][task['id']]['执行完整'])
+
+    def test_changed_roots(self):
+        from tools.input_manifest import file_key
+        left, _ = self.produce('booksA')
+        right, task = self.produce('booksB')
+        self.assertEqual(compare([left], [task])['逐项'][0]['结果'], '缺覆盖证据')
+        left.update(logical_path='book.py', file_id=file_key(self.project.pk, 'book.py'))
+        self.assertEqual(compare([left], [task])['逐项'][0]['结果'], '覆盖内未见')
+        self.assertEqual(compare([dict(left, scan_project_id=self.project.pk+1)], [task])['逐项'][0]['结果'],
+                         '缺覆盖证据')
+        self.assertEqual(compare([dict(right, truncated=True)], [task])['逐项'][0]['结果'], '旧身份缺证')
+
