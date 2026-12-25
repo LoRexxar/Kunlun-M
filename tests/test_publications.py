@@ -71,6 +71,47 @@ class PublicationTests(TestCase):
         record_receipt(self.doc, aggregate_receipts(self.parts, len(self.files), len(self.files), self.target), self.target)
         commit_batch(self.master, [])
 
+    def restart(self):
+        ScanTask.objects.filter(pk=self.pk).update(is_finished=3, started_at=None)
+        self.start()
+
+    def issue(self, label=None, lang='php', vid=None):
+        from web import result_occurrences, graph_publication
+        from web.result_chains import ChainWriter
+        persist = result_occurrences.persist_results
+
+        def write(pk, target, objects, writer, **kwargs):
+            for item in objects:
+                if label:
+                    item.chain = [('book', label, item.file_path, 1, vid),
+                                  ('end', '', item.file_path, 0)]
+            return persist(pk, target, objects, ChainWriter(pk, None), **kwargs)
+
+        with patch.object(result_occurrences, 'persist_results', write):
+            self.part(lang, result=True)
+            self.part('python' if lang == 'php' else 'php')
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        return graph_publication.current(self.pk)
+
+    def test_r1(self):
+        from web.graph_publication import snapshot
+        from web.index.models import TaintChain
+        versions = []
+        for label in ('甲', '乙', None):
+            if versions:
+                self.restart()
+            versions.append(self.issue(label))
+        rows = [snapshot(v) for v in versions]
+        self.assertEqual(len({r['rows'][0]['id'] for r in rows}), 1)
+        self.assertEqual([[c['node_name'] for c in r['chains']] for r in rows],
+                         [['甲', ''], ['乙', ''], []])
+        self.assertEqual(TaintChain.objects.count(), 4)
+        for v, data in zip(versions, rows):
+            for i, c in enumerate(data['chains']):
+                self.assertEqual((c['execution_attempt'], c['ordinal'], c['step_order'], c['vid']),
+                                 (v.execution_attempt, 0, i, None))
+
     def test_archive(self):
         import json
         import tarfile
