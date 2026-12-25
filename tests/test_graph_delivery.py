@@ -63,3 +63,49 @@ def test_scope(tmp_path, names, counts):
         hot, info = p.load_cached_graph(str(tmp_path), 'javascript', digest)
         assert info['scan_id'] == 909 and hot['scope_evidence'] == cov
 
+
+
+def test_current(tmp_path):
+    path = tmp_path / 'book.py'
+    path.write_text('def edition_one():return 3')
+    files = [('.py', {'list': [path.name]})]
+    build(tmp_path, files, 'python', 910)
+    digest = p.scan_input_digest(str(tmp_path), files)
+    for _ in range(2):
+        assert p.load_cached_graph(str(tmp_path), 'python', digest)[1]['scan_id'] == 910
+    path.write_text('def edition_two():return 4')
+    changed = p.scan_input_digest(str(tmp_path), files)
+    assert p.load_cached_graph(str(tmp_path), None, changed)[0] is None
+    assert p.load_cached_graph(str(tmp_path))[0] is None
+    from core.graph.graph_io import AstGraphIO
+    assert 'edition_one' in AstGraphIO(workspace.get_scan_dir(910)).load().vs['name']
+
+
+def test_environment(tmp_path, monkeypatch):
+    from core import parse_context
+    from dataclasses import replace
+    (tmp_path / 'book.py').write_text('price=3')
+    files = [('.py', {'list': ['book.py']})]
+    build(tmp_path, files, 'python', 911)
+    digest = p.scan_input_digest(str(tmp_path), files)
+    config = parse_context.default_config('python')
+    monkeypatch.setattr(parse_context, 'default_config', lambda lang: replace(config, options='changed'))
+    g, info = p.load_cached_graph(str(tmp_path), 'python', digest)
+    assert g is None and info['reason'] == 'parser_changed'
+
+
+def test_session(tmp_path):
+    from web.api import graph_session_manager as m
+    path = tmp_path / 'book.py'
+    files = [('.py', {'list': ['book.py']})]
+    path.write_text('def first():return 1')
+    build(tmp_path, files, 'python', 912)
+    old, err = m.load_session(912)
+    assert not err and 'first' in old.graph.vs['name']
+    path.write_text('def second():return 2')
+    build(tmp_path, files, 'python', 912)
+    fresh = m.get_session(912)
+    assert 'second' in fresh.graph.vs['name']
+    assert 'first' in old.graph.vs['name']
+    assert m.session_info()['loaded'][0]['generation'] == fresh.generation
+    m.release_session(912)
