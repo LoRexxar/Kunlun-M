@@ -514,6 +514,47 @@ class PublicationTests(TestCase):
                             action(str(path))
                     self.assertEqual(ScanTask.objects.count(), count)
 
+    def check_book_history(self, graph):
+        import json
+        import tarfile
+        from core import import_export as ie
+        from web.graph_publication import resolve
+        from web.task_results import read_task, task_rows, task_chains
+        source, version = self.book_archive(graph)
+        with tarfile.open(source) as tar:
+            original = json.load(tar.extractfile('db/publications.json'))[str(self.pk)]
+        for _ in range(2):
+            report = ie.import_project(source)
+            self.assertTrue(report['complete'], report)
+            project = report['new_project_id']
+            local = ScanTask.objects.get(project_id=project)
+            self.assertIsNone(local.current_publication_id)
+            self.assertFalse(local.execution_attempt)
+            selected = read_task(self.request(publication_id=version.pk), local.pk)
+            self.assertIsNotNone(selected)
+            self.assertIsNone(read_task(self.request(publication_id='0'*32), local.pk))
+            details = task_rows(selected)
+            self.assertEqual(len(details), len(original['details']))
+            self.assertTrue(all(row['scan_task_id'] == local.pk for row in details))
+            self.assertEqual(len(task_chains(selected, [r['id'] for r in details])), len(original['chains']))
+            if graph:
+                path, key, languages = resolve(local.pk)
+                self.assertEqual(key, version.pk)
+                self.assertEqual(languages, 'php,python')
+                self.assertEqual(AstGraphIO(path).load()['applicable_files'], 2)
+            else:
+                with self.assertRaisesRegex(BatchConflict, '未要求图'):
+                    resolve(local.pk)
+            source = ie.export_project(project, self.target)
+            with tarfile.open(source) as tar:
+                self.assertEqual(json.load(tar.extractfile('db/publications.json'))[str(local.pk)], original)
+
+    def test_book_history(self):
+        self.check_book_history(True)
+
+    def test_book_without_graph(self):
+        self.check_book_history(False)
+
     def test_archive(self):
         import json
         import tarfile
