@@ -118,3 +118,82 @@ class PublicationTests(TestCase):
         self.assertEqual(Counter((e.source,e.target,e['slot']) for e in graph.es),
                          Counter({(0,1,1):2,(0,2,1):2,(1,0,2):1,(2,0,2):1,(0,0,3):2}))
         self.assertIsNotNone(pipeline.graph_build_issue(graph))
+
+    def test_current_session(self):
+        from web.api import graph_session_manager as m
+        self.part('php')
+        self.part('python')
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.task.refresh_from_db()
+        self.addCleanup(m._release_all)
+        s, err = m.load_session(self.pk)
+        self.assertIsNone(err)
+        self.assertEqual(s.generation, self.task.current_publication_id)
+        self.assertEqual(s.graph['applicable_files'], 2)
+
+
+class LeaseTests(TestCase):
+    def setUp(self):
+        from web.api import graph_session_manager as m
+        self.m = m
+        self.addCleanup(m._release_all)
+        root = Path(mkdtemp())
+        store = patch.object(workspace, 'WORKSPACE_ROOT', str(root/'store'))
+        store.start()
+        self.addCleanup(store.stop)
+        (root/'books.py').write_text('def title():return 3')
+        pipeline.build_ast_graph(files=[('.py', {'list':['books.py']})], target_directory=str(root),
+                                 language=['python'], scan_id=809)
+
+    def test_release(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        m = self.m
+        with ThreadPoolExecutor(2) as pool:
+            for i in range(20):
+                session, error = m.load_session(809)
+                self.assertIsNone(error)
+                ready = Barrier(2)
+                def run():
+                    ready.wait(4)
+                    return m.release_session(809)
+                with patch.object(session, 'close', wraps=session.close) as close:
+                    with m.borrow(809) as reader:
+                        self.assertEqual(sorted(pool.map(lambda _:run(), range(2))), [False,True])
+                        self.assertIsNone(m.get_session(809))
+                        self.assertIn('title', reader.graph.vs['name'])
+                        close.assert_not_called()
+                    close.assert_called_once()
+                self.assertFalse(m.release_session(809))
+
+    def test_timeout(self):
+        m = self.m
+        old, _ = m.load_session(809)
+        with m.borrow(809) as reader:
+            last = m._last_access[809]
+            m.session_info()
+            self.assertEqual(last, m._last_access[809])
+            m._last_access[809] -= m._IDLE_TIMEOUT+1
+            self.assertFalse(m.session_info()['loaded'])
+            self.assertTrue(reader.is_loaded)
+        self.assertFalse(old.is_loaded)
+
+    def test_slow(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        entered, resume = Event(), Event()
+        original = AstGraphIO.load
+        def paused(io):
+            entered.set()
+            assert resume.wait(6)
+            return original(io)
+        with ThreadPoolExecutor(1) as pool, patch.object(AstGraphIO, 'load', paused):
+            future = pool.submit(self.m.load_session, 809)
+            try:
+                self.assertTrue(entered.wait(4))
+                self.assertTrue(self.m.release_session(809))
+            finally:
+                resume.set()
+            self.assertEqual(future.result(), (None, 'released'))
+            self.assertIsNone(self.m.get_session(809))
