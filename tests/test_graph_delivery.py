@@ -711,6 +711,8 @@ def test_unpack_receiver(tmp_path, target, method, receiver):
      [('extras', 0, 'sku', '15'), ('extras', 0, 'qty', '12')]),
     ('**extras', '**{"sku":15, **{**{"qty":12, "sku":14}}}', 'bound',
      [('extras', 0, 'sku', '14'), ('extras', 0, 'qty', '12')]),
+    ('book', '{(-1,):3}', 'bound', [('book', 0, None, '{(-1,):3}')]),
+    ('book', '**{"book":{-2: 3}}', 'bound', [('book', 0, 'book', '{-2: 3}')]),
     ('sku', '{**{3:14}}', 'bound', [('sku', 0, None, '{**{3:14}}')]),
 ])
 def test_nested_keyword_sources(tmp_path, signature, arguments, status, expected):
@@ -795,3 +797,60 @@ def test_nested_mapping_evidence(tmp_path, inner, last):
     g.vs[root]['mapping_count'] = None
     broken = binding(g, call.index, ids)
     assert (broken.status, broken.reason, broken.pairs) == ('unknown', 'mapping', ())
+
+
+@pytest.mark.parametrize('key,kind,status', [
+    ('-12', 'non_string', 'invalid'),
+    ('+3.5', 'non_string', 'invalid'),
+    ('-7j', 'non_string', 'invalid'),
+    ('()', 'non_string', 'invalid'),
+    ('("book",)', 'non_string', 'invalid'),
+    ('(token, 3)', 'non_string', 'invalid'),
+    ('None', 'non_string', 'invalid'),
+    ('("book")', 'entry', 'bound'),
+    ('-token', 'dynamic_key', 'unknown'),
+    ('token.name', 'dynamic_key', 'unknown'),
+])
+@pytest.mark.parametrize('nested', [False, True])
+def test_keyword_key_evidence(tmp_path, key, kind, status, nested):
+    import ast
+    from core.graph.normalizers.python.declarations import binding, bind_call, receiver_kinds
+    from core.graph.semantic_view import python_parameters
+    package = '{' + key + ': 45}'
+    if nested:
+        package = '{**{**' + package + '}}'
+    source = f"""class Item:
+    name = "book"
+    def __neg__(self): return self.name
+    def show(self): pass
+token = Item()
+owner = Item
+def save(**options):
+    global owner
+    owner = Item()
+save(**{package})
+owner.show()
+"""
+    tree = ast.parse(source)
+    receiver = receiver_kinds(tree)[tree.body[-1].value]
+    (tmp_path/'entry.py').write_text(source)
+    files = [('.py', dict(list=['entry.py']))]
+    g = build(tmp_path, files, 'python', 997)
+    for step in range(3):
+        if step:
+            g, info = p.load_cached_graph(str(tmp_path), 'python', p.scan_input_digest(str(tmp_path), files))
+            assert info['scan_id'] == 997
+        fn, = g.vs.select(label='function', name='save')
+        call, = g.vs.select(label='operator', name='save')
+        ids = python_parameters(g, fn.index).ids
+        result = binding(g, call.index, ids)
+        kinds = [e.attributes().get('mapping_kind') for e in g.es]
+        assert kinds.count(kind) == 1
+        assert result.status == bind_call(g, call.index, ids)[0] == status
+        assert g.vs.select(label='operator', name='show')[0]['receiver_kind'] == receiver
+        assert receiver == ('class' if status == 'invalid' else 'instance')
+        if status == 'invalid':
+            assert result.reason == 'non_string_key'
+        if status != 'bound':
+            assert not result.pairs and not bind_call(g, call.index, ids)[1]
+            assert not [e for e in g.es if e['label'] == 'dfg' and e.target in ids]
