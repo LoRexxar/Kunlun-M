@@ -154,6 +154,34 @@ class PublicationTests(TestCase):
         self.task.refresh_from_db()
         self.assertTrue(getattr(self.task, 'current_publication_id', None))
 
+    def test_dependencies(self):
+        from web import graph_publication as pub
+        from web.input_evidence import comparison_task
+        self.part('python')
+        self.part('php')
+        self.finish()
+        self.assertTrue(settle_success(self.pk,self.attempt).ok)
+        old = pub.current(self.pk)
+        (self.root/'intro.txt').write_text('edition two')
+        ScanTask.objects.filter(pk=self.pk).update(is_finished=3, started_at=None)
+        self.start()
+        with patch.object(ParseContext,'parse',side_effect=AssertionError):
+            for lang in ['php','python']:
+                graph, source = pub.cached(self.ctx,lang,self.digest)
+                self.assertEqual(source['publication'],old.pk)
+                self.assertEqual(graph.vs.find(name='intro.txt')['content_hash'],
+                                 self.digest.catalog[str(self.root/'intro.txt')][0])
+                self.assertEqual(graph.vcount(),source['node_count'])
+                pub.stage(self.ctx,self.pk,lang,graph,self.digest,source)
+        self.assertEqual(comparison_task(self.pk)['publication_id'],old.pk)
+        (self.root/'book.py').write_text('def another():return 4')
+        with ParseContext(self.target) as other:
+            change = pipeline.scan_input_digest(self.target, self.files, other)
+            self.assertIsNone(pub.cached(self.ctx,'python',change)[0])
+            self.assertIsNotNone(pub.cached(self.ctx,'php',change)[0])
+            short = pipeline.scan_input_digest(self.target,self.files[:-1],other)
+            self.assertIsNone(pub.cached(self.ctx,'php',short)[0])
+
     def test_replacement(self):
         def build(lang):
             pipeline.build_ast_graph(files=self.files, language=[lang], target_directory=self.target, scan_id=852)
