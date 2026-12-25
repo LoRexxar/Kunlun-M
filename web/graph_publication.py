@@ -171,6 +171,35 @@ def stage(context, pk, language, graph, digest, source=None):
         row.save(update_fields=['graph_plan'])
 
 
+def project_chains(row, graphs, maps, doc):
+    """只投影本次有编号的步骤，事务内再核对原始载荷。"""
+    from tools.input_manifest import alias_index
+    from web.index.models import TaskResultStage
+    aliases = alias_index(doc)
+    parts = {graph_batch_key(x): language_key(x) for x in doc['plan']}
+    projection = {}
+    stages = TaskResultStage.objects.filter(task_id=row.task_id, execution_attempt=row.execution_attempt,
+                                           batch__producer='ordinary').select_related('batch')
+    for stage in stages:
+        lang = parts.get(stage.batch.batch_key)
+        mapped = []
+        for node in json.loads(stage.chain_json or '[]'):
+            local = node.get('vid')
+            if local is None:
+                mapped.append(None)
+                continue
+            if lang not in maps or type(local) is not int or not 0 <= local < len(maps[lang]):
+                raise BatchConflict('关联顶点不属于分片')
+            graph = graphs[lang]
+            path = graph['file_nodes'].get(local) or graph.vs[local].attributes().get('file_path')
+            if not aliases.get(path) or aliases.get(path) != aliases.get(node.get('file_path')):
+                raise BatchConflict('关联文件与分片不符')
+            mapped.append(maps[lang][local])
+        if mapped:
+            projection[stage.pk] = (stage.chain_json, lang, mapped)
+    return projection
+
+
 def prepare(pk, attempt):
     row = TaskInputManifest.objects.filter(task_id=pk, execution_attempt=attempt, graph_plan__isnull=False).first()
     if not row or not ScanTask.objects.filter(pk=pk, execution_attempt=attempt, is_finished=2).exists():
@@ -223,8 +252,13 @@ def prepare(pk, attempt):
     root = Path(workspace.WORKSPACE_ROOT)/'sealed'
     root.mkdir(parents=True, exist_ok=True)
     path = Path(tempfile.mkdtemp(dir=root))
+    maps = {}
     if graphs:
-        graph = AstGraphIO.merge(graphs, doc) if len(graphs)>1 else next(iter(graphs.values()))
+        if len(graphs) == 1:
+            lang, graph = next(iter(graphs.items()))
+            maps[lang] = range(graph.vcount())
+        else:
+            graph = AstGraphIO.merge(graphs, doc, maps)
         graph['input_catalog'] = plan['catalog']
         graph['directory_files'] = len(doc['files'])
         io = AstGraphIO(str(path))
@@ -235,10 +269,11 @@ def prepare(pk, attempt):
         from core.graph.graph_pipeline import graph_build_issue
         if graph_build_issue(io.load()):
             raise BatchConflict('整图回读失败')
+    projection = project_chains(row, graphs, maps, doc)
     file = path/'publication.json'
     file.write_text(encode(plan), encoding='utf8')
     stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
-    return row, plan, str(path), checksum(file), stamps, []
+    return row, plan, str(path), checksum(file), stamps, [], projection
 
 
 def commit(task, attempt, prepared):
@@ -250,7 +285,7 @@ def commit(task, attempt, prepared):
                                                         graph_plan__isnull=False).exists():
             raise BatchConflict('发布未封存')
         return
-    row, plan, path, digest, stamps, groups = prepared
+    row, plan, path, digest, stamps, groups, projection = prepared
     for name, stamp in stamps.items():
         stat = Path(name).stat()
         if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != stamp:
@@ -276,6 +311,7 @@ def commit(task, attempt, prepared):
     for detail in details:
         detail.update(analysis_fields(detail['result_type'], sorted(by_id[detail['id']])))
         detail.update(scan_task_id=task.pk, publication_id=plan['publication'])
+    data["chain_protocol"] = 1
     chains = []
     proof = {(p['producer'], p['batch_key'], p['ordinal']): p for p in data['proof']}
     for stage, written in groups:
@@ -285,13 +321,19 @@ def commit(task, attempt, prepared):
                 or batch.task_id != task.pk or batch.execution_attempt != attempt
                 or not origin or origin['result_id'] != stage.published_result_id):
             raise BatchConflict('关联暂存归属不符')
+        payload, lang, mapped = projection.pop(stage.pk, (None, None, []))
+        if payload != stage.chain_json or len(mapped) != len(written) or lang != language_key(origin['language']):
+            raise BatchConflict('封存关联发生变化')
         for step, node in enumerate(written):
             if node.vul_result != stage.published_result_id or node.step_order != step:
                 raise BatchConflict('关联步骤不符')
             item = {f.attname: f.value_from_object(node) for f in node._meta.concrete_fields}
-            item.update(stage_id=stage.pk, batch_id=batch.pk, batch_key=batch.batch_key,
+            item.update(shard=lang, local_vid=node.vid, vid=mapped[step],
+                        stage_id=stage.pk, batch_id=batch.pk, batch_key=batch.batch_key,
                         execution_attempt=attempt, ordinal=stage.ordinal)
             chains.append(item)
+    if projection:
+        raise BatchConflict('关联未发布')
     data['details'], data['chains'] = json.loads(json.dumps([details, chains], cls=DjangoJSONEncoder))
     body = encode(data)
     version = TaskPublication.objects.create(publication_id=plan['publication'], task_id=task.pk,
@@ -318,6 +360,9 @@ def snapshot(version):
     data = json.loads(version.evidence)
     if fingerprint('publication', data) != version.evidence_digest:
         raise BatchConflict('发布明细损坏')
+    if data.get('chain_protocol') != 1:
+        for item in data['chains']:
+            item['local_vid'], item['vid'] = item.get('vid'), None
     task = ScanTask.objects.get(pk=version.task_id)
     export = data['export']
     if (task.export_attempt == version.execution_attempt and task.export_digest == export['file_sha256']

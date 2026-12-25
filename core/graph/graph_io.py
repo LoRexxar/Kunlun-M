@@ -135,7 +135,7 @@ class AstGraphIO:
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
     @staticmethod
-    def merge(parts, doc=None):
+    def merge(parts, doc=None, vertex_maps=None):
         """按语种收合已证明相同的文件根，保留每个处理单元的原始统计。"""
         import igraph as ig
         from tools.input_manifest import alias_index
@@ -167,6 +167,8 @@ class AstGraphIO:
                         seen[path] = offset
                     mapping.append(offset)
                     offset += 1
+            if vertex_maps is not None:
+                vertex_maps[scope] = mapping[len(mapping) - part.vcount():]
             metadata[scope] = {k: part[k] for k in part.attributes()}
             metadata[scope]['file_nodes'] = {mapping[len(mapping)-part.vcount()+i]: p for i,p in roots.items()}
         if offset != merged.vcount():
