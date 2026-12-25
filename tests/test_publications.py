@@ -173,11 +173,48 @@ class PublicationTests(TestCase):
         graph['applicable_files'] += 1
         with self.assertRaises(BatchConflict):
             pub.stage(self.ctx,self.pk,'php',graph,self.digest)
-        cancel_task(self.pk, signal_pid=False)
+        import json
+        self.task.refresh_from_db()
+        ScanTask.objects.filter(pk=self.pk).update(options_json=json.dumps(
+            {'_dispatch_claim': self.task.started_at.timestamp()}))
+        self.assertTrue(cancel_task(self.pk, signal_pid=False).ok)
         with self.assertRaises(BatchConflict):
             pub.stage(self.ctx,self.pk,'php',graph,self.digest)
         self.assertFalse(settle_success(self.pk,self.attempt).ok)
         self.assertIsNone(pub.current(self.pk))
+
+    def test_no_graph(self):
+        from web import graph_publication as pub
+        for lang in ['php','python']:
+            self.part(lang)
+            cov = self.parts[-1][1]['result']['coverage']
+            cov.update(graph_required=False, analysis_state='not_required')
+        self.finish()
+        self.assertTrue(settle_success(self.pk,self.attempt).ok)
+        plan = pub.index(pub.current(self.pk))
+        self.assertEqual(plan['states'], dict(php='not_required', python='not_required'))
+        self.assertEqual(plan['parts'],{})
+        with self.assertRaisesRegex(BatchConflict, '未要求'):
+            pub.resolve(self.pk)
+
+    def test_missing_after_stage(self):
+        from web import graph_publication as pub
+        import json
+        self.part('php')
+        self.part('python')
+        self.finish()
+        self.doc.refresh_from_db()
+        path = json.loads(self.doc.graph_plan)['parts']['php']['path']
+        Path(path,'graph.pkz').write_bytes(b'incomplete')
+        with self.assertRaisesRegex(BatchConflict,'摘要'):
+            settle_success(self.pk,self.attempt)
+        self.assertIsNone(pub.current(self.pk))
+
+    def test_bad_manifest(self):
+        from web import graph_publication as pub
+        graph = self.part('php')
+        with self.assertRaises(BatchConflict):
+            pub.stage(self.ctx,self.pk,'php',graph,pipeline.InputDigest('bad',self.digest.catalog))
 
     def test_dependencies(self):
         from web import graph_publication as pub
