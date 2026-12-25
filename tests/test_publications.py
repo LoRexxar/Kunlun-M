@@ -452,6 +452,68 @@ class PublicationTests(TestCase):
                 self.assertFalse(m.release_session(self.pk, expected=latest.pk))
         closed.assert_called_once()
 
+    def book_archive(self, graph=True):
+        from core import import_export as ie
+        if graph:
+            version = self.issue('书目')
+        else:
+            from web.graph_publication import current
+            for lang in ('python', 'php'):
+                self.part(lang)
+                self.parts[-1][1]['result']['coverage'].update(graph_required=False, analysis_state='not_required')
+            self.finish()
+            self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            version = current(self.pk)
+        root = patch.object(ie, 'WORKSPACE_ROOT', workspace.WORKSPACE_ROOT)
+        root.start()
+        self.addCleanup(root.stop)
+        return ie.export_project(self.task.project_id, self.target), version
+
+    def test_book_roundtrip(self):
+        from core import import_export as ie
+        source, version = self.book_archive()
+        report = ie.import_project(source)
+        self.assertTrue(report['complete'])
+        new = ScanTask.objects.get(project_id=report['new_project_id'])
+        self.assertNotEqual(self.pk, new.pk)
+        graph = AstGraphIO(str(Path(workspace.WORKSPACE_ROOT)/str(new.pk))).load()
+        self.assertEqual(graph['applicable_files'], 2)
+        self.assertEqual(graph.get_edgelist(), AstGraphIO(version.directory).load().get_edgelist())
+
+    def test_book_damaged(self):
+        import io
+        import json
+        import tarfile
+        from core import import_export as ie
+        source, version = self.book_archive()
+        for leaf in ['graph.pkz', 'meta.json', 'publication.json', '错配', '冲突', '越界']:
+            with self.subTest(leaf=leaf):
+                path = self.root/(leaf+'.tar.gz')
+                with tarfile.open(source) as src, tarfile.open(path, 'w:gz') as out:
+                    for member in src:
+                        if member.name == f'workspace/{self.pk}/{leaf}':
+                            continue
+                        payload = src.extractfile(member).read()
+                        if leaf == '错配' and member.name == 'db/publications.json':
+                            data = json.loads(payload)
+                            data[str(self.pk)]['id'] += 1
+                            payload = json.dumps(data).encode()
+                        if leaf == '冲突' and member.name.endswith('graph.pkz'):
+                            payload += b'x'
+                        member.size = len(payload)
+                        out.addfile(member, io.BytesIO(payload))
+                    if leaf == '越界':
+                        out.addfile(tarfile.TarInfo(f'workspace/{self.pk}/graphs.sqlite3'))
+                count = ScanTask.objects.count()
+                if leaf.endswith(('.pkz', '.json')):
+                    self.assertFalse(ie.preview_import_project(str(path)).get('complete', True))
+                    self.assertFalse(ie.import_project(str(path))['complete'])
+                else:
+                    for action in (ie.preview_import_project, ie.import_project):
+                        with self.assertRaises(ValueError):
+                            action(str(path))
+                    self.assertEqual(ScanTask.objects.count(), count)
+
     def test_archive(self):
         import json
         import tarfile
