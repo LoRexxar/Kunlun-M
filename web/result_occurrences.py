@@ -1,5 +1,6 @@
 """给同一批回执定位。历史回放不读取回执中声明的文件。"""
 
+import os
 from collections import defaultdict
 
 from utils.log import logger
@@ -9,7 +10,7 @@ from web.index.models import ScanTask, check_update_or_new_scanresult
 def _source_lines(vertices, target, source_files):
     if not vertices:
         return
-    from core.graph.graph_pipeline import _source_path
+    from core.parse_context import source_path
 
     wanted = defaultdict(set)
     for row in vertices:
@@ -17,10 +18,15 @@ def _source_lines(vertices, target, source_files):
             wanted[row.file_path].add(row.line_number)
     for _, group in source_files or []:
         for name in group.get("list", []):
-            path = _source_path(target, name)
-            numbers = wanted.pop(path, None)
-            if numbers:
-                yield from _read_lines(path, numbers)
+            # 只按清单解析和打开文件。图可使用物理路径，回执仍按原键查找。
+            path = source_path(target, name)
+            aliases = {name, path, os.path.realpath(path)}
+            requests = {key: wanted.pop(key) for key in aliases if key in wanted}
+            if requests:
+                for (_, number), text in _read_lines(path, set().union(*requests.values())):
+                    for key, numbers in requests.items():
+                        if number in numbers:
+                            yield (key, number), text
             if not wanted:
                 return
 
