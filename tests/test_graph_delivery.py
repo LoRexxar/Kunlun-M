@@ -445,3 +445,74 @@ def test_source_scope_and_lifetime(tmp_path):
     with patch('builtins.open', side_effect=AssertionError):
         assert not read(roots[0])
         assert read(roots[0], proof) == [(('book.py', 1), 'price(0)')]
+
+def _partial_receipt(**changes):
+    from core.scan_receipts import aggregate_receipts
+    scope = dict(candidate=2, selected=1, success=1, failed=0, skipped=1, state='partial')
+    files = {'book.py':dict(status='success', digest='a'*64), 'other.py':dict(status='skipped')}
+    row = dict(id=1, language='python', scan_project_id=1, cvi_id='7', vulfile_path='book.py:1',
+               version='a'*64, processed=True, source_code='price')
+    cov = dict(complete=False, execution_complete=True, scope=scope, analysis_state='finished')
+    cov.update(changes)
+    payload = dict(code=1001, result=dict(vulnerabilities=[], scope_files=files, coverage=cov))
+    agg = aggregate_receipts([('python', payload, None)], 2, 1, 'books')
+    export = dict(file_sha256='b'*64, task_id=9, raw_rows=0, unique=0, in_db=0, only_export=0, only_db=0)
+    return row, dict(agg, id=9, status='success', rows=[], coverage=[row], export=export)
+
+
+@pytest.mark.parametrize('change', [dict(timeout=True), dict(analysis_state='failed'), dict(error='failed'),
+    dict(pb_budget_tripped=True), dict(edges_complete=False), dict(incomplete_files=1),
+    dict(analysis_warnings=['warning']), dict(status='failed'), dict(graph_issue='structure_invalid')])
+def test_partial_conflicts(change):
+    from tools.fp_compare import compare
+    row, task = _partial_receipt(**change)
+    assert task['result']['coverage']['coverage_state'] != 'partial'
+    assert compare([row],[task])['逐项'][0]['结果']=='缺覆盖证据'
+    for nested in (False,True):
+        row, task = _partial_receipt()
+        cov = task['result']['coverage']
+        if nested:
+            cov = cov['shards'][0]['coverage']
+        cov.update(change)
+        assert compare([row],[task])['逐项'][0]['结果']=='缺覆盖证据'
+
+
+@pytest.mark.parametrize('declared,plan,valid', [('python',['python'],True),
+    ('python,php',['python'],False), ('python,python',['python'],False),
+    ('python',['python','php'],False), ('python',['python','python'],False)])
+def test_partial_plan(declared,plan,valid):
+    from tools.fp_compare import compare
+    row, task = _partial_receipt()
+    task['result']['language']=declared
+    task['expected_shards']=plan
+    assert compare([row],[task])['逐项'][0]['结果']==('覆盖内未见' if valid else '缺覆盖证据')
+    task['rows']=[row]
+    task['export'].update(raw_rows=1, unique=1, in_db=1)
+    assert compare([row],[task])['逐项'][0]['结果']=='仍见'
+
+
+def test_mixed_receipts(tmp_path):
+    from core.scan_receipts import aggregate_receipts
+    files = []
+    for path,text in [('compact.js','price(1)'),('price.js','function p(){\nreturn 3;\n}\n\n\n'),('book.py','price=1')]:
+        (tmp_path/path).write_text(text)
+        files.append((os.path.splitext(path)[1],dict(list=[path])))
+    digest=p.scan_input_digest(str(tmp_path), files)
+    for i in range(3):
+        shards=[]
+        for lang in ('javascript','python'):
+            if i:
+                graph, info = p.load_cached_graph(str(tmp_path),lang,digest)
+                assert info['scan_id']==986
+            else:
+                graph=build(tmp_path,files,lang,986)
+            scope=graph['scope_evidence'].copy()
+            records=scope.pop('files')
+            scope.update(state='partial' if scope['skipped'] else 'full')
+            cov=dict(complete=not scope['skipped'], execution_complete=True,scope=scope)
+            shards.append((lang,dict(code=1001,result=dict(vulnerabilities=[],coverage=cov,scope_files=records)),None))
+        result=aggregate_receipts(shards,3,3,str(tmp_path))
+        assert result['code']==1001 and result['result']['coverage']['coverage_state']=='partial'
+        if not i:
+            first=result
+        assert first==result
