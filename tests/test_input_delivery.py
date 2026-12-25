@@ -436,3 +436,26 @@ class DeliveryTests(TestCase):
         report = compare([old], [task])
         self.assertEqual(report['逐项'][0]['结果'], '缺覆盖证据')
         self.assertIn('scope_members', report['任务'][task['id']]['证据问题'])
+
+    def test_signal_layers(self):
+        for level in ('shard', 'result', 'coverage'):
+            for field in ('timeout', 'cancelled', 'timed_out'):
+                with self.subTest(level=level, field=field):
+                    cov = dict(complete=True, analysis_state='finished')
+                    data = dict(coverage=cov, vulnerabilities=[])
+                    item = dict(code=1001, result=data)
+                    dict(shard=item, result=data, coverage=cov)[level][field] = True
+                    report = aggregate_receipts([('python', item, None)], 1, 1, '')
+                    self.assertEqual(report['code'], 1002)
+                    self.assertIn(level+'.'+field, report['msg'])
+                    self.assertFalse(report['result']['coverage']['execution_complete'])
+        for state, required, count, expected in [
+                ('finished', True, 1, True), ('unknown', True, 1, False),
+                ('skipped', True, 1, False), ('skipped', True, 0, True),
+                ('not_required', False, 1, True), ('not_required', True, 1, False)]:
+            with self.subTest(state=state, required=required, count=count):
+                cov = dict(complete=True, analysis_state=state,
+                           graph_required=required, applicable_files=count)
+                item = dict(code=1001, result=dict(coverage=cov, vulnerabilities=[]))
+                report = aggregate_receipts([('python', item, None)], count, 1, '')
+                self.assertIs(report['result']['coverage']['complete'], expected)
