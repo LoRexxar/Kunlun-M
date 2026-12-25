@@ -474,31 +474,39 @@ class ScanRecord:
                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (scope, digest, os.path.basename(directory), file_count,
                  meta["node_count"], meta["edge_count"], meta["file_size"]))
-            if 'catalog' in meta:
-                import json
-                conn.execute("""CREATE TABLE IF NOT EXISTS task.dependencies (
-                    scope TEXT PRIMARY KEY, dependency TEXT, files TEXT, catalog TEXT)""")
-                encoded = json.dumps(meta['catalog'], ensure_ascii=False, separators=(',', ':'))
-                conn.execute("INSERT OR REPLACE INTO task.dependencies VALUES (?,?,?,?)",
-                             (scope, meta['dependency'], json.dumps(list(meta['file_nodes'].values())), encoded))
-                conn.execute("CREATE TABLE IF NOT EXISTS task.catalog (id INTEGER PRIMARY KEY, data TEXT)")
-                directory_map = {}
-                for row in conn.execute("SELECT DISTINCT catalog FROM task.dependencies WHERE scope!=? AND catalog!=?",
-                                        (scope, encoded)):
-                    directory_map.update(json.loads(row[0]))
-                if directory_map:
-                    directory_map.update(meta['catalog'])
-                    encoded = json.dumps(directory_map, ensure_ascii=False, separators=(',', ':'))
-                else:
-                    directory_map = meta['catalog']
-                conn.execute("INSERT OR REPLACE INTO task.catalog VALUES (1,?)", (encoded,))
+            import json
+            conn.execute("""CREATE TABLE IF NOT EXISTS task.dependencies (
+                scope TEXT PRIMARY KEY, dependency TEXT, files TEXT, catalog TEXT, directory TEXT)""")
+            if 'directory' not in {c[1] for c in conn.execute('PRAGMA task.table_info(dependencies)')}:
+                conn.execute("ALTER TABLE task.dependencies ADD COLUMN directory TEXT")
+            # 普通摘要没有独立复用凭据，仍替换旧行并登记可证的文件身份。
+            roots = list(meta.get('file_nodes', {}).values())
+            catalogue = meta.get('catalog')
+            if catalogue is None:
+                catalogue = dict.fromkeys(roots)
+            encoded = json.dumps(catalogue, ensure_ascii=False, separators=(',', ':'))
+            conn.execute("""INSERT OR REPLACE INTO task.dependencies
+                          (scope,dependency,files,catalog,directory) VALUES (?,?,?,?,?)""",
+                         (scope, meta.get('dependency'), json.dumps(roots), encoded, os.path.basename(directory)))
+            conn.execute("CREATE TABLE IF NOT EXISTS task.catalog (id INTEGER PRIMARY KEY, data TEXT)")
+            directory_map = {}
+            for row in conn.execute("""SELECT DISTINCT catalog FROM task.dependencies
+                                       JOIN task.parts USING(scope,directory) WHERE scope!=? AND catalog!=?""",
+                                    (scope, encoded)):
+                directory_map.update(json.loads(row[0]))
+            if directory_map:
+                directory_map.update(catalogue)
+                encoded = json.dumps(directory_map, ensure_ascii=False, separators=(',', ':'))
+            else:
+                directory_map = catalogue
+            conn.execute("INSERT OR REPLACE INTO task.catalog VALUES (1,?)", (encoded,))
             conn.execute("""INSERT OR REPLACE INTO scans
                 (id, language, target, graph_path, file_count, node_count, edge_count, created_at)
                 SELECT ?, GROUP_CONCAT(scope), ?, ?, SUM(file_count),
                        SUM(node_count), SUM(edge_count), ? FROM task.parts""",
                 (int(scan_id), target, index_path, _iso_now()))
-            if 'catalog' in meta:
-                paths = [path for row in conn.execute("SELECT files FROM task.dependencies")
+            if directory_map:
+                paths = [path for row in conn.execute("SELECT files FROM task.dependencies JOIN task.parts USING(scope,directory)")
                          for path in json.loads(row[0])]
                 conn.execute("UPDATE scans SET node_count=node_count-?,file_count=? WHERE id=?",
                              (len(paths)-len(set(paths)), len(directory_map), int(scan_id)))

@@ -252,7 +252,7 @@ def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
     if isinstance(digest, InputDigest) and digest.catalog is not None:
         meta['catalog'] = digest.catalog
         meta['dependency'] = digest.dependency(_language_scope(languages))
-        meta['file_nodes'] = graph['file_nodes'] if 'file_nodes' in graph.attributes() else {}
+    meta['file_nodes'] = graph['file_nodes'] if 'file_nodes' in graph.attributes() else {}
     ScanRecord(get_workspace_db()).publish_graph(
         scan_id, target, _language_scope(languages), digest, directory, meta, file_count)
 
@@ -1048,7 +1048,7 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     查找逻辑：
       1. 查 workspace kunlun.db 的 scans 表，找 target 匹配的最新记录
       2. 按语言核对输入摘要，加载图并校验内容哈希、PHP 输出语义版本和解析完整性
-      3. 未指定语言时，多分片要求逐片提供摘要，单分片无摘要时核对完整 FileHash 和分片摘要
+      3. 未指定语言时，多分片要求逐片提供摘要，单片同样要求本次清单摘要
       4. 全部通过 → 返回加载的图 + 缓存元信息
       5. 任一不通过 → 返回 (None, info_dict)
 
@@ -1068,7 +1068,7 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
 
     from core.graph.workspace import get_workspace_db
     from core.graph.graph_io import AstGraphIO
-    from core.graph.sqlite_index import ScanRecord, FileHash
+    from core.graph.sqlite_index import ScanRecord
 
     db_path = get_workspace_db()
     if not os.path.isfile(db_path):
@@ -1104,6 +1104,18 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         generation = gio.generation()
         with sqlite3.connect(graph_path) as conn:
             parts = dict(conn.execute('SELECT scope,digest FROM parts'))
+        if len(parts) == 1 and input_digest is not None:
+            name = next(iter(parts))
+            if isinstance(input_digest, dict):
+                if set(input_digest) != {name}:
+                    return None, dict(info, reason='unverified_scope')
+                input_digest = input_digest[name]
+            if not name:
+                return None, dict(info, reason='unverified_scope')
+            hit, detail = load_cached_graph(target, name, input_digest)
+            if detail.get('scan_id', info['scan_id']) != info['scan_id'] or generation != gio.generation():
+                return None, dict(info, reason='generation_changed')
+            return hit, detail
         if len(parts) > 1:
             if not isinstance(input_digest, dict) or set(parts) != set(input_digest):
                 # 历史组合图保留具体版本诊断，索引内的旧摘要不能充当当前输入。
@@ -1127,17 +1139,25 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         if graph_path != gio.index_path or not input_digest:
             return None, {"reason": "unverified_scope"}
         with sqlite3.connect(gio.index_path) as conn:
-            part = conn.execute(
-                "SELECT directory, file_count, node_count, edge_count FROM parts WHERE scope = ? AND digest = ?",
-                (scope, input_digest)).fetchone()
-            if isinstance(input_digest, InputDigest) and input_digest.catalog is not None:
-                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='dependencies'").fetchone():
-                    row = conn.execute("SELECT dependency FROM dependencies WHERE scope=?", (scope,)).fetchone()
-                    if row:
-                        if row[0] != input_digest.dependency(scope):
-                            return None, dict(info, reason='scope_or_inputs_changed')
-                        part = conn.execute("SELECT directory,file_count,node_count,edge_count FROM parts WHERE scope=?",
-                                            (scope,)).fetchone()
+            # 依赖与目录必须共同指向这次发布，不使用旧索引中未关联代次的依赖。
+            columns = {c[1] for c in conn.execute('PRAGMA table_info(dependencies)')}
+            if 'directory' in columns:
+                part = conn.execute("""
+                    SELECT p.directory,p.file_count,p.node_count,p.edge_count,p.digest,d.dependency
+                    FROM parts p LEFT JOIN dependencies d USING(scope,directory) WHERE p.scope=?
+                """, (scope,)).fetchone()
+            else:
+                part = conn.execute("""
+                    SELECT directory,file_count,node_count,edge_count,digest,NULL
+                    FROM parts WHERE scope=?
+                """, (scope,)).fetchone()
+            if part:
+                if part[5] and isinstance(input_digest, InputDigest) and input_digest.catalog is not None:
+                    valid = part[5] == input_digest.dependency(scope)
+                else:
+                    valid = part[4] == input_digest
+                if not valid:
+                    return None, dict(info, reason='scope_or_inputs_changed')
         if part is None:
             return None, {"reason": "scope_or_inputs_changed"}
         gio = AstGraphIO(os.path.join(graph_dir, part[0]))
@@ -1222,34 +1242,5 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         return graph, info
     if not parts:
         return None, dict(info, reason='unverified_scope')
-    part_digest = next(iter(parts.values()))
-    if input_digest is not None:
-        if isinstance(input_digest, dict):
-            input_digest = input_digest.get(next(iter(parts)))
-        if not input_digest or part_digest != input_digest:
-            return None, dict(info, reason='scope_or_inputs_changed')
-        return graph, info
-
-    # 3. 检查源文件是否有变动（仅检查该 scan 关联的文件）
-    fh = FileHash(db_path)
-    cached_scan_id = record.get("id", 0)
-    all_hashes = fh.get_hashes_by_scan_id(cached_scan_id)
-    if not all_hashes:
-        return None, dict(info, reason='input_unverified')
-    if _manifest_digest(list(all_hashes), None) != part_digest:
-        return None, dict(info, reason='scope_or_inputs_changed')
-    changed_files = []
-    for filepath, stored_hash in all_hashes.items():
-        if not os.path.isfile(filepath):
-            changed_files.append(filepath)
-            continue
-        current_hash = _compute_file_hash(filepath)
-        if current_hash != stored_hash:
-            changed_files.append(filepath)
-
-    if changed_files:
-        info["reason"] = "files_changed"
-        info["changed_count"] = len(changed_files)
-        return None, info
-
-    return graph, info
+    # 历史哈希集合无法证明本轮没有新增文件。版本与结构诊断仍优先保留。
+    return None, dict(info, reason='input_unverified')

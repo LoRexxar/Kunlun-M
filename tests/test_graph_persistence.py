@@ -309,7 +309,10 @@ def test_java_version(tmp_path, versions):
         assert ('build_versions' in g.attributes()) == (versions is not None)
         if versions is not None:
             assert json.dumps(g['build_versions']) == json.dumps(versions)
-        for hit, info in (load(args), pipeline.load_cached_graph(str(tmp_path))):
+        current = pipeline.scan_input_digest(str(tmp_path), args['files'])
+        if versions == {'java': 1} and type(versions['java']) is int:
+            assert pipeline.load_cached_graph(str(tmp_path))[1]['reason'] == 'input_unverified'
+        for hit, info in (load(args), pipeline.load_cached_graph(str(tmp_path), None, current)):
             print(task, versions, info)
             valid = json.dumps(versions) == '{"java": 1}'
             assert info['scan_id'] == task and (hit is not None) == valid
