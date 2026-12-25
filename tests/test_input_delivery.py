@@ -485,3 +485,27 @@ class DeliveryTests(TestCase):
         report = compare([old], [task])
         self.assertFalse(report['任务'][task['id']]['执行完整'])
         self.assertIn('raw_order', report['任务'][task['id']]['证据问题'])
+
+    def test_position_binding(self):
+        original = record_receipt
+        for field in ('execution_attempt', 'manifest_id', 'attempt'):
+            def stale(row, receipt, target, positions):
+                original(row, receipt, target, [dict(p, **{field:'older'}) for p in positions])
+            with self.subTest(field=field), patch(__name__+'.record_receipt', side_effect=stale):
+                with self.assertRaisesRegex(BatchConflict, field):
+                    self.produce(field)
+
+    def test_offline_position(self):
+        old, task = self.produce('current')
+        for field in ('execution_attempt', 'manifest_id', 'attempt'):
+            with self.subTest(field=field):
+                other = deepcopy(task)
+                other['coverage'][0][field] = 'older'
+                other['evidence_digest'] = seal(other)
+                item = compare([old], [other])['逐项'][0]
+                self.assertEqual(item['结果'], '缺覆盖证据')
+                self.assertIn('position.'+field, item['理由'])
+        position, = task['coverage']
+        self.assertEqual(position.get('execution_attempt'), task['attempt'])
+        self.assertEqual(position.get('manifest_id'), task['manifest']['manifest_id'])
+        self.assertEqual(compare([old], [task])['逐项'][0]['结果'], '覆盖内未见')
