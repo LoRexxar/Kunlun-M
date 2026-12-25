@@ -245,13 +245,21 @@ DELIVERY_ERRORS = {
 def delivery(task, index):
     """按执行核对真实文件与行映射，返回有独立行差异的分片。"""
     doc, proof, export = task['manifest'], task['proof'], task['export']
-    if not export:
+    if export is None:
         raise ValueError('no_export')
+    if not isinstance(export, dict) or export.get('task_id') != task['id']:
+        raise ValueError('wrong_owner')
+    # 旧版没有 requested，只有所有归属和交付字段均明确为空时才可兼容。
+    empty = all(export.get(field) == '' for field in ('attempt', 'path', 'status', 'file_sha256'))
+    if empty and export.get('requested', False) is False:
+        raise ValueError('no_export')
+    if export.get('requested', True) is not True:
+        raise ValueError('wrong_owner')
     if (export.get('attempt') != doc['attempt'] or export.get('task_id') != task['id']
             or export.get('status') == 'superseded'):
         raise ValueError('wrong_owner')
     if export.get('status') != 'delivered':
-        raise ValueError('pending' if export.get('status') in ('pending', 'failed') else 'no_export')
+        raise ValueError('pending' if export.get('status') in ('pending', 'failed') else 'wrong_owner')
     path = Path(export['path'])
     if not path.is_file():
         raise ValueError('missing_csv')
@@ -366,8 +374,14 @@ def prepare(snapshot, tasks):
                     accepted.append(record)
             task['coverage'] = accepted
             for part in task['result']['coverage']['shards']:
+                files = part.get('scope_files')
+                if not isinstance(files, dict) or any(not isinstance(fact, dict) for fact in files.values()):
+                    reasons.append(f"{part['language']}.scope_files")
+                    task['_scope'] = 'unknown'
+                    part['scope_files'] = {}
+                    continue
                 mapped = {}
-                for path, fact in part['scope_files'].items():
+                for path, fact in files.items():
                     key = index.get(path)
                     if not key or key in mapped:
                         reasons.append('scope_alias')

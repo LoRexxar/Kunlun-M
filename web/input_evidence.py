@@ -146,7 +146,9 @@ def comparison_task(task_id):
             export_target_key=task.export_target_key, export_status='delivered',
             export_delivered_at__gte=task.export_delivered_at).exclude(pk=task_id).exists():
         status = 'superseded'
-    export = dict(task_id=task_id, attempt=task.export_attempt, status=status,
+    requested = any((task.export_status, task.export_attempt, task.export_path, task.export_digest,
+                     task.export_target_key, task.export_pending_path, task.export_delivered_at, task.export_error))
+    export = dict(task_id=task_id, attempt=task.export_attempt, status=status, requested=requested,
                   file_sha256=task.export_digest, path=task.export_path, raw_rows=len(raw),
                   unique=len(seen), in_db=len(published), only_export=0, only_db=0)
     envelope = dict(receipt, id=task_id, attempt=attempt, manifest=doc, status='success',
