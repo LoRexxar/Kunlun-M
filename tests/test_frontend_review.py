@@ -990,6 +990,11 @@ def test_receiver_exit_proof(tmp_path, body, expected):
     ("def proxy(*items,**opts):go(*items,**opts)\nproxy(edit=noop)", 'class'),
     ("def proxy(items):go(*items)\nproxy(data)", 'unknown'),
     ("def proxy(opts):go(**opts)\nproxy(data)", 'unknown'),
+    ("options={'edit':noop}\noptions['edit']=take\ngo(**options)", 'unknown'),
+    ("items=[1,take]\nitems.pop()\nitems.append(noop)\ngo(*items)", 'unknown'),
+    ("def proxy(*items,**opts):go(*items,**opts)\nproxy(**data)", 'unknown'),
+    ("def proxy(*items,**opts):go(*items,**opts)\nproxy(*data)", 'unknown'),
+    ("def skip(*items,**opts):pass\nskip(*data)", 'class'),
     ("go(*data)", 'unknown'),
     ("go(**data)", 'unknown'),
     ("go(*data,edit=noop)", 'class'),
@@ -1028,3 +1033,11 @@ def test_decorator_unpack(tmp_path, call, expected):
     else:
         param = 'title' if expected == 'instance' else 'first'
         assert rows == [('bound', {0: param})] and edges == [('23', param)]
+
+
+def test_nonlocal_unpack(tmp_path):
+    text = (BOOK + 'def run(cb):cb()\ndef outer(options):\n R=Book\n def take():\n'
+            '  nonlocal R\n  R=Book()\n run(**options)\n return R.show(31)')
+    graph = build(tmp_path, text)[0]
+    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == 'unknown'
+    assert bindings(graph) == ('instance', [('unknown', {})], [])
