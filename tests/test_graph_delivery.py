@@ -58,7 +58,7 @@ def test_scope(tmp_path, names, counts):
     cov = graph['scope_evidence']
     assert (cov['candidate'], cov['selected'], cov['skipped']) == counts
     assert cov['success'] + cov['failed'] == counts[1]
-    digest = p.scan_input_digest(str(tmp_path), files)
+    digest = p.scan_input_digest(str(tmp_path), files, include_empty=True)
     for _ in range(2):
         hot, info = p.load_cached_graph(str(tmp_path), 'javascript', digest)
         assert info['scan_id'] == 909 and hot['scope_evidence'] == cov
@@ -70,7 +70,7 @@ def test_current(tmp_path):
     path.write_text('def edition_one():return 3')
     files = [('.py', {'list': [path.name]})]
     build(tmp_path, files, 'python', 910)
-    digest = p.scan_input_digest(str(tmp_path), files)
+    digest = p.scan_input_digest(str(tmp_path), files, include_empty=True)
     for _ in range(2):
         assert p.load_cached_graph(str(tmp_path), 'python', digest)[1]['scan_id'] == 910
     path.write_text('def edition_two():return 4')

@@ -174,10 +174,12 @@ class InputDigest(str):
         return digest.hexdigest()
 
 
-def scan_input_digest(target, files, parse_context=None):
+def scan_input_digest(target, files, parse_context=None, *, include_empty=False):
     """一次清单冻结内容，分片另按所属语言和明确共享依赖取摘要。"""
     with nullcontext(parse_context) if parse_context is not None else ParseContext(target) as context:
         manifest = _input_manifest(target, files, context)
+        if not manifest and not include_empty:
+            return None
         return _manifest_digest(manifest, context, files, target)
 
 
@@ -325,7 +327,11 @@ def _parse_source(filepath: str, language: str, parse_context=None):
         with nullcontext(parse_context) if parse_context is not None else ParseContext(None) as context:
             try:
                 artifact = context.parse(filepath, language)
-                return context.deliver('graph', filepath, artifact) if artifact.status == 'ok' else None
+                tree = context.deliver('graph', filepath, artifact) if artifact.status == 'ok' else None
+                if parse_context is None and language == 'python' and tree is not None:
+                    # 单独解析后走旧入口时，随树交付产生时的环境和原文摘要。
+                    tree._parse_origin = (artifact.raw_digest, parser_identity(language, context))
+                return tree
             except Exception as exc:
                 context.record('graph', filepath, 'failed', type(exc).__name__)
                 logger.debug('[GraphPipeline] %s: %s', filepath, exc)
@@ -690,6 +696,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     elif pretreatment is not None:
         # ── Legacy path: use pretreatment.pre_result ──
         prepared = pretreatment.pre_result.items()
+        verified_trees = {}
         if any(item.get('language') in ('python', 'php') for _, item in prepared):
             prepared = sorted(prepared)
         for filepath, file_data in prepared:
@@ -715,6 +722,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         delivery_failures += 1
                 else:
                     parse_context.record('graph', filepath, 'skipped', 'unprecom')
+            if language == 'python' and source is None and getattr(ast_nodes, '_parse_origin', None):
+                source = parse_context.snapshot(filepath)
+                if ast_nodes._parse_origin == (source.raw_digest, parser_identity(language, parse_context)):
+                    verified_trees[filepath] = source.checksum
             if language == 'php' and not status:
                 status = 'unknown'
             if status:
@@ -807,7 +818,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         graph["input_snapshot_version"] = 1
     if built_languages:
         # 随图持久化每种实际构建语言的版本；读取时逐语言核对，未变更语言互不影响。
-        if manifest is not None or getattr(pretreatment, "parse_context", None) is parse_context:
+        if (manifest is not None or getattr(pretreatment, "parse_context", None) is parse_context
+                or (built_languages == ['python'] and verified_trees and len(verified_trees) == applicable
+                    and _manifest_digest(sorted(verified_trees), parse_context) == input_digest)):
             graph["parser_identity"] = {lang: parser_identity(lang, parse_context)
                                         for lang in built_languages if lang in ('python', 'php')}
         graph["build_versions"] = {
@@ -1089,6 +1102,11 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             parts = dict(conn.execute('SELECT scope,digest FROM parts'))
         if len(parts) > 1:
             if not isinstance(input_digest, dict) or set(parts) != set(input_digest):
+                # 历史组合图保留具体版本诊断，索引内的旧摘要不能充当当前输入。
+                if 'php' in parts:
+                    _, detail = load_cached_graph(target, 'php', parts['php'])
+                    if detail.get('reason') == 'php_output_version_changed':
+                        return None, detail
                 return None, dict(info, reason='unverified_scope')
             for name in parts:
                 part_graph, detail = load_cached_graph(target, name, input_digest[name])
