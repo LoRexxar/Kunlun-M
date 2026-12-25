@@ -266,6 +266,61 @@ class PublicationTests(TestCase):
                         pub.resolve(self.pk)
                     self.assertEqual(pub.snapshot(version)['chains'][0]['node_name'], '甲')
 
+    def test_current_review(self):
+        import json
+        from django.core.serializers.json import DjangoJSONEncoder
+        from web.api import views
+        from web.backend.views import exportresult
+        from web.dashboard.controller.tasks import TaskDetailView
+        from web.graph_publication import snapshot
+        from web.index import controller
+        from web.index.models import ScanResultTask, TaskPublication
+        from web.review_service import review_results
+
+        first = self.issue('旧册')
+        rid = snapshot(first)['details'][0]['id']
+        qs = ScanResultTask.objects.filter(pk=rid)
+        review_results(qs, 'fp', actor='甲审', notes='甲批注', mode='page')
+        self.restart()
+        second = self.issue('新册')
+        fields = ('verification_status', 'verified_at', 'verified_by', 'verification_notes')
+        for verdict, who in [('tp', '乙审'), ('', ''), ('fp', '丙审'), (None, '')]:
+            if verdict is None:
+                qs.update(scan_project_id=self.task.project_id + 100)
+            else:
+                review_results(qs, verdict, actor=who or '乙审', notes=who+'注', mode='page')
+                if who == '丙审':
+                    qs.update(scan_task_id=999)
+            for version in (first, second):
+                with self.subTest(verdict=verdict, version=version.pk):
+                    req = self.request(publication_id=version.pk)
+                    expected = qs.values(*fields).get() if who else dict(zip(fields, ('', None, '', '')))
+                    expected['reviewed_after_publication'] = (
+                        expected['verified_at'] > version.created_at if who else None)
+                    expected = json.loads(json.dumps(expected, cls=DjangoJSONEncoder))
+                    with patch.object(controller, 'API_TOKEN', 'books'):
+                        responses = [views.TaskResultApiView.as_view()(req, task_id=self.pk),
+                                     views.TaskResultDetailApiView.as_view()(req, task_id=self.pk, result_id=rid),
+                                     exportresult(req, self.pk)]
+                    for response in responses:
+                        row = json.loads(response.content)['message'][0]
+                        self.assertEqual({k: row[k] for k in expected}, expected)
+                        self.assertEqual(row['result_type'], '书目'+version.execution_attempt)
+                    for fmt in ('html', 'md', 'csv'):
+                        content = exportresult(self.request(publication_id=version.pk, format=fmt),
+                                               self.pk).content.decode()
+                        self.assertNotIn('甲批注', content)
+                        if who:
+                            self.assertIn(who+'注', content)
+                    html = TaskDetailView.as_view()(req, task_id=self.pk)
+                    self.assertNotContains(html, '甲批注')
+                    if who:
+                        self.assertContains(html, who+'注')
+                        self.assertContains(html, '晚于本次发布')
+                    else:
+                        self.assertNotContains(html, '晚于本次发布')
+                    self.assertEqual(TaskPublication.objects.get(pk=version.pk).evidence, version.evidence)
+
     def test_archive(self):
         import json
         import tarfile
