@@ -631,6 +631,29 @@ class PublicationTests(TestCase):
             with self.subTest(bad=bad), self.assertRaises(BatchConflict):
                 scope_members(doc, bad)
 
+    def test_same_publication_import(self):
+        from core import import_export as ie
+        from web.index.models import ArchivedPublication
+        source, version = self.book_archive()
+        for _ in range(2):
+            report = ie.import_project(source, force=True)
+            self.assertTrue(report['complete'])
+            self.assertEqual(ScanTask.objects.get(pk=self.pk).current_publication_id, version.pk)
+            self.assertFalse(ArchivedPublication.objects.filter(task_id=self.pk).exists())
+            self.assertFalse(Path(workspace.get_scan_dir(self.pk)).exists())
+
+    def test_missing_exact(self):
+        import tarfile
+        from core import import_export as ie
+        source, _ = self.book_archive()
+        path = self.root/'缺图.tar.gz'
+        missing = f'workspace/{self.pk}/graph.pkz'
+        with tarfile.open(source) as src, tarfile.open(path, 'w:gz') as out:
+            for member in src:
+                if member.name != missing:
+                    out.addfile(member, src.extractfile(member))
+        self.assertEqual(ie.import_project(str(path))['missing_files'], [missing])
+
     def test_archive(self):
         import json
         import tarfile
