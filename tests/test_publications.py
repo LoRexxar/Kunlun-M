@@ -1076,6 +1076,81 @@ class PublicationTests(TestCase):
             self.assertEqual(reads.call_count, 1)
         self.assertEqual(before, self.private_state())
 
+    def test_real_replay(self):
+        from web import graph_publication as pub
+        self.issue()
+        (self.root/'intro.txt').write_bytes(b'edition')
+        self.restart()
+        for lang in ('python', 'php'):
+            with self.subTest(language=lang):
+                if lang == 'python':
+                    self.part(lang)
+                graph, info = pub.cached(self.ctx, lang, self.digest)
+                if lang == 'php':
+                    pub.stage(self.ctx, self.pk, lang, graph, self.digest, info)
+                before = self.private_state()
+                if lang == 'python':
+                    pub.stage(self.ctx, self.pk, lang, graph, self.digest, info)
+                else:
+                    self.part(lang)
+                self.assertEqual(before, self.private_state())
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        for lang, ref in pub.index(pub.current(self.pk))['parts'].items():
+            pub.read_part(ref, lang)
+
+    def test_value_recovery(self):
+        import json
+        from web import graph_publication as pub
+        with patch.object(pub, 'stage'):
+            graph = self.part('python')
+        title = 'catalogue'
+        graph['books'] = [title, title, 1]
+        args = self.ctx, self.pk, 'python'
+        with patch.object(type(self.doc), 'save', side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            pub.stage(*args, graph, self.digest)
+        claim, = (self.root/'store'/'private').rglob('claim')
+        claim.write_text(claim.read_text('ascii').splitlines()[-1], encoding='ascii')
+        other = graph.copy()
+        for value in (True, 1.0, None):
+            other['books'] = [title, title, value]
+            with self.assertRaises(BatchConflict):
+                pub.stage(*args, other, self.digest)
+        other['books'] = [title, title.encode().decode(), 1]
+        before = self.private_state()[1]
+        with patch.object(AstGraphIO, 'save', side_effect=AssertionError):
+            pub.stage(*args, other, self.digest)
+        self.assertEqual(before, self.private_state()[1])
+        plan = json.loads(self.private_state()[0])
+        plan.pop('submissions')
+        self.doc.graph_plan = pub.encode(plan)
+        self.doc.save(update_fields=['graph_plan'])
+        pub.stage(*args, other, self.digest)
+        other['books'][-1] = True
+        with self.assertRaises(BatchConflict):
+            pub.stage(*args, other, self.digest)
+
+    def test_value_identity(self):
+        from web import graph_publication as pub
+        graph = self.part('python')
+        graph['books'] = ['same title'] * 2 + [1]
+        # 用新执行保存含共享字符串的图。
+        self.part('php')
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.restart()
+        args = self.ctx, self.pk, 'python'
+        pub.stage(*args, graph, self.digest)
+        other = graph.copy()
+        before = self.private_state()
+        for value in (True, 1.0, None):
+            other['books'] = ['same title'] * 2 + [value]
+            with self.assertRaises(BatchConflict):
+                pub.stage(*args, other, self.digest)
+        other['books'] = ['same title', 'same title'.encode().decode(), 1]
+        pub.stage(*args, other, self.digest)
+        self.assertEqual(before, self.private_state())
+
     def test_column_order_retry(self):
         import igraph
         from web import graph_publication as pub
