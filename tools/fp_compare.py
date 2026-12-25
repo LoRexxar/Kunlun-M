@@ -365,12 +365,23 @@ def compare_project(snapshot, tasks, issues=None):
                         "覆盖任务": sorted(covered), "原处置": row.get("disposition")})
     plan_blocked = bool(issues)
     extra = {}
-    incomplete = any(t.get("明细") != "已提供" or not t["执行完整"] for t in states.values())
     if issues is not None:
         if any(t["导出"] == "归属缺证" for t in states.values()):
             issues.append("导出归属缺证")
-        if incomplete:
-            issues.append("分片未成功或缺有效导出明细")
+        for tid, state in states.items():
+            if tid in partial_tasks:
+                issues.append(f"任务 {tid} 策略跳过，项目部分覆盖")
+            elif not state["实际执行完成"]:
+                failed = (state['状态'] in ('failed', 'timeout', 'cancelled')
+                          or state['证据等级'] in ('实际交付', '部分行冲突'))
+                reason = "执行失败" if failed else "未证实执行完成"
+                issues.append(f"任务 {tid} {reason}（{state['状态']}）")
+            elif not state["执行完整"] and state["导出"] == "核验一致":
+                issues.append(f"任务 {tid} 覆盖证据不完整")
+            if state["导出"] != "核验一致":
+                issues.append(f"任务 {tid} 导出{state['导出']}")
+            elif state.get("明细") != "已提供" and state["实际执行完成"]:
+                issues.append(f"任务 {tid} 缺有效导出明细")
         if not results or any(not r["覆盖任务"] for r in results):
             issues.append("缺完整逐条处理证明")
         if any(r["结果"] == "身份冲突" for r in results):

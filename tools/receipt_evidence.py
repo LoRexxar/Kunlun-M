@@ -61,7 +61,7 @@ def faults(**layers):
 SCOPE_COUNTS = ('candidate', 'selected', 'success', 'skipped', 'failed')
 
 
-def _scope_state(counts):
+def scope_state(counts):
     return ('failed' if counts['failed'] else 'empty' if not counts['candidate'] else
             'skipped' if not counts['selected'] else 'partial' if counts['skipped'] else 'full')
 
@@ -85,7 +85,7 @@ def processing_scope(parts, plan=None):
             totals[key] += scope[key]
     if plan is not None and sorted(part['language'] for part in parts) != plan:
         return None
-    return dict(totals, state=_scope_state(totals))
+    return dict(totals, state=scope_state(totals))
 
 
 def scope_errors(scope, files):
@@ -98,7 +98,7 @@ def scope_errors(scope, files):
     counts.update(candidate=len(files), selected=len(files)-counts['skipped'])
     errors = [k for k in SCOPE_COUNTS
               if type(scope.get(k)) is not int or scope[k] != counts[k]]
-    if scope.get('state') != _scope_state(counts):
+    if scope.get('state') != scope_state(counts):
         errors.append('scope_state')
     if counts['failed']:
         errors.append('failed_file')
@@ -157,7 +157,7 @@ def assess_shard(raw, files, declared, *, managed=False):
         return 'unknown', [], ['coverage.complete 缺失']
     if partial:
         return 'partial', [], ['策略跳过']
-    if limited and not (coverage.get('graph_required') is False and coverage.get('analysis_state') == 'not_required'):
+    if limited:
         return 'conflict', [], ['scope_incomplete']
     return 'complete', [], []
 

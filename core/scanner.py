@@ -4159,10 +4159,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         coverage['scope'] = {k: v for k, v in scope.items() if k != 'files'}
         if shape == 'files':
             coverage['scope']['file_only'] = True
-        coverage['scope']['state'] = ('failed' if scope['failed'] else
-            'empty' if not scope['candidate'] else 'skipped' if not scope['selected'] else
-            'partial' if scope['skipped'] else 'full')
-        if complete and graph_required and scope['skipped']:
+        from tools.receipt_evidence import scope_state
+        coverage['scope']['state'] = scope_state(scope)
+        # 是否需要图分析不改变文件实际处理范围，执行退出仍依据原 complete。
+        if complete and coverage['scope']['state'] in ('partial', 'skipped'):
             coverage.update(complete=False, execution_complete=True)
     if 'semantic_unknowns' in attrs:
         coverage['semantic_unknowns'] = graph['semantic_unknowns']
