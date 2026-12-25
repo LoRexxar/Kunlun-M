@@ -1008,6 +1008,74 @@ class PublicationTests(TestCase):
             pub.stage(self.ctx, self.pk, lang, graph, self.digest, source)
         self.assertEqual(before[1], self.private_state()[1])
 
+    def test_verified_cache(self):
+        from web import graph_publication as pub
+        version = self.issue()
+        self.restart()
+        before = self.private_state()[1]
+        with patch.object(pub, 'read_part', wraps=pub.read_part) as reads, patch.object(
+                AstGraphIO, 'save', side_effect=AssertionError), patch.object(
+                ParseContext, 'parse', side_effect=AssertionError):
+            for lang in ('python', 'php'):
+                graph, info = pub.cached(self.ctx, lang, self.digest)
+                self.assertEqual(info['publication'], version.pk)
+                pub.stage(self.ctx, self.pk, lang, graph, self.digest, info)
+            self.assertEqual(reads.call_count, 2)
+        self.assertEqual(before, self.private_state()[1])
+
+    def test_source_changes(self):
+        from web import graph_publication as pub
+        version = self.issue()
+        self.restart()
+        graph, info = pub.cached(self.ctx, 'python', self.digest)
+        before = self.private_state()
+        def reject(value, source):
+            with self.assertRaises(BatchConflict):
+                pub.stage(self.ctx, self.pk, 'python', value, self.digest, source)
+
+        changed = graph.copy()
+        changed['note'] = '改动'
+        reject(changed, info)
+        changed = graph.copy()
+        changed.vs[0]['note'] = '改动'
+        reject(changed, info)
+        reject(graph, dict(info, ref=dict(info['ref'], payload='bad')))
+        with self.subTest(case='来源版本失效'):
+            reject(graph, dict(info, publication='expired'))
+        with self.subTest(case='项目不同'), patch.object(
+                self.ctx, 'publication', (*self.ctx.publication[:3], -1)):
+            reject(graph, info)
+        io = AstGraphIO(info['ref']['path'])
+        for path in (Path(version.directory)/'publication.json', Path(io.graph_path), Path(io.meta_path)):
+            with self.subTest(file=path.name):
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original + b' ')
+                    reject(graph, info)
+                finally:
+                    path.write_bytes(original)
+        self.assertEqual(before[0], self.private_state()[0])
+        pub.stage(self.ctx, self.pk, 'python', graph, self.digest, info)
+
+    def test_legacy_submission(self):
+        import json
+        from web import graph_publication as pub
+        self.issue()
+        (self.root/'intro.txt').write_bytes(b'catalog')
+        self.restart()
+        graph, info = pub.cached(self.ctx, 'python', self.digest)
+        pub.stage(self.ctx, self.pk, 'python', graph, self.digest, info)
+        self.doc.refresh_from_db()
+        plan = json.loads(self.doc.graph_plan)
+        plan.pop('submissions')
+        self.doc.graph_plan = pub.encode(plan)
+        self.doc.save(update_fields=['graph_plan'])
+        before = self.private_state()
+        with patch.object(pub, 'read_part', wraps=pub.read_part) as reads:
+            pub.stage(self.ctx, self.pk, 'python', graph, self.digest)
+            self.assertEqual(reads.call_count, 1)
+        self.assertEqual(before, self.private_state())
+
     def test_switch_origin(self):
         import json
         from web import graph_publication as pub
