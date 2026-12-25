@@ -1540,7 +1540,7 @@ def import_project(archive_path, force=False):
             reuse_existing = bool(
                 force and existing
                 and old_project_hash == existing.project_hash)
-            force_merge_origin = bool(force)
+            force_merge_origin = bool(force or (not existing and sections.get("publications.json")))
             reused_result_old_ids = set()
             reused_conflict_old_ids = set()
             reused_skip_verdict_old_ids = set()
@@ -2870,7 +2870,7 @@ def preview_import_project(archive_path, force=False):
     reuse_existing = bool(
         force and existing
         and old_project_hash == existing.project_hash)
-    force_merge_origin = bool(force)
+    force_merge_origin = bool(force or (not existing and sections.get("publications.json")))
     project_id = existing.id if existing else 0
     plans, legacy_corrections = _compute_import_task_decisions(
         manifest, scantasks_data, project_id, old_project_id,
