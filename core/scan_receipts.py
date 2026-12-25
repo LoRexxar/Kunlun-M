@@ -1,7 +1,7 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
-from tools.receipt_evidence import scope_errors, fingerprint, signals
+from tools.receipt_evidence import scope_errors, fingerprint, signals, shard_errors, language_key
 
 
 def _coverage_status(result):
@@ -67,7 +67,11 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         elif coverage_state == 'incomplete':
             error = error or '覆盖不完整'
         coverage['complete'] = coverage_complete
-        if any(p['language'] == language for p in parts):
+        mismatches = shard_errors(language, result, findings)
+        if mismatches:
+            error = error or ', '.join(mismatches)
+            reasons.extend(mismatches)
+        if any(language_key(p['language']) == language_key(language) for p in parts):
             error = '重复分片'
         push_rules = result.get('push_rules', 0)
         if type(push_rules) is not int or push_rules < 0:
@@ -81,7 +85,8 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         if error:
             errors.append(f'{language} 分片未完成（{error}）')
         rows.extend(findings)
-        parts.append(dict(language=language, code=data.get('code'), complete=not error, error=error,
+        parts.append(dict(language=language, declared_language=result.get('language', language),
+                          code=data.get('code'), complete=not error, error=error,
                           count=len(findings), push_rules=push_rules,
                           raw_digests=[fingerprint('raw', row) for row in findings],
                           coverage=coverage, coverage_state=coverage_state,

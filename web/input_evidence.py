@@ -56,9 +56,8 @@ def record_receipt(row, receipt, target, positions=()):
 
 def comparison_task(task_id):
     """从已结算的执行、暂存映射与已交付文件声明生成离线核账输入。"""
-    from collections import Counter
     from tools.input_manifest import alias_index, location, fingerprint
-    from tools.receipt_evidence import seal, HEADER
+    from tools.receipt_evidence import seal, HEADER, origins, language_key
     from utils.export import _normalize_vulnerabilities
     from web.index.models import ScanTask, TaskResultStage, ScanResultTask, result_identity
 
@@ -88,11 +87,11 @@ def comparison_task(task_id):
         exports[out['_order']] = i, fingerprint('csv', values)
 
     rows, proof, seen = [], [], set()
-    ordinal = Counter()
-    for n, obj in enumerate(raw):
-        lang = obj['language']
-        slot = graph_batch_key(lang), ordinal[lang]
-        ordinal[lang] += 1
+    for n, (obj, origin) in enumerate(zip(raw, origins(data), strict=True)):
+        lang, ordinal, digest = origin
+        if language_key(lang) != language_key(obj['language']) or digest != fingerprint('raw', obj):
+            raise ValueError('分片原行归属冲突')
+        slot = graph_batch_key(lang), ordinal
         stage = staged.pop(slot, None)
         if not stage:
             raise ValueError('缺暂存映射')
@@ -104,7 +103,8 @@ def comparison_task(task_id):
             path = path.rpartition(':')[0]
         expected = result_identity(task.project_id, params['cvi_id'], params['language'],
                                    path, params['source_code'], params.get('occurrence'))
-        if (result.scan_project_id != task.project_id or result.vul_hash != expected
+        if (language_key(params['language']) != language_key(lang)
+                or result.scan_project_id != task.project_id or result.vul_hash != expected
                 or params['result_type'] != obj.get('analysis', '')
                 or line != obj['line_number'] or key != aliases.get(obj['file_path'])):
             raise ValueError('库行或暂存身份冲突')

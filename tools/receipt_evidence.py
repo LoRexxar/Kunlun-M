@@ -7,9 +7,9 @@ from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .input_manifest import alias_index, applicable, fingerprint, location, file_key
+    from .input_manifest import alias_index, applicable, language_key, fingerprint, location, file_key
 else:
-    from input_manifest import alias_index, applicable, fingerprint, location, file_key
+    from input_manifest import alias_index, applicable, language_key, fingerprint, location, file_key
 
 
 HEADER = ('target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_path',
@@ -74,6 +74,24 @@ def scope_errors(scope, files):
     return errors
 
 
+def shard_errors(language, result, rows):
+    if not isinstance(language, str) or not language.strip():
+        return ['shard.language']
+    producer = language_key(language)
+    errors = []
+    for path, obj in [('result', result), *[(f'rows[{i}]', r) for i, r in enumerate(rows)]]:
+        declared = obj.get('language', language)
+        if not isinstance(declared, str) or language_key(declared) != producer:
+            errors.append(path+'.language')
+    return errors
+
+
+def origins(result):
+    for part in result['coverage']['shards']:
+        for ordinal, digest in enumerate(part['raw_digests']):
+            yield part['language'], ordinal, digest
+
+
 def audit(task):
     result = task.get('result')
     if not isinstance(result, dict):
@@ -107,9 +125,16 @@ def audit(task):
                 or len(rows) != part['count'] or not all(isinstance(x, str) for x in rows)):
             errors.append('count')
         else:
+            start = len(merged)
             merged.extend(rows)
-    if Counter(merged) != Counter(fingerprint('raw', r) for r in raw):
-        errors.append('raw_multiset')
+            declared = {'language': part.get('declared_language', lang)}
+            errors.extend(shard_errors(lang, declared, raw[start:len(merged)]))
+    if len(merged) == len(raw) and not errors:
+        for (lang, ordinal, digest), ref in zip(origins(result), task['proof'], strict=True):
+            if (lang, ordinal, digest) != (ref['language'], ref['ordinal'], ref['raw_digest']):
+                errors.append('shard_origin')
+    if merged != [fingerprint('raw', r) for r in raw]:
+        errors.append('raw_order')
     if (not names or not all(isinstance(n, str) and n for n in names)
             or len(names) != len(set(names)) or result.get('language') != ','.join(names)
             or sorted(names) != task.get('expected_shards')):
@@ -127,9 +152,10 @@ def comparable(row, manifest, index):
     if row['scan_project_id'] != manifest['project'] or row.get('truncated'):
         raise ValueError('project_or_display')
     key, line = location(index, row['vulfile_path'])
-    if row.get('file_id', key) != key or row['language'] not in manifest['plan']:
+    if row.get('file_id', key) != key or language_key(row['language']) not in {language_key(n) for n in manifest['plan']}:
         raise ValueError('file_id')
-    return dict(row, file_id=key, vulfile_path=f"{row['language']}/{key}:{line}")
+    lang = next(n for n in manifest['plan'] if language_key(n) == language_key(row['language']))
+    return dict(row, language=lang, file_id=key, vulfile_path=f"{lang}/{key}:{line}")
 
 
 def delivery(task):
@@ -162,11 +188,11 @@ def delivery(task):
     ordinals = Counter()
     offsets = set()
     for obj, row, ref in zip(raw, task['rows'], proof):
-        lang = obj['language']
+        lang = ref['language']
         pos = ref['csv_index']
         if (type(ref['ordinal']) is not int or ref['ordinal'] < 0
                 or type(ref['result_id']) is not int or type(pos) is not int or not 0 <= pos < len(actual) or pos in offsets
-                or ref['ordinal'] != ordinals[lang] or ref['language'] != lang
+                or ref['ordinal'] != ordinals[lang] or language_key(obj['language']) != language_key(lang)
                 or ref['producer'] != 'ordinary'
                 or ref['batch_key'] != 'graph:' + json.dumps([lang.casefold()], ensure_ascii=False)
                 or ref['result_id'] != row['id'] or row['scan_task_id'] != task['id']
@@ -179,7 +205,7 @@ def delivery(task):
         fields = dict(zip(HEADER, actual[pos], strict=True))
         if (fields['analysis'] != str(obj.get('analysis') or '') or index.get(obj['file_path']) != key or obj['line_number'] != line
                 or str(obj['id']) != row['cvi_id'] or obj['code_content'] != row['source_code']
-                or row['language'] != lang or row['version'] != doc['files'][key]['version']
+                or language_key(row['language']) != language_key(lang) or row['version'] != doc['files'][key]['version']
                 or not row['version'] or doc['files'][key]['reason']
                 or any(fields[k] != str(obj[k]) for k in ('id','file_path','line_number','language','code_content'))):
             raise ValueError('row_identity')
