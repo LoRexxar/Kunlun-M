@@ -79,3 +79,39 @@ class PublicationTests(TestCase):
         self.assertTrue(settle_success(self.pk, self.attempt).ok)
         self.task.refresh_from_db()
         self.assertTrue(getattr(self.task, 'current_publication_id', None))
+
+    def test_legacy_merge(self):
+        for order in [('python', 'php'), ('php', 'python')]:
+            with self.subTest(order=order):
+                count = 0
+                for lang in order:
+                    g = pipeline.build_ast_graph(files=self.files, language=[lang],
+                        target_directory=self.target, scan_id=844)
+                    count += g.ecount()
+                combined = AstGraphIO(workspace.get_scan_dir(844)).load()
+                self.assertEqual(combined.ecount(), count)
+                self.assertEqual(len(combined['file_nodes']), 3)
+                self.assertEqual(combined['applicable_files'], 2)
+                self.assertEqual(set(combined['parser_identity']), set(order))
+                self.assertIsNone(pipeline.graph_build_issue(combined))
+
+    def test_merge_edges(self):
+        import igraph
+        from collections import Counter
+        from core.graph.workspace import ensure_scan_dir
+        from core.graph.sqlite_index import ScanRecord
+        for lang in ('php', 'python'):
+            part = igraph.Graph(2, [(0, 1), (0, 1), (1, 0), (0, 0)], directed=True)
+            part.vs['label'] = ['file', 'function']
+            part.vs['name'] = ['shared', 'same']
+            part.es['label'] = ['ast']*4
+            part.es['slot'] = [1,1,2,3]
+            part['file_nodes'] = {0:'shared'}
+            directory = mkdtemp(dir=ensure_scan_dir(87))
+            meta = AstGraphIO(directory).save(part)
+            ScanRecord(workspace.get_workspace_db()).publish_graph(87, self.target, lang, 'old', directory, meta, 1)
+        graph = AstGraphIO(workspace.get_scan_dir(87)).load()
+        self.assertEqual(graph.vcount(), 3)
+        self.assertEqual(Counter((e.source,e.target,e['slot']) for e in graph.es),
+                         Counter({(0,1,1):2,(0,2,1):2,(1,0,2):1,(2,0,2):1,(0,0,3):2}))
+        self.assertIsNotNone(pipeline.graph_build_issue(graph))
