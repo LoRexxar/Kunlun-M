@@ -715,3 +715,70 @@ class DeliveryTests(TestCase):
         for bad in (units + units[:1], [receipt('python', False), ('java', dict(
                 code=1001, result=dict(coverage=dict(complete=True), vulnerabilities=[])), None)]):
             self.assertNotIn('scope', aggregate_receipts(bad, 1, 1, '')['result']['coverage'])
+
+    def test_policy_reasons(self):
+        old, task = self.produce('poems', language='javascript', partial=True)
+        project = str(self.project.pk)
+
+        def grouped(*tasks):
+            units = [str(t['id']) for t in tasks]
+            data = [dict(t, batch='甲', unit=str(t['id']), project=project,
+                         expected_units=units) for t in tasks]
+            return compare([old], data, external=True)['批次']['甲']['项目'][project]
+
+        alone = grouped(task)
+        self.assertEqual(alone['逐项'][0]['结果'], '覆盖内未见')
+        self.assertFalse(alone['完整'])
+        self.assertIn('策略跳过', str(alone['问题']))
+        self.assertNotIn('分片未成功', str(alone['问题']))
+        self.assertNotIn('缺有效导出明细', str(alone['问题']))
+        _, other = self.produce('novels')
+        for fault, reason in [('timeout', '执行失败'), ('missing', '实物缺失'), ('owner', '归属冲突')]:
+            with self.subTest(fault=fault):
+                damaged = deepcopy(other)
+                if fault == 'timeout':
+                    damaged['timeout'] = True
+                elif fault == 'missing':
+                    damaged['export']['path'] = str(self.base/'lost.csv')
+                else:
+                    damaged['export']['attempt'] = 'another'
+                damaged['evidence_digest'] = seal(damaged)
+                report = grouped(task, damaged)
+                self.assertIn(reason, str(report['问题']))
+                self.assertIn('策略跳过', str(report['问题']))
+                self.assertFalse(report['完整'])
+
+    def test_old_optional_conflict(self):
+        old, task = self.produce('notes', 'single', language='javascript', partial=True)
+        top = task['result']['coverage']
+        part, = top['shards']
+        part.update(coverage_state='complete')
+        for layer in (top, part['coverage']):
+            layer.update(complete=True, graph_required=False, analysis_state='not_required')
+        top['coverage_state'] = 'complete'
+        part['coverage'].pop('execution_complete')
+        task['evidence_digest'] = seal(task)
+        original = deepcopy(task)
+        report = compare([old], [task], external=True)
+        self.assertEqual(task, original)
+        self.assertEqual(report['逐项'][0]['结果'], '仍见')
+        state = report['任务'][task['id']]
+        self.assertTrue(state['实际执行完成'])
+        self.assertEqual(state['逐文件覆盖'], 'unknown')
+        self.assertTrue(state['证据问题'])
+
+    def test_entire_plan_skipped(self):
+        for n in (1, 2, 3):
+            for required in (False, True):
+                scope = dict(state='skipped', candidate=1, skipped=1, selected=0, success=0, failed=0)
+                cov = dict(complete=False, execution_complete=True, scope=scope, applicable_files=0,
+                           graph_required=required, analysis_state='skipped' if required else 'not_required')
+                data = dict(coverage=cov, scope_files={'book': dict(status='skipped')}, vulnerabilities=[])
+                parts = [(lang, dict(code=1001, result=data), None) for lang in ('java','php','python')[:n]]
+                answer = aggregate_receipts(parts, 1, 1, '')
+                top = answer['result']['coverage']
+                self.assertEqual(answer['code'], 1001)
+                self.assertEqual(top['scope']['skipped'], n)
+                self.assertEqual(top['coverage_state'], 'partial')
+                self.assertTrue(top['execution_complete'])
+                self.assertFalse(top['complete'])

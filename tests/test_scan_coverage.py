@@ -33,7 +33,7 @@ def run_scan(tmp_path, monkeypatch, caplog):
     running = Mock()
     monkeypatch.setattr(scanner, 'Running', running)
 
-    def run(*names, cached=None, trip=None, sid='sample', graph_required=True):
+    def run(*names, cached=None, trip=None, sid='sample', graph_required=True, policy=None):
         rule.match_mode = '' if graph_required else 'file-pattern'
         caplog.clear()
         running.reset_mock()
@@ -65,6 +65,18 @@ def run_scan(tmp_path, monkeypatch, caplog):
         lines = [r.getMessage() for r in caplog.records if '[COVERAGE]' in r.getMessage()]
         assert len(lines) == 1
         summary = json.loads(lines[0].split('[COVERAGE] ')[1])
+        if policy is not None:
+            receipt = running.return_value.data.call_args.args[0]
+            assert ok and receipt['code'] == 1001
+            assert summary == receipt['result']['coverage']
+            assert summary['scope']['state'] == policy
+            limited = policy in ('partial', 'skipped')
+            assert summary['complete'] is not limited
+            task = aggregate_receipts([('php', receipt, None)], len(names), 1, str(tmp_path))
+            top = task['result']['coverage']
+            assert task['code'] == 1001 and top['execution_complete']
+            assert top['coverage_state'] == ('partial' if limited else 'complete')
+            return summary
         assert ok is summary['complete']
         assert str(tmp_path) not in lines[0] and '.php' not in lines[0]
         if sid is None:
@@ -197,3 +209,20 @@ def test_damaged_edge_never_reports_analysis_finished(run_scan):
     summary = run_scan('good', cached=(graph, dict(scan_id=619, language='php', reason=None)))
     assert not summary['complete'] and summary['graph_issue'] == 'structure_invalid'
     assert summary['analysis_state'] == 'failed'
+
+
+@pytest.mark.parametrize('required', [True, False])
+@pytest.mark.parametrize('policy', ['full', 'partial', 'skipped', 'empty'])
+def test_policy_scope(run_scan, tmp_path, required, policy):
+    header = tmp_path / 'header.inc'
+    header.write_bytes(b'<h1>Library</h1>')
+    files = [('.py', {'list': [str(tmp_path / 'shelf.py')]})]
+    (tmp_path / 'shelf.py').write_bytes(b'books = 2')
+    if policy in ('partial', 'full'):
+        files.append(('.php', {'list': [str(tmp_path / 'good.php')]}))
+    if policy in ('partial', 'skipped'):
+        files.append(('.inc', {'list': [str(header)]}))
+    graph = pipeline.build_ast_graph(files=files, language=['php'], target_directory=str(tmp_path))
+    result = run_scan('good', cached=(graph, dict(scan_id=71, language='php')),
+                      graph_required=required, policy=policy)
+    assert result['graph_required'] is required
