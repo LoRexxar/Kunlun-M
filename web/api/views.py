@@ -97,15 +97,26 @@ def _requested_project(request):
     return project_id, None
 
 
+def _read_task(request, pk):
+    from web.index.models import TaskPublication
+    task = ScanTask.objects.filter(pk=pk).first()
+    version = request.GET.get('publication_id')
+    if version and task:
+        if not TaskPublication.objects.filter(pk=version,task_id=task.pk).exists():
+            return None
+        task.current_publication_id = version
+    return task
+
+
 class TaskResultApiView(View):
     """展示当前任务所有结果细节"""
 
     @staticmethod
     @api_token_required
     def get(request, task_id):
-        scantask = ScanTask.objects.filter(id=task_id).first()
+        scantask = _read_task(request, task_id)
 
-        if not scantask or scantask.is_finished != 1:
+        if not scantask or (scantask.is_finished != 1 and not scantask.current_publication_id):
             return _unavailable(scantask)
 
         return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask), "publication_id":scantask.current_publication_id,
@@ -123,8 +134,8 @@ class TaskResultDetailApiView(View):
     def get(request, result_id, task_id=None):
         task_id = task_id if task_id is not None else request.GET.get('task_id')
         if task_id not in (None, ''):
-            task = ScanTask.objects.filter(pk=task_id).first()
-            if not task or task.is_finished != 1:
+            task = _read_task(request, task_id)
+            if not task or (task.is_finished != 1 and not task.current_publication_id):
                 return _unavailable(task)
             row = task_row(task, result_id)
             if row is None:

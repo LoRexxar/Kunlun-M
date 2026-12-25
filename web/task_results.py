@@ -85,7 +85,7 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
         task_map = {t.pk: t for t in tasks}
     else:
         task_map = {t.pk: t for t in ScanTask.objects.filter(pk__in=ids).only(
-            'pk', 'project_id')}
+            'pk', 'project_id', 'current_publication_id')}
     receipts = defaultdict(set)
     for tid, rid in ResultAnalysis.objects.filter(
             task_id__in=ids).values_list('task_id', 'result_id'):
@@ -107,6 +107,10 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
         task = task_map.get(tid)
         if task is None:
             result[tid] = (0, 0)
+            continue
+        if getattr(task, 'current_publication_id', None):
+            frozen = task_rows(task)
+            result[tid] = (len(frozen), sum(r['verification_status'] in ('tp','fp') for r in frozen))
             continue
         if project_ids is not None:
             project = project_ids.get(tid, 0)

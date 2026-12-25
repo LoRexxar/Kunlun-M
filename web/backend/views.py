@@ -96,7 +96,13 @@ def exportresult(req, task_id):
     if not task:
         return HttpResponse("Task not found.", status=404)
 
-    if task.is_finished != 1:
+    version = req.GET.get('publication_id')
+    if version:
+        from web.index.models import TaskPublication
+        if not TaskPublication.objects.filter(task_id=task.pk,pk=version).exists():
+            return HttpResponse("找不到对应任务版本。", status=404)
+        task.current_publication_id = version
+    if task.is_finished != 1 and not task.current_publication_id:
         return HttpResponse("任务未成功完成，无法下载完整报告。", status=409)
     fmt = (req.GET.get("format", "json") or "json").lower()
     rows = task_rows(task)

@@ -11,7 +11,7 @@ from django.db import transaction
 from core.graph import workspace
 from core.graph.graph_io import AstGraphIO
 from tools.input_manifest import fingerprint, language_key
-from tools.receipt_evidence import assess_shard, seal
+from tools.receipt_evidence import assess_shard, audit, seal, scope_errors, scope_state
 from web.index.models import ScanTask, TaskInputManifest, TaskPublication, TaskWriteBatch
 from web.write_batches import BatchConflict, graph_batch_key
 
@@ -68,11 +68,21 @@ def verify(graph, lang):
             raise BatchConflict('解析环境不符')
     if 'scope_evidence' not in attrs:
         raise BatchConflict('缺范围凭据')
+    facts = graph['scope_evidence']
+    if (scope_errors(dict(facts, state=scope_state(facts)), facts.get('files'))
+            or facts['selected'] != graph['applicable_files']
+            or facts['failed'] != graph['incomplete_files']):
+        raise BatchConflict('处理单元不符')
+    if lang == 'php':
+        from core.graph.graph_pipeline import _PHP_OUTPUT_VERSION
+        if ('php_output_version' not in attrs or graph['php_output_version'] != _PHP_OUTPUT_VERSION
+                or 'php_incomplete_files' not in attrs or graph['php_incomplete_files'] != 0):
+            raise BatchConflict('PHP 分片不兼容')
 
 
 def read_part(ref, lang):
     io = AstGraphIO(ref['path'])
-    if checksum(io.graph_path) != ref['sha256']:
+    if Path(io.index_path).exists() or checksum(io.graph_path) != ref['sha256']:
         raise BatchConflict('分片摘要不符')
     graph = io.load()
     if graph is None:
@@ -87,7 +97,9 @@ def index(version):
     if hashlib.sha256(raw).hexdigest() != version.index_digest:
         raise BatchConflict('索引损坏')
     plan = json.loads(raw)
-    if plan['publication'] != version.pk or plan['manifest'] != version.manifest_id:
+    if (plan['publication'] != version.pk or plan['manifest'] != version.manifest_id
+            or plan['attempt'] != version.execution_attempt or plan['plan_digest'] != version.plan_digest
+            or plan['task'] != version.task_id or plan.get('protocol') != 1):
         raise BatchConflict('发布引用不符')
     return plan
 
@@ -171,7 +183,12 @@ def prepare(pk, attempt):
     if sorted(names) != doc['plan'] or not top['execution_complete'] or doc['rejected']:
         raise BatchConflict('分片计划不完整')
     graphs = {}
-    plan.update(manifest=row.manifest_id, states={})
+    unsigned = dict(doc)
+    unsigned.pop('manifest_id')
+    if (fingerprint('manifest',unsigned) != row.manifest_id or doc['attempt'] != attempt
+            or doc['task'] != pk or plan.get('protocol') != 1 or doc['plan_digest'] != row.plan_digest):
+        raise BatchConflict('清单或执行身份不符')
+    plan.update(manifest=row.manifest_id, states={}, task=pk, attempt=attempt, plan_digest=row.plan_digest)
     for part in top['shards']:
         lang = language_key(part['language'])
         cov = part['coverage']
@@ -196,6 +213,10 @@ def prepare(pk, attempt):
                    parsers=graph['parser_identity'] if 'parser_identity' in graph.attributes() else {})
         facts = graph['scope_evidence']
         declared = {path: dict({'reason': None}, **item) for path, item in part['scope_files'].items()}
+        versions = {entry['physical']:entry['version'] for entry in doc['files'].values()}
+        if any(path not in versions or (entry['status']=='success' and entry['digest'] != versions[path])
+               for path, entry in facts['files'].items()):
+            raise BatchConflict('实际来源版本不符')
         if facts['files'] != declared:
             raise BatchConflict('分片明细不符')
         plan['states'][lang] = cov['scope']['state']
@@ -210,22 +231,30 @@ def prepare(pk, attempt):
         io.save(graph)
         plan['size'] = dict(node_count=graph.vcount(), edge_count=graph.ecount())
         plan['graph'] = checksum(io.graph_path)
+        plan['meta'] = checksum(io.meta_path)
         from core.graph.graph_pipeline import graph_build_issue
         if graph_build_issue(io.load()):
             raise BatchConflict('整图回读失败')
     file = path/'publication.json'
     file.write_text(encode(plan), encoding='utf8')
-    return row, plan, str(path), checksum(file)
+    stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
+    return row, plan, str(path), checksum(file), stamps
 
 
 def commit(task, attempt, prepared):
     from web.input_evidence import staged_task
     if not prepared:
+        if task.current_publication_id:
+            raise BatchConflict('已发布任务不能退回旧协议')
         if attempt and TaskInputManifest.objects.filter(task_id=task.pk, execution_attempt=attempt,
                                                         graph_plan__isnull=False).exists():
             raise BatchConflict('发布未封存')
         return
-    row, plan, path, digest = prepared
+    row, plan, path, digest, stamps = prepared
+    for name, stamp in stamps.items():
+        stat = Path(name).stat()
+        if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != stamp:
+            raise BatchConflict('封存文件发生变化')
     marker = TaskWriteBatch.objects.get(task_id=task.pk, execution_attempt=attempt, producer='start', batch_key='all')
     if (not TaskInputManifest.objects.select_for_update().filter(
             pk=row.pk, execution_attempt=attempt, graph_plan=row.graph_plan, receipt=row.receipt,
@@ -233,6 +262,9 @@ def commit(task, attempt, prepared):
             or sorted(graph_batch_key(x) for x in json.loads(row.document)['plan']) != json.loads(marker.shard_manifest)):
         raise BatchConflict('封存后计划变化')
     data = staged_task(task.pk)
+    errors = audit(data)
+    if errors:
+        raise BatchConflict(str(errors))
     from django.core.serializers.json import DjangoJSONEncoder
     from web.index.models import ScanResultTask, TaintChain
     from web.task_results import analysis_fields
@@ -260,6 +292,7 @@ def commit(task, attempt, prepared):
 def register_index(version):
     import sqlite3
     # 仅登记候选，不覆盖旧 scans，不参与当前版本选择。
+    Path(workspace.WORKSPACE_ROOT).mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(workspace.get_workspace_db()) as db:
         db.execute('CREATE TABLE IF NOT EXISTS published_graphs (publication TEXT PRIMARY KEY, task INTEGER, digest TEXT)')
         db.execute('INSERT OR IGNORE INTO published_graphs VALUES (?,?,?)',
@@ -295,7 +328,8 @@ def resolve(pk):
             if not plan.get('graph'):
                 raise BatchConflict('本次未要求图')
             io = AstGraphIO(version.directory)
-            if checksum(io.graph_path) != plan['graph'] or Path(io.index_path).exists():
+            if (checksum(io.graph_path) != plan['graph'] or checksum(io.meta_path) != plan['meta']
+                    or Path(io.index_path).exists()):
                 raise BatchConflict('当前图损坏')
             return version.directory, version.pk, ','.join(sorted(plan['parts']))
         if TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists():

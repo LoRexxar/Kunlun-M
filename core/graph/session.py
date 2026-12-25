@@ -51,6 +51,14 @@ class AstGraphSession:
         self._graph: ig.Graph | None = None
         self._query = None
 
+    @classmethod
+    def for_task(cls, task_id):
+        from web.graph_publication import resolve
+        directory, version, language = resolve(task_id)
+        session = cls(directory, language=language)
+        session.generation = version
+        return session
+
     def __enter__(self) -> "AstGraphSession":
         self.load()
         return self

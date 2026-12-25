@@ -1610,24 +1610,14 @@ Tamper Name:
         scan_id = self.result_task_id
 
         # 加载图
-        from core.graph.workspace import get_scan_dir
-        from core.graph.graph_io import AstGraphIO
-
-        from web.graph_publication import resolve
+        from core.graph.session import AstGraphSession
         try:
-            scan_dir, generation, language = resolve(scan_id)
+            reader = AstGraphSession.for_task(scan_id)
+            with reader:
+                graph = reader.graph
+                language = reader.language
         except Exception as error:
             logger.error(f"图不可用 {error}")
-            return
-        graph_io = AstGraphIO(scan_dir)
-
-        if not graph_io.exists():
-            logger.error(f"[Console] Graph file not found for scan {scan_id}. Path: {scan_dir}")
-            return
-
-        graph = graph_io.load()
-        if graph is None:
-            logger.error(f"[Console] Failed to load graph for scan {scan_id}")
             return
 
         logger_console.info(f"Graph loaded: {graph.vcount()} nodes, {graph.ecount()} edges")

@@ -1184,7 +1184,9 @@ def export_project(project_id_or_name, output_dir=None):
             if not plan.get('graph'):
                 continue
             ws_dir = version.directory
-            if checksum(AstGraphIO(ws_dir).graph_path) != plan['graph']:
+            io = AstGraphIO(ws_dir)
+            if (checksum(io.graph_path) != plan['graph'] or checksum(io.meta_path) != plan['meta']
+                    or os.path.exists(io.index_path)):
                 raise ValueError('当前图损坏')
         elif st.execution_attempt:
             continue
