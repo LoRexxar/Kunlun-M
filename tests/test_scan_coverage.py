@@ -186,3 +186,12 @@ def test_cache_roles_in_summary(run_scan, tmp_path):
     next(e for e in graph.es if e['label'] == 'ast' and e['role'] == 'key')['role'] = ''
     result = run_scan('good', cached=(graph, info))
     assert not result['complete'] and result['graph_issue'] == 'structure_invalid'
+
+def test_damaged_edge_never_reports_analysis_finished(run_scan):
+    graph = igraph.Graph(2, [(0, 1)], directed=True)
+    graph['applicable_files'] = 1
+    graph['incomplete_files'] = graph['php_incomplete_files'] = 0
+    graph['edges_complete'] = True
+    summary = run_scan('good', cached=(graph, dict(scan_id=619, reason=None)))
+    assert not summary['complete'] and summary['graph_issue'] == 'structure_invalid'
+    assert summary['analysis_state'] == 'failed'
