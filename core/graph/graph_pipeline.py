@@ -217,7 +217,36 @@ def parser_identity(language, context=None):
     return dict(asdict(config), normalizer=_graph_build_version(language))
 
 
-def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
+def build_graph_set(scan_id, target, files, languages):
+    """独立调用显式声明整套语言，在同一快照内完成后一次替换目录。"""
+    import uuid
+    from core.graph.graph_io import AstGraphIO
+    from core.graph.workspace import ensure_scan_dir
+    scopes = [_language_scope([name]) for name in languages]
+    if not scopes or len(set(scopes)) != len(scopes) or not all(scopes):
+        raise ValueError('独立计划为空或重复')
+    owner = uuid.uuid4().hex
+    saved = {}
+    with ParseContext(target) as context:
+        digest = scan_input_digest(target, files, context, include_empty=True)
+        if not digest:
+            raise ValueError('无法冻结输入')
+        for scope in scopes:
+            graph = build_ast_graph(files=files, language=[scope], target_directory=target,
+                                    parse_context=context)
+            if graph_build_issue(graph):
+                raise ValueError('独立图不完整')
+            saved[scope] = graph
+        merged = AstGraphIO.merge(saved) if len(saved)>1 else saved[scopes[0]]
+        if graph_build_issue(merged):
+            raise ValueError('独立合并不完整')
+        for scope, graph in saved.items():
+            save_scan_graph(graph, scan_id, target, [scope], digest, len(digest.catalog),
+                            roster=sorted(scopes), owner=owner)
+        return merged
+
+
+def save_scan_graph(graph, scan_id, target, languages, digest, file_count, *, roster=None, owner=None):
     from core.graph.workspace import ensure_scan_dir, get_workspace_db
     from core.graph.graph_io import AstGraphIO
     from core.graph.sqlite_index import ScanRecord
@@ -229,6 +258,10 @@ def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
     # 写完独立图文件后再发布索引，并发读取者可继续读取上一版。
     directory = tempfile.mkdtemp(prefix="part-", dir=ensure_scan_dir(scan_id))
     meta = AstGraphIO(directory).save(graph)
+    if roster:
+        if graph_build_issue(AstGraphIO(directory).load()):
+            raise ValueError('独立图回读不完整')
+        meta.update(roster=roster, owner=owner)
     if isinstance(digest, InputDigest) and digest.catalog is not None:
         meta['catalog'] = digest.catalog
         meta['dependency'] = digest.dependency(_language_scope(languages))
@@ -944,6 +977,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             elif input_digest is None and files:
                 input_digest = scan_input_digest(scan_target, files)
             if managed:
+                if input_digest is None:
+                    input_digest = scan_input_digest(scan_target, files, parse_context, include_empty=True)
                 from web.graph_publication import stage
                 stage(parse_context, scan_id, _language_scope(scan_languages), graph, input_digest)
             else:

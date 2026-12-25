@@ -183,6 +183,11 @@ class TaskTaintChainApiView(View):
         srt_ids = task_queryset(scantask).values('id')
 
         chains = TaintChain.objects.filter(scan_task=task_id, vul_result__in=srt_ids).order_by("vul_result", "chain_index", "step_order")
+        if scantask.current_publication_id:
+            from web.graph_publication import current, snapshot
+            from types import SimpleNamespace
+            chains = [SimpleNamespace(**x) for x in snapshot(current(
+                scantask.pk, scantask.current_publication_id))['chains']]
         result_list = []
         for tc in chains:
             result_list.append({
@@ -213,8 +218,14 @@ class TaskTaintChainDetailApiView(View):
         if not scantask or scantask.is_finished != 1:
             return _unavailable(scantask)
 
-        chains = TaintChain.objects.filter(scan_task=scantask.pk, vul_result=vul_id,
-                                           vul_result__in=task_queryset(scantask).values('id')).order_by("chain_index", "step_order")
+        if scantask.current_publication_id:
+            from web.graph_publication import current, snapshot
+            from types import SimpleNamespace
+            chains = [SimpleNamespace(**x) for x in snapshot(current(
+                scantask.pk, scantask.current_publication_id))['chains'] if str(x['vul_result']) == str(vul_id)]
+        else:
+            chains = TaintChain.objects.filter(scan_task=scantask.pk, vul_result=vul_id,
+                      vul_result__in=task_queryset(scantask).values('id')).order_by("chain_index", "step_order")
         result_list = []
         for tc in chains:
             result_list.append({

@@ -154,6 +154,31 @@ class PublicationTests(TestCase):
         self.task.refresh_from_db()
         self.assertTrue(getattr(self.task, 'current_publication_id', None))
 
+    def test_plan(self):
+        alias = self.root/'more.py'
+        alias.write_text('def other():return 3')
+        files = self.files+[('.py', {'list':[str(alias),'more.py']})]
+        for order in (['python','php'],['php','python']):
+            graph = pipeline.build_graph_set(867,self.target,files,order)
+            self.assertEqual(graph['applicable_files'],3)
+            self.assertEqual(graph['directory_files'],4)
+            reread = AstGraphIO(workspace.get_scan_dir(867)).load()
+            self.assertEqual(graph.get_edgelist(),reread.get_edgelist())
+            self.assertEqual(graph['scope_evidence'],reread['scope_evidence'])
+
+    def test_attempt(self):
+        from web import graph_publication as pub
+        from web.index.task_lifecycle import cancel_task
+        graph = self.part('php')
+        graph['applicable_files'] += 1
+        with self.assertRaises(BatchConflict):
+            pub.stage(self.ctx,self.pk,'php',graph,self.digest)
+        cancel_task(self.pk, signal_pid=False)
+        with self.assertRaises(BatchConflict):
+            pub.stage(self.ctx,self.pk,'php',graph,self.digest)
+        self.assertFalse(settle_success(self.pk,self.attempt).ok)
+        self.assertIsNone(pub.current(self.pk))
+
     def test_dependencies(self):
         from web import graph_publication as pub
         from web.input_evidence import comparison_task
@@ -169,7 +194,7 @@ class PublicationTests(TestCase):
             for lang in ['php','python']:
                 graph, source = pub.cached(self.ctx,lang,self.digest)
                 self.assertEqual(source['publication'],old.pk)
-                self.assertEqual(graph.vs.find(name='intro.txt')['content_hash'],
+                self.assertEqual(graph['input_catalog'][str(self.root/'intro.txt')][0],
                                  self.digest.catalog[str(self.root/'intro.txt')][0])
                 self.assertEqual(graph.vcount(),source['node_count'])
                 pub.stage(self.ctx,self.pk,lang,graph,self.digest,source)

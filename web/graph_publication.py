@@ -45,7 +45,7 @@ def activate(row, task, context, digest):
         raise BatchConflict('输入无法核验')
     if not row.graph_plan:
         plan = dict(protocol=1, previous=task.current_publication_id, publication=uuid.uuid4().hex,
-                    digest=str(digest), catalog=digest.catalog, parts={})
+                    digest=str(digest), catalog=digest.catalog, paths=list(digest.catalog), parts={})
         row.graph_plan = encode(plan)
         row.save(update_fields=['graph_plan'])
     plan = json.loads(row.graph_plan)
@@ -103,7 +103,9 @@ def cached(context, language, digest):
             ref = plan['parts'].get(lang)
             if ref and ref['dependency'] == digest.dependency(lang):
                 graph = read_part(ref, lang)
+                graph['input_catalog'] = digest.catalog
                 return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
+                                   node_count=graph.vcount(), edge_count=graph.ecount(), created_at=version.created_at,
                                    language=lang, file_count=graph['applicable_files'], reason=None)
         except (OSError, ValueError, BatchConflict, KeyError):
             continue
@@ -119,8 +121,12 @@ def stage(context, pk, language, graph, digest, source=None):
         raise BatchConflict('任务或清单不符')
     verify(graph, lang)
     dependency = digest.dependency(lang)
+    graph['input_catalog'] = digest.catalog
     if source:
-        ref = source['ref']
+        origin = current(source['scan_id'], source['publication'])
+        ref = index(origin)['parts'][lang]
+        if source['ref'] != ref or not ScanTask.objects.filter(pk=origin.task_id, project_id=project).exists():
+            raise BatchConflict('来源版本冲突')
         if ref['dependency'] != dependency:
             raise BatchConflict('来源不符')
         ref = dict(ref, parent=source['publication'])
@@ -178,7 +184,16 @@ def prepare(pk, attempt):
             continue
         if lang not in plan['parts']:
             raise BatchConflict('缺必要分片')
-        graph = graphs[lang] = read_part(plan['parts'][lang], lang)
+        from core.graph.graph_pipeline import InputDigest
+        ref = plan['parts'][lang]
+        catalog = {name: plan['catalog'][name] for name in plan['paths']}
+        if ref['dependency'] != InputDigest(plan['digest'], catalog).dependency(lang):
+            raise BatchConflict('封存依赖变化')
+        graph = graphs[lang] = read_part(ref, lang)
+        graph['input_catalog'] = plan['catalog']
+        ref.update(statistics={k:v for k,v in graph['scope_evidence'].items() if k!='files'},
+                   versions=graph['build_versions'] if 'build_versions' in graph.attributes() else {},
+                   parsers=graph['parser_identity'] if 'parser_identity' in graph.attributes() else {})
         facts = graph['scope_evidence']
         declared = {path: dict({'reason': None}, **item) for path, item in part['scope_files'].items()}
         if facts['files'] != declared:
@@ -189,6 +204,8 @@ def prepare(pk, attempt):
     path = Path(tempfile.mkdtemp(dir=root))
     if graphs:
         graph = AstGraphIO.merge(graphs, doc) if len(graphs)>1 else next(iter(graphs.values()))
+        graph['input_catalog'] = plan['catalog']
+        graph['directory_files'] = len(doc['files'])
         io = AstGraphIO(str(path))
         io.save(graph)
         plan['size'] = dict(node_count=graph.vcount(), edge_count=graph.ecount())
