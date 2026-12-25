@@ -188,3 +188,46 @@ def test_platform_aliases(tmp_path):
     assert index[str(path)] == index[path.as_posix()]
     if os.name != 'nt':
         assert index[str(lower)] != index[str(path)]
+
+
+def test_graph_required_modules():
+    from tools.graph_acceptance import SUITE
+    assert {'manifest_contract', 'fp_reconcile', 'csv_export',
+            'scan_coverage', 'graph_delivery'} <= set(SUITE)
+
+
+def test_architecture_required_modules():
+    from tools.architecture_acceptance import MODULES
+    assert {'tests.test_input_delivery', 'tests.test_publications',
+            'tests.test_task_attempts', 'tests.test_arch4_issue02_late_receipts',
+            'tests.test_arch4_issue04_export_pairing',
+            'tests.test_architecture_project_identity'} <= set(MODULES)
+
+
+def test_platform_source_identity(tmp_path):
+    folder = tmp_path / '书目 空格'
+    folder.mkdir()
+    first = folder / 'Book.py'
+    first.write_bytes(b'cost = 2')
+    if os.name == 'nt':
+        print('Windows 同一文件的盘符及分隔符别名')
+        names = [str(first), first.as_posix(), str(first).swapcase()]
+        assert all(os.path.samefile(first, item) for item in names)
+    else:
+        print(sys.platform, '大小写不同的独立文件')
+        second = folder / 'book.py'
+        with second.open('xb') as handle:
+            handle.write(b'cost = 3')
+        assert not os.path.samefile(first, second)
+        names = [str(first), str(second)]
+    target = str(tmp_path)
+    with ParseContext(target) as context:
+        paths = context.canonical_many(target, names)
+        for item in paths:
+            context.snapshot(item)
+        entries = context.source_index([('.py', {'list': names})]).entries
+        assert len(paths) == (1 if os.name == 'nt' else 2)
+        for item in names:
+            assert entries[item] is entries[os.path.relpath(item, target)]
+            assert entries[item].raw_digest == hashlib.sha256(Path(item).read_bytes()).hexdigest()
+        assert (entries[names[0]] is entries[names[-1]]) == (os.name == 'nt')
