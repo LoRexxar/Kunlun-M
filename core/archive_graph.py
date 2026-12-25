@@ -7,7 +7,7 @@ import pickle
 from pathlib import Path
 
 from tools.input_manifest import alias_index, fingerprint, language_key
-from tools.receipt_evidence import seal
+from tools.receipt_evidence import seal, scope_errors
 
 FILES = {'publication.json', 'meta.json', 'graph.pkz'}
 
@@ -52,7 +52,9 @@ def validate_snapshot(data, task, project):
 def check_graph(data, blobs):
     doc = data['manifest']
     plan = json.loads(blobs['publication.json'])
+    from web.graph_publication import scope_members
     expected = states(data)
+    receipts = {language_key(r['language']):r for r in data['result']['coverage']['shards']}
     parts = plan['parts']
     require(plan['protocol'] == 1 and plan['task'] == data['id']
             and plan['publication'] == data['publication_id'] and plan['attempt'] == data['attempt']
@@ -85,7 +87,14 @@ def check_graph(data, blobs):
         require(rec.get('build_versions', {}) == part['versions']
                 and rec.get('parser_identity', {}) == part['parsers']
                 and {k:v for k,v in scope.items() if k != 'files'} == part['statistics']
-                and rec['applicable_files'] == scope['candidate'], '分片覆盖或版本')
+                and not scope_errors(dict(scope, state=expected[lang]), scope['files'])
+                and type(scope['directory']) is int and scope['directory'] >= 0
+                and scope['files'] == scope_members(doc, receipts[lang]['scope_files'])
+                and all(receipts[lang]['coverage']['scope'].get(k, v) == v
+                        for k, v in part['statistics'].items())
+                and rec['applicable_files'] == scope['selected']
+                and all(item.get('reason') for item in scope['files'].values()
+                        if item['status'] == 'skipped'), '分片覆盖或版本')
     require(graph['applicable_files'] == sum(r['applicable_files'] for r in shards.values()), '适用数')
     if len(parts) > 1:
         totals = {k:sum(part['statistics'][k] for part in parts.values())
