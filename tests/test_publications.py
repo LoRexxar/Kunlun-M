@@ -782,6 +782,96 @@ class PublicationTests(TestCase):
         task.refresh_from_db()
         self.assertIsNone(task.current_publication_id)
 
+    def editions(self):
+        import tarfile
+        from core import import_export as ie
+        first, a = self.book_archive()
+        self.restart()
+        (self.root/'book.py').write_text('title = 7')
+        b = self.issue('修订')
+        second = ie.export_project(self.task.project_id, self.target)
+        Project.objects.filter(pk=self.task.project_id).update(project_hash='另存书库')
+
+        def omit(path, leaf='graph.pkz'):
+            target = self.root/(Path(path).name+leaf+'.tar.gz')
+            with tarfile.open(path) as src, tarfile.open(target, 'w:gz') as out:
+                for m in src:
+                    if m.name != f'workspace/{self.pk}/{leaf}':
+                        out.addfile(m, src.extractfile(m))
+            return str(target)
+        return [(first, omit(first), a.pk), (second, omit(second), b.pk)], omit(first, 'meta.json')
+
+    def test_cross_source(self):
+        import hashlib
+        from core import import_export as ie
+        from web.index.models import ArchivedPublication, ArchivedGraphGap, ScanResultTask
+        from web.review_service import review_results
+        books, _ = self.editions()
+        for a, b in (books, books[::-1]):
+            for initial in a[:2]:
+                pid = ie.import_project(initial)['new_project_id']
+                task = ScanTask.objects.get(project_id=pid)
+                qs = ScanResultTask.objects.filter(scan_project_id=pid)
+                self.assertTrue(review_results(qs, 'fp', actor='编校', notes='保留', mode='page'))
+
+                def state():
+                    return (list(ScanTask.objects.filter(project_id=pid).values()), list(qs.values()),
+                            list(ArchivedGraphGap.objects.filter(task=task).values()),
+                            list(ArchivedPublication.objects.filter(task=task).values()),
+                            {p:hashlib.sha256(p.read_bytes()).digest() for p in
+                             Path(workspace.WORKSPACE_ROOT).rglob('*') if p.is_file()})
+                for path in b[:2]:
+                    for action in (ie.preview_import_project, ie.import_project):
+                        with self.subTest(initial=initial, path=path, action=action.__name__):
+                            before = state()
+                            digest = hashlib.sha256(Path(path).read_bytes()).digest()
+                            with self.assertRaisesRegex(ValueError, '来源冲突'):
+                                action(path, force=True)
+                            self.assertEqual(before, state())
+                            self.assertEqual(digest, hashlib.sha256(Path(path).read_bytes()).digest())
+                with self.subTest(repair=initial):
+                    self.assertTrue(ie.import_project(a[0], force=True)['complete'])
+                    self.assertEqual(ArchivedPublication.objects.get(task=task).source_id, a[2])
+                Project.objects.filter(pk=pid).update(project_hash=f'独立书架{pid}')
+
+    def test_partial_replay(self):
+        from core import import_export as ie
+        from web.index.models import ArchivedGraphGap
+        books, other = self.editions()
+        full, partial, _ = books[0]
+        pid = ie.import_project(partial)['new_project_id']
+        pending = ArchivedGraphGap.objects.filter(project_id=pid)
+        self.assertFalse(ie.import_project(other, force=True)['complete'])
+        self.assertEqual(pending.filter(repaired_by='').count(), 2)
+        for _ in range(2):
+            self.assertTrue(ie.import_project(full, force=True)['complete'])
+            self.assertFalse(ie.import_project(partial, force=True)['complete'])
+            self.assertFalse(pending.filter(repaired_by='').exists())
+            self.assertEqual(pending.count(), 2)
+        Project.objects.filter(pk=pid).update(project_hash='另一书架')
+        fresh = ie.import_project(full)['new_project_id']
+        self.assertFalse(ie.import_project(partial, force=True)['complete'])
+        self.assertFalse(ArchivedGraphGap.objects.filter(project_id=fresh, repaired_by='').exists())
+
+    def test_existing_conflict(self):
+        import json
+        from core import import_export as ie
+        from web.index.models import ArchivedGraphGap
+        from web.task_results import read_task
+        books, _ = self.editions()
+        for path in books[0][:2]:
+            pid = ie.import_project(path)['new_project_id']
+            task = ScanTask.objects.get(project_id=pid)
+            ArchivedGraphGap.objects.create(task=task, project_id=pid, identity='旧矛盾',
+                origin=json.dumps(dict(task=self.pk, project=self.task.project_id,
+                    publication=books[1][2], snapshot='其他快照', missing=['meta.json'],
+                    archive='另一包', reason='缺件')))
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, f'任务 {task.pk}'):
+                ie.export_project(pid, self.target)
+            if path == books[0][0]:
+                self.assertIsNotNone(read_task(self.request(publication_id=books[0][2]), task.pk))
+            Project.objects.filter(pk=pid).update(project_hash=f'已隔离{pid}')
+
     def test_archive(self):
         import json
         import tarfile
