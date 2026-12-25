@@ -192,6 +192,6 @@ def test_damaged_edge_never_reports_analysis_finished(run_scan):
     graph['applicable_files'] = 1
     graph['incomplete_files'] = graph['php_incomplete_files'] = 0
     graph['edges_complete'] = True
-    summary = run_scan('good', cached=(graph, dict(scan_id=619, reason=None)))
+    summary = run_scan('good', cached=(graph, dict(scan_id=619, language='php', reason=None)))
     assert not summary['complete'] and summary['graph_issue'] == 'structure_invalid'
     assert summary['analysis_state'] == 'failed'
