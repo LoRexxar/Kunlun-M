@@ -36,7 +36,7 @@ class DeliveryTests(TestCase):
         self.project = Project.objects.create(project_name='书目', project_hash='book')
 
     def produce(self, folder, mode='none', partial=False, path_kind='absolute',
-                language='python', skipped=False, delayed=False, destination=None, export=True):
+                language='python', skipped=False, delayed=False, destination=None, export=True, graph_protocol=False):
         root = self.base/folder
         root.mkdir()
         ext = '.py' if language == 'python' else '.js'
@@ -62,7 +62,7 @@ class DeliveryTests(TestCase):
         scan = begin_batch(pk, 'scan', key, 0, marker=True)
         with ParseContext(target) as context:
             digest = graph_pipeline.scan_input_digest(target, files, context)
-            manifest = register_input(pk, self.project.pk, context, files)
+            manifest = register_input(pk, self.project.pk, context, files, graph_protocol=graph_protocol)
             graph = graph_pipeline.build_ast_graph(
                 files=files, language=[language], target_directory=target, scan_id=pk,
                 input_digest=digest, parse_context=context)
@@ -112,6 +112,31 @@ class DeliveryTests(TestCase):
             self.assertTrue(settle_success(pk, attempt).ok)
         self.assertEqual(TaskResultStage.objects.filter(task_id=pk, published=True).count(), len(objects))
         return old, comparison_task(pk)
+
+    def test_formal_delivery(self):
+        from web.index.models import TaskPublication
+        from web.task_results import task_rows
+        from web.backend.views import exportresult
+        from django.test import RequestFactory
+        from types import SimpleNamespace
+        old, before = self.produce('出版', 'duplicate', delayed=True, graph_protocol=True)
+        task = ScanTask.objects.get(pk=before['id'])
+        self.assertEqual(task.current_publication_id,before['publication_id'])
+        self.assertEqual(before['export']['status'],'pending')
+        self.assertTrue(retry_task_export(task.pk))
+        after = comparison_task(task.pk)
+        self.assertEqual(before['proof'],after['proof'])
+        self.assertEqual(len(after['proof']),3)
+        self.assertEqual(after['export']['status'],'delivered')
+        self.assertEqual(len(task_rows(task)),2)
+        self.assertEqual(compare([old],[after])['逐项'][0]['结果'],'仍见')
+        self.assertEqual(TaskPublication.objects.count(),1)
+        request = RequestFactory().get('/books/',{'format':'csv'})
+        request.user = SimpleNamespace(is_authenticated=True)
+        response = exportresult(request,task.pk)
+        self.assertIn(task.current_publication_id,response.content.decode())
+        old, partial = self.produce('部分', partial=True, graph_protocol=True)
+        self.assertEqual(compare([old],[partial])['逐项'][0]['结果'],'覆盖内未见')
 
     def test_delivery(self):
         for mode, expected in [('none', '覆盖内未见'), ('positive', '仍见'),

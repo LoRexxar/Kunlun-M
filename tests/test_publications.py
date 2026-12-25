@@ -68,7 +68,7 @@ class PublicationTests(TestCase):
         return graph
 
     def finish(self):
-        record_receipt(self.doc, aggregate_receipts(self.parts, 3, 3, self.target), self.target)
+        record_receipt(self.doc, aggregate_receipts(self.parts, len(self.files), len(self.files), self.target), self.target)
         commit_batch(self.master, [])
 
     def test_archive(self):
@@ -196,6 +196,29 @@ class PublicationTests(TestCase):
         self.assertEqual(plan['parts'],{})
         with self.assertRaisesRegex(BatchConflict, '未要求'):
             pub.resolve(self.pk)
+
+    def test_zero(self):
+        from web import graph_publication as pub
+        from tools.receipt_evidence import scope_state
+        self.files = [('.py', {'list':['jquery.py']})]
+        (self.root/'jquery.py').write_text('title=2')
+        self.task = ScanTask.objects.create(project_id=self.task.project_id, target_path=self.target,
+                                           task_name='空', parameter_config='[]', is_finished=3)
+        self.pk = self.task.pk
+        self.addCleanup(clear_execution_attempt, self.pk)
+        self.start()
+        for lang in ['php','python']:
+            self.part(lang)
+            cov = self.parts[-1][1]['result']['coverage']
+            scope = cov['scope']
+            scope.update(state=scope_state(scope))
+            if scope['skipped']:
+                cov.update(execution_complete=True, complete=False)
+        self.finish()
+        self.assertTrue(settle_success(self.pk,self.attempt).ok)
+        plan = pub.index(pub.current(self.pk))
+        self.assertEqual(plan['states'],dict(php='empty',python='skipped'))
+        self.assertEqual(plan['size'],dict(node_count=0,edge_count=0))
 
     def test_missing_after_stage(self):
         from web import graph_publication as pub
