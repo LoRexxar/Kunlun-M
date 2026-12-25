@@ -662,3 +662,56 @@ class DeliveryTests(TestCase):
                 receipt = aggregate_receipts([('python', data, None)], 0, 0, '')
                 self.assertEqual(receipt['code'], code)
                 self.assertEqual(receipt['result']['coverage']['coverage_state'], state)
+
+    def test_processing_units(self):
+        from tools.receipt_evidence import audit
+
+        def receipt(lang, skipped):
+            files = {'book': dict(status='success')}
+            if skipped:
+                files['index'] = dict(status='skipped')
+            scope = dict(candidate=1 + skipped, selected=1, success=1, failed=0,
+                         skipped=int(skipped), state='partial' if skipped else 'full')
+            cov = dict(scope=scope, execution_complete=True, complete=not skipped)
+            return lang, dict(code=1001, result=dict(coverage=cov, scope_files=files,
+                                                     vulnerabilities=[])), None
+
+        # 同一文件每个语种各处理一次。独立文件数保持不变。
+        for n in (1, 2, 3):
+            for partial in (False, True):
+                plan = ['java', 'javascript', 'python'][:n]
+                units = [receipt(lang, partial and i == 0) for i, lang in enumerate(plan)]
+                total = dict(candidate=n + partial, selected=n, success=n, skipped=int(partial),
+                             failed=0, state='partial' if partial else 'full')
+                task = aggregate_receipts(units[::-1], 1 + partial, 1, '')
+                self.assertEqual(task, aggregate_receipts(units, 1 + partial, 1, ''))
+                task.update(status='success', expected_shards=plan, proof=[])
+                self.assertEqual(audit(task), [])
+                top = task['result']['coverage']
+                with self.subTest(n=n, partial=partial, check='线上汇总'):
+                    self.assertEqual(top.get('scope'), total)
+                    self.assertEqual(task['result']['file'], 1 + partial)
+                if n > 1:
+                    for field in ('scope', 'applicable_files', 'incomplete_files'):
+                        top.pop(field, None)
+                    self.assertEqual(audit(task), [])
+                for layer in ('task', 'result', 'top'):
+                    for field, value in [('applicable_files', n - 1), ('incomplete_files', False),
+                                         ('scope', dict(total, state='unknown')),
+                                         ('scope', dict(total, success=True)),
+                                         ('scope', dict(total, skipped=2)), ('scope', None),
+                                         ('scope', dict(total, candidate=n-1, selected=n-1, success=n-1))]:
+                        with self.subTest(n=n, partial=partial, layer=layer, field=field, value=value):
+                            changed = deepcopy(task)
+                            result = changed['result']
+                            obj = dict(task=changed, result=result, top=result['coverage'])[layer]
+                            obj.update(scope=total, applicable_files=n, incomplete_files=0)
+                            self.assertEqual(audit(changed), [])
+                            obj[field] = value
+                            if isinstance(value, dict):
+                                obj['applicable_files'] = value['selected']
+                            self.assertIn(layer+'.'+field, str(audit(changed)))
+
+        for bad in (units + units[:1], [receipt('python', False), ('java', dict(
+                code=1001, result=dict(coverage=dict(complete=True), vulnerabilities=[])), None)]):
+            self.assertNotIn('scope', aggregate_receipts(bad, 1, 1, '')['result']['coverage'])
