@@ -168,6 +168,36 @@ def _payload(graph, *, storage=False):
     return hashlib.sha256(pickle.dumps(value, protocol=5)).hexdigest()
 
 
+def _same_value(left, right):
+    """只接纳图协议中的值类型，字典键也区分整数和布尔值。"""
+    kind = type(left)
+    if kind is not type(right):
+        return False
+    if kind in (str, bytes, int, bool, type(None)):
+        return left == right
+    if kind is float:
+        return left.hex() == right.hex() and left == right
+    if kind in (list, tuple):
+        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right))
+    if kind is dict and len(left) == len(right):
+        keys = {k: k for k in right}
+        return all(k in keys and _same_value(k, keys[k]) and _same_value(v, right[k])
+                   for k, v in left.items())
+    return False
+
+
+def _check_values(stored, graph):
+    # 序列化保留共享引用，摘要不同仍可能仅是反序列化改变了对象分配。
+    ctor, *values = stored.__reduce__()
+    other, *received = graph.__reduce__()
+    try:
+        if ctor is other and _same_value(values, received):
+            return
+    except RecursionError as exc:
+        raise BatchConflict('分片包含无法核验的嵌套值') from exc
+    raise BatchConflict('分片内容已变化')
+
+
 def _private_part(root, owner, lang, graph, dependency, payload):
     # 每个持有范围只有一个位置。中断时无完整元数据的图仍属未登记草稿。
     task, attempt, manifest, _ = owner
@@ -181,9 +211,10 @@ def _private_part(root, owner, lang, graph, dependency, payload):
     metadata = io.get_meta()
     if Path(io.graph_path).exists():
         identity = claim.read_text('ascii').splitlines() if claim.exists() else []
-        if identity == [raw]:  # 旧草稿仅有原始载荷
-            identity = [payload, raw]
-        if len(identity) != 2 or identity[0] != payload:
+        if len(identity) not in (1, 2):
+            raise BatchConflict('草稿认领不完整')
+        # 半写无完整原件可比，仅允许已认领载荷重试。旧认领只有原始摘要。
+        if metadata is None and identity[0] != (raw if len(identity) == 1 else payload):
             raise BatchConflict('未登记分片内容冲突')
     elif metadata is not None:
         raise BatchConflict('私有分片文件缺失')
@@ -192,21 +223,23 @@ def _private_part(root, owner, lang, graph, dependency, payload):
         io.save(graph)
     else:
         # 保存后登记失败。先核实原始序列化载荷和存储完整性，禁止覆盖。
-        raw = identity[1]
+        raw = identity[-1]
         with gzip.open(io.graph_path, 'rb') as stream:
             if hashlib.file_digest(stream, 'sha256').hexdigest() != raw:
                 raise BatchConflict('私有分片载荷不符')
-        if io.load() is None:
+        stored = io.load()
+        if stored is None:
             raise BatchConflict('私有分片不可用')
+        verify(stored, lang)
+        _check_values(stored, graph)
     return dict(path=str(directory), sha256=checksum(io.graph_path), dependency=dependency,
                 source_task=task, source_manifest=manifest, payload=raw)
 
 
-def _source_reference(context, source, lang, digest, dependency, payload):
+def _source_reference(context, source, lang, digest, dependency, payload, graph):
     proof = context.verified_parts.get(lang)
     if (not proof or proof.owner != context.publication or proof.publication != source.get('publication')
-            or source.get('language') != lang or proof.digest != digest or proof.dependency != dependency
-            or proof.payload != payload):
+            or source.get('language') != lang or proof.digest != digest or proof.dependency != dependency):
         raise BatchConflict('来源或提交内容不符')
     project = proof.owner[3]
     origin = TaskPublication.objects.defer('evidence').filter(
@@ -222,6 +255,10 @@ def _source_reference(context, source, lang, digest, dependency, payload):
         if (Path(io.index_path).exists() or checksum(io.graph_path) != original['sha256']
                 or checksum(io.meta_path) != proof.metadata):
             raise BatchConflict('来源文件已变更')
+        if proof.payload != payload:
+            stored = read_part(original, lang)
+            stored['input_catalog'] = digest.catalog
+            _check_values(stored, graph)
     except (OSError, ValueError, KeyError) as exc:
         raise BatchConflict('来源不可用') from exc
     return dict(original, parent=origin.pk)
@@ -242,7 +279,7 @@ def stage(context, pk, language, graph, digest, source=None):
     if source is not None:
         # 先比较收到的完整投影，不能先覆盖已被改动或移除的属性。
         payload = _payload(graph)
-        ref = _source_reference(context, source, lang, digest, dependency, payload)
+        ref = _source_reference(context, source, lang, digest, dependency, payload, graph)
         _check_environment(graph, lang)
     else:
         verify(graph, lang)
@@ -277,14 +314,10 @@ def stage(context, pk, language, graph, digest, source=None):
         # 引用中的 payload 属于原始存储，只有本次投影可以跨来源比较。
         stored = read_part(prior, lang)
         expected = plan.get('submissions', {}).get(lang)
-        if expected is None:
-            # 兼容旧计划，必须先验证并读回原件。
-            stored['input_catalog'] = digest.catalog
-            expected = _payload(stored)
-            if 'parent' not in prior and prior['payload'] == _payload(graph, storage=True):
-                return
         if expected != payload:
-            raise BatchConflict('分片内容已变化')
+            # 旧计划或不同共享布局都按实际原件的当前目录投影比较。
+            stored['input_catalog'] = digest.catalog
+            _check_values(stored, graph)
 
     def register(row, plan, part):
         plan.setdefault('submissions', {})[lang] = payload
