@@ -2605,19 +2605,33 @@ def import_project(archive_path, force=False):
         graphs_copied = 0
         copied_workspace = set()
         workspace_manifest = manifest.get("workspace_files")
+        from web.graph_publication import current, snapshot, verified_graph
+        untouched = set(conflict_task_old_ids)
+        for sid, data in sections.get('publications.json', {}).items():
+            old = int(sid)
+            if old in untouched:
+                continue
+            if sid in missing_by_scan:
+                untouched.add(old)
+                graph_unreadable.append(sid)
+                continue
+            existing_version = current(scan_id_map[old])
+            if existing_version:
+                if existing_version.pk != data['publication_id'] or snapshot(existing_version) != data:
+                    raise ValueError('已有发布与导入来源冲突')
+                verified_graph(existing_version)
+                untouched.add(old)
         for old_sid in scan_id_map:
             try:
                 old_sid_int = int(old_sid)
             except (TypeError, ValueError):
                 old_sid_int = None
-            if old_sid_int in conflict_task_old_ids:
+            if old_sid_int in untouched:
                 continue
             new_sid = scan_id_map[old_sid]
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
-            if str(old_sid) in missing_by_scan and (
-                    str(old_sid) in sections.get('publications.json', {})
-                    or f'workspace/{old_sid}/db/publications.json' in archive_missing):
+            if f'workspace/{old_sid}/db/publications.json' in archive_missing:
                 continue
             if os.path.isdir(src_dir):
                 _mkdir_tracked(dst_dir, created_workspace_dirs)
@@ -2643,7 +2657,7 @@ def import_project(archive_path, force=False):
                     old_sid_key = int(old_sid)
                 except (TypeError, ValueError):
                     old_sid_key = old_sid
-                if old_sid_key in conflict_task_old_ids:
+                if old_sid_key in untouched:
                     continue
                 if old_sid_key not in scan_id_map or not rel:
                     missing_files.append('workspace/{}/{}'.format(old_sid, rel))
@@ -2683,7 +2697,7 @@ def import_project(archive_path, force=False):
         from core.graph.graph_io import AstGraphIO
         graph_readable = {}
         for old_sid, new_sid in scan_id_map.items():
-            if old_sid in conflict_task_old_ids:
+            if old_sid in untouched:
                 continue
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
             index_path = os.path.join(dst_dir, 'graphs.sqlite3')
@@ -2720,7 +2734,7 @@ def import_project(archive_path, force=False):
         logger.info("[IMPORT]   Copied {} workspace files".format(graphs_copied))
         from core.archive_graph import record
         record(manifest, sections, scan_id_map, result_id_map, new_project_id,
-               conflict_task_old_ids | {int(i) for i in missing_by_scan if i.isdecimal()}, archive_digest)
+               untouched | {int(i) for i in missing_by_scan if i.isdecimal()}, archive_digest)
         # 报告构造、最终有效批次凭据与可见数据在同一事务内提交。
         base_counts_match = (
             results_imported == len(results_data)
