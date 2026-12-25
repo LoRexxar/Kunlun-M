@@ -826,10 +826,10 @@ def _select_cached_graph(graph, info, auto_yes):
 
 
 def _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
-                           quiet_context, occurrence_vertices, source_files):
+                           quiet_context, occurrence_vertices, source_files, sources=None):
     """单个语种分片的持久化入口。"""
     persist_results(a_sid, target_directory, find_vulnerabilities, ChainWriter(a_sid, quiet_context),
-                    vertices=occurrence_vertices, source_files=source_files, batch_key=graph_batch_key(language),
+                    vertices=occurrence_vertices, source_files=source_files, sources=sources, batch_key=graph_batch_key(language),
                     save_result=check_update_or_new_scanresult)
 
 
@@ -1044,6 +1044,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             except Exception as e:
                 logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
 
+        sources = context.source_index(source_files)
+    from core.graph.graph_pipeline import graph_shape
+    shape = graph_shape(graph)
     # 只读实际采用的图，未记录的语言和目录覆盖均不能由此推断。
     php_incomplete = None
     if graph is not None and 'php_incomplete_files' in graph.attributes():
@@ -1085,7 +1088,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         logger.info('[SCAN] %d file-pattern rules will be processed separately', len(_file_pattern_rules))
 
     # ── Sink-based scan (requires valid graph) ──
-    if graph is not None and graph.vcount() > 0:
+    if shape in ('connected', 'edgeless'):
         # ── Taint enrichment ──
         try:
             from core.pretreatment import ast_object
@@ -4122,21 +4125,23 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                'explicit' if item.file_path and os.path.realpath(item.file_path)
                                == os.path.realpath(php_entry_file) else 'other')
         decision_log.append(detail)
-    _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
-                           quiet_context, occurrence_vertices, source_files)
+    if shape != 'damaged':
+        _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
+                               quiet_context, occurrence_vertices, source_files, sources)
 
     graph_required = any(lang_rules.values())
     graph_issue = graph_build_issue(graph)
     attrs = graph.attributes() if graph is not None else ()
     analysis_limited = bool(analysis_warnings or budget_tripped)
-    complete = not graph_required or not (graph_issue or analysis_limited)
+    complete = shape != 'damaged' and (not graph_required or not (graph_issue or analysis_limited))
+    scope = graph['scope_evidence'] if 'scope_evidence' in attrs else None
     coverage = {
         'complete': complete,
         'graph_required': graph_required,
         'analysis_state': ('not_required' if not graph_required else
                            'failed' if analysis_warnings else
                            'limited' if budget_tripped else
-                           'skipped' if graph_state != 'nonempty' else 'finished'),
+                           'skipped' if shape in ('empty', 'files', 'unavailable') else 'finished'),
         'graph_issue': graph_issue,
         'applicable_files': graph['applicable_files'] if 'applicable_files' in attrs else None,
         'incomplete_files': graph['incomplete_files'] if 'incomplete_files' in attrs else None,
@@ -4148,6 +4153,13 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         'pb_budget_tripped': budget_tripped,
         'analysis_warnings': sorted(analysis_warnings),
     }
+    if scope is not None:
+        coverage['scope'] = {k: v for k, v in scope.items() if k != 'files'}
+        coverage['scope']['state'] = ('failed' if scope['failed'] else
+            'empty' if not scope['candidate'] else 'skipped' if not scope['selected'] else
+            'partial' if scope['skipped'] else 'full')
+        if complete and graph_required and scope['skipped']:
+            coverage.update(complete=False, execution_complete=True)
     if 'semantic_unknowns' in attrs:
         coverage['semantic_unknowns'] = graph['semantic_unknowns']
     if 'parse_notes' in attrs:
@@ -4171,6 +4183,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 'push_rules': len(rules),
                 'trigger_rules': len(trigger_rules),
                 'coverage': coverage,
+                **({'scope_files': scope['files']} if scope is not None else {}),
                 'target_directory': target_directory
             }
         })

@@ -109,7 +109,8 @@ def execution(task):
     counts = Counter(p["language"] for p in parts)
     good = {p["language"] for p in parts
             if counts[p["language"]] == 1 and _complete(p)
-            and ("coverage" not in p or _complete(p["coverage"]))}
+            and ("coverage" not in p or _complete(p["coverage"]) or
+                 (p.get("coverage_state") == "partial" and p["coverage"].get("execution_complete") is True))}
     declared = result.get("language")
     if not label(declared):
         return False, set()
@@ -260,7 +261,10 @@ def compare_project(snapshot, tasks, issues=None):
         for (i, key), row in zip(keys, rows):
             if (i, key) in pairs and key not in by_key and i not in old:
                 fresh[tid, i, key].add(verdict(row))
-        if not complete:
+        parts = task.get("result", {}).get("coverage", {}).get("shards", [])
+        partial = {part["language"]: part.get("scope_files") for part in parts
+                   if part.get("coverage_state") == "partial" and part.get("language") in good}
+        if not complete and not partial:
             continue
         entries = task.get("coverage")
         if not isinstance(entries, (list, tuple)):
@@ -274,6 +278,11 @@ def compare_project(snapshot, tasks, issues=None):
                 continue
             if "scan_task_id" in entry and (not valid_id(entry["scan_task_id"]) or entry["scan_task_id"] != tid):
                 continue
+            if not complete:
+                files = partial.get(entry.get("language")) or {}
+                fact = files.get(key[2].rpartition(":")[0], {})
+                if fact.get("status") != "success" or fact.get("digest") != version:
+                    continue
             if digest(version) and entry.get("processed") is True:
                 coverage[key, version].add(tid)
                 states[tid]["有效覆盖条目"] += 1

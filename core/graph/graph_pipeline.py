@@ -177,7 +177,7 @@ def _manifest_digest(manifest, parse_context):
         if not checksum:
             return None
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
-    return digest.hexdigest() if paths else None
+    return digest.hexdigest()
 
 
 def _language_scope(languages):
@@ -469,9 +469,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     applicable = 0
     completed = 0
 
+    records = {}
     manifest = None
     scan_languages = language or (pretreatment.lan if pretreatment else [])
-    if files and language:
+    if files is not None and language:
         # ── New path: iterate files directly, bypass pretreatment ──
         logger.debug("[GraphPipeline] New path: files=%d entries, language=%s", len(files), language)
         # Normalize language aliases
@@ -495,10 +496,17 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         for abs_filepath in manifest:
             file_ext = os.path.splitext(abs_filepath)[1].lower()
 
+            detected_lang = code_ext_to_lang.get(file_ext)
+            record = {}
+            if detected_lang:
+                records[abs_filepath] = record
+                record.update(status='failed', reason='normalization')
+
             # 跳过特殊文件（minified / vendor / bundled 等）
             _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
             if any(pat in abs_filepath for pat in _skip_patterns):
                 parse_context.record('graph', abs_filepath, 'skipped', 'special')
+                record.update(status='skipped', reason='special')
                 skipped_special += 1
                 continue
 
@@ -513,6 +521,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             try:
                 if parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE):
                     parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
+                    record.update(status='skipped', reason='oversize')
                     skipped_large += 1
                     continue
             except OSError:
@@ -532,6 +541,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             except OSError as exc:
                 source = None
                 parse_context.record('graph', abs_filepath, 'failed', type(exc).__name__)
+            record['digest'] = source.raw_digest if source else None
             content_hash = source.checksum if source else ''
 
             if detected_lang:
@@ -539,6 +549,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     sample = source.source[:10240]
                     lines = sample.count('\n') + 1
                     if len(sample) / lines > 500 or lines < 5:
+                        record.update(status='skipped', reason='compact')
                         skipped_special += 1
                         continue
 
@@ -554,6 +565,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     if ((file_ext == '.inc' and not _INC_PHP_OPEN_RE.match(prefix))
                             or _looks_like_php_data_file(prefix)):
                         parse_context.record('graph', abs_filepath, 'skipped', 'php_data')
+                        record.update(status='skipped', reason='php_data')
                         skipped_special += 1
                         continue
 
@@ -567,10 +579,12 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 try:
                     ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
+                        record['reason'] = 'parse'
                         parsed = parse_context.artifact(abs_filepath, 'graph')
                         if detected_lang == 'php':
                             note_repair(abs_filepath)
                         if parsed is not None and parsed.status == 'ok':
+                            record['reason'] = 'delivery'
                             delivery_failures += 1
                             logger.warning('[GraphPipeline] %s 语法树交付失败', abs_filepath)
                         else:
@@ -585,9 +599,11 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         continue
 
                     if not append_file(abs_filepath, result):
+                        record['reason'] = 'structure'
                         errors += 1
                         continue
                     processed_count += 1
+                    record.update(status='success', reason=None)
                     completed += 1
                     if detected_lang == 'php':
                         php_incomplete -= 1
@@ -713,6 +729,11 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         if reasons:
             graph['semantic_unknowns'] = dict(reasons)
     # 仅构建时写入覆盖凭据，转存旧图不能补签。
+    if manifest is not None:
+        skipped = len(records) - applicable
+        graph['scope_evidence'] = dict(candidate=len(records), selected=applicable, skipped=skipped,
+            success=completed, failed=applicable-completed, directory=len(manifest)-len(records),
+            files=records)
     graph["applicable_files"] = applicable
     graph["incomplete_files"] = applicable - completed
     if delivery_failures:
@@ -837,7 +858,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             logger.warning("[GraphPipeline] Failed to update SQLite index: %s", e)
 
     # 保存图到 workspace/<scan_id>/
-    if (graph.vcount() or structure_errors) and scan_id:
+    if (graph.vcount() or structure_errors or manifest is not None) and scan_id:
         try:
             scan_target = target_directory or (pretreatment.target_directory if pretreatment else None)
             if manifest is None and set(built_languages) - {'python', 'php'}:
@@ -872,11 +893,28 @@ def get_source_registries() -> dict:
 # load_cached_graph
 # ---------------------------------------------------------------------------
 
+def graph_shape(graph):
+    if graph is None:
+        return 'unavailable'
+    if graph.ecount():
+        if 'label' not in graph.es.attributes() or not all(graph.es['label']):
+            return 'damaged'
+        return 'connected'
+    if not graph.vcount():
+        return 'empty'
+    return ('files' if 'label' in graph.vs.attributes() and
+            all(label in ('file','File') for label in graph.vs['label']) else 'edgeless')
+
+
 def graph_build_issue(graph, *, details=None):
     """检查实际构建记录，历史查看不受限制。"""
     if graph is None:
         return "build_failed"
     attrs = graph.attributes()
+    if graph_shape(graph) == 'damaged':
+        if details is not None:
+            details['structure_errors'] = [{'field': 'edge.label', 'reason': 'missing'}]
+        return 'structure_invalid'
     for key in ("applicable_files", "incomplete_files"):
         if key not in attrs or type(graph[key]) is not int or graph[key] < 0:
             return "graph_coverage_unknown"

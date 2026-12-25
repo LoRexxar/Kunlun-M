@@ -9,6 +9,11 @@ def _coverage_status(result):
     if not isinstance(raw, dict):
         return {}, 'invalid', False, ['覆盖字段损坏'], True
     cov = dict(raw)
+    if (cov.get('complete') is False and cov.get('execution_complete') is True
+            and isinstance(cov.get('scope'), dict)
+            and cov['scope'].get('state') in ('partial', 'skipped')
+            and not cov.get('graph_issue') and not cov.get('analysis_warnings')):
+        return cov, 'partial', False, ['策略跳过'], False
     if cov.get('complete') is False:
         return cov, 'incomplete', False, ['覆盖不完整'], True
     if cov.get('complete') is not True:
@@ -77,7 +82,7 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         parts.append(dict(language=language, complete=not error, error=error,
                           count=len(findings), push_rules=push_rules,
                           coverage=coverage, coverage_state=coverage_state,
-                          coverage_reasons=reasons))
+                          scope_files=result.get('scope_files'), coverage_reasons=reasons))
     if not parts:
         errors.append('没有语言分片')
     coverage = dict(parts[0]['coverage']) if len(parts) == 1 else {}
@@ -86,6 +91,8 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         aggregate_state = 'incomplete'
     elif states and all(state == 'complete' for state in states):
         aggregate_state = 'complete'
+    elif 'partial' in states:
+        aggregate_state = 'partial'
     elif 'conflict' in states:
         aggregate_state = 'conflict'
     elif 'unknown' in states:

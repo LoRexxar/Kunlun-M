@@ -150,6 +150,17 @@ class ParseArtifact:
         return _copy_tree(self._tree)
 
 
+from contextvars import ContextVar
+from weakref import ref
+
+_active_source = ContextVar('active_source', default=None)
+
+
+def active_source():
+    handle = _active_source.get()
+    return handle() if handle else None
+
+
 class ParseContext:
     def __init__(self, target):
         self._cwd = os.getcwd()
@@ -169,10 +180,26 @@ class ParseContext:
         self.events = {}
         self.closed = False
 
+    def source_index(self, files):
+        """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
+        index = {}
+        for _, group in files or ():
+            for name in group.get('list', ()):
+                path = self.resolve(self.target, name)
+                key = self._identity(path)[0]
+                physical = self._canonical.get(key, path)
+                source = self._sources.get(self._identity(physical)[0])
+                if source is not None:
+                    for alias in (name, path, physical):
+                        index[alias] = source
+        return index
+
     def __enter__(self):
+        self._source_token = _active_source.set(ref(self))
         return self
 
     def __exit__(self, *exc):
+        _active_source.reset(self._source_token)
         self.close()
 
     def close(self):

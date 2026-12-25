@@ -77,12 +77,19 @@ def run_scan(tmp_path, monkeypatch, caplog):
             assert task['result']['coverage']['shards'][0]['complete'] is ok
             assert task['code'] == receipt['code']
             assert receipt['result'].pop('coverage') == summary
+            if 'scope_files' in receipt['result']:
+                evidence = receipt['result'].pop('scope_files')
+                assert len(evidence) == summary['scope']['candidate']
             assert receipt == {
                 'code': 1001 if ok else 1002,
                 'msg': 'scan finished' if ok else (summary['graph_issue'] or 'analysis_incomplete'),
                 'result': {'vulnerabilities': [], 'decisions': [], 'language': 'php', 'framework': None,
                            'extension': 0, 'file': len(names), 'push_rules': 1,
                            'trigger_rules': 0, 'target_directory': str(tmp_path)}}
+        if 'scope' in summary:
+            scope = summary.pop('scope')
+            assert scope['selected'] == summary['applicable_files']
+            assert scope['success'] + scope['failed'] == scope['selected']
         return summary
     return run
 

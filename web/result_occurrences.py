@@ -7,41 +7,43 @@ from utils.log import logger
 from web.index.models import ScanTask, check_update_or_new_scanresult
 
 
-def _source_lines(vertices, target, source_files):
+def _source_lines(vertices, target, source_files, sources=None):
     if not vertices:
         return
-    from core.parse_context import source_path
+    from core.parse_context import active_source, source_path, ParseContext
+    context = active_source()
+    if sources is None and context is not None:
+        sources = context.source_index(source_files)
 
     wanted = defaultdict(set)
     for row in vertices:
         if row.file_path and row.line_number:
             wanted[row.file_path].add(row.line_number)
-    for _, group in source_files or []:
-        for name in group.get("list", []):
-            # 只按清单解析和打开文件。图可使用物理路径，回执仍按原键查找。
-            path = source_path(target, name)
-            aliases = {name, path, os.path.realpath(path)}
-            requests = {key: wanted.pop(key) for key in aliases if key in wanted}
-            if requests:
-                for (_, number), text in _read_lines(path, set().union(*requests.values())):
-                    for key, numbers in requests.items():
-                        if number in numbers:
-                            yield (key, number), text
-            if not wanted:
-                return
-
-
-def _read_lines(path, numbers):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as stream:
-            for number, text in enumerate(stream, 1):
-                if number in numbers:
-                    yield (path, number), text.rstrip("\r\n")
-                    numbers.remove(number)
-                    if not numbers:
-                        break
-    except OSError:
-        return
+    if sources is None:
+        # 兼容独立提交的当前清单。历史回放未交付清单，不从结果路径取证。
+        with ParseContext(target) as current:
+            for _, group in source_files or ():
+                for name in group.get('list', ()):
+                    path = current.canonical(target, name)
+                    if not wanted.keys().isdisjoint((name, path, source_path(target, name))):
+                        try:
+                            current.admitted_snapshot(path, 512 * 1024)
+                        except OSError:
+                            continue
+            sources = current.source_index(source_files)
+    for key, numbers in wanted.items():
+        source = sources.get(key)
+        if source is None:
+            continue
+        try:
+            text = source.source
+            if '\ufffd' in text and not source.file_id.endswith('.py'):
+                source.raw.decode('utf8')
+        except (UnicodeError, SyntaxError, LookupError):
+            continue
+        for number, line in enumerate(text.split('\n'), 1):
+            if number in numbers:
+                yield (key, number), line
 
 
 def persist_results(
@@ -52,6 +54,7 @@ def persist_results(
     *,
     vertices=None,
     source_files=None,
+    sources=None,
     save_result=check_update_or_new_scanresult,
     producer="ordinary",
     batch_key=None,
@@ -65,7 +68,7 @@ def persist_results(
                 row
             )
 
-        lines = dict(_source_lines(vertices, target, source_files))
+        lines = dict(_source_lines(vertices, target, source_files, sources))
         positions = {}
         for group in groups.values():
             if vertices and all(row in vertices for row in group):

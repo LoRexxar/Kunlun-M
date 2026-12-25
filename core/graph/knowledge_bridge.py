@@ -220,7 +220,7 @@ def enrich_taint(
     # 4b. Fix 179a (CVE-2026-64618 Apache Fineract): accessors of DTO types
     #     that are bound from the HTTP request body somewhere in the graph.
     count += _enrich_request_bound_dto_accessors(graph, language)
-    mbean_param_count = _enrich_jmx_mbean_params(graph)
+    mbean_param_count = _enrich_jmx_mbean_params(graph) if graph.ecount() else 0
     count += mbean_param_count
 
     # 5. 框架 request 参数标注（PHP $request, Python flask.request 等）

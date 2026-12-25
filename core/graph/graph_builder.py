@@ -122,7 +122,7 @@ class AstGraphBuilder:
             )
 
         if not self._nodes:
-            return ig.Graph(directed=True)
+            return ig.Graph(directed=True, edge_attrs={'label': []})
 
         # Collect all attribute keys across all nodes
         node_attr_keys = set()
@@ -193,6 +193,9 @@ class AstGraphBuilder:
                         e_attrs[k].append(str(e_extra.get(k, "")))
 
             g.add_edges(e_list, attributes=e_attrs if e_attrs else None)
+
+        if not g.ecount():
+            g.es['label'] = []
 
         # Release accumulated node/edge dicts — igraph now holds all data in C.
         # Keeping these alive until builder is GC'd wastes ~50MB on large graphs.
