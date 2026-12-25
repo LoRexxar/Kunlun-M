@@ -357,19 +357,20 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         # 逐语言调用让每种语言只建自己的图：代价回到 Σ 子图，结果等于各单语
         # 言扫描的并集（实测 ci_cases：合并图 all 模式 >879s 仍未建完边，
         # 拆开 6 个语言全流程合计 647s）。
-        from core.graph.graph_pipeline import scan_input_digest
-        input_digest = (scan_input_digest(target_directory, files, ast_object.parse_context)
-                        if a_sid or not no_cache else None)
         # 旧任务没有执行编号，不能补造新版清单。
         manifest = None
         if a_sid and current_execution_attempt(task_id):
-            from web.input_evidence import register_input
+            from web.input_evidence import register_graph_input
             derived = {}
             for path in getattr(ast_object, 'decompiled_files', ()):
                 fields = ast_object.pre_result.get(path, {})
                 origin = fields.get('source_class') or fields.get('source_jar')
                 derived[path] = dict(step='cfr', source=origin)
-            manifest = register_input(task_id, project_id, ast_object.parse_context, files, derived, graph_protocol=True)
+            manifest, input_digest = register_graph_input(task_id, project_id, ast_object.parse_context, files, derived)
+        else:
+            from core.graph.graph_pipeline import scan_input_digest
+            input_digest = (scan_input_digest(target_directory, files, ast_object.parse_context)
+                            if a_sid or not no_cache else None)
 
         shards = []
         for _si, _sl in enumerate(_scan_langs, 1):

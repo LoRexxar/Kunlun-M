@@ -9,6 +9,17 @@ from web.write_batches import BatchConflict, lock_task, graph_batch_key
 
 
 def register_input(pk, project, context, files, derived=None, *, graph_protocol=False):
+    row, _ = _register(pk, project, context, files, derived, graph_protocol)
+    return row
+
+
+def register_graph_input(pk, project, context, files, derived=None):
+    """仅返回本次登记实际核验过的清单与摘要。"""
+    return _register(pk, project, context, files, derived, True)
+
+
+def _register(pk, project, context, files, derived, graph_protocol):
+    digest = None
     pk = int(pk)
     attempt = current_execution_attempt(pk)
     if not attempt:
@@ -39,7 +50,7 @@ def register_input(pk, project, context, files, derived=None, *, graph_protocol=
         elif row.graph_plan:
             raise BatchConflict('执行已启用图发布协议')
     context.bind_input(doc)
-    return row
+    return row, digest
 
 
 
