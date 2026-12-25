@@ -1858,7 +1858,7 @@ def _publish_simple_stages(task, stages):
 
 
 @transaction.atomic
-def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=False):
+def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=False, published_groups=None):
     """把已成功任务暂存的结果与关联一次性发布；重复结算不会重复发布。"""
     task = ScanTask.objects.select_for_update().filter(pk=int(scan_task_id)).first()
     if task is None:
@@ -1946,7 +1946,7 @@ def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=Fal
             raise RuntimeError('result publication failed for task %s' % scan_task_id)
         if chain_rows:
             index = next_group.get(result.id, 0)
-            TaintChain.objects.bulk_create([
+            written = TaintChain.objects.bulk_create([
                 TaintChain(scan_task=int(scan_task_id), vul_result=result.id,
                            chain_index=index, step_order=step,
                            node_label=str(node.get('node_label') or ''),
@@ -1956,6 +1956,8 @@ def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=Fal
                            vid=node.get('vid'),
                            source_code=str(node.get('source_code') or ''))
                 for step, node in enumerate(chain_rows)])
+            if published_groups is not None:
+                published_groups.append((stage, written))
             next_group[result.id] = index + 1
         stage.published = True
         stage.published_result_id = result.id

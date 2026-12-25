@@ -238,7 +238,7 @@ def prepare(pk, attempt):
     file = path/'publication.json'
     file.write_text(encode(plan), encoding='utf8')
     stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
-    return row, plan, str(path), checksum(file), stamps
+    return row, plan, str(path), checksum(file), stamps, []
 
 
 def commit(task, attempt, prepared):
@@ -250,7 +250,7 @@ def commit(task, attempt, prepared):
                                                         graph_plan__isnull=False).exists():
             raise BatchConflict('发布未封存')
         return
-    row, plan, path, digest, stamps = prepared
+    row, plan, path, digest, stamps, groups = prepared
     for name, stamp in stamps.items():
         stat = Path(name).stat()
         if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != stamp:
@@ -266,7 +266,7 @@ def commit(task, attempt, prepared):
     if errors:
         raise BatchConflict(str(errors))
     from django.core.serializers.json import DjangoJSONEncoder
-    from web.index.models import ScanResultTask, TaintChain
+    from web.index.models import ScanResultTask
     from web.task_results import analysis_fields
     data['publication_id'] = plan['publication']
     by_id = {}
@@ -276,8 +276,22 @@ def commit(task, attempt, prepared):
     for detail in details:
         detail.update(analysis_fields(detail['result_type'], sorted(by_id[detail['id']])))
         detail.update(scan_task_id=task.pk, publication_id=plan['publication'])
-    chains = list(TaintChain.objects.filter(scan_task=task.pk, vul_result__in=by_id)
-                  .order_by('id').values())
+    chains = []
+    proof = {(p['producer'], p['batch_key'], p['ordinal']): p for p in data['proof']}
+    for stage, written in groups:
+        batch = stage.batch
+        origin = proof.pop((batch.producer, batch.batch_key, stage.ordinal), None)
+        if (stage.task_id != task.pk or stage.execution_attempt != attempt
+                or batch.task_id != task.pk or batch.execution_attempt != attempt
+                or not origin or origin['result_id'] != stage.published_result_id):
+            raise BatchConflict('关联暂存归属不符')
+        for step, node in enumerate(written):
+            if node.vul_result != stage.published_result_id or node.step_order != step:
+                raise BatchConflict('关联步骤不符')
+            item = {f.attname: f.value_from_object(node) for f in node._meta.concrete_fields}
+            item.update(stage_id=stage.pk, batch_id=batch.pk, batch_key=batch.batch_key,
+                        execution_attempt=attempt, ordinal=stage.ordinal)
+            chains.append(item)
     data['details'], data['chains'] = json.loads(json.dumps([details, chains], cls=DjangoJSONEncoder))
     body = encode(data)
     version = TaskPublication.objects.create(publication_id=plan['publication'], task_id=task.pk,
