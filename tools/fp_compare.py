@@ -234,6 +234,9 @@ def compare_project(snapshot, tasks, issues=None):
         states[tid]['证据问题'] = reasons
         states[tid]['证据等级'] = task.get('_level', '调用方核验')
         states[tid]['执行号'] = task.get('attempt')
+        states[tid]['逐文件覆盖'] = task.get('_scope', 'unknown')
+        if task.get('_level') == '旧摘要' and export == '核验一致':
+            states[tid]['导出'] = '仅声明摘要'
         states[tid]['实际执行完成'] = task.get('_executed', complete)
         states[tid]["执行完整"] = complete and not reasons
         complete = complete and not reasons
@@ -382,6 +385,8 @@ def compare_project(snapshot, tasks, issues=None):
         item['理由'] = sorted({r for t in states.values() for r in t['证据问题']})
         if item['结果'] == '缺覆盖证据' and not item['理由']:
             item['理由'] = ['计划不全' if plan_blocked else '缺同版处理位置']
+        if partial_tasks:
+            item['理由'].append('策略跳过，项目部分覆盖')
         if item['结果'] == '仍见':
             item['理由'].append('匹配库行')
         elif item['结果'] == '覆盖内未见':

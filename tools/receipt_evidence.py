@@ -7,9 +7,9 @@ from collections import Counter
 from pathlib import Path
 
 if __package__:
-    from .input_manifest import alias_index, fingerprint, location
+    from .input_manifest import alias_index, fingerprint, location, file_key
 else:
-    from input_manifest import alias_index, fingerprint, location
+    from input_manifest import alias_index, fingerprint, location, file_key
 
 
 HEADER = ('target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_path',
@@ -113,7 +113,7 @@ def delivery(task):
     if (doc['protocol'] != 1 or doc['task'] != task['id'] or not doc['attempt']
             or task['attempt'] != doc['attempt'] or export['attempt'] != doc['attempt']
             or export['task_id'] != task['id'] or export['status'] != 'delivered'
-            or task['expected_shards'] != doc['plan'] or doc['rejected']
+            or doc['rejected']
             or doc['plan_digest'] != fingerprint('plan', doc['plan'])
             or doc['manifest_id'] != fingerprint('manifest', {k:v for k,v in doc.items() if k != 'manifest_id'})):
         raise ValueError('execution_manifest')
@@ -139,7 +139,8 @@ def delivery(task):
     for obj, row, ref in zip(raw, task['rows'], proof):
         lang = obj['language']
         pos = ref['csv_index']
-        if (type(pos) is not int or not 0 <= pos < len(actual) or pos in offsets
+        if (type(ref['ordinal']) is not int or ref['ordinal'] < 0
+                or type(ref['result_id']) is not int or type(pos) is not int or not 0 <= pos < len(actual) or pos in offsets
                 or ref['ordinal'] != ordinals[lang] or ref['language'] != lang
                 or ref['producer'] != 'ordinary'
                 or ref['batch_key'] != 'graph:' + json.dumps([lang.casefold()], ensure_ascii=False)
@@ -151,13 +152,15 @@ def delivery(task):
         ordinals[lang] += 1
         key, line = location(index, row['vulfile_path'])
         fields = dict(zip(HEADER, actual[pos], strict=True))
-        if (index.get(obj['file_path']) != key or obj['line_number'] != line
+        if (fields['analysis'] != str(obj.get('analysis') or '') or index.get(obj['file_path']) != key or obj['line_number'] != line
                 or str(obj['id']) != row['cvi_id'] or obj['code_content'] != row['source_code']
                 or row['language'] != lang or row['version'] != doc['files'][key]['version']
                 or not row['version'] or doc['files'][key]['reason']
                 or any(fields[k] != str(obj[k]) for k in ('id','file_path','line_number','language','code_content'))):
             raise ValueError('row_identity')
         signature = fingerprint('identity', [key, line, row['source_code'], lang, row['cvi_id'], row.get('occurrence')])
+        if ref['disposition'] != ('same_identity' if signature in pairs else 'original'):
+            raise ValueError('deduplication')
         if pairs.setdefault(signature, row['id']) != row['id']:
             raise ValueError('result_id')
     if len(set(pairs.values())) != len(pairs) or len(pairs) != export['in_db']:
@@ -180,6 +183,7 @@ def prepare(snapshot, tasks):
         task['_level'] = '旧摘要'
         reasons = task['_problems'] = []
         task['_executed'] = False
+        task['_scope'] = 'unknown'
         if 'manifest' not in task and 'proof' not in task:
             # 历史库行仍可作为正向证据，摘要不能替代本次交付。
             reasons.append('缺实际交付')
@@ -188,8 +192,11 @@ def prepare(snapshot, tasks):
             doc = task['manifest']
             index = delivery(task)
             reasons.extend(audit(task))
+            if task['expected_shards'] != doc['plan']:
+                reasons.append('manifest_plan')
             task['_executed'] = not reasons
             task['_level'] = '实际交付'
+            task['_scope'] = task['result']['coverage'].get('coverage_state', 'unknown')
             task['rows'] = [comparable(r, doc, index) for r in task['rows']]
             registered.setdefault(doc['project'], []).append((doc, index))
             accepted = []
@@ -223,7 +230,14 @@ def prepare(snapshot, tasks):
         choices = {}
         for doc, index in registered.get(row.get('scan_project_id'), []):
             try:
-                item = comparable(row, doc, index)
+                name = row['vulfile_path'].rpartition(':')[0]
+                if name not in index and row.get('logical_path'):
+                    key = file_key(doc['project'], row['logical_path'])
+                    if key not in doc['files'] or row.get('file_id') != key:
+                        continue
+                    item = comparable(row, doc, {name:key})
+                else:
+                    item = comparable(row, doc, index)
             except (ValueError, KeyError, AttributeError):
                 continue
             choices[item['file_id']] = item

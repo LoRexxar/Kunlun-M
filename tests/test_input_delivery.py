@@ -88,8 +88,10 @@ class DeliveryTests(TestCase):
         cov = dict(scope=scope, analysis_state='finished', complete=not partial, execution_complete=True)
         result = dict(vulnerabilities=[v.__dict__ for v in objects], coverage=cov, scope_files=facts)
         receipt = aggregate_receipts([(language, dict(code=1001, result=result), None)], len(items), 1, target)
+        source = next(v for v in json.loads(manifest.document)['files'].values()
+                      if item.file_path in v['aliases'])
         old = dict(item.to_db_params('' if path_kind == 'absolute' else target),
-                   id=990, scan_project_id=self.project.pk, version=facts[item.file_path].get('digest'))
+                   id=990, scan_project_id=self.project.pk, version=source['version'])
         positions = [] if skipped else [dict(old, processed=True, scan_task_id=pk)]
         record_receipt(manifest, receipt, target, positions)
         commit_batch(start, [])
