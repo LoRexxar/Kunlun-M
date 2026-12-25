@@ -576,6 +576,46 @@ class PublicationTests(TestCase):
         for task in tasks:
             self.assertIsNotNone(AstGraphIO(workspace.get_scan_dir(task.pk)).load())
 
+    def test_logical_root(self):
+        import os
+        from tools.input_manifest import freeze, alias_index
+        # 模拟两个根的实体对应，不创建系统映射。
+        physical = self.root.resolve()
+        logical = physical.parent / (physical.name + '-目录别名')
+        book = physical/'book.py'
+        files = [('.py', {'list':['./book.py']})]
+        realpath = os.path.realpath
+
+        def redirect(path, **kwargs):
+            path = Path(path)
+            if logical in (path, *path.parents):
+                return str(physical/path.relative_to(logical))
+            return realpath(path, **kwargs)
+
+        for single in (False, True):
+            target = str(logical/'book.py' if single else logical)
+            with self.subTest(single=single), patch('os.path.isfile', return_value=single), ParseContext(target) as ctx:
+                with patch.object(ctx, 'resolve', return_value=os.path.join(str(logical), './book.py')), \
+                        patch('os.path.realpath', side_effect=redirect):
+                    ctx.canonical(target, './book.py')
+                    doc = freeze(ctx, files, 1, 2, 'books', ['python'])
+                    ctx.bind_input(doc)
+                    with patch('builtins.open', side_effect=AssertionError):
+                        sources = ctx.source_index(files)
+                aliases = alias_index(doc)
+                self.assertEqual(aliases[str(logical/'book.py')], aliases[str(book)])
+                self.assertIs(sources.entries[str(logical/'book.py')], sources.entries[str(book)])
+                self.assertEqual(len(doc['files']), 1)
+
+    def test_scope_alias(self):
+        for lang in ('php', 'python'):
+            self.part(lang)
+            rows = self.parts[-1][1]['result']['scope_files']
+            path, status = rows.popitem()
+            rows[Path(path).name] = status
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+
     def test_archive(self):
         import json
         import tarfile
