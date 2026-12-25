@@ -325,6 +325,11 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
 
         # Pretreatment ast object
         ast_object.init_pre(target_directory, files)
+        if a_sid and current_execution_attempt(task_id):
+            # 预处理也会逐项请求物理路径。在同一上下文中先批量核实已有成员，
+            # 后续新增的派生输入仍由登记按最终清单核验。
+            ast_object.parse_context.canonical_many(
+                target_directory, (path for _, group in files for path in group['list']))
         ast_object.pre_ast_all(main_language, is_unprecom=is_unprecom)
 
         # 注入 JAR 反编译产生的 .java 文件到扫描列表

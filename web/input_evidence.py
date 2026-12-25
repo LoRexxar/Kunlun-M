@@ -28,10 +28,10 @@ def _register(pk, project, context, files, derived, graph_protocol):
                                         producer='start', batch_key='all', state='OPEN')
     roster = json.loads(marker.shard_manifest)
     plan = [json.loads(item.removeprefix('graph:'))[0] for item in roster]
-    doc = freeze(context, files, project, pk, attempt, plan, derived)
     if graph_protocol:
         from core.graph.graph_pipeline import scan_input_digest
         digest = scan_input_digest(context.target, files, context, include_empty=True)
+    doc = freeze(context, files, project, pk, attempt, plan, derived)
     with transaction.atomic():
         task = lock_task(pk)
         if (task.execution_attempt != attempt or task.project_id != project or task.is_finished != 2
