@@ -9,16 +9,9 @@ def _coverage_status(result):
     if not isinstance(raw, dict):
         return {}, 'invalid', False, ['覆盖字段损坏'], True
     cov = dict(raw)
-    if (cov.get('complete') is False and cov.get('execution_complete') is True
-            and isinstance(cov.get('scope'), dict)
-            and cov['scope'].get('state') in ('partial', 'skipped')
-            and not cov.get('graph_issue') and not cov.get('analysis_warnings')):
-        return cov, 'partial', False, ['策略跳过'], False
-    if cov.get('complete') is False:
-        return cov, 'incomplete', False, ['覆盖不完整'], True
-    if cov.get('complete') is not True:
-        return cov, 'unknown', False, ['覆盖信息不完整'], False
     reasons = []
+    if cov.get('status', 'success') != 'success' or cov.get('execution_complete') is False:
+        reasons.append('execution_failed')
     if cov.get('error'):
         reasons.append('error')
     if cov.get('timeout') or cov.get('timed_out'):
@@ -31,10 +24,22 @@ def _coverage_status(result):
         reasons.append('analysis_%s' % cov.get('analysis_state'))
     graph_not_required = (cov.get('graph_required') is False
                           and cov.get('analysis_state') == 'not_required')
-    if (not graph_not_required
+    if ((not graph_not_required or cov.get('complete') is False)
             and (cov.get('graph_issue') or cov.get('incomplete_files')
                  or cov.get('php_incomplete_files') or cov.get('edges_complete') is False)):
         reasons.append('graph_incomplete')
+    scope = cov.get('scope')
+    limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
+    if isinstance(scope, dict) and (scope.get('failed') or scope.get('state') == 'failed'):
+        reasons.append('scope_failed')
+    if cov.get('complete') is False:
+        if not reasons and limited and cov.get('execution_complete') is True:
+            return cov, 'partial', False, ['策略跳过'], False
+        return cov, 'incomplete', False, reasons or ['覆盖不完整'], True
+    if cov.get('complete') is not True:
+        return cov, 'unknown', False, ['覆盖信息不完整'], False
+    if limited and not graph_not_required:
+        reasons.append('scope_incomplete')
     if reasons:
         return cov, 'conflict', False, reasons, False
     return cov, 'complete', True, [], False

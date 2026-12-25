@@ -70,13 +70,23 @@ def label(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def _complete(data):
-    if (not isinstance(data, dict) or data.get("complete") is not True
+def _complete(data, *, partial=False):
+    if (not isinstance(data, dict) or data.get("complete") is not (not partial)
+            or data.get("execution_complete") is False
             or data.get("status", "success") != "success"
             or any(data.get(k) for k in ("error", "timeout", "timed_out", "pb_budget_tripped", "analysis_warnings"))
             or data.get("analysis_state") in ("failed", "limited", "timeout")):
         return False
-    if data.get("graph_required") is False and data.get("analysis_state") == "not_required":
+    scope = data.get('scope')
+    if isinstance(scope, dict) and (scope.get('failed') or scope.get('state') == 'failed'):
+        return False
+    if partial:
+        if data.get('execution_complete') is not True:
+            return False
+        if 'shards' not in data and (not isinstance(scope, dict)
+                                    or scope.get('state') not in ('partial','skipped')):
+            return False
+    if not partial and data.get("graph_required") is False and data.get("analysis_state") == "not_required":
         return True
     return not (data.get("graph_issue") or data.get("incomplete_files")
                 or data.get("php_incomplete_files") or data.get("edges_complete") is False)
@@ -110,7 +120,7 @@ def execution(task):
     good = {p["language"] for p in parts
             if counts[p["language"]] == 1 and _complete(p)
             and ("coverage" not in p or _complete(p["coverage"]) or
-                 (p.get("coverage_state") == "partial" and p["coverage"].get("execution_complete") is True))}
+                 (p.get("coverage_state") == "partial" and _complete(p["coverage"], partial=True)))}
     declared = result.get("language")
     if not label(declared):
         return False, set()
@@ -268,8 +278,11 @@ def compare_project(snapshot, tasks, issues=None):
         if partial and task["status"] == "success" and task.get("code", 1001) == 1001:
             result = task["result"]
             plan = task.get("expected_shards", result["language"].split(","))
-            if (result["coverage"].get("execution_complete") is True
-                    and len(good) == len(parts) == len(plan) and good == set(plan)):
+            declared = result['language'].split(',')
+            if (_complete(result["coverage"], partial=True)
+                    and result['coverage'].get('coverage_state') == 'partial'
+                    and len(good) == len(parts) == len(plan) == len(declared)
+                    and good == set(plan) == set(declared)):
                 partial_tasks.add(tid)
         if not complete and tid not in partial_tasks:
             continue
