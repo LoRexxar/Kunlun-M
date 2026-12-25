@@ -566,3 +566,30 @@ def test_prior_hash_not_current_manifest(tmp_path):
     (tmp_path/'price.py').write_text('price=3')
     assert p.load_cached_graph(str(tmp_path))[0] is None
     assert 'first' in AstGraphIO(workspace.get_scan_dir(991)).load().vs['name']
+
+@pytest.mark.parametrize('call,status',[
+    ('edit(1,2,3,**opts)','invalid'),('edit(1,apply=2,**opts)','invalid'),
+    ('edit(**{1:2})','invalid'),("edit(**{'apply':1,None:2})",'invalid'),
+    ('edit(*items,1,2,3)','invalid'),('edit(*items,extra=2)','invalid'),
+    ('edit(*items,apply=2)','unknown'),('edit(1,**opts)','unknown'),
+    ('edit(**{name:1})','unknown'),("edit(**{'apply':1})",'bound')])
+def test_provable_conflicts(tmp_path,call,status):
+    from core.graph.normalizers.python.declarations import binding
+    from core.graph.semantic_view import python_parameters
+    (tmp_path/'card.py').write_text('def edit(apply,other=1):return apply,other\n'+call)
+    files=[('.py',dict(list=['card.py']))]
+    g=build(tmp_path, files, 'python', 994)
+    for step in range(3):
+        if step:
+            g, info=p.load_cached_graph(str(tmp_path),'python',p.scan_input_digest(str(tmp_path),files))
+            assert info['scan_id']==994
+        fn,=g.vs.select(label='function', name='edit')
+        call_id=g.vs.select(label='operator',name='edit')[0].index
+        ids=python_parameters(g,fn.index).ids
+        result=binding(g,call_id,ids)
+        assert result.status==status
+        if status!='bound':
+            assert result.reason
+            assert not [e for e in g.es if e['label']=='dfg' and e.target in ids]
+        if status=='invalid':
+            assert not result.pairs
