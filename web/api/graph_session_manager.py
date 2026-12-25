@@ -11,6 +11,7 @@ _lock = RLock()
 _sessions = {}
 _legacy = WeakValueDictionary()
 _loading = {}
+_inflight = {}
 _references = {}
 _retired = set()
 _load_times = {}
@@ -68,10 +69,31 @@ def loaded_info(sid):
 
 
 def _read(sid, mode, create, expected=None):
+    # 等待者也有独立的起点，不能继承排在它前面的请求所经历的释放。
+    token = Event()
+    token.expected = expected
+    token.generation = None
+    token.released = set()
+    with _lock:
+        _inflight.setdefault(sid, set()).add(token)
+    try:
+        return _acquire(sid, mode, create, token)
+    finally:
+        with _lock:
+            requests = _inflight[sid]
+            requests.remove(token)
+            if not requests:
+                del _inflight[sid]
+
+
+def _acquire(sid, mode, create, token):
     from web.graph_publication import resolve
     from core.graph.workspace import get_workspace_db
+    expected = token.expected
     while True:
         with _lock:
+            if None in token.released or expected in token.released:
+                return None, 'released'
             if not create and sid not in _sessions:
                 return None, None
             waiting = _loading.get(sid)
@@ -81,19 +103,20 @@ def _read(sid, mode, create, expected=None):
                 old = _detach(sid)
                 break
             if not waiting:
-                token = _loading[sid] = Event()
-                token.generation = expected
+                _loading[sid] = token
         if waiting:
             waiting.wait()
-            if getattr(waiting, 'cancelled', False):
-                return None, 'released'
             continue
         old = fresh = None
         try:
             for _ in range(3):
-                path, generation, language = resolve(sid)
                 with _lock:
                     if _loading.get(sid) is not token:
+                        return None, 'released'
+                    token.generation = None
+                path, generation, language = resolve(sid)
+                with _lock:
+                    if _loading.get(sid) is not token or generation in token.released:
                         return None, 'released'
                     if expected is not None and generation != expected:
                         return None, 'generation_changed'
@@ -115,7 +138,7 @@ def _read(sid, mode, create, expected=None):
                     continue
                 fresh.generation = generation
                 with _lock:
-                    if _loading.get(sid) is not token:
+                    if _loading.get(sid) is not token or generation in token.released:
                         return None, 'released'
                     if expected is not None and fresh.generation != expected:
                         return None, 'generation_changed'
@@ -173,11 +196,15 @@ def release_session(scan_id, *, expected=None):
     with _lock:
         pending = _loading.get(scan_id)
         session = _sessions.get(scan_id)
-        cancel = pending is not None and (expected is None or pending.generation == expected)
+        # 解析在锁外进行。未知代先记账，实际代返回时再决定是否终止。
+        for request in _inflight.get(scan_id, ()):
+            request.released.add(expected)
+        cancel = pending is not None and (
+            expected is None or pending.expected == expected or pending.generation == expected
+        )
         detach = session is not None and (expected is None or session.generation == expected)
         if cancel:
             _loading.pop(scan_id)
-            pending.cancelled = True
             pending.set()
         old = _detach(scan_id) if detach else None
     _close(old)
@@ -186,7 +213,7 @@ def release_session(scan_id, *, expected=None):
 
 def _release_all():
     with _lock:
-        ids = set(_sessions).union(_loading)
+        ids = set(_sessions).union(_inflight)
     for sid in ids:
         release_session(sid)
 
