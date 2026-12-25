@@ -509,3 +509,25 @@ class DeliveryTests(TestCase):
         self.assertEqual(position.get('execution_attempt'), task['attempt'])
         self.assertEqual(position.get('manifest_id'), task['manifest']['manifest_id'])
         self.assertEqual(compare([old], [task])['逐项'][0]['结果'], '覆盖内未见')
+
+    def test_delivery_states(self):
+        for mode, expected in [('none', '核验一致'), ('substitution', '已写错行'),
+                               ('missing', '交付行数不符'), ('lost', '实物缺失'),
+                               ('pending', '待重试'), ('foreign', '归属冲突'), ('absent', '无导出')]:
+            with self.subTest(mode=mode):
+                old, task = self.produce(mode, mode, delayed=mode == 'pending')
+                if mode == 'lost':
+                    task['export']['path'] = str(self.base/'absent.csv')
+                elif mode == 'foreign':
+                    task['export']['attempt'] = 'prior'
+                elif mode == 'absent':
+                    task['export'] = None
+                task['evidence_digest'] = seal(task)
+                result = compare([old], [task])
+                state = result['任务'][task['id']]
+                self.assertTrue(state['实际执行完成'])
+                self.assertEqual(state['逐文件覆盖'], 'complete')
+                self.assertEqual(state['导出'], expected)
+                self.assertEqual(result['逐项'][0]['结果'], '覆盖内未见' if mode == 'none' else '缺覆盖证据')
+        old, good = self.produce('unaffected', 'positive')
+        self.assertEqual(compare([old], [task, good])['逐项'][0]['结果'], '仍见')
