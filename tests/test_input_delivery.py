@@ -360,6 +360,99 @@ class DeliveryTests(TestCase):
         self.assertEqual(len({s.published_result_id for s in stages}), 3)
 
 
+    def test_single_digest(self):
+        with patch.object(graph_pipeline, '_manifest_digest', wraps=graph_pipeline._manifest_digest) as calls:
+            self.test_cli_staging()
+        self.assertEqual(calls.call_count, 2)
+
+    def test_empty_digest(self):
+        from web.input_evidence import register_graph_input
+        pk = ScanTask.objects.create(project_id=self.project.pk, target_path=str(self.base),
+                                     parameter_config='[]', is_finished=3).pk
+        set_execution_attempt(pk, start_task(pk).execution_attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        begin_batch(pk, 'start', 'all', 0, marker=True)
+        freeze_roster(pk, ['python'])
+        with ParseContext(str(self.base)) as context:
+            row, digest = register_graph_input(pk, self.project.pk, context, [])
+            self.assertEqual(digest.catalog, {})
+            self.assertEqual(json.loads(row.graph_plan)['digest'], digest)
+            self.assertEqual(register_input(pk, self.project.pk, context, [], graph_protocol=True), row)
+            path = self.base/'new.py'
+            path.write_bytes(b'book(1)')
+            with self.assertRaises(BatchConflict):
+                register_graph_input(pk, self.project.pk, context, [('.py', dict(list=[path.name]))])
+
+    def test_two_shard_digest(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from core import cli
+        from web import graph_publication as pub
+        from web.write_batches import producing
+
+        names = [f'book{i}.py' for i in range(99)]
+        files = [('.py', dict(list=names)), ('.php', dict(list=['card.php']))]
+        for name in names:
+            (self.base/name).write_bytes(b'title(7)')
+        (self.base/'card.php').write_bytes(b'<?php price(5);')
+        target = str(self.base)
+        pk = ScanTask.objects.create(project_id=self.project.pk, target_path=target,
+                                     parameter_config='[]', is_finished=3).pk
+        attempt = start_task(pk).execution_attempt
+        set_execution_attempt(pk, attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        receipts, digests, actual = {}, [], []
+
+        def running(sid):
+            handler = Mock()
+            handler.status.return_value = {}
+            handler.data.side_effect = lambda *a: receipts.setdefault(sid, a[0]) if a else receipts[sid]
+            return handler
+
+        @producing
+        def scan(target_directory, a_sid, s_sid, language, files, parse_context, input_digest, **kwargs):
+            digests.append(input_digest)
+            graph = graph_pipeline.build_ast_graph(files=files, language=language, target_directory=target_directory,
+                                                   scan_id=a_sid, parse_context=parse_context, input_digest=input_digest)
+            scope = dict(graph['scope_evidence'])
+            members = scope.pop('files')
+            scope.update(state='full')
+            persist_results(a_sid, target_directory, [], None, source_files=files,
+                            sources=parse_context.source_index(files), batch_key=graph_batch_key(language))
+            receipts[s_sid] = dict(code=1001, result=dict(vulnerabilities=[], scope_files=members,
+                                    coverage=dict(complete=True, scope=scope, analysis_state='finished')))
+            return True
+
+        original = graph_pipeline._manifest_digest
+
+        def measure(*args, **kwargs):
+            result = original(*args, **kwargs)
+            actual.append(result)
+            return result
+
+        with ExitStack() as stack:
+            for name in ('load_kunlunmignore', 'Vendors', 'Directory', 'Detection', 'stage_task_export'):
+                stack.enter_context(patch.object(cli, name))
+            cli.Directory.return_value.collect_files.return_value = (files, 100, 0)
+            cli.Detection.return_value.language = ['python', 'php']
+            cli.Detection.return_value.framework = []
+            stack.enter_context(patch.object(cli, 'scan', scan))
+            stack.enter_context(patch.object(cli, 'Running', running))
+            stack.enter_context(patch.object(graph_pipeline, '_manifest_digest', measure))
+            reads = stack.enter_context(patch('core.parse_context.open', wraps=open))
+            cli.start(target, 'csv', str(self.base/'books.csv'), None, a_sid=str(pk),
+                      language='all', no_cache=True, skip_display=True)
+        self.assertEqual(reads.call_count, 100)
+        self.assertTrue(settle_success(pk, attempt).ok)
+        self.assertEqual(len(digests), 2)
+        self.assertIs(digests[0], digests[1])
+        with ParseContext(target) as context, patch.object(ParseContext, 'parse', side_effect=AssertionError):
+            context.publication = (pk, attempt, None, self.project.pk)
+            for lang in ('python', 'php'):
+                self.assertIsNotNone(pub.cached(context, lang, digests[0])[0])
+        self.assertEqual(actual, [digests[0]] * 3)
+        self.assertIs(digests[0], actual[0])
+
     def test_cli_staging(self):
         from contextlib import ExitStack
         from unittest.mock import Mock
