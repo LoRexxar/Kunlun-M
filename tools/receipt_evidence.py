@@ -116,7 +116,7 @@ def assess_shard(raw, files, declared, *, managed=False):
     conflicts.extend(declaration_errors(layers, scope, partial))
     if managed or scope is not None or files is not None:
         conflicts.extend(scope_errors(scope, files))
-    if raw is not None and not isinstance(raw, dict):
+    if not isinstance(raw, dict):
         failed.append('coverage')
     if coverage.get('complete') is False and not partial:
         failed.append('coverage.complete=False')
@@ -172,7 +172,7 @@ def audit(task):
         names.append(lang)
         errors.extend(faults(shard=part))
         state, failed, reasons = assess_shard(cov, part.get('scope_files'),
-                                                part.get('declarations', {}), managed=True)
+                                             part.get('declarations', {}), managed=True)
         limited = state == 'partial'
         partial |= limited
         if state not in ('complete', 'partial'):
