@@ -1130,6 +1130,30 @@ class PublicationTests(TestCase):
         with self.assertRaises(BatchConflict):
             pub.stage(self.ctx,self.pk,'php',graph,pipeline.InputDigest('bad',self.digest.catalog))
 
+    def test_register_digest_boundaries(self):
+        from web.input_evidence import register_graph_input
+        again, digest = register_graph_input(self.pk, self.task.project_id, self.ctx, self.files[::-1])
+        self.assertEqual((again.pk, digest.catalog), (self.doc.pk, self.digest.catalog))
+        self.assertIsNot(digest, self.digest)
+        book = self.root/'book.py'
+        changed = [
+            self.files[:-1],
+            [('.py', dict(list=[str(book)], shared=True)), *self.files[1:]],
+            [('.py', dict(list=[str(book), book.name])), *self.files[1:]],
+        ]
+        for files in changed:
+            with self.subTest(files=files), self.assertRaises(BatchConflict):
+                register_graph_input(self.pk, self.task.project_id, self.ctx, files)
+        other = self.root/'shelf'
+        other.mkdir()
+        (other/book.name).write_bytes(book.read_bytes())
+        with ParseContext(str(other)) as context, self.assertRaises(BatchConflict):
+            register_graph_input(self.pk, self.task.project_id, context, [('.py', dict(list=[book.name]))])
+        book.write_bytes(b'book(7)')
+        with ParseContext(self.target) as context, self.assertRaises(BatchConflict):
+            register_graph_input(self.pk, self.task.project_id, context, self.files)
+        self.assertEqual(register_graph_input(self.pk, self.task.project_id, self.ctx, self.files)[1], digest)
+
     def test_history_query(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext

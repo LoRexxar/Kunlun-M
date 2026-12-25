@@ -32,7 +32,10 @@ def submit(db, root, owner, packed, lang, barrier, results):
 
     def record(io, value):
         writes.append(io.graph_path)
-        return save(io, value)
+        meta = save(io, value)
+        if results is None:
+            os._exit(73)  # 模拟关机前已完成保存但尚未登记
+        return meta
 
     with patch.object(AstGraphIO, 'save', record):
         barrier.wait(timeout=40)
@@ -79,6 +82,30 @@ def main():
         ref = json.loads(case.doc.graph_plan)['parts'][lang]
         case.assertEqual([p for r in rows for p in r[2]], [pub.AstGraphIO(ref['path']).graph_path])
         pub.read_part(ref, lang)
+    from web.index.task_lifecycle import settle_success
+    case.finish()
+    case.assertTrue(settle_success(case.pk, case.attempt).ok)
+    case.restart()
+    with patch.object(pub, 'stage'):
+        graph = case.part('python')
+    args = (db, workspace.WORKSPACE_ROOT, case.ctx.publication,
+            pickle.dumps((graph, case.digest)), 'python', mp.Barrier(1))
+    interrupted = mp.Process(target=submit, args=(*args, None))
+    interrupted.start()
+    interrupted.join(50)
+    case.assertEqual(interrupted.exitcode, 73)
+    plan, files = case.private_state()
+    case.assertEqual(json.loads(plan)['parts'], {})
+    retry = mp.Process(target=submit, args=(*args, results))
+    retry.start()
+    retry.join(50)
+    case.assertEqual(retry.exitcode, 0)
+    row = results.get(timeout=5)
+    print('中断与恢复', interrupted.pid, row, flush=True)
+    case.assertEqual(row[1:], ('登记', []))
+    plan, after = case.private_state()
+    case.assertEqual(files, after)
+    pub.read_part(json.loads(plan)['parts']['python'], 'python')
     case.doCleanups()
 
 
