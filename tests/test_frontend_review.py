@@ -972,3 +972,59 @@ def test_receiver_exit_proof(tmp_path, body, expected):
     else:
         assert (rows, edges) == ([('bound', {0: 'title'})], [('47', 'title')])
 
+
+@pytest.mark.parametrize('action,expected', [
+    ("go(**{'edit':noop})", 'class'),
+    ("go(*[1,noop])", 'class'),
+    ("def proxy(opts):go(**opts)\nproxy({'edit':take})", 'instance'),
+    ("def choose():\n global cb\n old=cb\n cb=noop\n return old\ncb=take\ngo(*[1,choose()])", 'instance'),
+    ("go(*(), **{})", 'instance'),
+    ("go(*(2,), *[noop])", 'class'),
+    ("go(*[2], **{'edit':noop})", 'class'),
+    ("go(**{**{'edit':noop}, 'edit':take})", 'instance'),
+    ("go(*[1,*[noop]])", 'class'),
+    ("go(*[(cb:=noop), cb])", 'class'),
+    ("go(*(1,noop), **{'note':take})", 'class'),
+    ("def proxy(*items,**opts):go(*items,**opts)\nproxy(2,noop)", 'class'),
+    ("def proxy(items,opts):go(*items,**opts)\nproxy((),{'edit':noop})", 'class'),
+    ("def proxy(*items,**opts):go(*items,**opts)\nproxy(edit=noop)", 'class'),
+    ("def proxy(items):go(*items)\nproxy(data)", 'unknown'),
+    ("def proxy(opts):go(**opts)\nproxy(data)", 'unknown'),
+    ("go(*data)", 'unknown'),
+    ("go(**data)", 'unknown'),
+    ("go(*data,edit=noop)", 'class'),
+    ("go(1,noop,**data)", 'class'),
+    ("if False:go(*data)", 'class'),
+    ("pending=(go(**data) for x in [1])", 'class'),
+    ("def choose():\n take()\n return noop\ngo(*(0,choose()))", 'instance'),
+])
+def test_callback_unpack(tmp_path, action, expected):
+    text = WRITER + 'def noop():pass\ndef go(key=1,edit=take,**rest):edit()\n' + action + '\nR.show(31)'
+    graph = build(tmp_path, text)[0]
+    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == expected
+    if expected == 'unknown':
+        assert bindings(graph) == ('instance', [('unknown', {})], [])
+    else:
+        ns = {'data': () if '*data,' in action else {}}
+        exec(text, ns)
+        assert ns['R'].show(31) == (31 if expected == 'instance' else 5)
+        param = 'title' if expected == 'instance' else 'self'
+        assert bindings(graph) == ('instance', [('bound', {0: param})], [('31', param)])
+
+
+@pytest.mark.parametrize('call,expected', [
+    ("change(**{'edit':reset})", 'instance'),
+    ("change(**{})", 'staticmethod'),
+    ("change(**params)", 'unknown'),
+])
+def test_decorator_unpack(tmp_path, call, expected):
+    text = ('from builtins import staticmethod as fixed\ndef reset():\n global fixed\n fixed=lambda x:x\n'
+            'def noop():pass\ndef change(*,edit=noop):edit()\n' + call +
+            '\nclass Book:\n @fixed\n def show(first,title=4):return title\nBook().show(23)')
+    method, rows, edges = bindings(build(tmp_path, text)[0])
+    assert method == expected
+    if expected == 'unknown':
+        assert rows == [('unknown', {})] and edges == []
+    else:
+        param = 'title' if expected == 'instance' else 'first'
+        assert rows == [('bound', {0: param})] and edges == [('23', param)]
