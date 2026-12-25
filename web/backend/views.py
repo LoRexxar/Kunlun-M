@@ -99,13 +99,14 @@ def exportresult(req, task_id):
     if task.is_finished != 1 and not task.current_publication_id:
         return HttpResponse("任务未成功完成，无法下载完整报告。", status=409)
     fmt = (req.GET.get("format", "json") or "json").lower()
+    download_headers = {'X-Publication-Id': task.current_publication_id} if task.current_publication_id else {}
     rows = task_rows(task)
     if fmt in ('csv', 'html', 'md') and any('analyses' in r for r in rows):
         for r in rows:
             r['analyses'] = json.dumps(r['analyses'], ensure_ascii=False) if 'analyses' in r else ''
 
     if fmt == "csv":
-        resp = HttpResponse(content_type="text/csv; charset=utf-8")
+        resp = HttpResponse(headers=download_headers, content_type="text/csv; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.csv".format(task_id)
         resp['X-Result-Scope'] = 'attributed-only'
         resp['X-Verification-Scope'] = 'current-project'
@@ -140,7 +141,7 @@ def exportresult(req, task_id):
             html_parts.append("</tr>")
         html_parts.append("</tbody></table></body></html>")
 
-        resp = HttpResponse('\n'.join(html_parts), content_type="text/html; charset=utf-8")
+        resp = HttpResponse('\n'.join(html_parts), headers=download_headers, content_type="text/html; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.html".format(task_id)
         resp['X-Result-Scope'] = 'attributed-only'
         resp['X-Verification-Scope'] = 'current-project'
@@ -164,13 +165,13 @@ def exportresult(req, task_id):
                 md_parts.append("| " + " | ".join(str(v) if v is not None else '' for v in r.values()) + " |")
         md_parts.append("")
 
-        resp = HttpResponse('\n'.join(md_parts), content_type="text/markdown; charset=utf-8")
+        resp = HttpResponse('\n'.join(md_parts), headers=download_headers, content_type="text/markdown; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.md".format(task_id)
         resp['X-Result-Scope'] = 'attributed-only'
         resp['X-Verification-Scope'] = 'current-project'
         return resp
 
-    resp = JsonResponse({"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE,
+    resp = JsonResponse(headers=download_headers, data={"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE,
                          "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
                          "verification_scope": "项目当前人工判定（同一结果跨任务共享）"})
     resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.json".format(task_id)

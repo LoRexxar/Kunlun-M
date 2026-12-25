@@ -203,6 +203,9 @@ class PublicationTests(TestCase):
         self.assertContains(html, '甲册')
         self.assertContains(html, first.pk)
         self.assertContains(exportresult(r, self.pk), first.pk)
+        for fmt in ('csv', 'md', 'html', 'json'):
+            response = exportresult(self.request(publication_id=first.pk, format=fmt), self.pk)
+            self.assertEqual(response['X-Publication-Id'], first.pk)
         self.assertEqual(TaskDetailView.as_view()(r, task_id=self.pk+1).status_code, 404)
 
     def test_r3(self):

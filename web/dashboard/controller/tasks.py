@@ -357,7 +357,6 @@ class TaskDetailView(View):
         # 加载漏洞链数据
         chain_map = {}
         try:
-            from web.index.models import TaintChain
             srt_ids = [tr.id for tr in taskresults]
             for tc in task_chains(task, srt_ids):
                 chain_map.setdefault(tc.vul_result, []).append({

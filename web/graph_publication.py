@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import uuid
+from typing import NamedTuple
 
 from django.db import transaction
 
@@ -171,6 +172,16 @@ def stage(context, pk, language, graph, digest, source=None):
         row.save(update_fields=['graph_plan'])
 
 
+class PreparedPublication(NamedTuple):
+    manifest: TaskInputManifest
+    plan: dict
+    path: str
+    digest: str
+    stamps: dict
+    groups: list
+    projection: dict
+
+
 def project_chains(row, graphs, maps, doc):
     """只投影本次有编号的步骤，事务内再核对原始载荷。"""
     from tools.input_manifest import alias_index
@@ -273,7 +284,7 @@ def prepare(pk, attempt):
     file = path/'publication.json'
     file.write_text(encode(plan), encoding='utf8')
     stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
-    return row, plan, str(path), checksum(file), stamps, [], projection
+    return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection)
 
 
 def commit(task, attempt, prepared):
@@ -312,6 +323,7 @@ def commit(task, attempt, prepared):
         detail.update(analysis_fields(detail['result_type'], sorted(by_id[detail['id']])))
         detail.update(scan_task_id=task.pk, publication_id=plan['publication'])
     data["chain_protocol"] = 1
+    data["delivery_protocol"] = 1
     chains = []
     proof = {(p['producer'], p['batch_key'], p['ordinal']): p for p in data['proof']}
     for stage, written in groups:
@@ -364,7 +376,9 @@ def register_index(version):
 
 def snapshot(version):
     data = json.loads(version.evidence)
-    if fingerprint('publication', data) != version.evidence_digest:
+    if (fingerprint('publication', data) != version.evidence_digest
+            or data['publication_id'] != version.pk or data['id'] != version.task_id
+            or data['attempt'] != version.execution_attempt or data['manifest']['manifest_id'] != version.manifest_id):
         raise BatchConflict('发布明细损坏')
     if data.get('chain_protocol') != 1:
         for item in data['chains']:
@@ -387,7 +401,7 @@ def snapshot(version):
                     export['status'] = 'mismatch'
             except OSError:
                 export['status'] = 'missing'
-    elif data.get('chain_protocol') != 1:
+    elif data.get('delivery_protocol') != 1:
         legacy_delivery(version, export)
     data['evidence_digest'] = seal(data)
     return data

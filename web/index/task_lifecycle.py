@@ -296,7 +296,7 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
         updated = query.update(**update_fields)
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
-        options = {'published_groups': sealed[5]} if sealed else {}
+        options = {'published_groups': sealed.groups} if sealed else {}
         (publish or publish_task_results)(task_id, execution_attempt=publish_attempt, **options)
         commit(task, publish_attempt, sealed)
         started = task.started_at
