@@ -1877,9 +1877,14 @@ def publish_task_results(scan_task_id, execution_attempt=None, *, supplement=Fal
             if (task.settled_execution_attempt
                     and task.settled_execution_attempt != execution_attempt):
                 return 0
-            if (TaskResultStage.objects.filter(
-                        task_id=int(scan_task_id), published=True)
-                    .exclude(execution_attempt=execution_attempt).exists()):
+            previous = TaskResultStage.objects.filter(
+                task_id=task.pk, published=True).exclude(execution_attempt=execution_attempt)
+            if task.current_publication_id and TaskInputManifest.objects.filter(
+                    task_id=task.pk, execution_attempt=execution_attempt, graph_plan__isnull=False).exists():
+                # 仅允许已由同任务独立正式版本保留的历史执行。
+                previous = previous.exclude(execution_attempt__in=TaskPublication.objects.filter(
+                    task_id=task.pk).values('execution_attempt'))
+            if previous.exists():
                 return 0
         if explicit_attempt and not task.settled_execution_attempt:
             task.settled_execution_attempt = execution_attempt or ''
