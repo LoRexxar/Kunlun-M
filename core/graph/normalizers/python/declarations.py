@@ -146,6 +146,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     active = set()
     summaries = {}
     cycles = 0
+    uncertain_calls = 0
+    spread = object()  # 未知数量的位置项或未知键集合，区别于已知空容器。
+    ambiguous = object()  # 只有潜在回调实际被调用时才合入其可能写回。
 
     class Function:
         """每次定义产生独立值。默认值在定义时固定，自由变量在调用时取。"""
@@ -202,6 +205,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.external = set()
             # 名字只在所属的词法帧中唯一。分支沿用帧身份，调用创建新帧。
             self.module = self
+            self.caller = None
             self.owners = dict.fromkeys(locals_, self)
             self.cells = {}
             self.changed = {}
@@ -215,6 +219,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.exits = self.exits
             child.external = self.external
             child.module = self.module
+            child.caller = self.caller
             child.owners = self.owners
             child.cells = self.cells.copy()
             return child
@@ -255,7 +260,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, (ast.GeneratorExp, ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.GeneratorExp, ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -274,6 +279,67 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     return member
             return 'unknown'
 
+        def positional_values(self, items):
+            values = []
+            for item in items:
+                if isinstance(item, ast.Starred):
+                    self.visit(item.value)
+                    value = self.kind(item.value)
+                    if isinstance(value, tuple) and value[0] == 'items':
+                        values.extend(value[1])
+                    else:
+                        self.may_consume(value)
+                        values.append(spread)
+                else:
+                    self.visit(item)
+                    values.append(self.kind(item))
+            return values
+
+        def visit_List(self, node):
+            if isinstance(node.ctx, ast.Load):
+                self.results[node] = ('items', tuple(self.positional_values(node.elts)))
+            else:
+                self.generic_visit(node)
+
+        visit_Tuple = visit_List
+
+        def keywords(self, expr):
+            self.visit(expr)
+            value = self.kind(expr)
+            if isinstance(value, tuple) and value[0] == 'options':
+                return dict(value[1])
+            return {spread: ambiguous}
+
+        def visit_Dict(self, node):
+            values = {}
+            for key, expr in zip(node.keys, node.values):
+                if key is None:
+                    segment = self.keywords(expr)
+                else:
+                    self.visit(key)
+                    self.visit(expr)
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        segment = {key.value: self.kind(expr)}
+                    else:
+                        segment = {spread: ambiguous}
+                # 字典内部允许后写覆盖，未知键可能替换此前任一值。
+                if spread in segment:
+                    values.clear()
+                values.update(segment)
+            self.results[node] = ('options', tuple(values.items()))
+
+        def forget_container(self, expr):
+            value = self.kind(expr)
+            if isinstance(value, tuple) and value[0] in ('items', 'options'):
+                for name, current in list(self.names.items()):
+                    if current is value:
+                        self.write_cell((self.owners.get(name, self.module), name), 'unknown')
+
+        def visit_Subscript(self, node):
+            self.generic_visit(node)
+            if not isinstance(node.ctx, ast.Load):
+                self.forget_container(node.value)
+
         def visit_Call(self, node):
             self.visit(node.func)
             if not self.replaying and isinstance(node.func, ast.Attribute):
@@ -281,15 +347,59 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 result[node] = (owner[0] if isinstance(owner, tuple)
                                 and owner[0] in ('class', 'instance') else 'unknown')
             callee = self.kind(node.func)
-            args, named = [], {}
-            for arg in node.args:
-                self.visit(arg)
-                args.append(self.kind(arg))
+            # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
+            # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
+            args = self.positional_values(node.args)
+            named = {}
+            duplicate = False
             for kw in node.keywords:
-                self.visit(kw.value)
-                if kw.arg:
-                    named[kw.arg] = self.kind(kw.value)
-            self.results[node] = self.apply_effects(callee, args, named)
+                if kw.arg is None:
+                    segment = self.keywords(kw.value)
+                else:
+                    self.visit(kw.value)
+                    segment = {kw.arg: self.kind(kw.value)}
+                duplicate |= any(k is not spread and k in named for k in segment)
+                named.update(segment)
+            if isinstance(node.func, ast.Attribute):
+                # 容器方法可能原地修改内容，此后不再沿用原始字面量。
+                self.forget_container(node.func.value)
+            self.results[node] = 'unknown' if duplicate else self.apply_effects(callee, args, named)
+
+        def arguments(self, callee, args, named):
+            # 只用确定的前缀和具名项覆盖默认值。未知长度之后的项可能
+            # 位移，关键字展开不能覆盖仅限位置或已显式提供的形参。
+            sig = callee.node.args
+            params = sig.posonlyargs + sig.args
+            prefix = args.index(spread) if spread in args else len(args)
+            options = dict(named or {})
+            unknown_keys = options.pop(spread, None) is not None
+            bound = {}
+            for i, param in enumerate(params + sig.kwonlyargs):
+                name = param.arg
+                keyword = i >= len(sig.posonlyargs)
+                if i < len(params) and i < prefix:
+                    if keyword and name in options:
+                        return None
+                    bound[name] = args[i]
+                elif keyword and name in options:
+                    bound[name] = options.pop(name)
+                elif (i < len(params) and prefix < len(args)) or (keyword and unknown_keys):
+                    bound[name] = ambiguous
+                elif name in callee.defaults:
+                    bound[name] = callee.defaults[name]
+                else:
+                    return None
+            if sig.vararg:
+                bound[sig.vararg.arg] = ('items', tuple(args[min(prefix, len(params)):]))
+            elif len(args) - args.count(spread) > len(params):
+                return None
+            if sig.kwarg:
+                if unknown_keys:
+                    options[spread] = ambiguous
+                bound[sig.kwarg.arg] = ('options', tuple(options.items()))
+            elif options:
+                return None
+            return bound
 
         def visit_Return(self, node):
             if node.value is not None:
@@ -307,7 +417,24 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     self.collect([pending], optional=True)
 
         def apply_effects(self, callee, args=(), named=None, *, consuming=False):
-            nonlocal cycles
+            nonlocal cycles, uncertain_calls
+            if callee is ambiguous:
+                # 调用者可把本地闭包交给模块函数。仅追溯可见回调的实际
+                # 外写槽位，既不按调用点同名变量猜所有者，也不缓存这种结果。
+                uncertain_calls += 1
+                scope = self
+                while scope:
+                    for value in list(scope.names.values()):
+                        if not isinstance(value, Function):
+                            continue
+                        writes = effects[value.node]
+                        for name in writes.globals & writes.counts.keys():
+                            self.write_cell((self.module, name), 'unknown')
+                        for name in writes.nonlocals & writes.counts.keys():
+                            if name in value.closure:
+                                self.write_cell((value.closure[name], name), 'unknown')
+                    scope = scope.caller
+                return 'unknown'
             if callee == 'identity' and len(args) == 1 and not named:
                 return args[0]
             if callee in descriptors and len(args) == 1:
@@ -340,9 +467,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             writes = effects[node]
             if not consuming and (writes.generator or isinstance(node, ast.AsyncFunctionDef)):
                 return Pending(lambda scope: scope.apply_effects(callee, args, named, consuming=True))
-            params = [*node.args.posonlyargs, *node.args.args]
+            bound = self.arguments(callee, args, named)
+            if bound is None:
+                return 'unknown'
             local = set(writes.counts) - writes.globals - writes.nonlocals
-            local.update(a.arg for a in (*params, *node.args.kwonlyargs))
+            local.update(bound)
             # 全局名从模块读取，嵌套函数只继承定义处可见的词法槽位。
             owners = {k: owner for k, owner in callee.closure.items() if k not in writes.globals}
             env = self.module.names.copy()
@@ -353,9 +482,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 env[name] = self.read_cell((owner, name))
             for key in local:
                 env.pop(key, None)
-            env.update(callee.defaults)
-            env.update((a.arg, v) for a, v in zip(params, args))
-            env.update(named or {})
+            env.update(bound)
             # 仅在本次模块分析内复用。env 已合入定义时默认值、闭包、
             # 隐式接收者及显式参数。闭包对象按创建身份区分。
             # 形参可遮住当前调用的全局读取，却不遮住其调用的模块函数。
@@ -369,9 +496,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 for slot, new in updates.items():
                     self.write_cell(slot, new)
                 return value
-            before = cycles
+            before, prior_unknown = cycles, uncertain_calls
             frame = Scope(env, [], local)
             frame.replaying = True
+            frame.caller = self
             frame.module = self.module
             frame.owners = {**owners, **frame.owners}
             frame.cells = self.cells.copy()
@@ -396,7 +524,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         updates[slot] = new
                 value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
-                if (cycles == before and reusable(value)
+                if (cycles == before and prior_unknown == uncertain_calls and reusable(value)
                         and all(owner is not frame and (reusable(new) or
                             # 写回只记录已有类声明及类别，不缓存新实例或其成员。
                             isinstance(new, tuple) and new[0] in ('class', 'instance')

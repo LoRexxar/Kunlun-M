@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 23,  # 恒等装饰器及可达正常出口的接收者类别
+    "python": 24,  # 回调实参展开及不确定写回
     "go": 1,
     "c": 1,
     "cpp": 1,
