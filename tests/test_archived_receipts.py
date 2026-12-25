@@ -16,7 +16,7 @@ from web.index.models import (Project, ScanTask, ScanResultTask, TaskWriteBatch,
                               TaskResultStage, TaintChain, ResultAiTriage, result_ai_evidence_version)
 from web.index.task_lifecycle import settle_success
 from web.result_chains import ChainWriter
-from web.result_occurrences import persist_results
+from web.result_occurrences import _source_lines, persist_results
 
 
 class ArchivedReceiptTests(TestCase):
@@ -27,6 +27,52 @@ class ArchivedReceiptTests(TestCase):
         workspace = patch.object(ie, 'WORKSPACE_ROOT', str(self.root / '工作区'))
         workspace.start()
         self.addCleanup(workspace.stop)
+
+    def test_source_lines_manifest(self):
+        book = self.root / 'book.py'
+        book.write_bytes(b'count=2\r\nprice(3); price(4)\r\n')
+        other = self.root / 'outside.py'
+        other.write_text('outside')
+        row = VulnerabilityResult.from_match((str(book), 2, 'price'), '9000', 'python')
+        outside = VulnerabilityResult.from_match((str(other), 1, 'price'), '9000', 'python')
+        for target in (self.root, book):
+            for entry in (str(book), book.name, './book.py'):
+                with self.subTest(target=target, entry=entry):
+                    files = [('.py', {'list': [entry]})]
+                    with patch('builtins.open', wraps=open) as opened:
+                        self.assertEqual(dict(_source_lines([row, outside], str(target), files)),
+                                         {(str(book), 2): 'price(3); price(4)'})
+                        self.assertNotIn(str(other), [str(c.args[0]) for c in opened.call_args_list])
+        row.file_path = book.name
+        self.assertEqual(dict(_source_lines([row], str(self.root), [('.py', {'list': [book.name]})])),
+                         {(book.name, 2): 'price(3); price(4)'})
+        self.assertFalse(list(_source_lines([outside], str(self.root), [])))
+        self.assertFalse(list(_source_lines([], str(self.root), files)))
+
+    def test_persist_ranked_receipts(self):
+        book = self.root / 'book.py'
+        line = 'price(3); price(4)'
+        book.write_text('count=2\n' + line + '\n')
+        project = Project.objects.create(project_name='书架', project_hash='shelf')
+        rows = [VulnerabilityResult.from_match((str(book), 2, 'price'), '9000', 'python')
+                for _ in range(3)]
+        for row, note in zip(rows, ('乙', '甲', '补充')):
+            row.analysis, row.chain = note, []
+        for entries in ([book.name], []):
+            task = ScanTask.objects.create(project_id=project.pk, task_name='书架',
+                                           target_path=str(self.root), parameter_config='[]', is_finished=2)
+            persist_results(task.pk, str(self.root), rows, ChainWriter(task.pk, None),
+                            vertices=dict(zip(rows, [29, 10, 29])), source_files=[('.py', {'list': entries})])
+            stages = TaskResultStage.objects.filter(task_id=task.pk).order_by('ordinal')
+            prefix = ['line', line] if entries else ['unresolved', task.pk]
+            self.assertEqual([json.loads(s.params_json)['occurrence'] for s in stages],
+                             [prefix + [2, rank] for rank in (1, 0, 1)])
+            self.assertTrue(settle_success(task.pk).ok)
+            ids = list(stages.values_list('published_result_id', flat=True))
+            self.assertEqual(len(ids), 3)
+            self.assertNotIn(None, ids)
+            self.assertEqual(ids[0], ids[2])
+            self.assertNotEqual(ids[0], ids[1])
 
     def export(self, pid):
         return ie.export_project(pid, output_dir=str(self.root))
