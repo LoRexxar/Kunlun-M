@@ -161,6 +161,36 @@ def active_source():
     return handle() if handle else None
 
 
+def _manifest_names(files):
+    return tuple(os.fspath(name) for _, group in files or () for name in group.get('list', ()))
+
+
+@dataclass(frozen=True)
+class SourceIndex:
+    owner: object
+    target: str
+    names: tuple
+    entries: object
+
+    def __bool__(self):
+        return bool(self.entries)
+
+    def matches(self, target, files):
+        return (self.target == os.path.normcase(os.path.abspath(target or '.'))
+                and self.names == _manifest_names(files))
+
+
+def capture_sources(target, files):
+    """独立生产者在取得结果时冻结输入，延迟发布只传递返回的凭据。"""
+    with ParseContext(target) as context:
+        for name in _manifest_names(files):
+            try:
+                context.admitted_snapshot(context.canonical(target, name), 512 * 1024)
+            except OSError:
+                continue
+        return context.source_index(files)
+
+
 class ParseContext:
     def __init__(self, target):
         self._cwd = os.getcwd()
@@ -179,6 +209,19 @@ class ParseContext:
         self._configs = {}
         self.events = {}
         self.closed = False
+        self._build = object()
+        self._manifest = None
+
+    def register_manifest(self, target, files):
+        if self._identity(target or '.')[0] == self._target_key:
+            self._manifest = (files, _manifest_names(files))
+
+    def active_index(self, target, files):
+        if (self.closed or not self._manifest or self._manifest[0] is not files
+                or self._manifest[1] != _manifest_names(files)
+                or self._identity(target or '.')[0] != self._target_key):
+            return None
+        return self.source_index(files)
 
     def source_index(self, files, evidence=None):
         """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
@@ -196,7 +239,8 @@ class ParseContext:
                             continue
                     for alias in (name, path, physical):
                         index[alias] = source
-        return index
+        from types import MappingProxyType
+        return SourceIndex(self._build, self._target_key, _manifest_names(files), MappingProxyType(index))
 
     def __enter__(self):
         self._source_token = _active_source.set(ref(self))
@@ -207,6 +251,7 @@ class ParseContext:
         self.close()
 
     def close(self):
+        self._manifest = None
         self._paths.clear()
         self._canonical.clear()
         self._identities.clear()

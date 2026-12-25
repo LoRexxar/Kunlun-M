@@ -10,29 +10,19 @@ from web.index.models import ScanTask, check_update_or_new_scanresult
 def _source_lines(vertices, target, source_files, sources=None):
     if not vertices:
         return
-    from core.parse_context import active_source, source_path, ParseContext
+    from core.parse_context import active_source, SourceIndex
     context = active_source()
     if sources is None and context is not None:
-        sources = context.source_index(source_files)
+        sources = context.active_index(target, source_files)
+    if not isinstance(sources, SourceIndex) or not sources.matches(target, source_files):
+        return
 
     wanted = defaultdict(set)
     for row in vertices:
         if row.file_path and row.line_number:
             wanted[row.file_path].add(row.line_number)
-    if sources is None:
-        # 兼容独立提交的当前清单。历史回放未交付清单，不从结果路径取证。
-        with ParseContext(target) as current:
-            for _, group in source_files or ():
-                for name in group.get('list', ()):
-                    path = current.canonical(target, name)
-                    if not wanted.keys().isdisjoint((name, path, source_path(target, name))):
-                        try:
-                            current.admitted_snapshot(path, 512 * 1024)
-                        except OSError:
-                            continue
-            sources = current.source_index(source_files)
     for key, numbers in wanted.items():
-        source = sources.get(key)
+        source = sources.entries.get(key)
         if source is None:
             continue
         try:

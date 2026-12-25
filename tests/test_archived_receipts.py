@@ -11,6 +11,7 @@ from django.db import transaction
 from django.test import TestCase
 
 from core import import_export as ie
+from core.parse_context import capture_sources
 from Kunlun_M.const import VulnerabilityResult
 from web.index.models import (Project, ScanTask, ScanResultTask, TaskWriteBatch,
                               TaskResultStage, TaintChain, ResultAiTriage, result_ai_evidence_version)
@@ -40,11 +41,13 @@ class ArchivedReceiptTests(TestCase):
                 with self.subTest(target=target, entry=entry):
                     files = [('.py', {'list': [entry]})]
                     with patch('builtins.open', wraps=open) as opened:
-                        self.assertEqual(dict(_source_lines([row, outside], str(target), files)),
+                        self.assertEqual(dict(_source_lines([row, outside], str(target), files,
+                                                           capture_sources(target, files))),
                                          {(str(book), 2): 'price(3); price(4)'})
                         self.assertNotIn(str(other), [str(c.args[0]) for c in opened.call_args_list])
         row.file_path = book.name
-        self.assertEqual(dict(_source_lines([row], str(self.root), [('.py', {'list': [book.name]})])),
+        files = [('.py', {'list': [book.name]})]
+        self.assertEqual(dict(_source_lines([row], str(self.root), files, capture_sources(self.root, files))),
                          {(book.name, 2): 'price(3); price(4)'})
         self.assertFalse(list(_source_lines([outside], str(self.root), [])))
         self.assertFalse(list(_source_lines([], str(self.root), files)))
@@ -61,8 +64,10 @@ class ArchivedReceiptTests(TestCase):
         for entries in ([book.name], []):
             task = ScanTask.objects.create(project_id=project.pk, task_name='书架',
                                            target_path=str(self.root), parameter_config='[]', is_finished=2)
+            files = [('.py', {'list': entries})]
             persist_results(task.pk, str(self.root), rows, ChainWriter(task.pk, None),
-                            vertices=dict(zip(rows, [29, 10, 29])), source_files=[('.py', {'list': entries})])
+                            vertices=dict(zip(rows, [29, 10, 29])), source_files=files,
+                            sources=capture_sources(self.root, files))
             stages = TaskResultStage.objects.filter(task_id=task.pk).order_by('ordinal')
             prefix = ['line', line] if entries else ['unresolved', task.pk]
             self.assertEqual([json.loads(s.params_json)['occurrence'] for s in stages],

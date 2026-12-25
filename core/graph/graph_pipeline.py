@@ -180,7 +180,10 @@ def scan_input_digest(target, files, parse_context=None, *, include_empty=False)
         manifest = _input_manifest(target, files, context)
         if not manifest and not include_empty:
             return None
-        return _manifest_digest(manifest, context, files, target)
+        digest = _manifest_digest(manifest, context, files, target)
+        if digest is not None:
+            context.register_manifest(target, files)
+        return digest
 
 
 def _manifest_digest(manifest, parse_context, files=None, target=None):
