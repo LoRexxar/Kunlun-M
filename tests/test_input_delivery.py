@@ -531,3 +531,20 @@ class DeliveryTests(TestCase):
                 self.assertEqual(result['逐项'][0]['结果'], '覆盖内未见' if mode == 'none' else '缺覆盖证据')
         old, good = self.produce('unaffected', 'positive')
         self.assertEqual(compare([old], [task, good])['逐项'][0]['结果'], '仍见')
+
+    def test_frozen_receipt_members(self):
+        original = record_receipt
+
+        def omit(row, receipt, target, positions):
+            top = receipt['result']['coverage']
+            part, = top['shards']
+            part['scope_files'].popitem()
+            for cov in (part['coverage'], top):
+                cov['scope'].update(candidate=1, selected=1, success=1)
+            original(row, receipt, target, positions)
+
+        with patch(__name__+'.record_receipt', side_effect=omit):
+            with self.assertRaisesRegex(BatchConflict, 'scope_members'):
+                self.produce('missing-member')
+        old, intact = self.produce('full-roster')
+        self.assertEqual(compare([old], [intact])['逐项'][0]['结果'], '覆盖内未见')
