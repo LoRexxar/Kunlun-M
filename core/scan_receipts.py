@@ -1,7 +1,8 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
-from tools.receipt_evidence import assess_shard, declarations, fingerprint, shard_errors, language_key
+from tools.receipt_evidence import (assess_shard, declarations, fingerprint, language_key,
+                                    processing_scope, shard_errors)
 
 
 def aggregate_receipts(shards, file_count, extension_count, target_directory):
@@ -58,6 +59,11 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
     if not parts:
         errors.append('没有语言分片')
     coverage = dict(parts[0]['coverage']) if len(parts) == 1 else {}
+    if len(parts) > 1 and not errors:
+        totals = processing_scope(parts)
+        if totals is not None:
+            coverage.update(scope=totals, applicable_files=totals['selected'],
+                            incomplete_files=totals['failed'])
     states = [p.get('coverage_state') for p in parts]
     if errors:
         aggregate_state = 'incomplete'

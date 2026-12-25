@@ -58,6 +58,36 @@ def faults(**layers):
     return failed + conflicts
 
 
+SCOPE_COUNTS = ('candidate', 'selected', 'success', 'skipped', 'failed')
+
+
+def _scope_state(counts):
+    return ('failed' if counts['failed'] else 'empty' if not counts['candidate'] else
+            'skipped' if not counts['selected'] else 'partial' if counts['skipped'] else 'full')
+
+
+def processing_scope(parts, plan=None):
+    """只累计已通过逐片明细核对的处理单元。同一文件在不同语种各计一次。"""
+    if not parts:
+        return None
+    totals = dict.fromkeys(SCOPE_COUNTS, 0)
+    seen = set()
+    for part in parts:
+        language = part.get('language')
+        if not isinstance(language, str) or not language.strip() or language_key(language) in seen:
+            return None
+        seen.add(language_key(language))
+        scope = part['coverage'].get('scope')
+        if (part.get('complete') is not True or part.get('coverage_state') not in ('complete', 'partial')
+                or scope_errors(scope, part.get('scope_files'))):
+            return None
+        for key in SCOPE_COUNTS:
+            totals[key] += scope[key]
+    if plan is not None and sorted(part['language'] for part in parts) != plan:
+        return None
+    return dict(totals, state=_scope_state(totals))
+
+
 def scope_errors(scope, files):
     if not isinstance(scope, dict) or not isinstance(files, dict):
         return ['scope_files']
@@ -66,11 +96,9 @@ def scope_errors(scope, files):
         return ['file_status']
     counts = Counter(v['status'] for v in files.values())
     counts.update(candidate=len(files), selected=len(files)-counts['skipped'])
-    errors = [k for k in ('candidate', 'selected', 'success', 'skipped', 'failed')
+    errors = [k for k in SCOPE_COUNTS
               if type(scope.get(k)) is not int or scope[k] != counts[k]]
-    state = ('failed' if counts['failed'] else 'empty' if not files else
-             'skipped' if not counts['selected'] else 'partial' if counts['skipped'] else 'full')
-    if scope.get('state') != state:
+    if scope.get('state') != _scope_state(counts):
         errors.append('scope_state')
     if counts['failed']:
         errors.append('failed_file')
@@ -101,7 +129,8 @@ def declaration_errors(layers, scope, partial, *, aggregate_part=False):
                 continue
             if (type(value) is not int or value < 0
                     or isinstance(scope, dict) and value != scope.get(count)):
-                errors.append(f'{level}.{key}={value!r}')
+                actual = scope.get(count) if isinstance(scope, dict) else None
+                errors.append(f'{level}.{key}={value!r}，实计={actual!r}')
     return errors
 
 
@@ -200,7 +229,27 @@ def audit(task):
             or len(names) != len(set(names)) or result.get('language') != ','.join(names)
             or sorted(names) != task.get('expected_shards')):
         errors.append('plan')
-    errors.extend(declaration_errors(dict(task=task, result=result, top=top), top.get('scope'), partial))
+    layers = dict(task=task, result=result, top=top)
+    totals = processing_scope(top['shards'], task.get('expected_shards', []))
+    errors.extend(declaration_errors(layers, totals, partial))
+    if totals is None:
+        errors.append('shards.scope 未能核实处理单元')
+    else:
+        for level, data in layers.items():
+            # 单片透传的旧图属性用 None 表示无图计数。新总计只有缺键表示省略。
+            if level != 'top' or len(names) != 1:
+                for field, key in (('applicable_files', 'selected'), ('incomplete_files', 'failed')):
+                    if field in data and data[field] is None:
+                        errors.append(f'{level}.{field}=None，实计={totals[key]}')
+            if 'scope' not in data:
+                continue
+            declared = data['scope']
+            if not isinstance(declared, dict):
+                errors.append(f'{level}.scope={declared!r}，实计={totals!r}')
+                continue
+            for key, actual in totals.items():
+                if key in declared and (type(declared[key]) is not type(actual) or declared[key] != actual):
+                    errors.append(f'{level}.scope.{key}={declared[key]!r}，实计={actual!r}')
     if (task.get('code') != 1001 or task.get('status') != 'success'
             or top.get('execution_complete') is not True or top.get('complete') is not (not partial)
             or top.get('coverage_state') != ('partial' if partial else 'complete')
