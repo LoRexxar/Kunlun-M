@@ -191,7 +191,6 @@ def stage(context, pk, language, graph, digest, source=None):
         if _payload(saved) != payload:
             raise BatchConflict('来源内容不符')
         ref = dict(original, parent=origin.pk)
-        payload = ref['payload']
 
     def checked(lock=False):
         tasks, rows = ScanTask.objects, TaskInputManifest.objects
@@ -211,15 +210,28 @@ def stage(context, pk, language, graph, digest, source=None):
             raise BatchConflict('分片不属于计划')
         prior = plan['parts'].get(lang)
         if prior:
-            if prior['payload'] != payload or prior['dependency'] != dependency:
+            if prior['dependency'] != dependency:
                 raise BatchConflict('分片内容已变化')
         elif row.receipt:
             raise BatchConflict('回执已固定')
         return row, plan, prior
 
+    def replay(plan, prior):
+        # 引用中的 payload 属于原始存储，只有本次投影可以跨来源比较。
+        stored = read_part(prior, lang)
+        expected = plan.get('submissions', {}).get(lang)
+        if expected is None:
+            # 兼容旧计划，必须先验证并读回原件。
+            stored['input_catalog'] = digest.catalog
+            expected = _payload(stored)
+            if 'parent' not in prior and prior['payload'] == payload:
+                return
+        if expected != payload:
+            raise BatchConflict('分片内容已变化')
+
     _, initial, prior = checked()
     if prior:
-        read_part(prior, lang)
+        replay(initial, prior)
         return
     # 同一清单共享一个计划字段。用文件排他锁跨进程串行认领，进程退出自动释放。
     # 先取文件锁再复核，图写入期间不持有数据库事务。
@@ -233,7 +245,7 @@ def stage(context, pk, language, graph, digest, source=None):
         if plan['publication'] != initial['publication']:
             raise BatchConflict('发布计划已替换')
         if prior:
-            read_part(prior, lang)
+            replay(plan, prior)
             return
         if ref is None:
             ref = _private_part(root, owner, lang, graph, dependency, payload)
@@ -241,6 +253,7 @@ def stage(context, pk, language, graph, digest, source=None):
             row, final, prior = checked(lock=True)
             if final != plan:
                 raise BatchConflict('发布计划已改变')
+            final.setdefault('submissions', {})[lang] = payload
             final['parts'][lang] = ref
             row.graph_plan = encode(final)
             row.save(update_fields=['graph_plan'])
@@ -309,6 +322,7 @@ def prepare(pk, attempt):
     if not row.receipt:
         raise BatchConflict('缺执行回执')
     doc, plan = json.loads(row.document), json.loads(row.graph_plan)
+    plan.pop('submissions', None)
     top = json.loads(row.receipt)['receipt']['result']['coverage']
     names = [p['language'] for p in top['shards']]
     if sorted(names) != doc['plan'] or not top['execution_complete'] or doc['rejected']:
