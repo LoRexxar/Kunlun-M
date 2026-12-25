@@ -1008,6 +1008,40 @@ class PublicationTests(TestCase):
             pub.stage(self.ctx, self.pk, lang, graph, self.digest, source)
         self.assertEqual(before[1], self.private_state()[1])
 
+    def test_switch_origin(self):
+        import json
+        from web import graph_publication as pub
+        previous = self.issue()
+        for turn in range(4):
+            if turn % 2:
+                (self.root/'intro.txt').write_text(f'edition {turn}')
+            self.restart()
+            for lang in ('python', 'php'):
+                graph, info = pub.cached(self.ctx, lang, self.digest)
+                self.assertEqual(info['publication'], previous.pk)
+                sources = [info, None] if (turn < 2) == (lang == 'php') else [None, info]
+                args = self.ctx, self.pk, lang
+                pub.stage(*args, graph, self.digest, sources[0])
+                before = self.private_state()
+                ref = json.loads(before[0])['parts'][lang]
+                self.assertEqual(ref.get('parent'), previous.pk if sources[0] else None)
+                for source in sources:
+                    with self.subTest(turn=turn, language=lang, cache=bool(source)):
+                        pub.stage(*args, graph, self.digest, source)
+                        changed = graph.copy()
+                        changed['edition'] = 42
+                        with self.assertRaises(BatchConflict):
+                            pub.stage(*args, changed, self.digest, source)
+                        self.assertEqual(before, self.private_state())
+            with patch.object(pub, 'stage'):
+                self.part('php')
+                self.part('python')
+            self.finish()
+            self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            previous = pub.current(self.pk)
+            for lang, ref in pub.index(previous)['parts'].items():
+                pub.read_part(ref, lang)
+
     def test_private_recovery(self):
         from web import graph_publication as pub
         with patch.object(pub, 'stage'):
