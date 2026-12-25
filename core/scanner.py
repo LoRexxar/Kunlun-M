@@ -4141,7 +4141,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         'complete': complete,
         'graph_required': graph_required,
         'analysis_state': ('not_required' if not graph_required else
-                           'failed' if analysis_warnings else
+                           'failed' if analysis_warnings or shape == 'damaged' else
                            'limited' if budget_tripped else
                            'skipped' if shape in ('empty', 'files', 'unavailable') else 'finished'),
         'graph_issue': graph_issue,
