@@ -155,8 +155,17 @@ def cached(context, language, digest):
     return None, dict(reason='no_record')
 
 
-def _payload(graph):
-    return hashlib.sha256(pickle.dumps(graph, protocol=5)).hexdigest()
+def _payload(graph, *, storage=False):
+    if storage:
+        value = graph
+    else:
+        # igraph 构图时列的插入顺序可能依赖进程哈希种子。仅规范列顺序，
+        # 保留所有行、有向多重边的顺序、属性值、图类型和附加状态。
+        constructor, args, *state = graph.__reduce__()
+        nodes, edges, directed, attrs, vertices, relations = args
+        value = (constructor, nodes, edges, directed, attrs,
+                 sorted(vertices.items()), sorted(relations.items()), state)
+    return hashlib.sha256(pickle.dumps(value, protocol=5)).hexdigest()
 
 
 def _private_part(root, owner, lang, graph, dependency, payload):
@@ -168,23 +177,29 @@ def _private_part(root, owner, lang, graph, dependency, payload):
     claim = directory/'claim'
     if Path(io.index_path).exists():
         raise BatchConflict('私有目录冲突')
+    raw = _payload(graph, storage=True)
+    metadata = io.get_meta()
     if Path(io.graph_path).exists():
-        if not claim.exists() or claim.read_text('ascii') != payload:
+        identity = claim.read_text('ascii').splitlines() if claim.exists() else []
+        if identity == [raw]:  # 旧草稿仅有原始载荷
+            identity = [payload, raw]
+        if len(identity) != 2 or identity[0] != payload:
             raise BatchConflict('未登记分片内容冲突')
-    else:
-        # 认领记录自身写入中断时，还没有图文件，可在锁内重新认领。
-        claim.write_text(payload, encoding='ascii')
-    if io.get_meta() is None:
+    elif metadata is not None:
+        raise BatchConflict('私有分片文件缺失')
+    if metadata is None:
+        claim.write_text(payload + '\n' + raw, encoding='ascii')
         io.save(graph)
     else:
         # 保存后登记失败。先核实原始序列化载荷和存储完整性，禁止覆盖。
+        raw = identity[1]
         with gzip.open(io.graph_path, 'rb') as stream:
-            if hashlib.file_digest(stream, 'sha256').hexdigest() != payload:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != raw:
                 raise BatchConflict('私有分片载荷不符')
         if io.load() is None:
             raise BatchConflict('私有分片不可用')
     return dict(path=str(directory), sha256=checksum(io.graph_path), dependency=dependency,
-                source_task=task, source_manifest=manifest, payload=payload)
+                source_task=task, source_manifest=manifest, payload=raw)
 
 
 def _source_reference(context, source, lang, digest, dependency, payload):
@@ -266,7 +281,7 @@ def stage(context, pk, language, graph, digest, source=None):
             # 兼容旧计划，必须先验证并读回原件。
             stored['input_catalog'] = digest.catalog
             expected = _payload(stored)
-            if 'parent' not in prior and prior['payload'] == payload:
+            if 'parent' not in prior and prior['payload'] == _payload(graph, storage=True):
                 return
         if expected != payload:
             raise BatchConflict('分片内容已变化')
