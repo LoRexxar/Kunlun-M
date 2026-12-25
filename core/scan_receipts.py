@@ -1,7 +1,7 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
-from tools.receipt_evidence import scope_errors, fingerprint
+from tools.receipt_evidence import scope_errors, fingerprint, signals
 
 
 def _coverage_status(result):
@@ -13,24 +13,8 @@ def _coverage_status(result):
         return {}, 'invalid', False, ['覆盖字段损坏'], True
     cov = dict(raw)
     reasons = []
-    if cov.get('status', 'success') != 'success' or cov.get('execution_complete') is False:
-        reasons.append('execution_failed')
-    if cov.get('error'):
-        reasons.append('error')
-    if cov.get('timeout') or cov.get('timed_out'):
-        reasons.append('timeout')
-    if cov.get('pb_budget_tripped'):
-        reasons.append('pb_budget_tripped')
-    if cov.get('analysis_warnings'):
-        reasons.append('analysis_warnings')
-    if cov.get('analysis_state') in ('failed', 'limited', 'timeout'):
-        reasons.append('analysis_%s' % cov.get('analysis_state'))
     graph_not_required = (cov.get('graph_required') is False
                           and cov.get('analysis_state') == 'not_required')
-    if ((not graph_not_required or cov.get('complete') is False)
-            and (cov.get('graph_issue') or cov.get('incomplete_files')
-                 or cov.get('php_incomplete_files') or cov.get('edges_complete') is False)):
-        reasons.append('graph_incomplete')
     scope = cov.get('scope')
     if scope is not None:
         reasons.extend(scope_errors(scope, result.get('scope_files')))
@@ -72,6 +56,12 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         decisions.extend(details)
         coverage, coverage_state, coverage_complete, reasons, coverage_error = (
             _coverage_status(result))
+        failed, conflicts = signals(shard=data, result=result, coverage=coverage)
+        if failed or conflicts:
+            reasons.extend(failed + conflicts)
+            coverage_state, coverage_complete = 'conflict', False
+        if failed:
+            error = error or ', '.join(failed)
         if coverage_error:
             error = error or '覆盖字段损坏'
         elif coverage_state == 'incomplete':

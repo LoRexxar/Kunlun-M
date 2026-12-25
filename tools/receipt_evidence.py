@@ -17,17 +17,42 @@ HEADER = ('target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_
           'relative_file', 'rule_name', 'severity')
 
 
-def faults(data):
-    reasons = [key for key in ('error', 'timeout', 'timed_out', 'cancelled', 'pb_budget_tripped',
-                               'analysis_warnings', 'graph_issue', 'incomplete_files',
-                               'php_incomplete_files') if data.get(key)]
-    if data.get('status', 'success') != 'success' or data.get('execution_complete') is False:
-        reasons.append('execution')
-    if data.get('edges_complete') is False:
-        reasons.append('edges_complete')
-    if data.get('analysis_state') in ('failed', 'timeout', 'limited', 'unknown', 'cancelled'):
-        reasons.append('analysis_state')
-    return reasons
+def signals(**layers):
+    """执行拒绝与覆盖冲突分开，保留最初声明的字段路径。"""
+    failed, conflicts = [], []
+    for level, data in layers.items():
+        for field in ('error', 'timeout', 'timed_out', 'cancelled'):
+            if data.get(field):
+                failed.append(level+'.'+field)
+        if data.get('status', 'success') != 'success':
+            failed.append(level+'.status')
+        if data.get('execution_complete', True) is not True:
+            failed.append(level+'.execution_complete')
+        state = data.get('analysis_state')
+        scope = data.get('scope')
+        empty = (type(data.get('applicable_files')) is int and data['applicable_files'] == 0
+                 and (not isinstance(scope, dict) or scope.get('selected') == 0))
+        optional = state == 'not_required' and data.get('graph_required') is False
+        if state in ('failed', 'timeout', 'cancelled'):
+            failed.append(level+'.analysis_state')
+        elif ('analysis_state' in data and state != 'finished' and not optional
+              and not (state == 'skipped' and empty)):
+            conflicts.append(level+'.analysis_state')
+        for field in ('pb_budget_tripped', 'analysis_warnings'):
+            if data.get(field):
+                conflicts.append(level+'.'+field)
+        if not optional or data.get('complete') is False:
+            for field in ('graph_issue', 'incomplete_files', 'php_incomplete_files'):
+                if data.get(field):
+                    conflicts.append(level+'.'+field)
+            if data.get('edges_complete') is False:
+                conflicts.append(level+'.edges_complete')
+    return failed, conflicts
+
+
+def faults(**layers):
+    failed, conflicts = signals(**layers)
+    return failed + conflicts
 
 
 def scope_errors(scope, files):
@@ -56,7 +81,7 @@ def audit(task):
     top = result.get('coverage')
     if not isinstance(top, dict) or not isinstance(top.get('shards'), list):
         return ['shards']
-    errors = faults(task) + faults(result) + faults(top)
+    errors = faults(task=task, result=result, coverage=top)
     raw = result.get('vulnerabilities')
     if not isinstance(raw, list) or any(not isinstance(r, dict) for r in raw):
         return ['raw_rows']
@@ -68,7 +93,7 @@ def audit(task):
         cov = part['coverage']
         lang = part.get('language')
         names.append(lang)
-        errors.extend(faults(part) + faults(cov))
+        errors.extend(faults(shard=part, coverage=cov))
         scope = cov.get('scope')
         errors.extend(scope_errors(scope, part.get('scope_files')))
         limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
