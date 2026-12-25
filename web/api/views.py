@@ -6,6 +6,7 @@
 # @Contact : lorexxar@gmail.com
 
 import os
+from functools import wraps
 import json
 
 from django.shortcuts import HttpResponse
@@ -836,6 +837,31 @@ class GraphScansApiView(View):
             return JsonResponse({"code": 500, "error": str(e)})
 
 
+def _graph_request(*, optional=False, historical=False):
+    """合并两处参数，显式选择不能退化为当前版或全部任务。"""
+    def decorate(view):
+        @wraps(view)
+        def selected(request):
+            def values(key):
+                return set(request.GET.getlist(key) + request.POST.getlist(key))
+
+            ids, versions = values('scan_id'), values('publication_id')
+            if (len(ids) > 1 or len(versions) > 1 or '' in versions or
+                    (not ids and (versions or not optional))):
+                return JsonResponse({'code': 400, 'error': '任务或发布参数缺失、冲突'})
+            try:
+                sid = int(next(iter(ids))) if ids else None
+            except ValueError:
+                return JsonResponse({'code': 400, 'error': '无效任务号'})
+            expected = next(iter(versions), None)
+            if expected is not None and not historical:
+                if not ScanTask.objects.filter(pk=sid, current_publication_id=expected).exists():
+                    return JsonResponse({'code': 409, 'error': '该任务当前发布与请求不符'})
+            return view(request, sid, expected)
+        return selected
+    return decorate
+
+
 class GraphLoadApiView(View):
     """加载 graph session 到进程缓存。
 
@@ -852,27 +878,19 @@ class GraphLoadApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def post(request):
-        scan_id = request.POST.get("scan_id") or request.GET.get("scan_id")
-        if not scan_id:
-            return JsonResponse({"code": 400, "error": "scan_id required"})
+    @_graph_request()
+    def post(request, scan_id, expected):
+        from web.api.graph_session_manager import borrow, loaded_info
+        info = loaded_info(scan_id)
         try:
-            scan_id = int(scan_id)
-        except ValueError:
-            return JsonResponse({"code": 400, "error": "invalid scan_id"})
-
-        from web.api.graph_session_manager import borrow, session_info
-        existing = {r['scan_id']:r for r in session_info()['loaded']}
-        try:
-            with borrow(scan_id, load=True) as reader:
-                info = existing.get(scan_id, {})
-                same = info.get('generation') == reader.generation
+            with borrow(scan_id, load=True, expected=expected) as reader:
+                same = bool(info) and info['generation'] == reader.generation
                 return JsonResponse({**(info if same else {}), "code":200, "scan_id":scan_id,
                     "message":"Already loaded" if same else "Loaded", "is_loaded":True,
                     "generation":reader.generation, "node_count":reader.graph.vcount(),
                     "edge_count":reader.graph.ecount()})
         except RuntimeError as error:
-            return JsonResponse({"code":500, "error":str(error)})
+            return JsonResponse({"code":409 if str(error) == "generation_changed" else 500, "error":str(error)})
 
 
 class GraphReleaseApiView(View):
@@ -884,22 +902,15 @@ class GraphReleaseApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def post(request):
-        from web.api.graph_session_manager import release_session
-        scan_id = request.POST.get("scan_id") or request.GET.get("scan_id")
-        if not scan_id:
-            # 释放所有
-            from web.api.graph_session_manager import _release_all
+    @_graph_request(optional=True)
+    def post(request, scan_id, expected):
+        from web.api.graph_session_manager import release_session, _release_all
+        if scan_id is None:
             _release_all()
             return JsonResponse({"code": 200, "message": "All sessions released"})
-        try:
-            scan_id = int(scan_id)
-        except ValueError:
-            return JsonResponse({"code": 400, "error": "invalid scan_id"})
-
-        released = release_session(scan_id)
+        released = release_session(scan_id, expected=expected)
         if released:
-            return JsonResponse({"code": 200, "message": f"Session {scan_id} released"})
+            return JsonResponse({"code": 200, "generation": expected, "message": f"Session {scan_id} released"})
         return JsonResponse({"code": 404, "message": f"No session for scan {scan_id}"})
 
 
@@ -908,9 +919,15 @@ class GraphStatusApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
+    @_graph_request(optional=True)
+    def get(request, scan_id, expected):
         from web.api.graph_session_manager import session_info
-        return JsonResponse({"code": 200, **session_info()})
+        info = session_info(scan_id, expected=expected)
+        if expected and not info['loaded']:
+            return JsonResponse({"code": 412, "error": "指定版本未加载", **info})
+        if scan_id is not None and info['loaded']:
+            info['generation'] = info['loaded'][0]['generation']
+        return JsonResponse({"code": 200, **info})
 
 
 class GraphQueryApiView(View):
@@ -918,17 +935,14 @@ class GraphQueryApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
-        scan_id = request.GET.get("scan_id")
+    @_graph_request()
+    def get(request, scan_id, expected):
         query_type = request.GET.get("query_type", "overview")
         query_arg = request.GET.get("query_arg", "")
 
-        if not scan_id:
-            return JsonResponse({"code": 400, "error": "scan_id required"})
-
         from web.api.graph_session_manager import borrow
         try:
-            with borrow(int(scan_id)) as session:
+            with borrow(scan_id, expected=expected) as session:
                 if not session:
                     return JsonResponse({"code":412,"error":"Graph not loaded"})
 
@@ -962,7 +976,7 @@ class GraphQueryApiView(View):
                     else:
                         return JsonResponse({"code": 400, "error": f"Unknown query type: {query_type}"})
 
-                    return JsonResponse({"code": 200, "data": result})
+                    return JsonResponse({"code": 200, "generation": session.generation, "data": result})
                 except Exception as e:
                     return JsonResponse({"code": 500, "error": str(e)})
         except (RuntimeError, ValueError) as exc:
@@ -983,23 +997,20 @@ class GraphSubgraphApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
-        scan_id = request.GET.get("scan_id")
+    @_graph_request()
+    def get(request, scan_id, expected):
         vid = request.GET.get("vid")
         file_path = request.GET.get("file_path")
         depth = int(request.GET.get("depth", 2))
         edge_labels_str = request.GET.get("edge_labels", "")
         max_nodes = int(request.GET.get("max_nodes", 500))
 
-        if not scan_id:
-            return JsonResponse({"code": 400, "error": "scan_id required"})
-
         if not vid and not file_path:
             return JsonResponse({"code": 400, "error": "vid or file_path required"})
 
         from web.api.graph_session_manager import borrow
         try:
-            with borrow(int(scan_id)) as session:
+            with borrow(scan_id, expected=expected) as session:
                 if not session:
                     return JsonResponse({"code":412,"error":"Graph not loaded"})
 
@@ -1014,7 +1025,7 @@ class GraphSubgraphApiView(View):
                         result = session.query.get_subgraph(
                             int(vid), depth=depth, edge_labels=edge_labels, max_nodes=max_nodes
                         )
-                    return JsonResponse({"code": 200, "data": result})
+                    return JsonResponse({"code": 200, "generation": session.generation, "data": result})
                 except Exception as e:
                     return JsonResponse({"code": 500, "error": str(e)})
         except (RuntimeError, ValueError) as exc:
@@ -1031,18 +1042,16 @@ class GraphChainSubgraphApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
-        scan_id = request.GET.get("scan_id")
+    @_graph_request()
+    def get(request, scan_id, expected):
         vids_str = request.GET.get("vids", "")
 
-        if not scan_id:
-            return JsonResponse({"code": 400, "error": "scan_id required"})
         if not vids_str:
             return JsonResponse({"code": 400, "error": "vids required"})
 
         from web.api.graph_session_manager import borrow
         try:
-            with borrow(int(scan_id)) as session:
+            with borrow(scan_id, expected=expected) as session:
                 if not session:
                     return JsonResponse({"code":412,"error":"Graph not loaded"})
 
@@ -1060,7 +1069,7 @@ class GraphChainSubgraphApiView(View):
 
                 try:
                     result = session.query.get_chain_subgraph(vids)
-                    return JsonResponse({"code": 200, "data": result})
+                    return JsonResponse({"code": 200, "generation": session.generation, "data": result})
                 except Exception as e:
                     return JsonResponse({"code": 500, "error": str(e)})
 
@@ -1075,13 +1084,12 @@ class GraphNodeVulnsApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
-        scan_id = request.GET.get("scan_id")
+    @_graph_request(historical=True)
+    def get(request, scan_id, expected):
         vid = request.GET.get("vid")
         if not scan_id or not vid:
             return JsonResponse({"code": 400, "error": "scan_id and vid required"})
 
-        scan_id = int(scan_id)
         vid = int(vid)
 
         try:
@@ -1108,7 +1116,8 @@ class GraphNodeVulnsApiView(View):
                 "node_type": tc.get("node_label", ""),
             })
 
-        return JsonResponse({"code": 200, "data": vulns, "publication_id": task.current_publication_id if task else None})
+        generation = task.current_publication_id if task else None
+        return JsonResponse({"code": 200, "data": vulns, "publication_id": generation, "generation": generation})
 
 
 # --- 查询节点源码上下文 ---
@@ -1123,8 +1132,8 @@ class GraphNodeSourceApiView(View):
 
     @staticmethod
     @login_or_token_required
-    def get(request):
-        scan_id = request.GET.get("scan_id")
+    @_graph_request()
+    def get(request, scan_id, expected):
         vid = request.GET.get("vid")
         context_lines = int(request.GET.get("context_lines", 5))
 
@@ -1134,13 +1143,13 @@ class GraphNodeSourceApiView(View):
         vid = int(vid)
         from web.api.graph_session_manager import borrow
         try:
-            with borrow(int(scan_id)) as session:
+            with borrow(scan_id, expected=expected) as session:
                 if not session:
                     return JsonResponse({"code":412,"error":"Graph not loaded"})
 
                 try:
                     result = session.query.get_node_source_context(vid, context_lines=context_lines)
-                    return JsonResponse({"code": 200, "data": result})
+                    return JsonResponse({"code": 200, "generation": session.generation, "data": result})
                 except Exception as e:
                     return JsonResponse({"code": 500, "error": str(e)})
         except (RuntimeError, ValueError) as exc:

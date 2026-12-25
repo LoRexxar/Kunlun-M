@@ -60,22 +60,29 @@ def _take(sid, session, mode):
     return view
 
 
-def _read(sid, mode, create):
+def loaded_info(sid):
+    # 只观察现有句柄，不触发装载、切换或续期。
+    with _lock:
+        session = _sessions.get(sid)
+        return _take(sid, session, 'status') if session else {}
+
+
+def _read(sid, mode, create, expected=None):
     from web.graph_publication import resolve
     from core.graph.workspace import get_workspace_db
     while True:
         with _lock:
             if not create and sid not in _sessions:
                 return None, None
-            if not create and time.time()-_last_access[sid] > _IDLE_TIMEOUT:
-                old = _detach(sid)
-                event = _loading.pop(sid, None)
-                if event:
-                    event.set()
-                break
             waiting = _loading.get(sid)
+            if not create and not waiting and time.time()-_last_access[sid] > _IDLE_TIMEOUT:
+                if expected is not None and _sessions[sid].generation != expected:
+                    return None, 'generation_changed'
+                old = _detach(sid)
+                break
             if not waiting:
                 token = _loading[sid] = Event()
+                token.generation = expected
         if waiting:
             waiting.wait()
             if getattr(waiting, 'cancelled', False):
@@ -88,6 +95,9 @@ def _read(sid, mode, create):
                 with _lock:
                     if _loading.get(sid) is not token:
                         return None, 'released'
+                    if expected is not None and generation != expected:
+                        return None, 'generation_changed'
+                    token.generation = generation
                     session = _sessions.get(sid)
                     if session and session.generation == generation and session.graph_dir == path:
                         return _take(sid, session, mode), None
@@ -107,6 +117,8 @@ def _read(sid, mode, create):
                 with _lock:
                     if _loading.get(sid) is not token:
                         return None, 'released'
+                    if expected is not None and fresh.generation != expected:
+                        return None, 'generation_changed'
                     last = _last_access.get(sid)
                     old = _detach(sid)
                     _sessions[sid] = fresh
@@ -128,8 +140,8 @@ def _read(sid, mode, create):
     return None, None
 
 
-def load_session(scan_id):
-    return _read(scan_id, 'legacy', True)
+def load_session(scan_id, *, expected=None):
+    return _read(scan_id, 'legacy', True, expected)
 
 
 def get_session(scan_id):
@@ -137,8 +149,8 @@ def get_session(scan_id):
 
 
 @contextmanager
-def borrow(scan_id, *, load=False):
-    session, error = _read(scan_id, 'lease', load)
+def borrow(scan_id, *, load=False, expected=None):
+    session, error = _read(scan_id, 'lease', load, expected)
     if error:
         raise RuntimeError(error)
     try:
@@ -156,17 +168,20 @@ def borrow(scan_id, *, load=False):
             _close(close)
 
 
-def release_session(scan_id):
+def release_session(scan_id, *, expected=None):
+    # 换版中，当前对象和加载令牌可能属于两个不同的发布。
     with _lock:
-        pending = _loading.pop(scan_id, None)
-        if pending:
+        pending = _loading.get(scan_id)
+        session = _sessions.get(scan_id)
+        cancel = pending is not None and (expected is None or pending.generation == expected)
+        detach = session is not None and (expected is None or session.generation == expected)
+        if cancel:
+            _loading.pop(scan_id)
             pending.cancelled = True
             pending.set()
-        elif scan_id not in _sessions:
-            return False
-        old = _detach(scan_id)
+        old = _detach(scan_id) if detach else None
     _close(old)
-    return True
+    return cancel or detach
 
 
 def _release_all():
@@ -176,12 +191,12 @@ def _release_all():
         release_session(sid)
 
 
-def session_info():
+def session_info(scan_id=None, *, expected=None):
     with _lock:
-        ids = list(_sessions)
+        ids = list(_sessions) if scan_id is None else [scan_id]
     result = dict(loaded=[], idle_timeout_minutes=_IDLE_TIMEOUT // 60)
     for sid in ids:
-        data, error = _read(sid, 'status', False)
+        data, error = _read(sid, 'status', False, expected)
         if error:
             result.setdefault('errors', {})[sid] = error
         elif data:

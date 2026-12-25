@@ -288,7 +288,11 @@ class PublicationTests(TestCase):
             if verdict is None:
                 qs.update(scan_project_id=self.task.project_id + 100)
             else:
-                review_results(qs, verdict, actor=who or '乙审', notes=who+'注', mode='page')
+                from datetime import timedelta
+                at = second.created_at + timedelta(microseconds=int(who != '丙审'))
+                with patch('web.review_service.timezone.now', return_value=at):
+                    self.assertEqual(len(review_results(qs, verdict, actor=who or '乙审',
+                                                        notes=who+'注', mode='page')), 1)
                 if who == '丙审':
                     qs.update(scan_task_id=999)
             for version in (first, second):
@@ -316,7 +320,8 @@ class PublicationTests(TestCase):
                     self.assertNotContains(html, '甲批注')
                     if who:
                         self.assertContains(html, who+'注')
-                        self.assertContains(html, '晚于本次发布')
+                        self.assertContains(html, '晚于本次发布' if expected['reviewed_after_publication']
+                                            else '早于或等于本次发布')
                     else:
                         self.assertNotContains(html, '晚于本次发布')
                     self.assertEqual(TaskPublication.objects.get(pk=version.pk).evidence, version.evidence)
@@ -366,6 +371,43 @@ class PublicationTests(TestCase):
         self.assertEqual(post(release, dict(base, publication_id=latest.pk))['code'], 200)
         self.assertFalse(manager.session_info()['loaded'])
 
+    def test_selection_then_publish(self):
+        import json
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from web.api import graph_session_manager as m, views
+        self.addCleanup(m._release_all)
+        first = self.issue('甲')
+        m.load_session(self.pk)
+        request = self.request(scan_id=self.pk, publication_id=first.pk,
+                               query_type='search', label='function')
+        barrier = Barrier(2, timeout=15)
+        borrow = m.borrow
+
+        def switch(*args, **kwargs):
+            # 请求参数已解析，先完成换版，再允许真实借用。
+            barrier.wait()
+            self.restart()
+            self.issue('乙')
+            barrier.wait()
+            return borrow(*args, **kwargs)
+
+        def holder():
+            (self.root/'book.py').write_text('def nextbook():return 42')
+            barrier.wait()
+            barrier.wait()
+            self.assertEqual(m.loaded_info(self.pk)['generation'], first.pk)
+
+        with ThreadPoolExecutor(1) as pool, patch.object(m, 'borrow', switch):
+            waiting = pool.submit(holder)
+            response = views.GraphQueryApiView.as_view()(request)
+            waiting.result()
+        self.assertEqual(json.loads(response.content)['code'], 412)
+        self.assertEqual(m.loaded_info(self.pk)['generation'], first.pk)
+        with m.borrow(self.pk) as latest:
+            self.assertNotEqual(latest.generation, first.pk)
+            self.assertIn('nextbook', latest.graph.vs['name'])
+
     def test_generation_barrier(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event
@@ -373,7 +415,10 @@ class PublicationTests(TestCase):
         from core.graph.session import AstGraphSession
         self.addCleanup(m._release_all)
         first = self.issue('旧册')
-        with m.borrow(self.pk, load=True) as old, patch.object(old, 'close', wraps=old.close) as closed:
+        with m.borrow(self.pk, load=True) as old:
+            monitor = patch.object(old, 'close', wraps=old.close)
+            closed = monitor.start()
+            self.addCleanup(monitor.stop)
             (self.root/'book.py').write_text('def changed():return 8')
             self.restart()
             latest = self.issue('新册')
