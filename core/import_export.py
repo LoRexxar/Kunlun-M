@@ -1353,6 +1353,8 @@ def import_project(archive_path, force=False):
     try:
         with tarfile.open(archive_path, mode="r:gz") as tar:
             manifest, sections = validate_tar_scope(tar)
+            from core.archive_graph import inspect_archive, restored_plan
+            archive_missing = inspect_archive(tar, manifest, sections)
             receipts = sections.get('receipts.json', [])
             tar.extractall(tmpdir)
 
@@ -1401,7 +1403,8 @@ def import_project(archive_path, force=False):
         if ("task_vendor_snapshots.json" not in sections
                 and manifest.get("vendor_snapshot_count") not in (None, 0)):
             missing_sections.append("task_vendor_snapshots")
-        missing_files = list(manifest.get("missing_graph_files") or [])
+        missing_files = archive_missing
+        missing_by_scan.update(p.split("/")[1] for p in missing_files if p.startswith("workspace/"))
         warnings = []
         graph_unreadable = []
         missing_evidence = _scope_evidence(manifest)
@@ -1447,7 +1450,7 @@ def import_project(archive_path, force=False):
                             == archive_digest
                             and old_batch.old_project_hash == old_project_hash):
                         cached_candidate = old_batch_report
-        if (cached_candidate is not None and existing
+        if (cached_candidate is not None and existing and not sections.get('publications.json')
                 and not _identity_issues(manifest, sections)
                 and not archive_evidence.ArchivedReceiptIssue.objects.filter(project_id=existing.id).exists()):
             # 缓存保存的是历史事实；命中前用同一只读决策器核验当前状态、
@@ -2599,6 +2602,8 @@ def import_project(archive_path, force=False):
             new_sid = scan_id_map[old_sid]
             src_dir = os.path.join(tmpdir, "workspace", str(old_sid))
             dst_dir = os.path.join(WORKSPACE_ROOT, str(new_sid))
+            if str(old_sid) in missing_by_scan and str(old_sid) in sections.get('publications.json', {}):
+                continue
             if os.path.isdir(src_dir):
                 _mkdir_tracked(dst_dir, created_workspace_dirs)
                 for dirpath, _dirnames, filenames in os.walk(src_dir):
@@ -2671,8 +2676,15 @@ def import_project(archive_path, force=False):
                 str(item.get('scan_id')) == str(old_sid) for item in workspace_manifest)
             if not (os.path.isfile(index_path) or expected_here):
                 continue
+            version = sections.get('publications.json', {}).get(str(old_sid))
             try:
-                loaded = AstGraphIO(dst_dir).load() if os.path.isfile(index_path) else None
+                if str(old_sid) in missing_by_scan:
+                    loaded = None
+                elif version:
+                    loaded = restored_plan(dst_dir, version, [
+                        item for item in workspace_manifest if str(item['scan_id']) == str(old_sid)])
+                else:
+                    loaded = AstGraphIO(dst_dir).load() if os.path.isfile(index_path) else None
             except Exception:
                 if str(old_sid) not in missing_by_scan:
                     raise
@@ -2680,7 +2692,7 @@ def import_project(archive_path, force=False):
             graph_readable[str(new_sid)] = loaded is not None
             if loaded is None:
                 source_declared_missing = any(
-                    str(old_sid) in str(entry)
+                    str(entry).startswith(f'workspace/{old_sid}/')
                     for entry in (manifest.get('missing_graph_files') or []))
                 if (expected_here and str(old_sid) not in missing_by_scan
                         and not source_declared_missing):
@@ -2811,6 +2823,8 @@ def preview_import_project(archive_path, force=False):
     archive_digest = _file_digest(archive_path)
     with tarfile.open(archive_path, mode="r:gz") as tar:
         manifest, sections = validate_tar_scope(tar)
+        from core.archive_graph import inspect_archive
+        archive_missing = inspect_archive(tar, manifest, sections)
         scantasks_data = sections.get('scantasks.json',[])
     old_project_id = manifest.get('project_id')
     old_project_hash = manifest.get('project_hash')
@@ -2838,11 +2852,12 @@ def preview_import_project(archive_path, force=False):
     pairs, issues = _receipt_plan(manifest, sections, tasks, project_id if reuse_existing else 0)
     return {
         'preview': True,
+        'missing_graph_files': archive_missing,
         'receipts_expected': len(pairs) + len(issues),
         'receipts_missing': len(issues),
         'receipts_complete': not issues,
         **({'complete': False, 'incomplete': True, 'snapshot_complete': False, 'history_complete': False}
-           if issues or identity_issues else {}),
+           if issues or identity_issues or archive_missing else {}),
         'scope_issues': manifest.get('scope_issues',[]),
         'missing_evidence': (_scope_evidence(manifest) + vendor_scope_issues(sections)
                              + list(identity_issues.values()) + issues),
