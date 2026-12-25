@@ -112,6 +112,42 @@ class PublicationTests(TestCase):
                 self.assertEqual((c['execution_attempt'], c['ordinal'], c['step_order'], c['vid']),
                                  (v.execution_attempt, 0, i, None))
 
+    def test_chain_retry(self):
+        from web import graph_publication as pub
+        from web.index.models import TaintChain
+        from web.result_chains import ChainWriter
+        from tests import test_input_delivery as delivery
+        fixture = delivery.DeliveryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        persist = delivery.persist_results
+
+        def duplicate(pk, target, rows, writer, **kwargs):
+            for row in rows:
+                row.chain = [('book', row.analysis, row.file_path, row.line_number)]
+            return persist(pk, target, rows, ChainWriter(pk, None),
+                           vertices={row: 1 for row in rows}, **kwargs)
+
+        with patch.object(delivery, 'persist_results', duplicate):
+            _, data = fixture.produce('同名', 'duplicate', graph_protocol=True)
+        chains = data['chains']
+        self.assertEqual([(c['ordinal'], c['node_name']) for c in chains],
+                         [(0, '书目'), (1, '价格'), (2, '版本')])
+        self.assertEqual(chains[0]['vul_result'], chains[1]['vul_result'])
+        self.assertEqual(len({c['stage_id'] for c in chains}), 3)
+        self.assertEqual([c['chain_index'] for c in chains], [0, 1, 0])
+        commit = pub.commit
+
+        def fail(*args):
+            commit(*args)
+            raise RuntimeError('受控回滚')
+
+        with patch.object(pub, 'commit', fail), self.assertRaises(RuntimeError):
+            self.issue('重试')
+        self.assertFalse(TaintChain.objects.filter(scan_task=self.pk).exists())
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.assertEqual([c['node_name'] for c in pub.snapshot(pub.current(self.pk))['chains']], ['重试', ''])
+
     def test_r5(self):
         from web.graph_publication import snapshot
         graph = pipeline.build_ast_graph(files=self.files, language=['python'],
@@ -120,6 +156,12 @@ class PublicationTests(TestCase):
         version = self.issue('书目', 'python', local)
         merged = AstGraphIO(version.directory).load()
         first, end = snapshot(version)['chains']
+        import tarfile
+        import json
+        from core.import_export import export_project
+        with tarfile.open(export_project(self.task.project_id, self.target)) as archive:
+            data = json.load(archive.extractfile('db/publications.json'))[str(self.pk)]
+            self.assertEqual(data['chains'], [first, end])
         self.assertEqual(first['vid'], merged.vs.find(name='title').index)
         self.assertEqual((first['local_vid'], first['shard']), (local, 'python'))
         self.assertIsNone(end['vid'])
@@ -471,6 +513,11 @@ class PublicationTests(TestCase):
             meta = AstGraphIO(directory).save(part)
             ScanRecord(workspace.get_workspace_db()).publish_graph(87, self.target, lang, 'old', directory, meta, 1)
         graph = AstGraphIO(workspace.get_scan_dir(87)).load()
+        maps = {}
+        combined = AstGraphIO.merge({'python': part, 'php': part, 'empty': igraph.Graph(directed=True)},
+                                    vertex_maps=maps)
+        self.assertEqual(maps, {'empty': [], 'php': [0, 1], 'python': [0, 2]})
+        self.assertEqual(graph.get_edgelist(), combined.get_edgelist())
         self.assertEqual(graph.vcount(), 3)
         self.assertEqual(Counter((e.source,e.target,e['slot']) for e in graph.es),
                          Counter({(0,1,1):2,(0,2,1):2,(1,0,2):1,(2,0,2):1,(0,0,3):2}))
