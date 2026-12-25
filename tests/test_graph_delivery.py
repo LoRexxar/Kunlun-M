@@ -716,7 +716,7 @@ def test_unpack_receiver(tmp_path, target, method, receiver):
 def test_nested_keyword_sources(tmp_path, signature, arguments, status, expected):
     import ast
     from core.graph.normalizers.python.declarations import binding, bind_call, receiver_kinds
-    from core.graph.semantic_view import python_parameters
+    from core.graph.semantic_view import python_arguments, python_parameters
     source = f"""class Book:
     def show(self): pass
 current = Book
@@ -753,10 +753,45 @@ current.show()
                 if member is not None:
                     assert graph.vs[s.node]['name'] == text
                 else:
-                    from core.graph.semantic_view import python_arguments
                     assert python_arguments(graph, call.index).items[arg].root_id == s.node
                 assert len(graph.es.select(_source=s.node, _target=target, label='dfg')) == 1
             else:
                 assert s.origin == 'default' and graph.vs[s.node]['name'] == text
         if status != 'bound':
             assert not [e for e in graph.es if e['label'] == 'dfg' and e.target in ids]
+
+
+@pytest.mark.parametrize('inner,last', [
+    ('"price":21, **opts', None),
+    ('**opts, "price":21', '21'),
+    ('"price":21, **opts, "price":22', '22'),
+])
+def test_nested_mapping_evidence(tmp_path, inner, last):
+    from core.graph.normalizers.python.declarations import _mapping_sources, _SPREAD, binding
+    from core.graph.semantic_view import python_arguments, python_parameters
+    line = 'record(**{**{**{' + inner + '}}})'
+    (tmp_path/'book.py').write_text('def record(**books): pass\n' + line)
+    g = build(tmp_path, [('.py', dict(list=['book.py']))], 'python')
+    fn, = g.vs.select(label='function', name='record')
+    call, = g.vs.select(label='operator', name='record')
+    ids = python_parameters(g, fn.index).ids
+    slot, = python_arguments(g, call.index).items
+    root = slot.root_id
+    for depth in range(3):
+        mapping = _mapping_sources(g, root, slot.arg_index)
+        assert _SPREAD in mapping and 'price' in mapping
+        value = mapping['price']
+        if last is None:
+            assert value is None
+        else:
+            assert (value.argument, value.member, g.vs[value.node]['name']) == (0, 'price', last)
+            col = line.index(last)
+            assert value.span == (2, col, 2, col + len(last))
+        if depth < 2:
+            edge, = [e for e in g.vs[root].out_edges() if e['label'] == 'ast']
+            assert edge['mapping_kind'] == 'unpack' and int(edge['mapping_index']) == 0
+            root = edge.target
+    assert binding(g, call.index, ids).reason == 'keywords'
+    g.vs[root]['mapping_count'] = None
+    broken = binding(g, call.index, ids)
+    assert (broken.status, broken.reason, broken.pairs) == ('unknown', 'mapping', ())

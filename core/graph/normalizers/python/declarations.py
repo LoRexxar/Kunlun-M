@@ -202,6 +202,15 @@ def _match(signature, args, named, defaults):
     return bound if cursor == len(args) and not options else None
 
 
+def _overlay_mapping(values, segment, spread, uncertain):
+    """按字典书写次序覆盖。未知写入可改值，不会删除旧键或改变其插入顺序。"""
+    if spread in segment:
+        for name in values:
+            if name is not spread:
+                values[name] = uncertain(values[name])
+    values.update(segment)
+
+
 def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
@@ -393,12 +402,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         segment = {key.value: self.kind(expr)}
                     else:
                         segment = {spread: ambiguous}
-                # 后续未知键能覆盖此前的值，但无法消除已经存在的键。
-                if spread in segment:
-                    for name in values:
-                        if name is not spread:
-                            values[name] = merge([values[name], ambiguous])
-                values.update(segment)
+                _overlay_mapping(values, segment, spread, lambda v: merge([v, ambiguous]))
             self.results[node] = ('options', tuple(values.items()))
 
         def forget_container(self, expr):
@@ -991,10 +995,71 @@ class Binding:
     reason: str | None = None
 
 
+_SPREAD = object()
+_NON_STRING = object()
+
+
+def _mapping_sources(graph, root, argument, seen=None):
+    """按值边读取每一层字典。特殊键代表未知供给及已证的非字符串键。"""
+    import json
+    if seen is None:
+        seen = set()
+    if root in seen:
+        raise ValueError('字典成员循环或重复归属')
+    seen.add(root)
+    data = graph.vs[root].attributes()
+    current = data.get('raw_type') == 'Dict'
+    if not current:
+        # 历史图只能采用原有的直接键或必有键凭据。
+        if data.get('mapping_invalid') == 'non_string_key':
+            return {_NON_STRING: None}
+        if data.get('mapping_count') in (None, ''):
+            required = json.loads(data.get('mapping_required') or '[]')
+            if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+                raise ValueError
+            return {_SPREAD: None, **dict.fromkeys(required)}
+
+    count = int(data['mapping_count'])
+    members = {}
+    for edge in graph.vs[root].out_edges():
+        attrs = edge.attributes()
+        if edge['label'] != 'ast' or attrs.get('mapping_index') in (None, ''):
+            continue
+        index = int(attrs['mapping_index'])
+        if attrs.get('role') != 'value' or index in members or not 0 <= index < count:
+            raise ValueError
+        members[index] = (edge.target, attrs)
+    if len(members) != count:
+        raise ValueError
+    values = {}
+    for index in range(count):
+        target, attrs = members[index]
+        kind = attrs.get('mapping_kind') if current else 'entry'
+        span = tuple(map(int, (attrs.get('mapping_span') or '').split(',')))
+        if len(span) != 4 or span[:2] >= span[2:]:
+            raise ValueError
+        if kind == 'entry':
+            key = json.loads(attrs['mapping_key'])
+            if not isinstance(key, str):
+                raise ValueError
+            segment = {key: Source(target, argument, key, span)}
+        elif kind == 'unpack':
+            if graph.vs[target].attributes().get('raw_type') != 'Dict':
+                raise ValueError
+            segment = _mapping_sources(graph, target, argument, seen)
+        elif kind in ('spread', 'dynamic_key'):
+            segment = {_SPREAD: None}
+        elif kind == 'non_string':
+            segment = {_NON_STRING: None}
+        else:
+            raise ValueError
+        _overlay_mapping(values, segment, _SPREAD, lambda _: None)
+    return values
+
+
 def binding(graph, call_id, parameter_ids, *, receiver=None):
     """完整关系按形参顺序交付。保留每个来源，兼容投影不挤压多项展开。"""
     from core.graph.semantic_view import python_arguments, python_parameters, python_items
-    import json
     call = graph.vs[call_id]
     arguments = python_arguments(graph, call_id)
     if not arguments.exact:
@@ -1050,37 +1115,15 @@ def binding(graph, call_id, parameter_ids, *, receiver=None):
         if slot.kind == 'keyword':
             values = {slot.keyword: source}
         else:
-            values = {}
-            data = graph.vs[slot.root_id].attributes()
-            if data.get('mapping_invalid') == 'non_string_key':
-                return Binding('invalid', reason='non_string_key')
             try:
-                if data.get('mapping_count') in ('', None):
-                    unknown_keys = True
-                    required = json.loads(data.get('mapping_required') or '[]')
-                    if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
-                        raise ValueError
-                    if any(k in named for k in required):
-                        return Binding('invalid', reason='duplicate_keyword')
-                    named.update(dict.fromkeys(required))
-                    continue
-                size = int(data['mapping_count'])
-                members = {}
-                for edge in graph.vs[slot.root_id].out_edges():
-                    attrs = edge.attributes()
-                    if edge['label'] != 'ast' or attrs.get('mapping_index') in ('', None):
-                        continue
-                    index = int(attrs['mapping_index'])
-                    key = json.loads(attrs['mapping_key'])
-                    if index in members or not isinstance(key, str):
-                        raise ValueError
-                    span = tuple(map(int, attrs['mapping_span'].split(',')))
-                    members[index] = (key, Source(edge.target, slot.arg_index, key, span))
-                if sorted(members) != list(range(size)):
-                    raise ValueError
-                values.update(members[i] for i in range(size))
-            except (ValueError, KeyError, TypeError):
+                values = _mapping_sources(graph, slot.root_id, slot.arg_index)
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 return Binding('unknown', reason='mapping')
+            if _NON_STRING in values:
+                return Binding('invalid', reason='non_string_key')
+            if _SPREAD in values:
+                unknown_keys = True
+                del values[_SPREAD]
         if named.keys() & values.keys():
             return Binding('invalid', reason='duplicate_keyword')
         named.update(values)

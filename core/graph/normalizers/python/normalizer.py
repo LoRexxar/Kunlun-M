@@ -2628,20 +2628,11 @@ class Normalizer:
             name = name[:29] + "…"
 
         sequence = isinstance(node, (ast.List, ast.Tuple))
-        mapping = isinstance(node, ast.Dict) and all(
-            isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys)
-        invalid_key = isinstance(node, ast.Dict) and any(
-            isinstance(k, ast.Constant) and not isinstance(k.value, str) for k in node.keys)
-        required = ([k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
-                    if isinstance(node, ast.Dict) and not mapping else [])
-        if mapping or invalid_key or required:
-            if invalid_key:
-                proof = {'mapping_invalid': 'non_string_key'}
-            elif required:
-                # 后续展开可能改写值，但已有字符串键仍然存在。
-                proof = {'mapping_required': json.dumps(required)}
-            else:
-                proof = {'mapping_count': len(node.keys)}
+        mapping = isinstance(node, ast.Dict)
+        if mapping:
+            # 展开项在 keys 中占一个空位，但不生成键节点。值边按原书写序号留证。
+            value_start = sum(key is not None for key in node.keys)
+            proof = {'mapping_count': len(node.keys), 'raw_type': 'Dict'}
             pos = add_node({"label": NodeLabel.CONST.value, "name": name, "language": self.language,
                             "lineno": lineno, "end_lineno": end_lineno,
                             "attrs": {"type": ConstType.CONSTANT.value, **proof}})
@@ -2673,10 +2664,18 @@ class Normalizer:
                 if elt_pos is None:
                     continue
                 attrs = None
-                if mapping and index >= len(node.keys):
-                    key_index = index - len(node.keys)
-                    attrs = {"mapping_index": key_index, "mapping_key": json.dumps(node.keys[key_index].value),
-                             "mapping_span": _encode_span(_span(elt))}
+                if mapping and index >= value_start:
+                    key_index = index - value_start
+                    key = node.keys[key_index]
+                    attrs = {"mapping_index": key_index, "mapping_span": _encode_span(_span(elt))}
+                    if key is None:
+                        attrs["mapping_kind"] = "unpack" if isinstance(elt, ast.Dict) else "spread"
+                    elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        attrs.update(mapping_kind="entry", mapping_key=json.dumps(key.value))
+                    elif isinstance(key, ast.Constant):
+                        attrs["mapping_kind"] = "non_string"
+                    else:
+                        attrs["mapping_kind"] = "dynamic_key"
             self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value, attrs)
             if ctx_stack:
                 self._own_edge(add_edge, ctx_stack, elt_pos, depth)
