@@ -127,6 +127,42 @@ class PublicationTests(TestCase):
         with self.assertRaises(BatchConflict):
             self.issue('越界', 'python', graph.vcount())
 
+    def request(self, **query):
+        from django.test import RequestFactory
+        from django.contrib.auth.models import User
+        r = RequestFactory().get('/books/', dict(apitoken='books', **query))
+        r.user = User(username='reader')
+        return r
+
+    def test_r2(self):
+        import json
+        from web.api import views
+        from web.index import controller
+        from web.backend.views import exportresult
+        from web.dashboard.controller.tasks import TaskDetailView
+        from web.index.models import ScanResultTask
+        from web.graph_publication import snapshot
+        first = self.issue('甲册')
+        rid = snapshot(first)['rows'][0]['id']
+        self.restart()
+        self.issue('乙册')
+        ScanResultTask.objects.filter(pk=rid).update(scan_task_id=900)
+        r = self.request(publication_id=first.pk)
+        with patch.object(controller, 'API_TOKEN', 'books'):
+            for view, kw in [(views.TaskTaintChainApiView, dict(task_id=self.pk)),
+                             (views.TaskTaintChainDetailApiView, dict(result_id=rid, vul_id=rid))]:
+                out = json.loads(view.as_view()(r, **kw).content)
+                self.assertEqual([n['node_content'] for n in out['message']], ['甲册', ''])
+                self.assertEqual(out['publication_id'], first.pk)
+                bad = view.as_view()(self.request(publication_id='wrong'), **kw)
+                self.assertNotEqual(json.loads(bad.content)['code'], 200)
+        self.restart()
+        html = TaskDetailView.as_view()(r, task_id=self.pk)
+        self.assertContains(html, '甲册')
+        self.assertContains(html, first.pk)
+        self.assertContains(exportresult(r, self.pk), first.pk)
+        self.assertEqual(TaskDetailView.as_view()(r, task_id=self.pk+1).status_code, 404)
+
     def test_archive(self):
         import json
         import tarfile
