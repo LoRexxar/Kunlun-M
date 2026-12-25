@@ -154,6 +154,29 @@ class PublicationTests(TestCase):
         self.task.refresh_from_db()
         self.assertTrue(getattr(self.task, 'current_publication_id', None))
 
+    def test_replacement(self):
+        def build(lang):
+            pipeline.build_ast_graph(files=self.files, language=[lang], target_directory=self.target, scan_id=852)
+        build('python')
+        build('php')
+        io = AstGraphIO(workspace.get_scan_dir(852))
+        old = io.generation()
+        (self.root/'book.py').write_text('def revised():return 2')
+        (self.root/'card.php').write_text('<?php function changed(){return 4;}')
+        new = pipeline.scan_input_digest(self.target,self.files)
+        build('php')
+        self.assertEqual(old, io.generation())
+        self.assertIsNone(pipeline.load_cached_graph(self.target,None,dict(python=self.digest,php=new))[0])
+        build('python')
+        self.assertNotEqual(old, io.generation())
+        self.assertTrue({'changed','revised'} <= set(io.load().vs['name']))
+
+    def test_unowned(self):
+        clear_execution_attempt(self.pk)
+        with self.assertRaises(BatchConflict):
+            pipeline.build_ast_graph(files=self.files, language=['python'], target_directory=self.target,
+                                     scan_id=self.pk)
+
     def test_legacy_merge(self):
         for order in [('python', 'php'), ('php', 'python')]:
             with self.subTest(order=order):
