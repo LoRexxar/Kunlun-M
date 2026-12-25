@@ -290,3 +290,104 @@ class DeliveryTests(TestCase):
                          '缺覆盖证据')
         self.assertEqual(compare([dict(right, truncated=True)], [task])['逐项'][0]['结果'], '旧身份缺证')
 
+
+    def test_full_source_and_positions(self):
+        """相同展示前缀不能合并长正文，同节点多说明不增加位置。"""
+        target = self.base
+        for i in range(4):
+            target = target/('books'+str(i)*50)
+        target.mkdir(parents=True)
+        path = target/'price.py'
+        first, second = 'n'*220+'A', 'n'*220+'B'
+        path.write_text(first+';'+first+';'+second+'\n', encoding='utf8')
+        project = self.project
+        pk = ScanTask.objects.create(task_name='价格', project_id=project.pk, target_path=str(self.base),
+                                     parameter_config='[]', is_finished=3).pk
+        attempt = start_task(pk).execution_attempt
+        set_execution_attempt(pk, attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        start = begin_batch(pk, 'start', 'all', 0, marker=True)
+        freeze_roster(pk, ['python'])
+        key = graph_batch_key('python')
+        scan = begin_batch(pk, 'scan', key, 0, marker=True)
+        files = [('.py', {'list':[str(path)]})]
+        with ParseContext(str(self.base)) as ctx:
+            register_input(pk, project.pk, ctx, files)
+            sources = ctx.source_index(files)
+        rows = [VulnerabilityResult.from_match((str(path),1,code),'42','python')
+                for code in (first,first,first,second)]
+        for idx, row in enumerate(rows):
+            row.analysis = '说明'+str(idx)
+        path.write_text('changed')
+        persist_results(pk, str(self.base), rows, None, vertices=dict(zip(rows,[29,10,29,31])),
+                        source_files=files, sources=sources, batch_key=key)
+        commit_batch(scan, [])
+        commit_batch(start, [])
+        self.assertTrue(settle_success(pk, attempt).ok)
+        stages = list(TaskResultStage.objects.filter(task_id=pk).order_by('ordinal'))
+        params = [json.loads(s.params_json) for s in stages]
+        self.assertGreater(len(params[0]['vulfile_path']), 200)
+        self.assertEqual([p['source_code'] for p in params], [first,first,first,second])
+        self.assertEqual([p['occurrence'][-1] for p in params], [1,0,1,0])
+        self.assertEqual([p['occurrence'][0] for p in params], ['line']*4)
+        self.assertEqual(stages[0].published_result_id, stages[2].published_result_id)
+        self.assertEqual(len({s.published_result_id for s in stages}), 3)
+
+
+    def test_cli_staging(self):
+        from contextlib import ExitStack
+        from unittest.mock import Mock
+        from core import cli
+        from web.write_batches import producing
+        from web.index.models import TaskInputManifest
+
+        path = self.base/'book.py'
+        path.write_text('title(7)\n', encoding='utf8')
+        target = str(self.base)
+        pk = ScanTask.objects.create(task_name='书目', project_id=self.project.pk, target_path=target,
+                                     parameter_config='[]', is_finished=3).pk
+        attempt = start_task(pk).execution_attempt
+        set_execution_attempt(pk, attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        receipts = {}
+
+        def running(sid):
+            handler = Mock()
+            handler.status.return_value = {}
+            handler.data.side_effect = lambda *a: receipts.setdefault(sid, a[0]) if a else receipts[sid]
+            return handler
+
+        @producing
+        def scan(target_directory, a_sid, s_sid, language, files, parse_context, **kwargs):
+            item = VulnerabilityResult.from_match((str(path), 1, 'title'), '42', 'python')
+            sources = parse_context.source_index(files)
+            path.write_text('another(8)')
+            persist_results(a_sid, target_directory, [item], None, source_files=files, sources=sources,
+                            batch_key=graph_batch_key(language), vertices={item: 4})
+            facts = {str(path):dict(status='success', digest=sources.entries[str(path)].raw_digest)}
+            scope = dict(candidate=1, selected=1, success=1, skipped=0, failed=0, state='full')
+            receipts[s_sid] = dict(code=1001, result=dict(vulnerabilities=[item.__dict__], scope_files=facts,
+                                    coverage=dict(complete=True, scope=scope, analysis_state='finished')))
+            return True
+
+        def writer(**kwargs):
+            _export_csv(receipts[kwargs['sid']], target, kwargs['filename'])
+            return True
+
+        with ExitStack() as stack:
+            for name in ('load_kunlunmignore', 'Vendors', 'Directory', 'Detection'):
+                stack.enter_context(patch.object(cli, name))
+            cli.Directory.return_value.collect_files.return_value = ([('.py',dict(list=[path.name]))],1,0)
+            cli.Detection.return_value.framework = []
+            stack.enter_context(patch.object(cli, 'scan', scan))
+            stack.enter_context(patch.object(cli, 'Running', running))
+            stack.enter_context(patch.object(cli, 'write_to_file', writer))
+            cli.start(target, 'csv', str(self.base/'books.csv'), None,
+                      a_sid=str(pk), language='python', skip_display=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.assertTrue(settle_success(pk, attempt).ok)
+        task = comparison_task(pk)
+        self.assertEqual(TaskInputManifest.objects.get(task_id=pk).manifest_id, task['manifest']['manifest_id'])
+        self.assertEqual(task['rows'][0]['occurrence'], ['line','title(7)',1,0])
+        self.assertEqual(compare(task['rows'], [task])['逐项'][0]['结果'], '仍见')
+

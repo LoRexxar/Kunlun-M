@@ -154,3 +154,38 @@ def test_inconsistent_scope(fault, tmp_path):
                                 1, 1, str(tmp_path))
     assert not result['result']['coverage']['complete']
 
+
+
+def test_raw_byte_versions(tmp_path):
+    from tools.input_manifest import freeze
+    path = tmp_path/'card.py'
+    files = [('.py', dict(list=[str(path)]))]
+    seen = set()
+    for payload in (b'# book\ncost=5\n', b'# book\r\ncost=5\r\n', b'\xef\xbb\xbf# book\ncost=5\n',
+                    b'# coding: latin-1\ncost=5\n'):
+        path.write_bytes(payload)
+        with ParseContext(str(tmp_path)) as context:
+            manifest = freeze(context, files, 1, 2, 'active', ['python'])
+            entry, = manifest['files'].values()
+            assert entry['version'] == hashlib.sha256(payload).hexdigest()
+            assert context.source_index(files).entries[str(path)].source.splitlines()[1] == 'cost=5'
+            seen.add(entry['version'])
+    assert len(seen) == 4
+
+
+def test_platform_aliases(tmp_path):
+    from tools.input_manifest import freeze, alias_index
+    path = tmp_path/'Book.py'
+    path.write_bytes(b'cost=5')
+    paths = [str(path), path.as_posix()]
+    if os.name != 'nt':
+        lower = tmp_path/'book.py'
+        lower.write_bytes(b'cost=5')
+        paths.append(str(lower))
+    with ParseContext(str(tmp_path)) as context:
+        manifest = freeze(context, [('.py', {'list':paths})], 1, 2, 'active', ['python'])
+    index = alias_index(manifest)
+    assert index[str(path)] == index[path.as_posix()]
+    if os.name != 'nt':
+        assert index[str(lower)] != index[str(path)]
+
