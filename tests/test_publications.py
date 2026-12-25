@@ -709,6 +709,41 @@ class PublicationTests(TestCase):
                 Project.objects.filter(pk=second['new_project_id']).update(
                     project_hash=f'归档{i}')
 
+    def check_skipped(self, names):
+        from core import import_export as ie
+        from tools.receipt_evidence import scope_state
+        self.issue()
+        (self.root/'jquery.py').write_bytes(b'title=2')
+        self.files = [('.py', {'list': names})]
+        self.restart()
+        for lang in ('php', 'python'):
+            graph = self.part(lang)
+            coverage = self.parts[-1][1]['result']['coverage']
+            scope = coverage['scope']
+            scope.update(state=scope_state(scope))
+            if scope['skipped']:
+                coverage.update(execution_complete=True, complete=False)
+        self.assertEqual(graph['applicable_files'], len(names)-1)
+        self.assertEqual(scope['skipped'], 1)
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        with patch.object(ie, 'WORKSPACE_ROOT', workspace.WORKSPACE_ROOT):
+            path = ie.export_project(self.task.project_id, self.target)
+            report = ie.import_project(path)
+            self.assertTrue(report['complete'])
+            row = ScanTask.objects.get(project_id=report['new_project_id'])
+            saved = AstGraphIO(str(Path(workspace.WORKSPACE_ROOT)/str(row.pk))).load()
+            self.assertEqual(saved['scope_evidence']['files']['python'], graph['scope_evidence']['files'])
+            self.assertEqual(saved['applicable_files'], len(names)-1)
+            again = ie.export_project(row.project_id, self.target)
+            self.assertEqual(ie.preview_import_project(again)['missing_graph_files'], [])
+
+    def test_only_skipped(self):
+        self.check_skipped(['jquery.py'])
+
+    def test_partly_skipped(self):
+        self.check_skipped(['jquery.py', 'book.py'])
+
     def test_archive(self):
         import json
         import tarfile
