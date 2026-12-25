@@ -36,7 +36,7 @@ class DeliveryTests(TestCase):
         self.project = Project.objects.create(project_name='书目', project_hash='book')
 
     def produce(self, folder, mode='none', partial=False, path_kind='absolute',
-                language='python', skipped=False, delayed=False, destination=None):
+                language='python', skipped=False, delayed=False, destination=None, export=True):
         root = self.base/folder
         root.mkdir()
         ext = '.py' if language == 'python' else '.js'
@@ -105,8 +105,9 @@ class DeliveryTests(TestCase):
             _export_csv(data, target, kwargs['filename'])
             return True
 
-        self.assertTrue(stage_task_export(target, 'sample', 'csv', str(destination or root/'sheet.csv'),
-                                          None, pk, attempt, writer))
+        if export:
+            self.assertTrue(stage_task_export(target, 'sample', 'csv', str(destination or root/'sheet.csv'),
+                                              None, pk, attempt, writer))
         with self.captureOnCommitCallbacks(execute=not delayed):
             self.assertTrue(settle_success(pk, attempt).ok)
         self.assertEqual(TaskResultStage.objects.filter(task_id=pk, published=True).count(), len(objects))
@@ -604,3 +605,51 @@ class DeliveryTests(TestCase):
                     self.assertIn(field, str(report['逐项'][0]['理由']))
         old, partial = self.produce('partial', partial=True)
         self.assertEqual(compare([old], [partial])['逐项'][0]['结果'], '覆盖内未见')
+
+    def test_actual_no_export(self):
+        old, task = self.produce('no-export', export=False)
+        saved = ScanTask.objects.get(pk=task['id'])
+        self.assertEqual(saved.export_status, '')
+        self.assertEqual(saved.export_attempt, '')
+        self.assertFalse((self.base/'no-export'/'sheet.csv').exists())
+        for change, expected in [({}, '无导出'), ({'attempt':'older'}, '归属冲突'),
+                                 ({'path':'other.csv'}, '归属冲突'), ({'status':'superseded'}, '归属冲突')]:
+            with self.subTest(change=change):
+                sample = deepcopy(task)
+                sample['export'].update(change)
+                sample['evidence_digest'] = seal(sample)
+                report = compare([old], [sample])
+                state = report['任务'][task['id']]
+                self.assertEqual(state['导出'], expected)
+                self.assertTrue(state['实际执行完成'])
+                self.assertEqual(state['逐文件覆盖'], 'complete')
+                self.assertEqual(report['逐项'][0]['结果'], '缺覆盖证据')
+
+    def test_delivery_without_file_detail(self):
+        aggregate = aggregate_receipts
+
+        def missing(parts, *args):
+            parts[0][1]['result'].pop('scope_files')
+            return aggregate(parts, *args)
+
+        with patch(__name__+'.aggregate_receipts', side_effect=missing):
+            old, task = self.produce('no-detail')
+        for evidence in (None, [], 'damaged', {'bad': None}):
+            for lost in (False, True):
+                with self.subTest(evidence=evidence, lost=lost):
+                    other = deepcopy(task)
+                    other['result']['coverage']['shards'][0]['scope_files'] = evidence
+                    if lost:
+                        other['export']['path'] = str(self.base/'missing.csv')
+                    other['evidence_digest'] = seal(other)
+                    report = compare([old], [other])
+                    state = report['任务'][task['id']]
+                    self.assertEqual(state['导出'], '实物缺失' if lost else '核验一致')
+                    self.assertTrue(state['实际执行完成'])
+                    self.assertEqual(state['逐文件覆盖'], 'unknown')
+                    item, = report['逐项']
+                    self.assertEqual(item['结果'], '缺覆盖证据')
+                    self.assertIn('scope_files', str(item['理由']))
+                    self.assertNotIn('attribute', str(item['理由']))
+                    if lost:
+                        self.assertIn('missing_csv', item['理由'])
