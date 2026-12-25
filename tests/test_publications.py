@@ -739,6 +739,65 @@ class LeaseTests(TestCase):
         pipeline.build_ast_graph(files=[('.py', {'list':['books.py']})], target_directory=str(root),
                                  language=['python'], scan_id=809)
 
+    def test_release_during_resolution(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from web.graph_publication import resolve
+        m = self.m
+        path, first, language = resolve(809)
+        for actual in (first, 'next'):
+            with self.subTest(actual=actual), ThreadPoolExecutor(3) as pool:
+                entered, resume, queued, later = Event(), Event(), Event(), Event()
+
+                def paused(sid):
+                    if not entered.is_set():
+                        entered.set()
+                        self.assertTrue(resume.wait(15))
+                    return path, actual, language
+
+                with m.borrow(809, load=True) as old:
+                    monitor = patch.object(old, 'close', wraps=old.close)
+                    closed = monitor.start()
+                    self.addCleanup(monitor.stop)
+                    with patch('web.graph_publication.resolve', paused):
+                        leader = pool.submit(m.load_session, 809)
+                        try:
+                            self.assertTrue(entered.wait(10))
+                            token = m._loading[809]
+                            wait = token.wait
+
+                            def waiting():
+                                (later if queued.is_set() else queued).set()
+                                return wait(15)
+
+                            with patch.object(token, 'wait', waiting):
+                                follower = pool.submit(m.load_session, 809)
+                                self.assertTrue(queued.wait(10))
+                                self.assertTrue(m.release_session(809, expected=first))
+                                self.assertFalse(m.loaded_info(809))
+                                self.assertIn('title', old.graph.vs['name'])
+                                closed.assert_not_called()
+                                # 同一令牌后排队的真正新请求仍能重新装载。
+                                after = pool.submit(m.load_session, 809)
+                                self.assertTrue(later.wait(10))
+                        finally:
+                            resume.set()
+                        results = [job.result(15) for job in (leader, follower, after)]
+                    self.assertEqual(m.loaded_info(809)['generation'], actual)
+                    fresh = m._sessions[809]
+                    self.assertIsNot(fresh, old)
+                    with patch.object(fresh, 'close', wraps=fresh.close) as finished:
+                        self.assertTrue(m.release_session(809, expected=actual))
+                        finished.assert_called_once()
+                    closed.assert_not_called()
+                closed.assert_called_once()
+                for index, (session, error) in enumerate(results):
+                    if actual == first and index < 2:
+                        self.assertEqual((session, error), (None, 'released'))
+                    else:
+                        self.assertIsNone(error)
+                        self.assertEqual(session.generation, actual)
+
     def test_release(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
