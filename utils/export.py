@@ -1055,7 +1055,10 @@ def deliver_task_export(task_id, attempt=None):
         with transaction.atomic():
             current = ScanTask.objects.select_for_update().filter(
                 pk=task.pk).first()
-            if current is None:
+            if (current is None or current.export_attempt != task.export_attempt
+                    or current.current_publication_id != task.current_publication_id
+                    or current.export_digest != task.export_digest or current.export_path != task.export_path
+                    or current.is_finished != 1):
                 return False
             updates = dict(
                 export_status='delivered', export_pending_path='',
@@ -1063,6 +1066,16 @@ def deliver_task_export(task_id, attempt=None):
             if current.error_message and ('导出' in current.error_message
                                           or '交付' in current.error_message):
                 updates['error_message'] = ''
+            if current.current_publication_id:
+                from web.index.models import PublicationDelivery
+                own = PublicationDelivery.objects.filter(
+                    publication_id=current.current_publication_id, publication__task_id=current.pk,
+                    publication__execution_attempt=current.export_attempt, target_key=target_key,
+                    path=current.export_path, digest=current.export_digest, superseded=False)
+                if not own.update(status='delivered', delivered_at=updates['export_delivered_at']):
+                    return False
+                PublicationDelivery.objects.filter(target_key=target_key, status='delivered').exclude(
+                    publication_id=current.current_publication_id).update(superseded=True)
             ScanTask.objects.filter(pk=current.pk).update(**updates)
             peers = _peers_for(current, target_key)
             cleanup_paths = []
@@ -1094,9 +1107,13 @@ def deliver_task_export(task_id, attempt=None):
         return True
 
     def _mark_failed(task, message):
-        ScanTask.objects.filter(pk=task.pk).exclude(
-            export_status='delivered').update(
-            export_status='failed', export_error=message[:500])
+        with transaction.atomic():
+            changed = ScanTask.objects.filter(pk=task.pk, export_attempt=task.export_attempt).exclude(
+                export_status='delivered').update(export_status='failed', export_error=message[:500])
+            if changed and task.current_publication_id:
+                from web.index.models import PublicationDelivery
+                PublicationDelivery.objects.filter(publication_id=task.current_publication_id,
+                    publication__execution_attempt=task.export_attempt, delivered_at=None).update(status='failed')
 
     task = ScanTask.objects.filter(pk=int(task_id)).first()
     if not task:
@@ -1117,7 +1134,7 @@ def deliver_task_export(task_id, attempt=None):
             return False
         if not task.export_status and not task.export_pending_path:
             return True
-        if task.is_finished != 1:
+        if task.is_finished != 1 or final_path != task.export_path:
             return False
         if (attempt and task.settled_execution_attempt
                 and task.settled_execution_attempt != attempt):
@@ -1187,7 +1204,15 @@ def deliver_task_export(task_id, attempt=None):
                 if _newer_export_owns_final(final_digest):
                     _mark_failed(task, '目标路径已有更新的成功导出或待确认交付，拒绝覆盖')
                     return False
-            os.replace(pending, final_path)
+            with transaction.atomic():
+                owner = ScanTask.objects.select_for_update().filter(
+                    pk=task.pk, is_finished=1, export_attempt=task.export_attempt,
+                    current_publication_id=task.current_publication_id, export_pending_path=pending,
+                    export_digest=task.export_digest, export_path=final_path).first()
+                if not owner:
+                    return False
+                os.replace(pending, final_path)
+                confirmed = _confirm_delivered(task, target_key)
         except Exception as exc:
             _mark_failed(task, str(exc))
             return False
@@ -1199,7 +1224,6 @@ def deliver_task_export(task_id, attempt=None):
             and peer.export_pending_path
             and os.path.isfile(peer.export_pending_path)
         ], key=lambda peer: peer.pk)
-        confirmed = _confirm_delivered(task, target_key)
         if not confirmed:
             return False
         if newer_pending:

@@ -285,6 +285,9 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
             allowed = {'exit_code', 'error_message', 'target_path',
                        'parameter_config', 'last_scan_time', 'task_name'}
             update_fields.update({k: v for k, v in updates.items() if k in allowed})
+        if sealed and task.export_attempt and task.export_attempt != publish_attempt:
+            update_fields.update(export_status='', export_path='', export_target_key='', export_digest='',
+                                 export_pending_path='', export_attempt='', export_delivered_at=None, export_error='')
         query = ScanTask.objects.filter(pk=task_id, is_finished=task.is_finished)
         if db_attempt:
             query = query.filter(execution_attempt=db_attempt)
@@ -304,7 +307,7 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
     def _deliver_after_commit():
         ok = deliver_task_export(task_id, publish_attempt or None)
         if not ok:
-            ScanTask.objects.filter(pk=task_id).update(
+            ScanTask.objects.filter(pk=task_id, settled_execution_attempt=publish_attempt, is_finished=1).update(
                 error_message='任务结果已保存，但导出文件交付失败，可重试导出')
         delivered_state['ok'] = ok
 

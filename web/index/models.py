@@ -2457,3 +2457,14 @@ class TaskPublication(models.Model):
 
     class Meta:
         unique_together = (('task_id', 'execution_attempt'),)
+
+
+class PublicationDelivery(models.Model):
+    """交付结果独立于不可变的发布内容，目标被接管时保留首次完成事实。"""
+    publication = models.OneToOneField(TaskPublication, primary_key=True, on_delete=models.PROTECT)
+    target_key = models.CharField(max_length=1000, db_index=True)
+    path = models.TextField()
+    digest = models.CharField(max_length=64)
+    status = models.CharField(max_length=20)
+    delivered_at = models.DateTimeField(null=True)
+    superseded = models.BooleanField(default=False)

@@ -339,6 +339,12 @@ def commit(task, attempt, prepared):
     version = TaskPublication.objects.create(publication_id=plan['publication'], task_id=task.pk,
         execution_attempt=attempt, manifest_id=row.manifest_id, plan_digest=row.plan_digest,
         directory=path, index_digest=digest, evidence=body, evidence_digest=fingerprint('publication', data))
+    if data['export']['requested']:
+        from web.index.models import PublicationDelivery
+        if task.export_attempt != attempt or not task.export_target_key:
+            raise BatchConflict('导出不属于当前执行')
+        PublicationDelivery.objects.create(publication=version, target_key=task.export_target_key,
+            path=task.export_path, digest=task.export_digest, status='pending')
     if not ScanTask.objects.filter(pk=task.pk, current_publication_id=plan['previous'],
                                    settled_execution_attempt=attempt).update(current_publication_id=version.pk):
         raise BatchConflict('当前版本已变更')
@@ -363,8 +369,32 @@ def snapshot(version):
     if data.get('chain_protocol') != 1:
         for item in data['chains']:
             item['local_vid'], item['vid'] = item.get('vid'), None
-    task = ScanTask.objects.get(pk=version.task_id)
+    from web.index.models import PublicationDelivery
     export = data['export']
+    delivery = PublicationDelivery.objects.filter(publication=version).first() if export['requested'] else None
+    if delivery:
+        if (delivery.digest != export['file_sha256'] or delivery.path != export['path']
+                or version.execution_attempt != export['attempt'] or version.task_id != export['task_id']):
+            raise BatchConflict('交付凭据不符')
+        export.update(delivery_status=delivery.status, target_key=delivery.target_key,
+                      delivered_at=delivery.delivered_at.isoformat() if delivery.delivered_at else None,
+                      status=delivery.status)
+        if delivery.superseded:
+            export['status'] = 'superseded'
+        elif delivery.status == 'delivered':
+            try:
+                if checksum(delivery.path) != delivery.digest:
+                    export['status'] = 'mismatch'
+            except OSError:
+                export['status'] = 'missing'
+    elif data.get('chain_protocol') != 1:
+        legacy_delivery(version, export)
+    data['evidence_digest'] = seal(data)
+    return data
+
+
+def legacy_delivery(version, export):
+    task = ScanTask.objects.get(pk=version.task_id)
     if (task.export_attempt == version.execution_attempt and task.export_digest == export['file_sha256']
             and task.export_path == export['path']):
         export.update(status=task.export_status, file_sha256=task.export_digest, path=task.export_path)
@@ -372,8 +402,6 @@ def snapshot(version):
                 export_target_key=task.export_target_key, export_status='delivered',
                 export_delivered_at__gte=task.export_delivered_at).exclude(pk=task.pk).exists():
             export['status'] = 'superseded'
-    data['evidence_digest'] = seal(data)
-    return data
 
 
 def resolve(pk):
