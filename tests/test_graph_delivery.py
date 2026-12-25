@@ -205,3 +205,221 @@ def test_ci_path():
     assert 'tools/graph_acceptance.py' in workflow
     assert 'push:' in workflow and 'pull_request:' in workflow
 
+
+def test_api_refresh(tmp_path):
+    from django.test import Client, override_settings
+    from django.urls import path
+    from web.api import graph_session_manager as m
+    from web.api.views import GraphLoadApiView
+
+    class Login:
+        def __init__(self, get_response):
+            self.respond = get_response
+
+        def __call__(self, request):
+            request.user = SimpleNamespace(is_authenticated=True)
+            return self.respond(request)
+
+    routes = SimpleNamespace(urlpatterns=[path('books/', GraphLoadApiView.as_view())])
+    routes = type('Routes', (), vars(routes))
+    with override_settings(ROOT_URLCONF=routes, MIDDLEWARE=[__name__ + '.BookLogin'],
+                           ALLOWED_HOSTS=['testserver']):
+        globals()['BookLogin'] = Login
+        client = Client()
+        try:
+            versions = []
+            for title in ('first', 'second'):
+                (tmp_path/'book.py').write_text(f'def {title}(): return 1')
+                build(tmp_path, [('.py', {'list':['book.py']})], 'python', 926)
+                for _ in range(2):
+                    reply = client.post('/books/', {'scan_id':926}).json()
+                    session = m.get_session(926)
+                    assert reply['generation'] == session.generation
+                    assert title in session.graph.vs['name']
+                assert reply['message'] == 'Already loaded'
+                versions.append(reply['generation'])
+            assert versions[0] != versions[1]
+        finally:
+            m.release_session(926)
+            globals().pop('BookLogin')
+
+
+def test_partial_accounting(tmp_path):
+    from core.scan_receipts import aggregate_receipts
+    from tools.fp_compare import compare
+    names = ['kept.js', 'compact.js']
+    (tmp_path/names[0]).write_text('function title(){\nreturn 3;\n}\n\n\n')
+    (tmp_path/names[1]).write_text('function title(){return 3;}')
+    scope = build(tmp_path, [('.js', {'list':names})], 'javascript')['scope_evidence']
+    files = scope['files']
+    facts = []
+    for i, name in enumerate(names, 1):
+        filename = str(tmp_path/name)
+        facts.append(dict(id=i, language='javascript', scan_project_id=2, cvi_id='42',
+                          vulfile_path=filename+':1', source_code='title',
+                          version=files[filename]['digest'], processed=True))
+    def reconcile(seen, evidence):
+        data = dict(vulnerabilities=seen, scope_files=files, coverage=evidence)
+        payload = aggregate_receipts([('javascript', dict(code=1001, result=data), None)], 2, 1, str(tmp_path))
+        n = len(seen)
+        task = dict(payload, id=7, status='success', rows=seen, coverage=facts,
+                    export=dict(file_sha256='a'*64, raw_rows=n, unique=n, task_id=7,
+                                in_db=n, only_export=0, only_db=0))
+        return [r['结果'] for r in compare(facts, [task])['逐项']]
+    partial = dict(complete=False, execution_complete=True, scope=dict(scope, state='partial'))
+    assert reconcile([], partial) == ['覆盖内未见', '缺覆盖证据']
+    assert reconcile(facts[:1], partial) == ['仍见', '缺覆盖证据']
+    assert reconcile([], {}) == ['缺覆盖证据'] * 2
+    assert reconcile([], dict(complete=False)) == ['缺覆盖证据'] * 2
+
+
+def test_shard_dependencies(tmp_path):
+    from core.graph.graph_io import AstGraphIO
+    import sqlite3
+    import json
+    files = []
+    target = str(tmp_path)
+    for name, text in [('book.py','def a():return 1'), ('list.php','<?php function b(){return 1;}'),
+                       ('info.txt','old'), ('shared.txt','v1')]:
+        (tmp_path/name).write_text(text)
+        files.append((os.path.splitext(name)[1], dict(list=[name], shared=name=='shared.txt')))
+    for lang in ('python', 'php'):
+        build(tmp_path, files, lang, 928)
+    io = AstGraphIO(workspace.get_scan_dir(928))
+    before = io.generation()
+    d = p.scan_input_digest(target, files)
+    assert p.load_cached_graph(target, None, dict(python=d, php=d))[0] is not None
+    assert p.load_cached_graph(target, None, dict(python=d))[0] is None
+    assert p.load_cached_graph(target, None, d)[0] is None
+    (tmp_path/'info.txt').write_text('new')
+    updated = p.scan_input_digest(target, files)
+    assert updated != d
+    for lang in ('python', 'php'):
+        cached, info = p.load_cached_graph(target, lang, updated)
+        assert info['scan_id']==928 and cached is not None
+        p.save_scan_graph(cached, 928, target, [lang], updated, info['file_count'])
+    assert before != io.generation()
+    with sqlite3.connect(io.index_path) as conn:
+        directory = json.loads(conn.execute('SELECT data FROM catalog').fetchone()[0])
+        assert len(directory)==4
+        assert directory[str(tmp_path/'info.txt')][0] == updated.catalog[str(tmp_path/'info.txt')][0]
+    for new in [files[:-1], files+[('.txt',dict(list=['extra.txt']))], files]:
+        (tmp_path/'extra.txt').write_text('new path')
+        (tmp_path/'shared.txt').write_text('v2')
+        changed = p.scan_input_digest(target, new)
+        for lang in ('python', 'php'):
+            assert p.load_cached_graph(target, lang, changed)[0] is None
+
+
+def test_partial_relation(tmp_path):
+    from core.graph.normalizers.python.declarations import binding
+    from core.graph.semantic_view import python_parameters
+    (tmp_path/'cards.py').write_text('def edit(a,b,/,c=3):pass\nedit(*(1,2))\nedit(1,*unknown)')
+    g = build(tmp_path, [('.py', {'list':['cards.py']})], 'python', 929)
+    ids = python_parameters(g, g.vs.select(label='function', name='edit')[0].index).ids
+    static, unknown = (binding(g, v.index, ids) for v in g.vs.select(label='operator',name='edit'))
+    assert static.status=='bound'
+    assert [(s.argument,s.member,t) for s,t in static.pairs] == [(0,0,ids[0]),(0,1,ids[1]),(None,None,ids[2])]
+    assert static.pairs[-1][0].origin=='default'
+    assert all(s.span for s,t in static.pairs[:2])
+    assert unknown.status=='unknown' and unknown.reason
+    assert [t for s,t in unknown.pairs]==[ids[0]]
+
+
+def test_gate_rejects_empty_and_failure(monkeypatch):
+    from tools import graph_acceptance as gate
+    import sys
+    import subprocess
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.run([sys.executable, '-c', 'raise SystemExit(7)'])
+    monkeypatch.setattr(sys,'argv',['gate'])
+    with pytest.raises(SystemExit) as error:
+        gate.main()
+    assert error.value.code != 0
+    monkeypatch.setattr(sys,'argv',['gate','--other',sys.executable])
+    monkeypatch.setattr(gate,'run',lambda args:None)
+    monkeypatch.setattr(subprocess,'check_output',lambda *args,**kwargs:b'')
+    with pytest.raises(SystemExit) as error:
+        gate.main()
+    assert error.value.code != 0
+
+def test_source_proof(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    path = tmp_path / 'price.py'
+    raw = b'\xef\xbb\xbf# price\r\nprice("caf\xc3\xa9")'
+    files = [('.py', {'list':[path.name]})]
+    rows = [SimpleNamespace(file_path=name, line_number=2) for name in (path.name, str(path))]
+    path.write_bytes(raw)
+    for attempt in range(3):
+        with ParseContext(str(tmp_path)) as context:
+            digest = p.scan_input_digest(str(tmp_path), files, context)
+            if attempt:
+                graph, info = p.load_cached_graph(str(tmp_path), 'python', digest)
+                assert info['scan_id']==934
+            else:
+                graph = build(tmp_path, files, 'python', 934, context)
+            path.write_text('# changed\nprice(4)')
+            sources = context.source_index(files, graph['scope_evidence']['files'])
+        with patch('builtins.open', side_effect=AssertionError):
+            assert dict(_source_lines(rows, str(tmp_path), files, sources)) == {
+                (name,2): 'price("café")' for name in (path.name,str(path))}
+        with ParseContext(str(tmp_path)) as changed:
+            p.scan_input_digest(str(tmp_path), files, changed)
+            assert not changed.source_index(files, graph['scope_evidence']['files'])
+        path.write_bytes(raw)
+
+
+def test_missing_markers_and_edge_label(tmp_path):
+    from core.graph.graph_io import AstGraphIO
+    target = str(tmp_path)
+    files = [('.py', {'list':['sale.py']})]
+    (tmp_path/'sale.py').write_text('price=3')
+    digest = p.scan_input_digest(target, files)
+    for task, reason in enumerate(['parser_unverified', 'structure_invalid'], 935):
+        g = build(tmp_path, files, 'python')
+        if reason=='parser_unverified':
+            del g['parser_identity']
+        else:
+            g.es[0]['label']=''
+        p.save_scan_graph(g, task, target, ['python'], digest, 1)
+        io = AstGraphIO(workspace.get_scan_dir(task))
+        meta = io.get_meta()
+        for _ in range(2):
+            assert io.load() is not None
+            cached, info = p.load_cached_graph(target, 'python', digest)
+            assert cached is None and info['reason']==reason
+        assert meta==io.get_meta()
+
+
+def test_callback_and_binding(tmp_path):
+    from core.graph.normalizers.python.declarations import binding
+    from core.graph.semantic_view import python_parameters
+    for i, call in enumerate(('edit(stay)', 'edit(*(stay,))', "edit(**{'apply':stay})")):
+        code = """class Book:
+    def show(self,title=5):return title
+R=Book
+def stay():pass
+def take():
+    global R
+    R=Book()
+def edit(apply=take):apply()
+""" + call + "\nvalue=R.show(31)"
+        namespace = {}
+        exec(code, namespace)
+        assert namespace['value']==5
+        (tmp_path/'book.py').write_text(code)
+        files = [('.py', {'list':['book.py']})]
+        g = build(tmp_path, files, 'python', 937+i)
+        for step in range(3):
+            if step:
+                g,info=p.load_cached_graph(str(tmp_path),'python',p.scan_input_digest(str(tmp_path),files))
+                assert info['scan_id']==937+i
+            for name, target in [('edit','apply'),('show','self')]:
+                fn, = g.vs.select(label='function',name=name)
+                op, = g.vs.select(label='operator',name=name)
+                rel = binding(g,op.index,python_parameters(g,fn.index).ids)
+                assert rel.status=='bound'
+                pair, = [(s,t) for s,t in rel.pairs if s.origin=='argument']
+                source,tid = pair
+                assert g.vs[tid]['name']==target and source.span
+                assert len(g.es.select(_source=source.node,_target=tid,label='dfg'))==1
