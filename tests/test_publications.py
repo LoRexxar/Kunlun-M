@@ -521,7 +521,9 @@ from web.graph_publication import current, resolve, snapshot, index
 from web.index.models import ScanTask
 from core.graph.graph_io import AstGraphIO
 from core.graph import workspace
-from web.task_results import task_rows
+from web.task_results import task_rows, read_task, task_chains
+from django.test import RequestFactory
+initial = {}
 for line in sys.stdin:
     pk, store = json.loads(line)
     workspace.WORKSPACE_ROOT = store
@@ -536,10 +538,15 @@ for line in sys.stdin:
         assert len(rows)==len(detail['proof'])==1
         assert rows[0]['id']==detail['proof'][0]['result_id']
         assert rows[0]['result_type']=='书目'+v.execution_attempt
+        first = initial.setdefault(pk, v)
+        for selected in (v, first):
+            t = read_task(RequestFactory().get('/', {'publication_id': selected.pk}), pk)
+            nodes = task_chains(t, [r['id'] for r in task_rows(t)])
+            assert [n.node_name for n in nodes] == [selected.execution_attempt]
         out = [key, v.execution_attempt, v.manifest_id, plan['digest'], plan['parts'],
                sorted(n['name'] for n in g.vs if n['label']=='function'),
                sorted((e.source,e.target,e['label']) for e in g.es), g['applicable_files'],
-               rows[0]['id'], rows[0]['result_type']]
+               rows[0]['id'], rows[0]['result_type'], detail['chains'][0]['node_name'], nodes[0].node_name]
     print(json.dumps(out),flush=True)
 """
 
@@ -591,7 +598,15 @@ def publish_books():
                             (case.root/'card.php').write_text('<?php function nextprice(){return 7;}')
                             case.start()
                         names = ['title','price'] if edition==1 else ['second','nextprice']
-                        case.part(order[0], result=True)
+                        from web import result_occurrences
+                        from web.result_chains import ChainWriter
+                        persist = result_occurrences.persist_results
+                        def write(pk, target, objects, writer, **kwargs):
+                            for obj in objects:
+                                obj.chain = [('book', case.attempt, obj.file_path, 1)]
+                            return persist(pk, target, objects, ChainWriter(pk, None), **kwargs)
+                        with patch.object(result_occurrences, 'persist_results', write):
+                            case.part(order[0], result=True)
                         check('首片')
                         case.part(order[1])
                         case.finish()

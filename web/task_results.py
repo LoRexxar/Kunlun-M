@@ -42,12 +42,50 @@ def task_queryset(task):
     return queryset
 
 
+def read_task(request, pk=None):
+    """固定本次读取的发布，旧单条路由也能从显式版本取得任务归属。"""
+    from web.index.models import ScanTask, TaskPublication
+    from web.graph_publication import snapshot
+    key = request.GET.get('publication_id')
+    version = None
+    if key is not None:
+        version = TaskPublication.objects.filter(pk=key).first()
+        if not version or (pk is not None and str(version.task_id) != str(pk)):
+            return None
+        pk = version.task_id
+    if not str(pk).isdecimal():
+        return None
+    task = ScanTask.objects.filter(pk=pk).first()
+    if task and (version or task.current_publication_id):
+        version = version or TaskPublication.objects.filter(
+            pk=task.current_publication_id, task_id=task.pk).first()
+        if not version:
+            return None
+        task.current_publication_id = version.pk
+        task._publication = version, snapshot(version)
+    return task
+
+
+def task_chains(task, ids):
+    from types import SimpleNamespace
+    if task.current_publication_id:
+        selected = set(ids)
+        return [SimpleNamespace(**c) for c in task._publication[1]['chains']
+                if c['vul_result'] in selected]
+    return TaintChain.objects.filter(scan_task=task.pk, vul_result__in=ids).order_by(
+        'vul_result', 'chain_index', 'step_order')
+
+
 def task_rows(task):
     if getattr(task, 'current_publication_id', None):
         from web.graph_publication import current, snapshot
         from web.index.models import ScanResultTask
-        version = current(task.pk, task.current_publication_id)
-        details = snapshot(version)['details']
+        if hasattr(task, '_publication'):
+            version, data = task._publication
+        else:
+            version = current(task.pk, task.current_publication_id)
+            data = snapshot(version)
+        details = [dict(row) for row in data['details']]
         reviews = {pk:(status, at) for pk, status, at in ScanResultTask.objects.filter(
             pk__in=[r['id'] for r in details], scan_project_id=task.project_id
         ).values_list('id', 'verification_status', 'verified_at')}

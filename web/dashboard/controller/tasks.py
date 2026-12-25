@@ -339,7 +339,10 @@ class TaskDetailView(View):
     @staticmethod
     @login_or_token_required
     def get(request, task_id):
-        task = ScanTask.objects.filter(id=task_id).first()
+        from web.task_results import read_task, task_chains
+        task = read_task(request, task_id)
+        if not task:
+            return HttpResponseNotFound('找不到对应任务版本')
         visit_token = ""
 
         if 'token' in request.GET:
@@ -348,7 +351,7 @@ class TaskDetailView(View):
         project_id = get_scantask_project_id_readonly(task)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 else []
+        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 or task.current_publication_id else []
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据
@@ -356,7 +359,7 @@ class TaskDetailView(View):
         try:
             from web.index.models import TaintChain
             srt_ids = [tr.id for tr in taskresults]
-            for tc in TaintChain.objects.filter(scan_task=task.id, vul_result__in=srt_ids).order_by('vul_result', 'chain_index', 'step_order'):
+            for tc in task_chains(task, srt_ids):
                 chain_map.setdefault(tc.vul_result, []).append({
                     'type': tc.node_label,
                     'content': tc.node_name or '',
