@@ -995,6 +995,11 @@ def test_receiver_exit_proof(tmp_path, body, expected):
     ("def proxy(*items,**opts):go(*items,**opts)\nproxy(**data)", 'unknown'),
     ("def proxy(*items,**opts):go(*items,**opts)\nproxy(*data)", 'unknown'),
     ("def skip(*items,**opts):pass\nskip(*data)", 'class'),
+    ("take=noop\ngo(**data)", 'unknown'),
+    ("take=noop\ngo(*data)", 'unknown'),
+    ("go(**({'edit':take} if flag else {}))", 'instance'),
+    ("go(**({'other':noop} if flag else {}))", 'instance'),
+    ("go(*((1,take) if flag else ()))", 'instance'),
     ("go(*data)", 'unknown'),
     ("go(**data)", 'unknown'),
     ("go(*data,edit=noop)", 'class'),
@@ -1010,7 +1015,7 @@ def test_callback_unpack(tmp_path, action, expected):
     if expected == 'unknown':
         assert bindings(graph) == ('instance', [('unknown', {})], [])
     else:
-        ns = {'data': () if '*data,' in action else {}}
+        ns = {'data': () if '*data,' in action else {}, 'flag': True}
         exec(text, ns)
         assert ns['R'].show(31) == (31 if expected == 'instance' else 5)
         param = 'title' if expected == 'instance' else 'self'
