@@ -548,3 +548,59 @@ class DeliveryTests(TestCase):
                 self.produce('missing-member')
         old, intact = self.produce('full-roster')
         self.assertEqual(compare([old], [intact])['逐项'][0]['结果'], '覆盖内未见')
+
+    def test_coverage_declarations(self):
+        def aggregate(level, fields, partial=False):
+            scope = dict(candidate=2, selected=2, skipped=0, success=2, failed=0, state='full')
+            facts = {'a': dict(status='success'), 'b': dict(status='success')}
+            if partial:
+                scope.update(selected=1, success=1, skipped=1, state='partial')
+                facts['b']['status'] = 'skipped'
+            cov = dict(complete=not partial, scope=scope, execution_complete=True)
+            result = dict(coverage=cov, scope_files=facts, vulnerabilities=[])
+            payload = dict(code=1001, result=result)
+            dict(shard=payload, result=result, coverage=cov)[level].update(fields)
+            before = deepcopy(payload)
+            answer = aggregate_receipts([('python', payload, None)], 2, 1, '')
+            self.assertEqual(payload, before)
+            return answer['result']['coverage']
+
+        for level in ('shard', 'result', 'coverage'):
+            for field, value in [('coverage_state', 'unknown'), ('coverage_state', 'conflict'),
+                                 ('coverage_state', None), ('complete', 1),
+                                 ('applicable_files', 0), ('applicable_files', -1),
+                                 ('incomplete_files', False), ('incomplete_files', 1),
+                                 ('incomplete_files', -1), ('complete', False)]:
+                if field == 'complete' and value is False and level == 'coverage':
+                    continue  # 旧协议的显式失败另由原回归验证。
+                with self.subTest(level=level, field=field, value=value):
+                    top = aggregate(level, {field:value})
+                    self.assertTrue(top['execution_complete'])
+                    self.assertFalse(top['complete'])
+                    self.assertIn(level+'.'+field, str(top['shards'][0]['coverage_reasons']))
+            self.assertTrue(aggregate(level, {})['complete'])
+            self.assertTrue(aggregate(level, dict(complete=True, coverage_state='complete',
+                                                  applicable_files=2, incomplete_files=0))['complete'])
+            limited = aggregate(level, dict(coverage_state='partial', complete=False), partial=True)
+            self.assertEqual(limited['coverage_state'], 'partial')
+            self.assertTrue(limited['shards'][0]['complete'])
+
+    def test_offline_declarations(self):
+        old, task = self.produce('layers')
+        for name in ('task', 'result', 'top', 'part', 'coverage'):
+            for field, value in [('coverage_state','unknown'), ('applicable_files',0),
+                                 ('incomplete_files',True)]:
+                with self.subTest(name=name, field=field):
+                    other = deepcopy(task)
+                    result = other['result']
+                    top = result['coverage']
+                    part, = top['shards']
+                    dict(task=other, result=result, top=top, part=part,
+                         coverage=part['coverage'])[name][field] = value
+                    other['evidence_digest'] = seal(other)
+                    report = compare([old], [other])
+                    self.assertEqual(report['逐项'][0]['结果'], '缺覆盖证据')
+                    self.assertTrue(report['任务'][task['id']]['实际执行完成'])
+                    self.assertIn(field, str(report['逐项'][0]['理由']))
+        old, partial = self.produce('partial', partial=True)
+        self.assertEqual(compare([old], [partial])['逐项'][0]['结果'], '覆盖内未见')
