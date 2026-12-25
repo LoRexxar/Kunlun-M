@@ -154,6 +154,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.defaults = defaults
             self.closure = closure
 
+    class Pending:
+        # 创建时只固定参数。实际迭代时再从当前调用环境读取全局名。
+        def __init__(self, replay):
+            self.replay = replay
+
     def identity_function(node):
         # 只承认单个位置参数直接原样返回，不把有副作用的包装器当作恒等函数。
         args = node.args
@@ -250,7 +255,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, (ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
+            if isinstance(expr, (ast.GeneratorExp, ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -292,7 +297,16 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.returned.append(self.kind(node.value))
             self.exits.append(self.cells.copy())
 
-        def apply_effects(self, callee, args=(), named=None):
+        def may_consume(self, value):
+            for candidate in value if isinstance(value, frozenset) else (value,):
+                if isinstance(candidate, Pending):
+                    pending = self.fork()
+                    pending.replaying = True
+                    candidate.replay(pending)
+                    self.invalidate(pending.invalidated)
+                    self.collect([pending], optional=True)
+
+        def apply_effects(self, callee, args=(), named=None, *, consuming=False):
             nonlocal cycles
             if callee == 'identity' and len(args) == 1 and not named:
                 return args[0]
@@ -316,15 +330,16 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     args = [callee[2], *args]
                     callee = callee[1]
             if not isinstance(callee, Function):
+                for arg in (*args, *(named or {}).values()):
+                    self.may_consume(arg)
                 return 'unknown'
             if callee.node in active:
                 cycles += 1
                 return 'unknown'
             node = callee.node
             writes = effects[node]
-            if writes.generator or isinstance(node, ast.AsyncFunctionDef):
-                # 调用只创建延迟对象，尚未运行函数体。
-                return 'unknown'
+            if not consuming and (writes.generator or isinstance(node, ast.AsyncFunctionDef)):
+                return Pending(lambda scope: scope.apply_effects(callee, args, named, consuming=True))
             params = [*node.args.posonlyargs, *node.args.args]
             local = set(writes.counts) - writes.globals - writes.nonlocals
             local.update(a.arg for a in (*params, *node.args.kwonlyargs))
@@ -402,11 +417,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if isinstance(node, ast.GeneratorExp):
                 # 首个可迭代对象已经求值，其余自由变量要等外围写入收集完毕。
                 self.deferred.append((node, free.names.copy(), kinds))
-                # 消费时点未知。即使生成器交给其他函数，也不能在外围断言旧身份。
-                pending = free.fork()
-                pending.comprehension(node, kinds.copy())
-                self.invalidate(pending.invalidated)
-                self.collect([pending], optional=True)
+                self.results[node] = Pending(lambda scope: scope.comprehension(node, kinds.copy()))
+                return
             else:
                 local = free.fork()
                 local.comprehension(node, kinds)
@@ -651,6 +663,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     # 并独立保留段内的直接赋值，不传播到其他出口。
                     if isinstance(stmt, (ast.For, ast.AsyncFor)):
                         self.visit(stmt.iter)
+                        self.may_consume(self.kind(stmt.iter))
                         if isinstance(stmt.iter, (ast.List, ast.Tuple, ast.Set)) and not stmt.iter.elts:
                             if not self.body(stmt.orelse):
                                 return False
@@ -658,6 +671,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                         kinds = self.iter_kinds(stmt.iter)
                         self.backedge(stmt.body)
                     elif isinstance(stmt, ast.While):
+                        if self.kind(stmt.test) == ('truth', False):
+                            if not self.body(stmt.orelse):
+                                return False
+                            continue
                         self.backedge([stmt.test, *stmt.body])
                         self.visit(stmt.test)
                     elif isinstance(stmt, ast.Match):
