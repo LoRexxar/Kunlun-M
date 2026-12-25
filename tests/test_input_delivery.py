@@ -390,3 +390,49 @@ class DeliveryTests(TestCase):
         self.assertEqual(TaskInputManifest.objects.get(task_id=pk).manifest_id, task['manifest']['manifest_id'])
         self.assertEqual(task['rows'][0]['occurrence'], ['line','title(7)',1,0])
         self.assertEqual(compare(task['rows'], [task])['逐项'][0]['结果'], '仍见')
+
+    def test_frozen_members(self):
+        root = self.base
+        a, b, late = [root/(x+'.py') for x in ('book', 'price', 'late')]
+        for path in a, b:
+            path.write_bytes(b'title(1)')
+        pk = ScanTask.objects.create(project_id=self.project.pk, target_path=str(root),
+                                     parameter_config='[]', is_finished=3).pk
+        set_execution_attempt(pk, start_task(pk).execution_attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        begin_batch(pk, 'start', 'all', 0, marker=True)
+        freeze_roster(pk, ['python'])
+        key = graph_batch_key('python')
+        begin_batch(pk, 'scan', key, 0, marker=True)
+
+        def files(*paths):
+            return [('.py', dict(list=list(map(str, paths))))]
+
+        with ParseContext(str(root)) as context:
+            register_input(pk, self.project.pk, context, files(a,b))
+            late.write_bytes(a.read_bytes())
+            context.snapshot(str(late))
+
+            def stage(inputs, path):
+                row = VulnerabilityResult.from_match((str(path), 1, 'title'), '42', 'python')
+                return persist_results(pk, str(root), [row], None, batch_key=key,
+                                       source_files=inputs, sources=context.source_index(inputs))
+
+            for inputs in (files(a,b,late), files(a,b), files(a)):
+                with self.subTest(inputs=inputs):
+                    with self.assertRaises(BatchConflict):
+                        stage(inputs, b if inputs == files(a) else late)
+                    self.assertFalse(TaskResultStage.objects.filter(task_id=pk).exists())
+            self.assertEqual(len(stage(files(a.name), a)), 1)
+
+    def test_incomplete_members(self):
+        old, task = self.produce('members')
+        part = task['result']['coverage']['shards'][0]
+        facts = part['scope_files']
+        facts.pop(next(k for k in facts if k.endswith('shelf.py')))
+        for cov in (part['coverage'], task['result']['coverage']):
+            cov['scope'].update(candidate=1, selected=1, success=1)
+        task['evidence_digest'] = seal(task)
+        report = compare([old], [task])
+        self.assertEqual(report['逐项'][0]['结果'], '缺覆盖证据')
+        self.assertIn('scope_members', report['任务'][task['id']]['证据问题'])
