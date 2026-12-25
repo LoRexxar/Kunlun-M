@@ -1044,7 +1044,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             except Exception as e:
                 logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
 
-        sources = context.source_index(source_files)
+        scope = (graph['scope_evidence'] if graph is not None and 'scope_evidence' in graph.attributes()
+                 else {})
+        sources = context.source_index(source_files, scope.get('files', {}))
     from core.graph.graph_pipeline import graph_shape
     shape = graph_shape(graph)
     # 只读实际采用的图，未记录的语言和目录覆盖均不能由此推断。

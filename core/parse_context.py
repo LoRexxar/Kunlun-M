@@ -180,7 +180,7 @@ class ParseContext:
         self.events = {}
         self.closed = False
 
-    def source_index(self, files):
+    def source_index(self, files, evidence=None):
         """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
         index = {}
         for _, group in files or ():
@@ -190,6 +190,10 @@ class ParseContext:
                 physical = self._canonical.get(key, path)
                 source = self._sources.get(self._identity(physical)[0])
                 if source is not None:
+                    if evidence is not None:
+                        fact = evidence.get(physical, {})
+                        if fact.get('status') != 'success' or fact.get('digest') != source.raw_digest:
+                            continue
                     for alias in (name, path, physical):
                         index[alias] = source
         return index

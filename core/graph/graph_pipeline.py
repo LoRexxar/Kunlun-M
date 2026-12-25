@@ -190,9 +190,10 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
     shared = set()
     if parse_context is not None:
         for _, group in files or ():
+            if not isinstance(group, dict):
+                continue
             for name in group.get('list', ()):
-                key = parse_context._identity(parse_context.resolve(target, name))[0]
-                path = parse_context._canonical.get(key, name)
+                path = parse_context.canonical(target, name)
                 aliases.setdefault(path, []).append(str(name))
                 if group.get('shared'):
                     shared.add(path)
@@ -1044,7 +1045,7 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     查找逻辑：
       1. 查 workspace kunlun.db 的 scans 表，找 target 匹配的最新记录
       2. 按语言核对输入摘要，加载图并校验内容哈希、PHP 输出语义版本和解析完整性
-      3. 未指定语言时，另按 FileHash 记录核对源文件内容
+      3. 未指定语言时，多分片要求逐片提供摘要，单分片无摘要时核对完整 FileHash 和分片摘要
       4. 全部通过 → 返回加载的图 + 缓存元信息
       5. 任一不通过 → 返回 (None, info_dict)
 

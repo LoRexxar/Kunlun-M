@@ -199,6 +199,7 @@ def compare_project(snapshot, tasks, issues=None):
     ambiguous_keys, ambiguous_ids = set(), set()
     hits, seen, coverage = defaultdict(set), defaultdict(set), defaultdict(set)
     fresh = defaultdict(set)
+    partial_tasks = set()
     for task in tasks:
         tid, status = task["id"], task["status"]
         if not valid_id(tid) or tid in states or status not in (
@@ -264,8 +265,16 @@ def compare_project(snapshot, tasks, issues=None):
         parts = task.get("result", {}).get("coverage", {}).get("shards", [])
         partial = {part["language"]: part.get("scope_files") for part in parts
                    if part.get("coverage_state") == "partial" and part.get("language") in good}
-        if not complete and not partial:
+        if partial and task["status"] == "success" and task.get("code", 1001) == 1001:
+            result = task["result"]
+            plan = task.get("expected_shards", result["language"].split(","))
+            if (result["coverage"].get("execution_complete") is True
+                    and len(good) == len(parts) == len(plan) and good == set(plan)):
+                partial_tasks.add(tid)
+        if not complete and tid not in partial_tasks:
             continue
+        verified = {part["language"]: part.get("scope_files") for part in parts
+                    if "scope" in part.get("coverage", {}) or part.get("coverage_state") == "partial"}
         entries = task.get("coverage")
         if not isinstance(entries, (list, tuple)):
             continue
@@ -278,10 +287,12 @@ def compare_project(snapshot, tasks, issues=None):
                 continue
             if "scan_task_id" in entry and (not valid_id(entry["scan_task_id"]) or entry["scan_task_id"] != tid):
                 continue
-            if not complete:
-                files = partial.get(entry.get("language")) or {}
+            if not complete or entry.get("language") in verified:
+                files = verified.get(entry.get("language"))
+                if not isinstance(files, dict):
+                    continue
                 fact = files.get(key[2].rpartition(":")[0], {})
-                if fact.get("status") != "success" or fact.get("digest") != version:
+                if not isinstance(fact, dict) or fact.get("status") != "success" or fact.get("digest") != version:
                     continue
             if digest(version) and entry.get("processed") is True:
                 coverage[key, version].add(tid)
@@ -331,7 +342,10 @@ def compare_project(snapshot, tasks, issues=None):
         if any(r["结果"] == "身份冲突" for r in results):
             issues.append("身份冲突")
         extra = {"完整": not issues, "问题": issues}
-    if incomplete or issues:
+    # 策略跳过不抹去同一任务中有完整文件凭据的项。缺少计划、失败等仍整批阻断。
+    blocked = any(t.get("明细") != "已提供" or (not t["执行完整"] and tid not in partial_tasks)
+                  for tid, t in states.items())
+    if blocked or issues:
         for result in results:
             if result["结果"] == "覆盖内未见":
                 result["结果"] = "缺覆盖证据"

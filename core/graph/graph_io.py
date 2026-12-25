@@ -164,10 +164,13 @@ class AstGraphIO:
             merged = ig.disjoint_union(graphs)
             # 仅收合同一物理文件的语法根，保留所有有向边、平行边和自环。
             seen, mapping, offset = {}, [], 0
+            semantic_roots = {}
             for part in graphs:
                 roots = part['file_nodes'] if 'file_nodes' in part.attributes() else {}
                 for index in range(part.vcount()):
                     path = roots.get(index)
+                    if path is not None and part.vs[index]['label'] == 'file':
+                        semantic_roots[path] = part.vs[index].attributes()
                     if path is not None and path in seen:
                         mapping.append(seen[path])
                     else:
@@ -177,6 +180,9 @@ class AstGraphIO:
                         offset += 1
             if offset != merged.vcount():
                 merged.contract_vertices(mapping, combine_attrs='first')
+                # 非所属分片中的目录占位不能覆盖源码根的语种及属性。
+                for path, attrs in semantic_roots.items():
+                    merged.vs[seen[path]].update_attributes(attrs)
             merged['file_nodes'] = {idx: path for path, idx in seen.items()}
             return merged
 

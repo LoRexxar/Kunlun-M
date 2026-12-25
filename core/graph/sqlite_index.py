@@ -478,14 +478,20 @@ class ScanRecord:
                 import json
                 conn.execute("""CREATE TABLE IF NOT EXISTS task.dependencies (
                     scope TEXT PRIMARY KEY, dependency TEXT, files TEXT, catalog TEXT)""")
+                encoded = json.dumps(meta['catalog'], ensure_ascii=False, separators=(',', ':'))
                 conn.execute("INSERT OR REPLACE INTO task.dependencies VALUES (?,?,?,?)",
-                             (scope, meta['dependency'], json.dumps(list(meta['file_nodes'].values())),
-                              json.dumps(meta['catalog'])))
+                             (scope, meta['dependency'], json.dumps(list(meta['file_nodes'].values())), encoded))
                 conn.execute("CREATE TABLE IF NOT EXISTS task.catalog (id INTEGER PRIMARY KEY, data TEXT)")
                 directory_map = {}
-                for row in conn.execute("SELECT catalog FROM task.dependencies ORDER BY rowid"):
+                for row in conn.execute("SELECT DISTINCT catalog FROM task.dependencies WHERE scope!=? AND catalog!=?",
+                                        (scope, encoded)):
                     directory_map.update(json.loads(row[0]))
-                conn.execute("INSERT OR REPLACE INTO task.catalog VALUES (1,?)", (json.dumps(directory_map),))
+                if directory_map:
+                    directory_map.update(meta['catalog'])
+                    encoded = json.dumps(directory_map, ensure_ascii=False, separators=(',', ':'))
+                else:
+                    directory_map = meta['catalog']
+                conn.execute("INSERT OR REPLACE INTO task.catalog VALUES (1,?)", (encoded,))
             conn.execute("""INSERT OR REPLACE INTO scans
                 (id, language, target, graph_path, file_count, node_count, edge_count, created_at)
                 SELECT ?, GROUP_CONCAT(scope), ?, ?, SUM(file_count),

@@ -192,6 +192,7 @@ def test_catalogue(tmp_path):
     graph = io.load()
     assert sorted(n['name'] for n in graph.vs if n['label'].lower()=='file') == sorted(names)
     assert io.get_meta()['node_count']==graph.vcount()
+    assert sorted(v['language'] for v in graph.vs if v['label']=='file') == ['php','python']
     for name, expected in [('note.txt',(True,True)),('book.py',(False,True)),('list.php',(False,False))]:
         (tmp_path/name).write_text('changed')
         d = p.scan_input_digest(str(tmp_path),files)
@@ -220,8 +221,7 @@ def test_api_refresh(tmp_path):
             request.user = SimpleNamespace(is_authenticated=True)
             return self.respond(request)
 
-    routes = SimpleNamespace(urlpatterns=[path('books/', GraphLoadApiView.as_view())])
-    routes = type('Routes', (), vars(routes))
+    routes = type('Routes', (), {'urlpatterns':[path('books/', GraphLoadApiView.as_view())]})
     with override_settings(ROOT_URLCONF=routes, MIDDLEWARE=[__name__ + '.BookLogin'],
                            ALLOWED_HOSTS=['testserver']):
         globals()['BookLogin'] = Login
