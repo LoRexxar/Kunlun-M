@@ -88,6 +88,8 @@ def run_scan(tmp_path, monkeypatch, caplog):
                            'trigger_rules': 0, 'target_directory': str(tmp_path)}}
         if 'scope' in summary:
             scope = summary.pop('scope')
+            if summary['analysis_state'] == 'skipped' and summary['graph'] == 'nonempty' and ok:
+                assert scope.get('file_only') is True
             assert scope['selected'] == summary['applicable_files']
             assert scope['success'] + scope['failed'] == scope['selected']
         return summary
