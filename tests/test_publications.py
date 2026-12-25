@@ -995,7 +995,11 @@ class PublicationTests(TestCase):
         self.finish()
         self.assertTrue(settle_success(self.pk, self.attempt).ok)
         parts = pub.index(pub.current(self.pk))['parts']
-        self.assertEqual(parts, json.loads(before[0])['parts'])
+        planned = json.loads(before[0])['parts']
+        self.assertEqual(set(parts), {'python', 'php'})
+        for lang, ref in planned.items():
+            self.assertEqual({key: parts[lang][key] for key in ref}, ref)
+            pub.read_part(parts[lang], lang)
         self.assertEqual({Path(r['path']) for r in parts.values()},
                          {p.parent for p in (self.root/'store'/'private').rglob('graph.pkz')})
         self.restart()

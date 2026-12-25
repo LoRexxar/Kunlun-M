@@ -1,4 +1,5 @@
 """图私有写入和事务发布。业务库是当前版本的唯一依据。"""
+import gzip
 import hashlib
 import pickle
 import json
@@ -7,6 +8,7 @@ import tempfile
 import uuid
 from typing import NamedTuple
 
+from django.core.files import locks
 from django.db import transaction
 
 from core.graph import workspace
@@ -129,51 +131,114 @@ def cached(context, language, digest):
     return None, dict(reason='no_record')
 
 
+def _payload(graph):
+    return hashlib.sha256(pickle.dumps(graph, protocol=5)).hexdigest()
+
+
+def _private_part(root, owner, lang, graph, dependency, payload):
+    # 每个持有范围只有一个位置。中断时无完整元数据的图仍属未登记草稿。
+    task, attempt, manifest, _ = owner
+    directory = root/'private'/manifest/fingerprint('slot', [task, attempt, manifest, lang])
+    directory.mkdir(parents=True, exist_ok=True)
+    io = AstGraphIO(str(directory))
+    claim = directory/'claim'
+    if Path(io.index_path).exists():
+        raise BatchConflict('私有目录冲突')
+    if Path(io.graph_path).exists():
+        if not claim.exists() or claim.read_text('ascii') != payload:
+            raise BatchConflict('未登记分片内容冲突')
+    else:
+        # 认领记录自身写入中断时，还没有图文件，可在锁内重新认领。
+        claim.write_text(payload, encoding='ascii')
+    if io.get_meta() is None:
+        io.save(graph)
+    else:
+        # 保存后登记失败。先核实原始序列化载荷和存储完整性，禁止覆盖。
+        with gzip.open(io.graph_path, 'rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != payload:
+                raise BatchConflict('私有分片载荷不符')
+        if io.load() is None:
+            raise BatchConflict('私有分片不可用')
+    return dict(path=str(directory), sha256=checksum(io.graph_path), dependency=dependency,
+                source_task=task, source_manifest=manifest, payload=payload)
+
+
 def stage(context, pk, language, graph, digest, source=None):
-    task, attempt, manifest, project = context.publication
-    lang = language_key(language)
     from web.index.models import current_execution_attempt
-    if (context.closed or current_execution_attempt(task) != attempt
-            or int(pk) != task or context.manifest_id != manifest):
-        raise BatchConflict('任务或清单不符')
+    owner = context.publication
+    task, attempt, manifest, project = owner
+    lang = language_key(language)
     verify(graph, lang)
     dependency = digest.dependency(lang)
+    if 'input_catalog' in graph.attributes() and encode(graph['input_catalog']) != encode(digest.catalog):
+        raise BatchConflict('图目录不符')
     graph['input_catalog'] = digest.catalog
+    payload = _payload(graph)
+    ref = None
     if source:
         origin = current(source['scan_id'], source['publication'])
-        ref = index(origin)['parts'][lang]
-        if source['ref'] != ref or not ScanTask.objects.filter(pk=origin.task_id, project_id=project).exists():
+        original = index(origin)['parts'].get(lang)
+        if (not original or source['ref'] != original or original['dependency'] != dependency
+                or not ScanTask.objects.filter(pk=origin.task_id, project_id=project).exists()):
             raise BatchConflict('来源版本冲突')
-        if ref['dependency'] != dependency:
-            raise BatchConflict('来源不符')
-        ref = dict(ref, parent=source['publication'])
-    else:
-        root = Path(workspace.WORKSPACE_ROOT)/'private'/manifest
-        root.mkdir(parents=True, exist_ok=True)
-        directory = tempfile.mkdtemp(dir=root)
-        io = AstGraphIO(directory)
-        io.save(graph)
-        ref = dict(path=directory, sha256=checksum(io.graph_path), dependency=dependency,
-                   source_task=task, source_manifest=manifest,
-                   payload=hashlib.sha256(pickle.dumps(graph, protocol=5)).hexdigest())
-    with transaction.atomic():
-        if not ScanTask.objects.select_for_update().filter(pk=task, execution_attempt=attempt, is_finished=2).exists():
+        saved = read_part(original, lang)
+        saved['input_catalog'] = digest.catalog
+        if _payload(saved) != payload:
+            raise BatchConflict('来源内容不符')
+        ref = dict(original, parent=origin.pk)
+        payload = ref['payload']
+
+    def checked(lock=False):
+        tasks, rows = ScanTask.objects, TaskInputManifest.objects
+        if lock:
+            tasks, rows = tasks.select_for_update(), rows.select_for_update()
+        if (context.closed or context.publication != owner or current_execution_attempt(task) != attempt
+                or int(pk) != task or context.manifest_id != manifest
+                or not tasks.filter(pk=task, project_id=project, execution_attempt=attempt, is_finished=2).exists()):
             raise BatchConflict('执行已失效')
-        row = TaskInputManifest.objects.select_for_update().get(manifest_id=manifest, execution_attempt=attempt)
-        plan = json.loads(row.graph_plan)
-        if (lang not in map(language_key, json.loads(row.document)['plan']) or digest != plan['digest']
+        row = rows.filter(task_id=task, manifest_id=manifest, execution_attempt=attempt).first()
+        if not row or not row.graph_plan:
+            raise BatchConflict('清单不存在')
+        plan, doc = json.loads(row.graph_plan), json.loads(row.document)
+        if (plan.get('protocol') != 1 or lang not in map(language_key, doc['plan'])
+                or digest != plan['digest'] or list(digest.catalog) != plan['paths']
                 or encode(digest.catalog) != encode(plan['catalog'])):
             raise BatchConflict('分片不属于计划')
         prior = plan['parts'].get(lang)
         if prior:
-            if prior['payload'] != ref['payload']:
+            if prior['payload'] != payload or prior['dependency'] != dependency:
                 raise BatchConflict('分片内容已变化')
-            return
-        if row.receipt:
+        elif row.receipt:
             raise BatchConflict('回执已固定')
-        plan['parts'][lang] = ref
-        row.graph_plan = encode(plan)
-        row.save(update_fields=['graph_plan'])
+        return row, plan, prior
+
+    _, initial, prior = checked()
+    if prior:
+        read_part(prior, lang)
+        return
+    # 同一清单共享一个计划字段。用文件排他锁跨进程串行认领，进程退出自动释放。
+    # 先取文件锁再复核，图写入期间不持有数据库事务。
+    root = Path(workspace.WORKSPACE_ROOT)
+    guard = root/'locks'/manifest
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    with guard.open('ab') as stream:
+        if not locks.lock(stream, locks.LOCK_EX):
+            raise BatchConflict('无法认领图分片')
+        _, plan, prior = checked()
+        if plan['publication'] != initial['publication']:
+            raise BatchConflict('发布计划已替换')
+        if prior:
+            read_part(prior, lang)
+            return
+        if ref is None:
+            ref = _private_part(root, owner, lang, graph, dependency, payload)
+        with transaction.atomic():
+            row, final, prior = checked(lock=True)
+            if final != plan:
+                raise BatchConflict('发布计划已改变')
+            final['parts'][lang] = ref
+            row.graph_plan = encode(final)
+            row.save(update_fields=['graph_plan'])
 
 
 class PreparedPublication(NamedTuple):
