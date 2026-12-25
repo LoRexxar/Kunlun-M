@@ -243,7 +243,10 @@ def scan_task_started_timestamp(started_at):
 def settle_success(task_id, execution_attempt=None, *, updates=None,
                    object_attempt=None, publish=None):
     from utils.export import deliver_task_export
+    from web.graph_publication import prepare, commit
     task_id = int(task_id)
+    owner = execution_attempt if execution_attempt is not None else (current_execution_attempt(task_id) or object_attempt)
+    sealed = prepare(task_id, owner) if owner else None
     now = timezone.now()
     with transaction.atomic():
         lock_capacity()
@@ -291,6 +294,7 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
         if not updated:
             return LifecycleResult(False, 'conflict', task_id)
         (publish or publish_task_results)(task_id, execution_attempt=publish_attempt)
+        commit(task, publish_attempt, sealed)
         started = task.started_at
         if task.dispatch_attempt or task.claim_expires_at:
             _release_slot_in_tx(task_id, _claim_marker(started))

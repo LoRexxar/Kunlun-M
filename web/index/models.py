@@ -508,6 +508,7 @@ def update_and_new_vendor_vuln(vendor, vuln):
 
 
 class ScanTask(models.Model):
+    current_publication_id = models.CharField(max_length=32, null=True)
     project_id = models.IntegerField(default=0)
     task_name = models.CharField(max_length=200)
     target_path = models.CharField(max_length=300)
@@ -2420,6 +2421,7 @@ class AiConfig(models.Model):
         super().save(*args, **kwargs)
 
 class TaskInputManifest(models.Model):
+    graph_plan = models.TextField(null=True)
     """逐次执行的不可变输入。历史任务不回填，发布指针由后续阶段负责。"""
     id = models.AutoField(primary_key=True)
     task_id = models.IntegerField()
@@ -2428,6 +2430,23 @@ class TaskInputManifest(models.Model):
     plan_digest = models.CharField(max_length=64)
     document = models.TextField()
     receipt = models.TextField(null=True)
+
+    class Meta:
+        unique_together = (('task_id', 'execution_attempt'),)
+
+
+class TaskPublication(models.Model):
+    """成功事务内登记的不可变版本及当次明细。"""
+    publication_id = models.CharField(max_length=32, primary_key=True)
+    task_id = models.IntegerField(db_index=True)
+    execution_attempt = models.CharField(max_length=64)
+    manifest_id = models.CharField(max_length=64)
+    plan_digest = models.CharField(max_length=64)
+    directory = models.TextField()
+    index_digest = models.CharField(max_length=64)
+    evidence = models.TextField()
+    evidence_digest = models.CharField(max_length=64)
+    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         unique_together = (('task_id', 'execution_attempt'),)

@@ -1,4 +1,4 @@
-﻿"""单次构建持有原始快照与解析记录。仅在内存中使用。"""
+"""单次构建持有原始快照与解析记录。仅在内存中使用。"""
 from __future__ import annotations
 
 import ast
@@ -267,6 +267,7 @@ class ParseContext:
         self.close()
 
     def close(self):
+        self.publication = None
         self._manifest = self.manifest_id = self._frozen_names = None
         self._paths.clear()
         self._canonical.clear()

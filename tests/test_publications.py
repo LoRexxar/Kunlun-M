@@ -42,7 +42,7 @@ class PublicationTests(TestCase):
         self.ctx = ParseContext(self.target)
         self.addCleanup(self.ctx.close)
         self.digest = pipeline.scan_input_digest(self.target, self.files, self.ctx)
-        self.doc = register_input(self.pk, self.task.project_id, self.ctx, self.files)
+        self.doc = register_input(self.pk, self.task.project_id, self.ctx, self.files, graph_protocol=True)
         self.parts = []
 
     def part(self, lang):

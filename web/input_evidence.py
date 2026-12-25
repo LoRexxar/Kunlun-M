@@ -8,7 +8,7 @@ from web.index.models import TaskInputManifest, TaskWriteBatch, current_executio
 from web.write_batches import BatchConflict, lock_task, graph_batch_key
 
 
-def register_input(pk, project, context, files, derived=None):
+def register_input(pk, project, context, files, derived=None, *, graph_protocol=False):
     pk = int(pk)
     attempt = current_execution_attempt(pk)
     if not attempt:
@@ -30,6 +30,11 @@ def register_input(pk, project, context, files, derived=None):
                           document=json.dumps(doc, ensure_ascii=False, sort_keys=True)))
         if row.manifest_id != doc['manifest_id'] or json.loads(row.document) != doc:
             raise BatchConflict('本次输入清单已冻结')
+        if graph_protocol:
+            from web.graph_publication import activate
+            activate(row, task, context, files)
+        elif row.graph_plan:
+            raise BatchConflict('执行已启用图发布协议')
     context.bind_input(doc)
     return row
 
@@ -77,7 +82,15 @@ def record_receipt(row, receipt, target, positions=()):
             raise BatchConflict('回执内容已变化')
 
 
-def comparison_task(task_id):
+def comparison_task(task_id, publication_id=None):
+    from web.graph_publication import current, snapshot
+    version = current(task_id, publication_id)
+    if version:
+        return snapshot(version)
+    return staged_task(task_id)
+
+
+def staged_task(task_id):
     """从已结算的执行、暂存映射与已交付文件声明生成离线核账输入。"""
     from tools.input_manifest import alias_index, location, fingerprint
     from tools.receipt_evidence import seal, HEADER, origins, language_key

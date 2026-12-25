@@ -369,7 +369,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                 fields = ast_object.pre_result.get(path, {})
                 origin = fields.get('source_class') or fields.get('source_jar')
                 derived[path] = dict(step='cfr', source=origin)
-            manifest = register_input(task_id, project_id, ast_object.parse_context, files, derived)
+            manifest = register_input(task_id, project_id, ast_object.parse_context, files, derived, graph_protocol=True)
 
         shards = []
         for _si, _sl in enumerate(_scan_langs, 1):

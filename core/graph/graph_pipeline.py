@@ -222,6 +222,10 @@ def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
     from core.graph.graph_io import AstGraphIO
     from core.graph.sqlite_index import ScanRecord
 
+    from django.apps import apps
+    if apps.ready:
+        from web.graph_publication import guard_standalone
+        guard_standalone(scan_id)
     # 写完独立图文件后再发布索引，并发读取者可继续读取上一版。
     directory = tempfile.mkdtemp(prefix="part-", dir=ensure_scan_dir(scan_id))
     meta = AstGraphIO(directory).save(graph)
@@ -464,7 +468,15 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     from core.graph.graph_builder import AstGraphBuilder, GraphStructureError
 
     # 未指定 db_path 但有 scan_id → 使用 workspace 共享 DB
-    if db_path is None and scan_id:
+    managed = getattr(parse_context, 'publication', None)
+    if scan_id and not managed:
+        from django.apps import apps
+        if apps.ready:
+            from web.graph_publication import guard_standalone
+            guard_standalone(scan_id)
+    if managed:
+        db_path = None
+    elif db_path is None and scan_id:
         from core.graph.workspace import get_workspace_db
         db_path = get_workspace_db()
 
@@ -852,6 +864,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             io.save(graph)
             logger.info("[GraphPipeline] Graph saved to %s", io.graph_path)
         except Exception as e:
+            if managed:
+                raise
             logger.warning("[GraphPipeline] Failed to save graph: %s", e)
 
     if db_path and processed_count > 0:
@@ -929,7 +943,11 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 input_digest = actual
             elif input_digest is None and files:
                 input_digest = scan_input_digest(scan_target, files)
-            save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
+            if managed:
+                from web.graph_publication import stage
+                stage(parse_context, scan_id, _language_scope(scan_languages), graph, input_digest)
+            else:
+                save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
         except Exception as e:
             logger.warning("[GraphPipeline] Failed to save graph: %s", e)
 

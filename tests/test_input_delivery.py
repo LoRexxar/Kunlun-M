@@ -362,6 +362,8 @@ class DeliveryTests(TestCase):
         def scan(target_directory, a_sid, s_sid, language, files, parse_context, **kwargs):
             item = VulnerabilityResult.from_match((str(path), 1, 'title'), '42', 'python')
             sources = parse_context.source_index(files)
+            graph_pipeline.build_ast_graph(files=files, language=language, target_directory=target_directory,
+                                           scan_id=a_sid, parse_context=parse_context)
             path.write_text('another(8)')
             persist_results(a_sid, target_directory, [item], None, source_files=files, sources=sources,
                             batch_key=graph_batch_key(language), vertices={item: 4})

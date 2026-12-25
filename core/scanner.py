@@ -1016,7 +1016,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
         else:
             try:
-                cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
+                if getattr(context, 'publication', None):
+                    from web.graph_publication import cached
+                    cached_graph, cache_info = cached(context, languages[0], input_digest)
+                else:
+                    cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
                 graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
                 if graph is not None:
                     graph_source = 'cache'
@@ -1025,8 +1029,12 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
             if graph is not None and a_sid:
                 try:
-                    save_scan_graph(graph, a_sid, target_directory, language, input_digest,
-                                    cache_info["file_count"])
+                    if getattr(context, 'publication', None):
+                        from web.graph_publication import stage
+                        stage(context, a_sid, languages[0], graph, input_digest, cache_info)
+                    else:
+                        save_scan_graph(graph, a_sid, target_directory, language, input_digest,
+                                        cache_info["file_count"])
                 except Exception as e:
                     logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
 
