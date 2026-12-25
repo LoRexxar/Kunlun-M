@@ -744,6 +744,44 @@ class PublicationTests(TestCase):
     def test_partly_skipped(self):
         self.check_skipped(['jquery.py', 'book.py'])
 
+    def test_imported_reviews(self):
+        from core import import_export as ie
+        from web.index.models import ScanResultTask, ArchivedPublication
+        from web.review_service import review_results
+        from web.task_results import read_task, task_rows, task_row
+        for lang in ('php', 'python'):
+            self.part(lang, result=True)
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        original = ScanResultTask.objects.filter(scan_project_id=self.task.project_id)
+        self.assertEqual(len(review_results(original, 'fp', actor='源审', notes='源批注', mode='page')), 2)
+        with patch.object(ie, 'WORKSPACE_ROOT', workspace.WORKSPACE_ROOT):
+            path = ie.export_project(self.task.project_id, self.target)
+            pid = ie.import_project(path)['new_project_id']
+        task = ScanTask.objects.get(project_id=pid)
+        history = ArchivedPublication.objects.get(task=task)
+        before = history.payload, history.checksum
+        local = ScanResultTask.objects.filter(scan_project_id=pid)
+        fields = ('verification_status', 'verified_at', 'verified_by', 'verification_notes')
+        for verdict in ('tp', 'fp', ''):
+            self.assertEqual(len(review_results(local, verdict, actor='本地审', notes='本地批注', mode='page')), 2)
+            for args in ({}, dict(publication_id=history.source_id)):
+                selected = read_task(self.request(**args), task.pk)
+                rows = task_rows(selected)
+                self.assertEqual(len(rows), 2)
+                for row in rows:
+                    self.assertEqual(row, task_row(selected, row['id']))
+                    expected = local.values(*fields).get(pk=row['id']) if verdict else dict(zip(fields, ('', None, '', '')))
+                    self.assertEqual({k:row[k] for k in fields}, expected)
+                    self.assertIsNone(row['reviewed_after_publication'])
+                with self.assertNumQueries(1):
+                    self.assertEqual(task_rows(selected), rows)
+            history.refresh_from_db()
+            self.assertEqual((history.payload, history.checksum), before)
+            self.assertEqual(original.filter(verification_notes='源批注').count(), 2)
+        task.refresh_from_db()
+        self.assertIsNone(task.current_publication_id)
+
     def test_archive(self):
         import json
         import tarfile
