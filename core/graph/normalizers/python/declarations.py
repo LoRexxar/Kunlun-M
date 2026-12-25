@@ -76,8 +76,15 @@ class _Writes(ast.NodeVisitor):
         self.counts = Counter()
         self.globals = set()
         self.nonlocals = set()
+        self.generator = False
         for stmt in statements:
             self.visit(stmt)
+
+    def visit_Yield(self, node):
+        self.generator = True
+        self.generic_visit(node)
+
+    visit_YieldFrom = visit_Yield
 
     def visit_Global(self, node):
         self.globals.update(node.names)
@@ -147,6 +154,21 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.defaults = defaults
             self.closure = closure
 
+    def identity_function(node):
+        # 只承认单个位置参数直接原样返回，不把有副作用的包装器当作恒等函数。
+        args = node.args
+        params = args.posonlyargs + args.args
+        if len(params) != 1 or args.vararg or args.kwarg or args.kwonlyargs:
+            return False
+        if isinstance(node, ast.Lambda):
+            expr = node.body
+        elif (isinstance(node, ast.FunctionDef) and len(node.body) == 1
+              and isinstance(node.body[0], ast.Return)):
+            expr = node.body[0].value
+        else:
+            return False
+        return isinstance(expr, ast.Name) and expr.id == params[0].arg
+
     def reusable(value):
         # 仅复用不携带本次调用新身份的抽象值。函数、实例、绑定方法
         # 以及包含这些对象的出口必须各自保留捕获环境。
@@ -171,6 +193,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.results = {}
             self.replaying = False
             self.returned = []
+            self.exits = []
             self.external = set()
             # 名字只在所属的词法帧中唯一。分支沿用帧身份，调用创建新帧。
             self.module = self
@@ -184,6 +207,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             child.private = self.private.copy()
             child.replaying = self.replaying
             child.returned = self.returned
+            child.exits = self.exits
             child.external = self.external
             child.module = self.module
             child.owners = self.owners
@@ -226,7 +250,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, (ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
+            if isinstance(expr, (ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -266,9 +290,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if node.value is not None:
                 self.visit(node.value)
             self.returned.append(self.kind(node.value))
+            self.exits.append(self.cells.copy())
 
         def apply_effects(self, callee, args=(), named=None):
             nonlocal cycles
+            if callee == 'identity' and len(args) == 1 and not named:
+                return args[0]
             if callee in descriptors and len(args) == 1:
                 return (callee, args[0])
             if isinstance(callee, frozenset):
@@ -295,6 +322,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 return 'unknown'
             node = callee.node
             writes = effects[node]
+            if writes.generator or isinstance(node, ast.AsyncFunctionDef):
+                # 调用只创建延迟对象，尚未运行函数体。
+                return 'unknown'
             params = [*node.args.posonlyargs, *node.args.args]
             local = set(writes.counts) - writes.globals - writes.nonlocals
             local.update(a.arg for a in (*params, *node.args.kwonlyargs))
@@ -335,15 +365,29 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             try:
                 if frame.body(node.body):
                     frame.returned.append('unknown')
+                    frame.exits.append(frame.cells)
                 changed = frame.invalidated
                 self.invalidate(changed)
-                self.collect([frame])
+                # 显式返回和自然结束均为正常出口。缺写的出口保留调用前值。
+                # 仅传播外部槽位及闭包可能捕获的局部槽位。
+                updates = {}
+                for slot in set().union(*frame.exits):
+                    old = self.read_cell(slot)
+                    new = merge(exit_.get(slot, old) for exit_ in frame.exits)
+                    if new != old:
+                        if cycles != before:
+                            new = 'unknown'
+                        self.write_cell(slot, new)
+                        updates[slot] = new
                 value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
                 if (cycles == before and reusable(value)
-                        and all(owner is not frame and reusable(new)
-                                for (owner, _), new in frame.changed.items())):
-                    summaries[key] = value, changed, frame.changed
+                        and all(owner is not frame and (reusable(new) or
+                            # 写回只记录已有类声明及类别，不缓存新实例或其成员。
+                            isinstance(new, tuple) and new[0] in ('class', 'instance')
+                            and ('class', new[1]) in env.values())
+                                for (owner, _), new in updates.items())):
+                    summaries[key] = value, changed, updates
                 return value
             finally:
                 active.remove(node)
@@ -353,6 +397,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.visit(first.iter)
             free = self.free()
             kinds = self.iter_kinds(first.iter)
+            if isinstance(first.iter, (ast.List, ast.Tuple, ast.Set)) and not first.iter.elts:
+                return
             if isinstance(node, ast.GeneratorExp):
                 # 首个可迭代对象已经求值，其余自由变量要等外围写入收集完毕。
                 self.deferred.append((node, free.names.copy(), kinds))
@@ -365,7 +411,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 local = free.fork()
                 local.comprehension(node, kinds)
                 self.invalidate(local.invalidated)
-                self.collect([local], optional=False)
+                certain = (len(node.generators) == 1 and not first.ifs and not first.is_async
+                           and isinstance(first.iter, (ast.List, ast.Tuple, ast.Set))
+                           and any(not isinstance(item, ast.Starred) for item in first.iter.elts))
+                self.collect([local], optional=not certain)
             self.invalidate(set(_Writes([node]).counts))
 
         def iter_kinds(self, expr):
@@ -379,6 +428,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             writes = _Writes(expressions)
             preview = self.fork()
             preview.replaying = True
+            preview.exits, preview.returned = [], []
             preview.body(expressions)
             self.invalidate(preview.invalidated | set(writes.counts))
             self.collect([preview], optional=True)
@@ -444,8 +494,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def visit_FunctionDef(self, node):
             values = self.decorators(node)
             if not self.replaying and methods is not None and values:
-                kind = values[0] if len(values) == 1 else None
-                methods[node] = kind if kind in descriptors else 'unknown'
+                wrappers = [value for value in values if value != 'identity'
+                            and not (isinstance(value, Function) and identity_function(value.node))]
+                kind = wrappers[0] if len(wrappers) == 1 else None
+                methods[node] = ('instance' if not wrappers else
+                                 kind if kind in descriptors else 'unknown')
             defaults = self.defaults(node.args)
             if node not in effects:
                 effects[node] = _Writes(node.body)
@@ -465,14 +518,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         def visit_Lambda(self, node):
             self.defaults(node.args)
+            if identity_function(node):
+                self.results[node] = 'identity'
             self.deferred.append(node)
 
         def bind(self, name, value):
             slot = self.owners.get(name, self.module), name
             if name in self.external:
-                # 跨作用域的接收者赋值不据此证明绑定方式；回调仍按对象传递。
-                self.write_cell(slot, 'unknown' if isinstance(value, tuple)
-                                and value[0] in ('class', 'instance') else value)
+                self.write_cell(slot, value)
             elif name not in self.private:
                 if slot in self.cells or slot[0] is not self:
                     # 分支内赋值要在汇合之前就能被其他词法帧读取。
@@ -575,8 +628,8 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             exits, branches = [], []
             for arm in (stmt.body, stmt.orelse):
                 child = self.fork()
-                branches.append(child)
                 if child.body(arm):
+                    branches.append(child)
                     exits.append(child.names)
                 self.invalidated.update(child.invalidated)
             self.collect(branches)
@@ -598,6 +651,10 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     # 并独立保留段内的直接赋值，不传播到其他出口。
                     if isinstance(stmt, (ast.For, ast.AsyncFor)):
                         self.visit(stmt.iter)
+                        if isinstance(stmt.iter, (ast.List, ast.Tuple, ast.Set)) and not stmt.iter.elts:
+                            if not self.body(stmt.orelse):
+                                return False
+                            continue
                         kinds = self.iter_kinds(stmt.iter)
                         self.backedge(stmt.body)
                     elif isinstance(stmt, ast.While):

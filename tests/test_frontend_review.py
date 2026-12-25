@@ -111,7 +111,7 @@ def bindings(g):
     ('import builtins', 'builtins.staticmethod', 'staticmethod'),
     ('import builtins as b', 'b.classmethod', 'classmethod'),
     ('from builtins import classmethod as pick', 'pick', 'classmethod'),
-    ('def staticmethod(f): return f', 'staticmethod', 'unknown'),
+    ('def staticmethod(f): return f', 'staticmethod', 'instance'),
     ('from builtins import staticmethod as fixed\nfixed = wrap', 'fixed', 'unknown'),
     ('import builtins as b\nb = obj', 'b.classmethod', 'unknown'),
     ('', 'wrap\n @staticmethod', 'unknown'), ('', 'custom', 'unknown')])
@@ -123,6 +123,8 @@ def test_decorators(tmp_path, access, imports, decorator, kind):
     assert actual == kind
     if kind == 'unknown':
         assert rows == [('unknown', {})] and not edges
+    elif kind == 'instance' and access == 'Book()':
+        assert rows == [('bound', {0: 'qty'})] and edges == [('23', 'qty')]
     else:
         assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
 
@@ -146,13 +148,17 @@ def test_scope(tmp_path, expr):
         assert ('32', 'title') in edges
 
 
-@pytest.mark.parametrize('body', [
-    'def take():\n global R\n R=Book()\ntake()\nR.show(31)',
-    'def outer():\n R=Book\n def take():\n  nonlocal R\n  R=Book()\n take()\n R.show(31)\nouter()',
-    'flag and (R:=Book())\nR.show(31)'])
-def test_rebound(tmp_path, body):
+@pytest.mark.parametrize('body,definite', [
+    ('def take():\n global R\n R=Book()\ntake()\nR.show(31)', True),
+    ('def outer():\n R=Book\n def take():\n  nonlocal R\n  R=Book()\n take()\n R.show(31)\nouter()', True),
+    ('flag and (R:=Book())\nR.show(31)', False)])
+def test_rebound(tmp_path, body, definite):
     g, _, _ = build(tmp_path, BOOK + body)
     _, rows, edges = bindings(g)
+    if definite:
+        assert rows == [('bound', {0: 'title'})] and edges == [('31', 'title')]
+        assert g.vs.select(label='operator', name='show')[0]['receiver_kind'] == 'instance'
+        return
     assert rows == [('unknown', {})] and not edges
     assert g.vs.select(label='operator', name='show')[0]['receiver_kind'] == 'unknown'
 
@@ -258,7 +264,7 @@ def test_ownership(tmp_path, fault):
 def test_indirect_writes(tmp_path, body):
     g, _, _ = build(tmp_path, BOOK + body)
     _, rows, edges = bindings(g)
-    assert rows == [('unknown', {})] and not edges
+    assert rows == [('bound', {0: 'title'})] and edges == [('31', 'title')]
 
 
 def test_unknown_key(tmp_path):
@@ -322,24 +328,24 @@ def test_effect_descriptor(tmp_path, descriptor, write):
     exec(text, ns)
     assert ns['answer'] == 23
     g, _, _ = build(tmp_path, text)
-    assert bindings(g) == (('unknown', [('unknown', {})], []) if shadow else
-                           (descriptor, [('bound', {0: 'title'})], [('23', 'title')]))
+    assert bindings(g) == ('instance' if shadow else descriptor,
+                           [('bound', {0: 'title'})], [('23', 'title')])
 
 
 @pytest.mark.parametrize('body,known', [
-    ('[take() for i in [1]]\nanswer=R.show(31)', False),
-    ('class Setup:\n x=take()\nanswer=R.show(31)', False),
+    ('[take() for i in [1]]\nanswer=R.show(31)', True),
+    ('class Setup:\n x=take()\nanswer=R.show(31)', True),
     ('for i in [1]: take()\nanswer=R.show(31)', False),
-    ('def runner(x=take()): pass\nanswer=R.show(31)', False),
-    ('runner=lambda *,x=take():x\nanswer=R.show(31)', False),
-    ('if True: take()\nanswer=R.show(31)', False),
+    ('def runner(x=take()): pass\nanswer=R.show(31)', True),
+    ('runner=lambda *,x=take():x\nanswer=R.show(31)', True),
+    ('if True: take()\nanswer=R.show(31)', True),
     ('series=(R.show(31) for i in [1])\nR=Book()\nanswer=next(series)', False),
     ('series=(R.show(31) for i in [1])\ntake()\nanswer=next(series)', False),
     ('R=Book()\nclass Index:\n R=Book\n xs=[R.show(31) for i in [1]]\nanswer=Index.xs[0]', True),
     ('class Index:\n R=Book()\n xs=[i.show(31) for i in [R]]\nanswer=Index.xs[0]', True),
     ('S=Book()\nseries=(S.show(31) for i in [1])\ntake()\nanswer=next(series)', True),
     ('def outer():\n R=Book\n def change():\n  nonlocal R\n  R=Book()\n'
-     ' [change() for _ in [1]]\n return R.show(31)\nanswer=outer()', False),
+     ' [change() for _ in [1]]\n return R.show(31)\nanswer=outer()', True),
 ])
 def test_effect_receiver(tmp_path, body, known):
     text = BOOK + 'def take():\n global R\n R=Book()\n' + body
@@ -445,8 +451,8 @@ def test_applied_decorator(tmp_path, definition, action):
         assert rows == [('bound', {0: 'self', 1: 'title'})]
         assert sorted(edges) == [('41', 'title'), ('Book', 'self')]
     else:
-        assert method == ('unknown' if action == 'replace' else 'instance')
-        assert rows == [('unknown', {})] and not edges
+        assert method == 'instance'
+        assert rows == [('bound', {0: 'title'})] and edges == [(str(ns['answer']), 'title')]
 
 
 @pytest.mark.parametrize('body,exact', [
@@ -459,8 +465,8 @@ def test_applied_decorator(tmp_path, definition, action):
     ('for i in [0,1]:\n R=Book()\n answer=R.show(31)\n take()', True),
     ('answer=[R.show(31) for R in [Book(),Book()] if not take()][1]', True),
     ('S=Book()\nanswer=[S.show(31) if i else take() for i in [0,1]][1]', True),
-    ('class Shelf:\n if True:take()\nanswer=R.show(31)', False),
-    ('class Shelf:\n R=Book\n take()\n xs=[R.show(31) for i in [1]]\nanswer=Shelf.xs[0]', False),
+    ('class Shelf:\n if True:take()\nanswer=R.show(31)', True),
+    ('class Shelf:\n R=Book\n take()\n xs=[R.show(31) for i in [1]]\nanswer=Shelf.xs[0]', True),
 ])
 def test_repeated_effects(tmp_path, body, exact):
     ns = {}
@@ -609,30 +615,32 @@ def test_decorated_identity(tmp_path, mode):
     assert ns['answer'] == 23
     method, rows, edges = bindings(build(tmp_path, text)[0])
     if mode in ('local', 'factory', 'object'):
-        assert (method, rows, edges) == ('unknown', [('unknown', {})], [])
+        assert (method, rows, edges) == ('instance', [('bound', {0: 'title'})], [('23', 'title')])
     else:
         assert rows == [('bound', {0: 'title'})] and edges == [('23', 'title')]
 
 
-@pytest.mark.parametrize('body,stable', [
-    ('def go():\n change=take\n change()\ngo()\nanswer=R.show(31)', False),
-    ('def go(f):f()\ngo(take)\nanswer=R.show(31)', False),
-    ('def go(f):f()\ngo(f=take)\nanswer=R.show(31)', False),
-    ('class Tools:\n def change(self):take()\nTools().change()\nanswer=R.show(31)', False),
-    ('for i in [0,1]:\n if i:answer=R.show(31)\n change=take\n change()', False),
-    ('answer=[R.show(31) if i else (R:=Book()) for i in [0,1]][1]', False),
-    ('answer=[(R:=Book()) if not i else R.show(31) for i in [0,1]][1]', False),
+@pytest.mark.parametrize('body,expected', [
+    ('def go():\n change=take\n change()\ngo()\nanswer=R.show(31)', 'instance'),
+    ('def go(f):f()\ngo(take)\nanswer=R.show(31)', 'instance'),
+    ('def go(f):f()\ngo(f=take)\nanswer=R.show(31)', 'instance'),
+    ('class Tools:\n def change(self):take()\nTools().change()\nanswer=R.show(31)', 'instance'),
+    ('for i in [0,1]:\n if i:answer=R.show(31)\n change=take\n change()', 'unknown'),
+    ('answer=[R.show(31) if i else (R:=Book()) for i in [0,1]][1]', 'unknown'),
+    ('answer=[(R:=Book()) if not i else R.show(31) for i in [0,1]][1]', 'unknown'),
     ('def outer():\n R=Book\n def change():\n  nonlocal R\n  R=Book()\n'
-     ' def inner():\n  edit=change\n  edit()\n inner()\n return R.show(31)\nanswer=outer()', False),
-    ('def go():\n change=take\n return 1\ngo()\nanswer=R.show(Book(),31)', True),
-    ('def go(f):f()\ndef edit():\n global Z\n Z=Book()\ngo(edit)\nanswer=R.show(Book(),31)', True),
-    ('answer=R.show(Book(),31)\nchange=take\nchange()', True)])
-def test_indirect_effects(tmp_path, body, stable):
+     ' def inner():\n  edit=change\n  edit()\n inner()\n return R.show(31)\nanswer=outer()', 'instance'),
+    ('def go():\n change=take\n return 1\ngo()\nanswer=R.show(Book(),31)', 'class'),
+    ('def go(f):f()\ndef edit():\n global Z\n Z=Book()\ngo(edit)\nanswer=R.show(Book(),31)', 'class'),
+    ('answer=R.show(Book(),31)\nchange=take\nchange()', 'class')])
+def test_indirect_effects(tmp_path, body, expected):
     ns = {}
     exec(WRITER + body, ns)
     assert ns['answer'] == 31
     _, rows, edges = bindings(build(tmp_path, WRITER + body)[0])
-    if stable:
+    if expected == 'instance':
+        assert rows == [('bound', {0: 'title'})] and edges == [('31', 'title')]
+    elif expected == 'class':
         assert rows == [('bound', {0: 'self', 1: 'title'})]
         assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
     else:
@@ -726,24 +734,24 @@ def test_unverified_legacy_source(tmp_path):
 
 
 _CALLBACKS = [
-    'def run(flag):\n fn=take if flag else noop\n fn()\nrun(True)',
-    'def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(bool(1))',
-    'def choose(flag):\n if flag:return take\n return noop\nchoose(bool(1))()',
-    'class Tools:\n @classmethod\n def edit(cls):take()\n @staticmethod\n def start():Tools.edit()\nTools().start()',
-    'def run():\n fn:object=take\n fn()\nrun()',
-    'def run():\n (fn:=take)()\nrun()',
-    'def run(fn=take):fn()\ntake=noop\nrun()',
-    'def run(*, fn=take):fn()\nrun()',
-    'class Tools:\n def edit(x):take()\n def start(x):x.edit()\nTools().start()',
-    'def factory(fn):\n def act():fn()\n return act\na=factory(take)\nb=factory(noop)\na()',
-    'def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(True)',
+    ('def run(flag):\n fn=take if flag else noop\n fn()\nrun(True)', True),
+    ('def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(bool(1))', False),
+    ('def choose(flag):\n if flag:return take\n return noop\nchoose(bool(1))()', False),
+    ('class Tools:\n @classmethod\n def edit(cls):take()\n @staticmethod\n def start():Tools.edit()\nTools().start()', True),
+    ('def run():\n fn:object=take\n fn()\nrun()', True),
+    ('def run():\n (fn:=take)()\nrun()', True),
+    ('def run(fn=take):fn()\ntake=noop\nrun()', True),
+    ('def run(*, fn=take):fn()\nrun()', True),
+    ('class Tools:\n def edit(x):take()\n def start(x):x.edit()\nTools().start()', True),
+    ('def factory(fn):\n def act():fn()\n return act\na=factory(take)\nb=factory(noop)\na()', True),
+    ('def run(flag):\n if flag:fn=take\n else:fn=noop\n fn()\nrun(True)', True),
 ]
 
 
-@pytest.mark.parametrize('action', _CALLBACKS + [
-    'def factory(fn):\n def act(x):fn()\n return act\n@factory(take)\n@factory(noop)\ndef tag():pass'])
+@pytest.mark.parametrize('action,definite', _CALLBACKS + [
+    ('def factory(fn):\n def act(x):fn()\n return act\n@factory(take)\n@factory(noop)\ndef tag():pass', True)])
 @pytest.mark.parametrize('decorated', [False, True])
-def test_callback_effect(tmp_path, action, decorated):
+def test_callback_effect(tmp_path, action, definite, decorated):
     prefix = 'def noop():pass\n'
     if decorated:
         prefix += ('from builtins import staticmethod as fixed\ndef take():\n global fixed\n fixed=lambda f:f\n')
@@ -755,9 +763,15 @@ def test_callback_effect(tmp_path, action, decorated):
     assert ns['answer'] == (23 if decorated else 31)
     graph = build(tmp_path, text)[0]
     method, rows, edges = bindings(graph)
-    assert method == ('unknown' if decorated else 'instance')
-    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == ('instance' if decorated else 'unknown')
-    assert rows == [('unknown', {})] and edges == []
+    # bool(1) 的调用对象未证明，两个可达分支的写回不同。
+    if not definite:
+        assert method == ('unknown' if decorated else 'instance')
+        assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == ('instance' if decorated else 'unknown')
+        assert rows == [('unknown', {})] and edges == []
+        return
+    assert method == 'instance'
+    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == 'instance'
+    assert rows == [('bound', {0: 'title'})] and edges == [(str(ns['answer']), 'title')]
 
 
 @pytest.mark.parametrize('action', [
@@ -806,7 +820,7 @@ def test_callback_replay_count(write, tail):
             result = decl.receiver_kinds(tree)
         finally:
             sys.setprofile(previous)
-        assert result[tree.body[-1].value] == ('unknown' if write else 'class')
+        assert result[tree.body[-1].value] == ('instance' if write else 'class')
         counts.append(count)
     assert 0 < counts[1] < min(1000, 2 * counts[0]), counts
 
@@ -823,32 +837,32 @@ _SET = ('def make(fn):\n def change(new):\n  nonlocal fn\n  fn=new\n'
         ' def click():fn()\n')
 
 
-@pytest.mark.parametrize('body,changed', [
-    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=take\n invoke(click)\nouter(noop)', True),
-    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=noop\n invoke(click)\nouter(noop)', False),
-    ('def inner():edit()\nedit=noop\nif bool(1):\n edit=take\n inner()', True),
-    ('def inner():edit()\nedit=take\nif bool(1):\n edit=noop\n inner()', False),
-    ('def inner():edit()\ndef wrap(edit):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True),
-    ('def inner():edit()\ndef wrap(other):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True),
-    ('def run(R):take()\nrun(1)', True),
-    ('def run(shelf):take()\nrun(1)', True),
-    ('def inner():take()\ndef outer():\n take=noop\n inner()\nouter()', True),
-    ('def inner():noop()\ndef outer():\n noop=take\n inner()\nouter()', False),
-    ('def inner():edit()\nedit=noop\ndef outer():\n edit=take\n inner()\nedit=take\nouter()', True),
-    ('def run(flag):flag and take()\nrun(False)', False),
-    ('def run(flag):flag or take()\nrun(True)', False),
-    ('def run(flag):flag or take()\nrun(False)', True),
-    ('def run(flag):flag and take()\nrun(True)', True),
-    ('def run(flag):flag and take()\nrun(bool(1))', True),
-    ('def test():\n take()\n return False\ntest() and noop()', True),
-    (_SET + ' change(take)\n return click\nmake(noop)()', True),
-    (_SET + ' change(noop)\n return click\nmake(take)()', False),
-    (_SET + ' click()\n change(take)\n click()\nmake(noop)', True),
-    (_SET + ' change(noop)\n click()\n change(take)\n change(noop)\n click()\nmake(take)', False),
-    (_SET + ' if bool(1):change(take)\n return click\nmake(noop)()', True),
-    (_SET + ' change(fn)\n return click\nfirst=make(noop)\nsecond=make(take)\nfirst()', False),
+@pytest.mark.parametrize('body,changed,definite', [
+    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=take\n invoke(click)\nouter(noop)', True, True),
+    ('def invoke(cb):cb()\ndef outer(fn):\n def click():fn()\n invoke(click)\n fn=noop\n invoke(click)\nouter(noop)', False, True),
+    ('def inner():edit()\nedit=noop\nif bool(1):\n edit=take\n inner()', True, False),
+    ('def inner():edit()\nedit=take\nif bool(1):\n edit=noop\n inner()', False, True),
+    ('def inner():edit()\ndef wrap(edit):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True, True),
+    ('def inner():edit()\ndef wrap(other):inner()\nedit=noop\nwrap(noop)\nedit=take\nwrap(noop)', True, True),
+    ('def run(R):take()\nrun(1)', True, True),
+    ('def run(shelf):take()\nrun(1)', True, True),
+    ('def inner():take()\ndef outer():\n take=noop\n inner()\nouter()', True, True),
+    ('def inner():noop()\ndef outer():\n noop=take\n inner()\nouter()', False, True),
+    ('def inner():edit()\nedit=noop\ndef outer():\n edit=take\n inner()\nedit=take\nouter()', True, True),
+    ('def run(flag):flag and take()\nrun(False)', False, True),
+    ('def run(flag):flag or take()\nrun(True)', False, True),
+    ('def run(flag):flag or take()\nrun(False)', True, True),
+    ('def run(flag):flag and take()\nrun(True)', True, True),
+    ('def run(flag):flag and take()\nrun(bool(1))', True, False),
+    ('def test():\n take()\n return False\ntest() and noop()', True, True),
+    (_SET + ' change(take)\n return click\nmake(noop)()', True, True),
+    (_SET + ' change(noop)\n return click\nmake(take)()', False, True),
+    (_SET + ' click()\n change(take)\n click()\nmake(noop)', True, True),
+    (_SET + ' change(noop)\n click()\n change(take)\n change(noop)\n click()\nmake(take)', False, True),
+    (_SET + ' if bool(1):change(take)\n return click\nmake(noop)()', True, False),
+    (_SET + ' change(fn)\n return click\nfirst=make(noop)\nsecond=make(take)\nfirst()', False, True),
 ])
-def test_lexical_owner(tmp_path, body, changed):
+def test_lexical_owner(tmp_path, body, changed, definite):
     call = 'R.show(31)' if changed else 'R.show(Book(),31)'
     text = WRITER + 'def noop():pass\n' + body + '\nanswer=' + call
     ns = {}
@@ -858,7 +872,9 @@ def test_lexical_owner(tmp_path, body, changed):
     method, rows, edges = bindings(graph)
     call, = graph.vs.select(label='operator', name='show')
     assert method == 'instance'
-    if changed:
+    if changed and definite:
+        assert (call['receiver_kind'], rows, edges) == ('instance', [('bound', {0: 'title'})], [('31', 'title')])
+    elif changed:
         assert (call['receiver_kind'], rows, edges) == ('unknown', [('unknown', {})], [])
     else:
         assert (call['receiver_kind'], rows, sorted(edges)) == (
@@ -872,8 +888,8 @@ def test_lexical_local_after_global(tmp_path):
     exec(text, ns)
     assert ns['answer'] == (42, 31)
     method, rows, edges = bindings(build(tmp_path, text)[0])
-    assert rows == [('bound', {0: 'self', 1: 'title'}), ('unknown', {})]
-    assert sorted(edges) == [('42', 'title'), ('Book', 'self')]
+    assert rows == [('bound', {0: 'self', 1: 'title'}), ('bound', {0: 'title'})]
+    assert sorted(edges) == [('31', 'title'), ('42', 'title'), ('Book', 'self')]
 
 
 @pytest.mark.parametrize('change', [True, False])
@@ -887,7 +903,7 @@ def test_lexical_decorator(tmp_path, change):
     exec(text, ns)
     assert ns['answer'] == 23
     assert bindings(build(tmp_path, text)[0]) == (
-        ('unknown', [('unknown', {})], []) if change else
+        ('instance', [('bound', {0: 'title'})], [('23', 'title')]) if change else
         ('staticmethod', [('bound', {0: 'title'})], [('23', 'title')]))
 
 
@@ -902,7 +918,7 @@ def test_distinct_returned_callback(tmp_path, which):
     assert ns['answer'] == 31
     _, rows, edges = bindings(build(tmp_path, text)[0])
     if which == 'a':
-        assert rows == [('unknown', {})] and not edges
+        assert rows == [('bound', {0: 'title'})] and edges == [('31', 'title')]
     else:
         assert rows == [('bound', {0: 'self', 1: 'title'})]
         assert sorted(edges) == [('31', 'title'), ('Book', 'self')]
