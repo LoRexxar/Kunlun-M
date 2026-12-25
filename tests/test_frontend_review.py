@@ -941,7 +941,7 @@ def test_identity_proof(tmp_path, identity, expected):
 def test_receiver_exit_proof(tmp_path, body, expected):
     text = WRITER + 'def noop():pass\n' + body
     graph = build(tmp_path, text + ('\nR.show(Book(),47)' if expected == 'class' else '\nR.show(47)'))[0]
-    assert graph.vs.find(label='operator', name='show')['receiver_kind'] == expected
+    assert graph.vs.select(label='operator', name='show')[0]['receiver_kind'] == expected
     method, rows, edges = bindings(graph)
     assert method == 'instance'
     if expected == 'unknown':
