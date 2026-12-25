@@ -115,12 +115,17 @@ def cached(context, language, digest):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
     candidates = TaskPublication.objects.filter(
-        task_id__in=ScanTask.objects.filter(project_id=project).values('id')).order_by('-created_at')
+        task_id__in=ScanTask.objects.filter(project_id=project).values('id')).defer('evidence').order_by('-created_at')
+    dependency = None
     for version in candidates.iterator():
         try:
             plan = index(version)
             ref = plan['parts'].get(lang)
-            if ref and ref['dependency'] == digest.dependency(lang):
+            if not ref:
+                continue
+            if dependency is None:
+                dependency = digest.dependency(lang)
+            if ref['dependency'] == dependency:
                 graph = read_part(ref, lang)
                 graph['input_catalog'] = digest.catalog
                 return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
