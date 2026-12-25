@@ -1076,6 +1076,36 @@ class PublicationTests(TestCase):
             self.assertEqual(reads.call_count, 1)
         self.assertEqual(before, self.private_state())
 
+    def test_before_acceptance(self):
+        from core import scanner
+        from web import graph_publication as pub
+        self.issue()
+        self.restart()
+        before = self.private_state()
+        with patch.object(pub, '_payload', wraps=pub._payload) as payload:
+            def decline(prompt):
+                self.assertEqual(payload.call_count, 0)
+                return 'n'
+
+            with patch('builtins.input', decline):
+                graph, info = scanner._managed_cache(self.ctx, 'python', self.digest, False)
+            self.assertIsNone(graph)
+            self.assertEqual(info, {'reason': 'user_declined'})
+            self.assertFalse(self.ctx.verified_parts)
+            self.assertEqual(payload.call_count, 0)
+            self.assertEqual(self.private_state(), before)
+            with patch('builtins.input', return_value='y') as answer:
+                graph, info = scanner._managed_cache(self.ctx, 'python', self.digest, False)
+            answer.assert_called_once()
+            self.assertEqual(payload.call_count, 1)
+            graph['note'] = 'changed'
+            with self.assertRaises(BatchConflict):
+                pub.stage(self.ctx, self.pk, 'python', graph, self.digest, info)
+            self.assertEqual(self.private_state(), before)
+            with patch('builtins.input', side_effect=AssertionError):
+                graph, info = scanner._managed_cache(self.ctx, 'python', self.digest, True)
+            pub.stage(self.ctx, self.pk, 'python', graph, self.digest, info)
+
     def test_real_replay(self):
         from web import graph_publication as pub
         self.issue()
