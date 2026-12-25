@@ -593,3 +593,77 @@ def test_provable_conflicts(tmp_path,call,status):
             assert not [e for e in g.es if e['label']=='dfg' and e.target in ids]
         if status=='invalid':
             assert not result.pairs
+
+
+@pytest.mark.parametrize('params,call,status,pairs', [
+    ('a, /', '**opts', 'invalid', []),
+    ('a, /, **rest', '**opts', 'invalid', []),
+    ('a, /, **rest', '3, **opts', 'unknown', [(0, None, 'a')]),
+    ('*, title', '*items', 'invalid', []),
+    ('*, title', '*items, title="X"', 'unknown', []),
+    ('a, *, title', '1, *items', 'invalid', []),
+    ('a, *, title', '1, **opts', 'unknown', [(0, None, 'a')]),
+    ('a, /, *, title', '*items, **opts', 'unknown', []),
+    ('a, /, b=1', '*items, a=1', 'invalid', []),
+    ('a, b', '*items, a=1', 'invalid', []),
+    ('a, b', '*items, b=1', 'unknown', []),
+    ('a, b', '*items, **{"a":1}', 'invalid', []),
+    ('a, b=1', '*items, **{"a":1}', 'unknown', []),
+    ('a', '**{1:2}', 'invalid', []),
+    ('a, /, b=1', '2, **{"b":1}', 'bound', [(0, None, 'a'), (1, 'b', 'b')]),
+    ('a, b', '*(1,2)', 'bound', [(0, 0, 'a'), (0, 1, 'b')]),
+    ('a, b', '*(1,2,3), **opts', 'invalid', []),
+    ('a, *, b', '*items, **opts', 'unknown', []),
+    ('book, price, *more', '*rows, book=4', 'invalid', []),
+    ('book, price, *more', '*rows, book=4, **extra', 'unknown', []),
+    ('book, price=None', '*rows, book=4', 'unknown', []),
+    ('book, price=None', '*rows, 2, book=4', 'invalid', []),
+    ('book, price=None', '*rows, *(2,), book=4', 'invalid', []),
+    ('book, price=None', '*[1,*rows,2], price=3', 'invalid', []),
+    ('book, price=None', '*[1,*rows], price=3', 'unknown', [(0, 0, 'book')]),
+    ('book, price=None', '*[1,*(2,)]', 'bound', [(0, 0, 'book'), (0, 1, 'price')]),
+    ('book, /, **extra', '7, book=4', 'bound', [(0, None, 'book'), (1, None, 'extra')]),
+    ('book=None, /, **extra', 'book=4', 'bound', [(None, None, 'book'), (0, None, 'extra')]),
+    ('book, **extra', '**{"book":1,"book":2}', 'bound', [(0, 'book', 'book')]),
+    ('book, **extra', '*rows, book=4, **{"book":2}', 'invalid', []),
+    ('book, price', '*rows, **{"book":2, **extra}, book=4', 'invalid', []),
+    ('book, *, price=None', '*rows', 'unknown', []),
+    ('book, *, price', '*rows, **extra', 'unknown', []),
+    ('book, /, *rows, price, **rest', '**extra', 'invalid', []),
+])
+def test_unpack_feasibility(tmp_path, params, call, status, pairs):
+    import ast
+    from core.graph.normalizers.python.declarations import binding, bind_call, receiver_kinds
+    from core.graph.semantic_view import python_parameters
+    # 通过后续读取观察回放是否进入函数体。无解时不应应用写回。
+    source = f"""class Book:
+    def show(self, title=5): return title
+R = Book
+def edit({params}):
+    global R
+    R = Book()
+edit({call})
+R.show(31)
+"""
+    tree = ast.parse(source)
+    observed = receiver_kinds(tree)[tree.body[-1].value]
+    (tmp_path/'card.py').write_text(source)
+    files = [('.py', dict(list=['card.py']))]
+    g = build(tmp_path, files, 'python', 995)
+    digest = p.scan_input_digest(str(tmp_path), files)
+    for step in range(3):
+        if step:
+            g, info = p.load_cached_graph(str(tmp_path), 'python', digest)
+            assert info['scan_id'] == 995
+        fn, = g.vs.select(label='function', name='edit')
+        op, = g.vs.select(label='operator', name='edit')
+        ids = python_parameters(g, fn.index).ids
+        result = binding(g, op.index, ids)
+        assert result.status == status
+        assert [(s.argument, s.member, g.vs[t]['name']) for s, t in result.pairs] == pairs
+        assert observed == ('class' if status == 'invalid' else 'instance')
+        show, = g.vs.select(label='operator', name='show')
+        assert show['receiver_kind'] == observed
+        if status != 'bound':
+            assert result.reason and bind_call(g, op.index, ids) == (status, {})
+            assert not [e for e in g.es if e['label'] == 'dfg' and e.target in ids]
