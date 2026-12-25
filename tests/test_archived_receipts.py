@@ -74,6 +74,33 @@ class ArchivedReceiptTests(TestCase):
             self.assertEqual(ids[0], ids[2])
             self.assertNotEqual(ids[0], ids[1])
 
+    def test_delayed_receipts(self):
+        from core.parse_context import ParseContext
+        from core.graph.graph_pipeline import scan_input_digest
+        book = self.root / 'book.py'
+        project = Project.objects.create(project_name='书价', project_hash='price')
+        entries = [('.py', {'list':[book.name]})]
+        ids = []
+        for explicit in (False, False, True, True):
+            book.write_text('price(3)')
+            task = ScanTask.objects.create(project_id=project.pk, task_name='书价',
+                                           target_path=str(self.root), parameter_config='[]', is_finished=2)
+            with ParseContext(str(self.root)) as ctx:
+                scan_input_digest(str(self.root), entries, ctx)
+                sources = ctx.source_index(entries) if explicit else None
+                row = VulnerabilityResult.from_match((str(book), 1, 'price'), '9000', 'python')
+                row.analysis, row.chain = '价格', []
+            book.write_text('price(99)')
+            persist_results(task.pk, str(self.root), [row], ChainWriter(task.pk, None),
+                            vertices={row: 1}, source_files=entries, sources=sources)
+            self.assertTrue(settle_success(task.pk).ok)
+            stage = TaskResultStage.objects.get(task_id=task.pk)
+            identity = ['line', 'price(3)'] if explicit else ['unresolved', task.pk]
+            self.assertEqual(json.loads(stage.params_json)['occurrence'], identity + [1, 0])
+            ids.append(stage.published_result_id)
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(ids[-1], ids[-2])
+
     def export(self, pid):
         return ie.export_project(pid, output_dir=str(self.root))
 

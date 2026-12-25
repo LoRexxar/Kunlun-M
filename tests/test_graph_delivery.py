@@ -423,3 +423,25 @@ def edit(apply=take):apply()
                 source,tid = pair
                 assert g.vs[tid]['name']==target and source.span
                 assert len(g.es.select(_source=source.node,_target=tid,label='dfg'))==1
+
+def test_source_scope_and_lifetime(tmp_path):
+    from unittest.mock import patch
+    files = [('.py', {'list':['book.py']})]
+    roots = [tmp_path/'first', tmp_path/'other']
+    for i, root in enumerate(roots):
+        root.mkdir()
+        (root/'book.py').write_text(f'price({i})')
+    row = SimpleNamespace(file_path='book.py', line_number=1)
+    def read(root, sources=None):
+        return list(_source_lines([row], str(root), files, sources))
+    with ParseContext(str(roots[0])) as ctx:
+        p.scan_input_digest(str(roots[0]), files, ctx)
+        proof = ctx.source_index(files)
+        assert read(roots[0]) == [(('book.py', 1), 'price(0)')]
+        assert not read(roots[1])
+        assert not read(roots[1], proof)
+        assert not list(_source_lines([row], str(roots[0]), [], proof))
+    (roots[0]/'book.py').write_text('price(99)')
+    with patch('builtins.open', side_effect=AssertionError):
+        assert not read(roots[0])
+        assert read(roots[0], proof) == [(('book.py', 1), 'price(0)')]
