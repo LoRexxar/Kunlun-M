@@ -967,6 +967,92 @@ class PublicationTests(TestCase):
             self.assertEqual(graph.get_edgelist(),reread.get_edgelist())
             self.assertEqual(graph['scope_evidence'],reread['scope_evidence'])
 
+    def private_state(self):
+        import hashlib
+        self.doc.refresh_from_db()
+        root = self.root/'store'/'private'
+        return self.doc.graph_plan, {
+            str(p.relative_to(root)): (p.stat().st_size, p.stat().st_mtime_ns,
+                                      hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in root.rglob('*') if p.is_file()}
+
+    def test_private_replay(self):
+        import json
+        from web import graph_publication as pub
+        book, card = self.part('python'), self.part('php')
+        before = self.private_state()
+        changed = book.copy()
+        changed['edition'] = 2
+        with patch.object(AstGraphIO, 'save', autospec=True, side_effect=AstGraphIO.save) as save:
+            for graph in (book, card):
+                pub.stage(self.ctx, self.pk, 'python' if graph is book else 'php', graph, self.digest)
+            for lang, graph in [('python', changed), ('php', book)]:
+                with self.assertRaises(BatchConflict):
+                    pub.stage(self.ctx, self.pk, lang, graph, self.digest)
+            pub.stage(self.ctx, self.pk, 'python', book, self.digest)
+            save.assert_not_called()
+        self.assertEqual(before, self.private_state())
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        parts = pub.index(pub.current(self.pk))['parts']
+        self.assertEqual(parts, json.loads(before[0])['parts'])
+        self.assertEqual({Path(r['path']) for r in parts.values()},
+                         {p.parent for p in (self.root/'store'/'private').rglob('graph.pkz')})
+        self.restart()
+        for lang in parts:
+            graph, source = pub.cached(self.ctx, lang, self.digest)
+            pub.stage(self.ctx, self.pk, lang, graph, self.digest, source)
+        self.assertEqual(before[1], self.private_state()[1])
+
+    def test_private_recovery(self):
+        from web import graph_publication as pub
+        with patch.object(pub, 'stage'):
+            book = self.part('python')
+
+        def stage():
+            pub.stage(self.ctx, self.pk, 'python', book, self.digest)
+
+        with patch.object(AstGraphIO, 'save', side_effect=OSError):
+            with self.assertRaises(OSError):
+                stage()
+        with patch.object(type(self.doc), 'save', side_effect=RuntimeError):
+            with self.assertRaises(RuntimeError):
+                stage()
+        before = self.private_state()
+        self.assertIsNone(pub.current(self.pk))
+        with patch.object(AstGraphIO, 'save', side_effect=AssertionError):
+            stage()
+        self.assertEqual(before[1], self.private_state()[1])
+
+    def test_private_stale(self):
+        from web import graph_publication as pub
+        with patch.object(pub, 'stage'):
+            book = self.part('python')
+        before = self.private_state()
+        def stage():
+            pub.stage(self.ctx, self.pk, 'python', book, self.digest)
+        type(self.doc).objects.filter(pk=self.doc.pk).update(receipt='{}')
+        with self.assertRaises(BatchConflict):
+            stage()
+        self.assertEqual(before, self.private_state())
+        type(self.doc).objects.filter(pk=self.doc.pk).update(receipt=None)
+        save = AstGraphIO.save
+        def cancel(io, graph):
+            save(io, graph)
+            ScanTask.objects.filter(pk=self.pk).update(execution_attempt='expired')
+        with patch.object(AstGraphIO, 'save', cancel), self.assertRaises(BatchConflict):
+            stage()
+        after = self.private_state()
+        self.assertEqual(before[0], after[0])
+        with self.assertRaises(BatchConflict):
+            stage()
+        self.assertEqual(after, self.private_state())
+
+    def test_private_competition(self):
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, '-B', '-m', 'tests.publication_race'], check=True, timeout=120)
+
     def test_attempt(self):
         from web import graph_publication as pub
         from web.index.task_lifecycle import cancel_task
