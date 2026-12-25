@@ -137,6 +137,32 @@ class _Writes(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _match(signature, args, named, defaults):
+    """语法回放和图读取共用的确定参数绑定。值可为抽象对象或来源记录。"""
+    options = dict(named or {})
+    bound = {}
+    cursor = 0
+    for name, kind in signature:
+        if kind == 'VAR_POSITIONAL':
+            bound[name] = ('items', tuple(args[cursor:]))
+            cursor = len(args)
+        elif kind == 'VAR_KEYWORD':
+            bound[name] = ('options', tuple(options.items()))
+            options.clear()
+        elif kind != 'KEYWORD_ONLY' and cursor < len(args):
+            if kind != 'POSITIONAL_ONLY' and name in options:
+                return None
+            bound[name] = args[cursor]
+            cursor += 1
+        elif kind != 'POSITIONAL_ONLY' and name in options:
+            bound[name] = options.pop(name)
+        elif name in defaults:
+            bound[name] = defaults[name]
+        else:
+            return None
+    return bound if cursor == len(args) and not options else None
+
+
 def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
@@ -396,6 +422,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             # 只用确定的前缀和具名项覆盖默认值。未知长度之后的项可能
             # 位移，关键字展开不能覆盖仅限位置或已显式提供的形参。
             sig = callee.node.args
+            if spread not in args and spread not in (named or {}):
+                return _match(((p.arg.arg, p.kind) for p in declarations(sig)),
+                              args, named, callee.defaults)
             params = sig.posonlyargs + sig.args
             prefix = args.index(spread) if spread in args else len(args)
             options = dict(named or {})
@@ -906,68 +935,115 @@ def _implicit_receiver(graph, call, parameter_id):
     return None
 
 
-def bind_call(graph, call_id: int, parameter_ids: list[int], *,
-              receiver: bool | None = None) -> tuple[str, dict[int, int]]:
-    """用实参序号代替实参值，仅返回显式传入项。接收者单独占位。"""
-    from core.graph.semantic_view import python_arguments, python_parameters
+@dataclass(frozen=True)
+class Source:
+    node: int | None
+    argument: int | None
+    member: int | str | None
+    span: tuple | None
+    origin: str = 'argument'
 
+
+@dataclass(frozen=True)
+class Binding:
+    status: str
+    pairs: tuple = ()
+    reason: str | None = None
+
+
+def binding(graph, call_id, parameter_ids, *, receiver=None):
+    """完整关系按形参顺序交付。保留每个来源，兼容投影不挤压多项展开。"""
+    from core.graph.semantic_view import python_arguments, python_parameters, python_items
+    import json
     call = graph.vs[call_id]
     arguments = python_arguments(graph, call_id)
-    if not arguments.exact or arguments.runtime_count is None:
-        return 'unknown', {}
+    if not arguments.exact:
+        return Binding('unknown', reason=arguments.reason)
     params = ()
     if parameter_ids:
         owners = [e.source for e in graph.vs[parameter_ids[0]].in_edges() if e['label'] == 'own']
         if len(owners) != 1:
-            return 'unknown', {}
+            return Binding('unknown', reason='owner')
         declaration = python_parameters(graph, owners[0])
         if not declaration.exact or Counter(declaration.ids) != Counter(parameter_ids):
-            return 'unknown', {}
-        params = declaration.items
-        parameter_ids = declaration.ids
-
-    if receiver is None and parameter_ids:
-        receiver = _implicit_receiver(graph, call, parameter_ids[0])
+            return Binding('unknown', reason=declaration.reason or 'parameters')
+        params, parameter_ids = declaration.items, declaration.ids
         if receiver is None:
-            return 'unknown', {}
-    positional = [-1] if receiver else []
-    keywords = {}
-    for slot in arguments.items:
-        index, name = slot.arg_index, slot.keyword
-        if not name:
-            positional.append(index)
-        elif name in keywords:
-            return 'invalid', {}
+            receiver = _implicit_receiver(graph, call, parameter_ids[0])
+            if receiver is None:
+                return Binding('unknown', reason='receiver')
+    args = [Source(None, None, None, None, 'receiver')] if receiver else []
+    named = {}
+    unknown = None
+    for slot in sorted(arguments.items, key=lambda a: a.arg_index):
+        source = Source(slot.root_id, slot.arg_index, None, slot.span)
+        if slot.kind == 'positional':
+            if unknown != 'position':
+                args.append(source)
+            continue
+        if slot.kind == 'star':
+            seq = python_items(graph, slot.root_id)
+            if not seq.exact or seq.runtime_count is None:
+                unknown = 'position'
+            elif unknown != 'position':
+                args.extend(Source(v.root_id, slot.arg_index, v.index, v.span) for v in seq.items)
+            continue
+        if slot.kind == 'keyword':
+            values = {slot.keyword: source}
         else:
-            keywords[name] = index
+            values = {}
+            data = graph.vs[slot.root_id].attributes()
+            try:
+                size = int(data.get('mapping_count'))
+                members = {}
+                for edge in graph.vs[slot.root_id].out_edges():
+                    attrs = edge.attributes()
+                    if edge['label'] != 'ast' or attrs.get('mapping_index') in ('', None):
+                        continue
+                    index = int(attrs['mapping_index'])
+                    key = json.loads(attrs['mapping_key'])
+                    if index in members or not isinstance(key, str):
+                        raise ValueError
+                    span = tuple(map(int, attrs['mapping_span'].split(',')))
+                    members[index] = (key, Source(edge.target, slot.arg_index, key, span))
+                if sorted(members) != list(range(size)):
+                    raise ValueError
+                values.update(members[i] for i in range(size))
+            except (ValueError, KeyError, TypeError):
+                unknown = unknown or 'keywords'
+                continue
+        if named.keys() & values.keys():
+            return Binding('invalid', reason='duplicate_keyword')
+        named.update(values)
 
-    mapping = {}
-    cursor = 0
-    extras = None
+    signature = [(p.name, p.kind) for p in params]
+    if unknown:
+        # 仅保留可定位的显式前缀。兼容读者继续不为不确定调用连边。
+        fixed = [vid for vid, p in zip(parameter_ids, params)
+                 if p.kind in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD')]
+        return Binding('unknown', tuple(zip(args, fixed)), unknown)
+    defaults = {p.name: Source(p.default_id, None, None, None, 'default')
+                for p in params if p.default_state != 'missing'}
+    bound = _match(signature, args, named, defaults)
+    if bound is None:
+        return Binding('invalid', reason='signature')
+    pairs = []
     for vid, param in zip(parameter_ids, params):
-        kind = param.kind
-        name = param.name
-        if kind == 'VAR_KEYWORD':
-            extras = vid
-            continue
-        if kind == 'VAR_POSITIONAL':
-            mapping.update((i, vid) for i in positional[cursor:] if i >= 0)
-            cursor = len(positional)
-            continue
-        if kind in ('POSITIONAL_ONLY', 'POSITIONAL_OR_KEYWORD') and cursor < len(positional):
-            if kind == 'POSITIONAL_OR_KEYWORD' and name in keywords:
-                return 'invalid', {}
-            index = positional[cursor]
-            cursor += 1
-            if index >= 0:
-                mapping[index] = vid
-        elif kind in ('POSITIONAL_OR_KEYWORD', 'KEYWORD_ONLY') and name in keywords:
-            mapping[keywords.pop(name)] = vid
-        elif param.default_state == 'missing':
-            return 'invalid', {}
+        value = bound[param.name]
+        if param.kind == 'VAR_POSITIONAL':
+            sources = value[1]
+        elif param.kind == 'VAR_KEYWORD':
+            sources = [v for _, v in value[1]]
+        else:
+            sources = [value]
+        pairs.extend((v, vid) for v in sources)
+    return Binding('bound', tuple(pairs))
 
-    # 仅限位置形参不消耗同名关键字，剩余关键字只能交给 **kwargs。
-    if cursor != len(positional) or (keywords and extras is None):
-        return 'invalid', {}
-    mapping.update((index, extras) for index in keywords.values())
-    return 'bound', mapping
+
+def bind_call(graph, call_id, parameter_ids, *, receiver=None):
+    result = binding(graph, call_id, parameter_ids, receiver=receiver)
+    if result.status != 'bound':
+        return result.status, {}
+    counts = Counter(s.argument for s, _ in result.pairs)
+    return 'bound', {s.argument: vid for s, vid in result.pairs
+                     if s.argument is not None and counts[s.argument] == 1}

@@ -2628,7 +2628,13 @@ class Normalizer:
             name = name[:29] + "…"
 
         sequence = isinstance(node, (ast.List, ast.Tuple))
-        if sequence:
+        mapping = isinstance(node, ast.Dict) and all(
+            isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys)
+        if mapping:
+            pos = add_node({"label": NodeLabel.CONST.value, "name": name, "language": self.language,
+                            "lineno": lineno, "end_lineno": end_lineno,
+                            "attrs": {"type": ConstType.CONSTANT.value, "mapping_count": len(node.keys)}})
+        elif sequence:
             pos = add_node({
                 "label": NodeLabel.CONST.value, "name": name, "language": self.language,
                 "lineno": lineno, "end_lineno": end_lineno,
@@ -2656,6 +2662,10 @@ class Normalizer:
                 if elt_pos is None:
                     continue
                 attrs = None
+                if mapping and index >= len(node.keys):
+                    key_index = index - len(node.keys)
+                    attrs = {"mapping_index": key_index, "mapping_key": json.dumps(node.keys[key_index].value),
+                             "mapping_span": _encode_span(_span(elt))}
             self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value, attrs)
             if ctx_stack:
                 self._own_edge(add_edge, ctx_stack, elt_pos, depth)

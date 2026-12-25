@@ -159,7 +159,26 @@ class AstGraphIO:
                 graphs.append(graph)
             if not graphs:
                 return None
-            return graphs[0] if len(graphs) == 1 else ig.disjoint_union(graphs)
+            if len(graphs) == 1:
+                return graphs[0]
+            merged = ig.disjoint_union(graphs)
+            # 仅收合同一物理文件的语法根，保留所有有向边、平行边和自环。
+            seen, mapping, offset = {}, [], 0
+            for part in graphs:
+                roots = part['file_nodes'] if 'file_nodes' in part.attributes() else {}
+                for index in range(part.vcount()):
+                    path = roots.get(index)
+                    if path is not None and path in seen:
+                        mapping.append(seen[path])
+                    else:
+                        if path is not None:
+                            seen[path] = offset
+                        mapping.append(offset)
+                        offset += 1
+            if offset != merged.vcount():
+                merged.contract_vertices(mapping, combine_attrs='first')
+            merged['file_nodes'] = {idx: path for path, idx in seen.items()}
+            return merged
 
         if not self.exists():
             return None
@@ -287,6 +306,9 @@ class AstGraphIO:
                 nodes, edges, size = conn.execute(
                     "SELECT SUM(node_count), SUM(edge_count), SUM(file_size) FROM parts"
                 ).fetchone()
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='dependencies'").fetchone():
+                    paths = [p for row in conn.execute('SELECT files FROM dependencies') for p in json.loads(row[0])]
+                    nodes -= len(paths) - len(set(paths))
             return {"file_path": self.index_path, "node_count": nodes, "edge_count": edges,
                     "file_size": size, "content_hash": _md5_file(self.index_path)}
         if not os.path.isfile(self.meta_path):

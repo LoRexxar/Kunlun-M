@@ -474,11 +474,28 @@ class ScanRecord:
                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (scope, digest, os.path.basename(directory), file_count,
                  meta["node_count"], meta["edge_count"], meta["file_size"]))
+            if 'catalog' in meta:
+                import json
+                conn.execute("""CREATE TABLE IF NOT EXISTS task.dependencies (
+                    scope TEXT PRIMARY KEY, dependency TEXT, files TEXT, catalog TEXT)""")
+                conn.execute("INSERT OR REPLACE INTO task.dependencies VALUES (?,?,?,?)",
+                             (scope, meta['dependency'], json.dumps(list(meta['file_nodes'].values())),
+                              json.dumps(meta['catalog'])))
+                conn.execute("CREATE TABLE IF NOT EXISTS task.catalog (id INTEGER PRIMARY KEY, data TEXT)")
+                directory_map = {}
+                for row in conn.execute("SELECT catalog FROM task.dependencies ORDER BY rowid"):
+                    directory_map.update(json.loads(row[0]))
+                conn.execute("INSERT OR REPLACE INTO task.catalog VALUES (1,?)", (json.dumps(directory_map),))
             conn.execute("""INSERT OR REPLACE INTO scans
                 (id, language, target, graph_path, file_count, node_count, edge_count, created_at)
                 SELECT ?, GROUP_CONCAT(scope), ?, ?, SUM(file_count),
                        SUM(node_count), SUM(edge_count), ? FROM task.parts""",
                 (int(scan_id), target, index_path, _iso_now()))
+            if 'catalog' in meta:
+                paths = [path for row in conn.execute("SELECT files FROM task.dependencies")
+                         for path in json.loads(row[0])]
+                conn.execute("UPDATE scans SET node_count=node_count-?,file_count=? WHERE id=?",
+                             (len(paths)-len(set(paths)), len(directory_map), int(scan_id)))
 
     def get_latest(self) -> dict | None:
         """返回最近一次扫描记录。

@@ -19,3 +19,14 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run synthetic architecture acceptance
         run: python tools/architecture_acceptance.py
+      - name: Install graph test dependencies
+        run: |
+          python -m pip install pytest
+          echo "GRAPH_PY312=$(command -v python)" >> "$GITHUB_ENV"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run frontend and cross-version graph acceptance
+        run: |
+          python -m pip install -r requirements.txt pytest
+          python tools/graph_acceptance.py --other "$GRAPH_PY312"

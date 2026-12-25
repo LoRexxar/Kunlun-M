@@ -1379,11 +1379,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # 因此 arg_index 需要 +1 来对齐函数定义的参数 index。
         is_method_call = self._vtype[vid] == OperatorType.METHOD_CALL.value
         if self._language == "python" and param_map and arg_children:
-            from core.graph.normalizers.python.declarations import bind_call
+            from core.graph.normalizers.python.declarations import binding
 
             # 构造入口隐式传入实例，点调用由声明和接收者的语法信息决定。
             params = [param_map[i] for i in sorted(param_map)]
-            _, param_map = bind_call(self.graph, vid, params, receiver=True if is_ctor_call else None)
+            result = binding(self.graph, vid, params, receiver=True if is_ctor_call else None)
+            pairs = result.pairs if result.status == 'bound' else ()
+            explicit = [(s.node, target) for s, target in pairs if s.origin == 'argument']
+            arg_children = {i: source for i, (source, _) in enumerate(explicit)}
+            param_map = {i: target for i, (_, target) in enumerate(explicit)}
         elif is_ctor_call:
             # Fix 96d: __init__'s param 0 is `self` and the call args
             # do NOT include the receiver — drop self and shift the

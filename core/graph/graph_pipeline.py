@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 24,  # 回调实参展开及不确定写回
+    "python": 25,  # 展开实参来源及统一绑定
     "go": 1,
     "c": 1,
     "cpp": 1,
@@ -155,15 +155,46 @@ def _input_manifest(target, files, context):
     return sorted(paths)
 
 
+class InputDigest(str):
+    """字符串保持旧接口。只有带完整目录的本次凭据允许跨目录版本复用。"""
+    def __new__(cls, value, catalog=None):
+        result = super().__new__(cls, value)
+        result.catalog = catalog
+        return result
+
+    def dependency(self, scope):
+        if scope not in ('python', 'php') or self.catalog is None:
+            return str(self)
+        digest = hashlib.sha256()
+        for path, (checksum, owner, aliases) in self.catalog.items():
+            # 成员及顺序仍影响文件节点。只有确认独立的正文可排除。
+            digest.update(os.fsencode(path) + b'\0' + owner.encode() + b'\0')
+            if owner in ('shared', scope):
+                digest.update(checksum.encode())
+        return digest.hexdigest()
+
+
 def scan_input_digest(target, files, parse_context=None):
-    """将本次实际输入的文件名和内容一起纳入缓存校验。"""
-    return _manifest_digest(_input_manifest(target, files, parse_context), parse_context)
+    """一次清单冻结内容，分片另按所属语言和明确共享依赖取摘要。"""
+    with nullcontext(parse_context) if parse_context is not None else ParseContext(target) as context:
+        manifest = _input_manifest(target, files, context)
+        return _manifest_digest(manifest, context, files, target)
 
 
-def _manifest_digest(manifest, parse_context):
+def _manifest_digest(manifest, parse_context, files=None, target=None):
     digest = hashlib.sha256()
-    paths = manifest
-    for path in paths:
+    catalog = {}
+    aliases = {}
+    shared = set()
+    if parse_context is not None:
+        for _, group in files or ():
+            for name in group.get('list', ()):
+                key = parse_context._identity(parse_context.resolve(target, name))[0]
+                path = parse_context._canonical.get(key, name)
+                aliases.setdefault(path, []).append(str(name))
+                if group.get('shared'):
+                    shared.add(path)
+    for path in manifest:
         try:
             if parse_context is not None:
                 source = parse_context.admitted_snapshot(path, _MAX_GRAPH_FILE_SIZE)
@@ -176,8 +207,18 @@ def _manifest_digest(manifest, parse_context):
             return None
         if not checksum:
             return None
+        ext = os.path.splitext(path)[1].lower()
+        owner = 'shared'
+        if path not in shared and checksum != 'oversize':
+            if ext in ('.txt', '.md'):
+                owner = 'directory'
+            elif ext in _CODE_EXT_MAP['python']:
+                owner = 'python'
+            elif ext in _CODE_EXT_MAP['php']:
+                owner = 'php'
+        catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
-    return digest.hexdigest()
+    return InputDigest(digest.hexdigest(), catalog)
 
 
 def _language_scope(languages):
@@ -202,6 +243,10 @@ def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
     # 写完独立图文件后再发布索引，并发读取者可继续读取上一版。
     directory = tempfile.mkdtemp(prefix="part-", dir=ensure_scan_dir(scan_id))
     meta = AstGraphIO(directory).save(graph)
+    if isinstance(digest, InputDigest) and digest.catalog is not None:
+        meta['catalog'] = digest.catalog
+        meta['dependency'] = digest.dependency(_language_scope(languages))
+        meta['file_nodes'] = graph['file_nodes'] if 'file_nodes' in graph.attributes() else {}
     ScanRecord(get_workspace_db()).publish_graph(
         scan_id, target, _language_scope(languages), digest, directory, meta, file_count)
 
@@ -440,9 +485,13 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     builder = AstGraphBuilder()
     structure_errors = []
 
+    file_nodes = {}
+
     def append_file(path, result):
         try:
+            index = builder._node_offset
             builder.add_file(*result)
+            file_nodes[index] = path
         except GraphStructureError as exc:
             structure_errors.append(dict(exc.detail, file=path))
             logger.warning("[GraphPipeline] %s 局部结构错误 %s", path, exc)
@@ -634,6 +683,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         "content_hash": content_hash,
                     },
                 }
+                file_nodes[builder._node_offset] = abs_filepath
                 builder.add_file(file_node, [], [])
                 file_only_count += 1
 
@@ -737,6 +787,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             graph['semantic_unknowns'] = dict(reasons)
     # 仅构建时写入覆盖凭据，转存旧图不能补签。
     if manifest is not None:
+        graph['file_nodes'] = file_nodes
         skipped = len(records) - applicable
         graph['scope_evidence'] = dict(candidate=len(records), selected=applicable, skipped=skipped,
             success=completed, failed=applicable-completed, directory=len(manifest)-len(records),
@@ -877,7 +928,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 return graph
             inputs = files or getattr(pretreatment, 'file_list', None)
             if inputs and (manifest is not None or any(lang in ('python', 'php') for lang in built_languages)):
-                actual = (_manifest_digest(manifest, parse_context) if manifest is not None
+                actual = (_manifest_digest(manifest, parse_context, inputs, scan_target) if manifest is not None
                           else scan_input_digest(scan_target, inputs, parse_context))
                 if not actual or (input_digest is not None and actual != input_digest):
                     logger.warning('[GraphPipeline] 输入摘要与快照不一致，拒绝发布，需重新构建')
@@ -1057,6 +1108,14 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             part = conn.execute(
                 "SELECT directory, file_count, node_count, edge_count FROM parts WHERE scope = ? AND digest = ?",
                 (scope, input_digest)).fetchone()
+            if isinstance(input_digest, InputDigest) and input_digest.catalog is not None:
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE name='dependencies'").fetchone():
+                    row = conn.execute("SELECT dependency FROM dependencies WHERE scope=?", (scope,)).fetchone()
+                    if row:
+                        if row[0] != input_digest.dependency(scope):
+                            return None, dict(info, reason='scope_or_inputs_changed')
+                        part = conn.execute("SELECT directory,file_count,node_count,edge_count FROM parts WHERE scope=?",
+                                            (scope,)).fetchone()
         if part is None:
             return None, {"reason": "scope_or_inputs_changed"}
         gio = AstGraphIO(os.path.join(graph_dir, part[0]))
