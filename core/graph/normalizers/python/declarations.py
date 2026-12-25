@@ -279,7 +279,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     return member
             return 'unknown'
 
-        def positional_values(self, items):
+        def positional_values(self, items, *, choices=False):
             values = []
             for item in items:
                 if isinstance(item, ast.Starred):
@@ -287,6 +287,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     value = self.kind(item.value)
                     if isinstance(value, tuple) and value[0] == 'items':
                         values.extend(value[1])
+                    elif choices and isinstance(value, frozenset) and all(
+                            isinstance(v, tuple) and v[0] == 'items' for v in value):
+                        values.append(('pos_choices', tuple(v[1] for v in value)))
                     else:
                         self.may_consume(value)
                         values.append(spread)
@@ -303,11 +306,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
 
         visit_Tuple = visit_List
 
-        def keywords(self, expr):
+        def keywords(self, expr, *, choices=False):
             self.visit(expr)
             value = self.kind(expr)
             if isinstance(value, tuple) and value[0] == 'options':
                 return dict(value[1])
+            if choices and isinstance(value, frozenset) and all(
+                    isinstance(v, tuple) and v[0] == 'options' for v in value):
+                return {spread: ('kw_choices', tuple(v[1] for v in value))}
             return {spread: ambiguous}
 
         def visit_Dict(self, node):
@@ -349,12 +355,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             callee = self.kind(node.func)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
-            args = self.positional_values(node.args)
+            args = self.positional_values(node.args, choices=len(node.args) == 1 and not node.keywords)
             named = {}
             duplicate = False
             for kw in node.keywords:
                 if kw.arg is None:
-                    segment = self.keywords(kw.value)
+                    segment = self.keywords(kw.value, choices=len(node.keywords) == 1)
                 else:
                     self.visit(kw.value)
                     segment = {kw.arg: self.kind(kw.value)}
@@ -363,7 +369,28 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if isinstance(node.func, ast.Attribute):
                 # 容器方法可能原地修改内容，此后不再沿用原始字面量。
                 self.forget_container(node.func.value)
-            self.results[node] = 'unknown' if duplicate else self.apply_effects(callee, args, named)
+            if duplicate:
+                self.results[node] = 'unknown'
+                return
+            self.results[node] = self.call_variants(callee, args, named)
+
+        def call_variants(self, callee, args, named):
+            # 一个展开项的可枚举分支保留整包关联，避免把缺省和显式值
+            # 混成一个必传值。多个不确定展开仍走保守路径，不做笛卡尔积。
+            variants = []
+            if len(args) == 1 and isinstance(args[0], tuple) and args[0][0] == 'pos_choices':
+                variants = [(items, named) for items in args[0][1]]
+            elif isinstance(named.get(spread), tuple):
+                variants = [(args, dict(items)) for items in named[spread][1]]
+            if not variants:
+                return self.apply_effects(callee, args, named)
+            branches = [self.fork() for _ in variants]
+            outcomes = [scope.apply_effects(callee, items, options)
+                        for scope, (items, options) in zip(branches, variants)]
+            for scope in branches:
+                self.invalidate(scope.invalidated)
+            self.collect(branches)
+            return merge(outcomes)
 
         def arguments(self, callee, args, named):
             # 只用确定的前缀和具名项覆盖默认值。未知长度之后的项可能
@@ -384,7 +411,9 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 elif keyword and name in options:
                     bound[name] = options.pop(name)
                 elif (i < len(params) and prefix < len(args)) or (keyword and unknown_keys):
-                    bound[name] = ambiguous
+                    # 即使原名后来被重绑，缺省路径仍须考虑定义时捕获的回调。
+                    bound[name] = (merge([ambiguous, callee.defaults[name]])
+                                   if name in callee.defaults else ambiguous)
                 elif name in callee.defaults:
                     bound[name] = callee.defaults[name]
                 else:
