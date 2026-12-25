@@ -198,6 +198,29 @@ class PublicationTests(TestCase):
         self.assertEqual((old['delivery_status'], old['status']), ('delivered', 'mismatch'))
         self.assertEqual(current(self.pk), versions[-1])
 
+    def test_r4(self):
+        import json
+        from web.api.views import GraphScansApiView
+        from web import graph_publication as pub
+        version = self.issue('甲')
+        io = AstGraphIO(version.directory)
+        original = pub.checksum
+        for path in (io.meta_path, io.graph_path, io.index_path):
+            with self.subTest(path=path):
+                if path == io.index_path:
+                    Path(path).write_bytes(b'unexpected')
+                with patch.object(pub, 'checksum', lambda p: 'bad' if p == path else original(p)):
+                    response = GraphScansApiView.as_view()(self.request())
+                    self.assertEqual(response.status_code, 200)
+                    body = json.loads(response.content)
+                    self.assertEqual(body['code'], 200)
+                    row = next(r for r in body['scans'] if r['id'] == self.pk)
+                    self.assertFalse(row['graph_exists'])
+                    self.assertTrue(row['reason'])
+                    with self.assertRaises(BatchConflict):
+                        pub.resolve(self.pk)
+                    self.assertEqual(pub.snapshot(version)['chains'][0]['node_name'], '甲')
+
     def test_archive(self):
         import json
         import tarfile
