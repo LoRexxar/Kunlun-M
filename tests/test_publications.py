@@ -163,6 +163,41 @@ class PublicationTests(TestCase):
         self.assertContains(exportresult(r, self.pk), first.pk)
         self.assertEqual(TaskDetailView.as_view()(r, task_id=self.pk+1).status_code, 404)
 
+    def test_r3(self):
+        import json
+        from copy import deepcopy
+        from utils.export import stage_task_export, _export_csv, deliver_task_export
+        from web.graph_publication import current, snapshot
+        from web.index.models import TaskInputManifest
+        versions = []
+        for name in ('甲', '乙', '甲'):
+            if versions:
+                self.restart()
+            self.part('php', result=True)
+            self.part('python')
+            self.finish()
+            receipt = json.loads(TaskInputManifest.objects.get(pk=self.doc.pk).receipt)['receipt']
+
+            def writer(**kw):
+                _export_csv(deepcopy(receipt), self.target, kw['filename'])
+                return True
+
+            self.assertTrue(stage_task_export(self.target, 'sample', 'csv', str(self.root/(name+'.csv')),
+                                             None, self.pk, self.attempt, writer))
+            with self.captureOnCommitCallbacks(execute=True):
+                self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            versions.append(current(self.pk))
+            if len(versions) == 2:
+                self.assertEqual(snapshot(versions[0])['export']['status'], 'delivered')
+        self.assertEqual([snapshot(v)['export']['status'] for v in versions],
+                         ['superseded', 'delivered', 'delivered'])
+        self.assertFalse(deliver_task_export(self.pk, versions[0].execution_attempt))
+        self.assertTrue(deliver_task_export(self.pk, self.attempt))
+        (self.root/'乙.csv').write_bytes(b'changed')
+        old = snapshot(versions[1])['export']
+        self.assertEqual((old['delivery_status'], old['status']), ('delivered', 'mismatch'))
+        self.assertEqual(current(self.pk), versions[-1])
+
     def test_archive(self):
         import json
         import tarfile
