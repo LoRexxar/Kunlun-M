@@ -17,7 +17,7 @@ import os
 import re
 from typing import Any
 
-from .declarations import declarations, display, receiver_kinds
+from .declarations import declarations, display, mapping_key_kind, receiver_kinds
 from core.graph.node_edge_schema import (
     NodeLabel,
     EdgeLabel,
@@ -2670,12 +2670,11 @@ class Normalizer:
                     attrs = {"mapping_index": key_index, "mapping_span": _encode_span(_span(elt))}
                     if key is None:
                         attrs["mapping_kind"] = "unpack" if isinstance(elt, ast.Dict) else "spread"
-                    elif isinstance(key, ast.Constant) and isinstance(key.value, str):
-                        attrs.update(mapping_kind="entry", mapping_key=json.dumps(key.value))
-                    elif isinstance(key, ast.Constant):
-                        attrs["mapping_kind"] = "non_string"
                     else:
-                        attrs["mapping_kind"] = "dynamic_key"
+                        kind, name = mapping_key_kind(key)
+                        attrs["mapping_kind"] = kind
+                        if kind == "entry":
+                            attrs["mapping_key"] = json.dumps(name)
             self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value, attrs)
             if ctx_stack:
                 self._own_edge(add_edge, ctx_stack, elt_pos, depth)

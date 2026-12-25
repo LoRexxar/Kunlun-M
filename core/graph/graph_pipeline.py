@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 28,  # 字典展开成员归属、次序与最终值来源
+    "python": 29,  # 展开字典的有符号数和元组键分类及调用写回
     "go": 1,
     "c": 1,
     "cpp": 1,

@@ -202,6 +202,21 @@ def _match(signature, args, named, defaults):
     return bound if cursor == len(args) and not options else None
 
 
+def mapping_key_kind(key: ast.expr):
+    """仅分类实际键，展开占位由调用方处理。未知对象的正负号可被重载。"""
+    if isinstance(key, ast.Constant):
+        if isinstance(key.value, str):
+            return 'entry', key.value
+        return 'non_string', None
+    if isinstance(key, ast.Tuple):
+        return 'non_string', None
+    if (isinstance(key, ast.UnaryOp) and isinstance(key.op, (ast.UAdd, ast.USub))
+            and isinstance(key.operand, ast.Constant)
+            and isinstance(key.operand.value, (int, float, complex))):
+        return 'non_string', None
+    return 'dynamic_key', None
+
+
 def _overlay_mapping(values, segment, spread, uncertain):
     """按字典书写次序覆盖。未知写入可改值，不会删除旧键或改变其插入顺序。"""
     if spread in segment:
@@ -398,8 +413,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 else:
                     self.visit(key)
                     self.visit(expr)
-                    if isinstance(key, ast.Constant):
-                        segment = {key.value: self.kind(expr)}
+                    kind, name = mapping_key_kind(key)
+                    if kind == 'entry':
+                        segment = {name: self.kind(expr)}
+                    elif kind == 'non_string':
+                        segment = {_NON_STRING: self.kind(expr)}
                     else:
                         segment = {spread: ambiguous}
                 _overlay_mapping(values, segment, spread, lambda v: merge([v, ambiguous]))
