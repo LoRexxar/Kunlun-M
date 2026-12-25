@@ -67,7 +67,7 @@ def db_path(path, target):
     return path
 
 
-def aliases(name, path, physical, root, target):
+def aliases(name, path, physical, root, target, logical_root=None):
     names = {os.fspath(name), path, physical, db_path(path, target), db_path(physical, target)}
     for entry in (path, physical):
         try:
@@ -76,6 +76,10 @@ def aliases(name, path, physical, root, target):
             continue
         if '..' not in rel.split(os.sep):
             names.update((rel, os.sep + rel))
+            if logical_root and entry == physical:
+                names.add(os.path.normpath(os.path.join(logical_root, rel)))
+    if os.path.isabs(path):
+        names.add(os.path.normpath(path))
     if os.name == 'nt':
         names.update(s.replace('\\', '/') for s in tuple(names))
     return names
@@ -105,7 +109,7 @@ def freeze(context, files, project, task, attempt, plan, derived=None):
                 records[key] = dict(path=rel, physical=physical, aliases=[], groups=[],
                                     version=data.raw_digest if data else None, reason=reason)
             rec = records[key]
-            names = aliases(name, context.resolve(context.target, name), physical, root, context.target)
+            names = aliases(name, context.resolve(context.target, name), physical, root, context.target, context.logical_root)
             rec['aliases'] = sorted(set(rec['aliases']) | names)
             rec['groups'] = sorted(set(rec['groups']) | {ext})
             if name in derived:

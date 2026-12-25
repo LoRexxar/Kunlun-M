@@ -232,6 +232,9 @@ class ParseContext:
         from tools.input_manifest import alias_index
         self.manifest_id = doc['manifest_id']
         self._frozen_names = alias_index(doc)
+        self._frozen_aliases = {
+            r['physical']:tuple(n for n in r['aliases'] if self._frozen_names[n] == key)
+            for key,r in doc['files'].items()}
 
     def source_index(self, files, evidence=None):
         """只投影本任务已经读取的字节，不在定位时重新打开文件。"""
@@ -251,7 +254,9 @@ class ParseContext:
                         fact = evidence.get(physical, {})
                         if fact.get('status') != 'success' or fact.get('digest') != source.raw_digest:
                             continue
-                    for alias in aliases(name, path, physical, self._root, self.target):
+                    names = (self._frozen_aliases.get(physical, ()) if getattr(self, "manifest_id", None)
+                             else aliases(name, path, physical, self._root, self.target))
+                    for alias in names:
                         if index.setdefault(alias, source) is not source:
                             index[alias] = None
         from types import MappingProxyType
@@ -268,7 +273,7 @@ class ParseContext:
 
     def close(self):
         self.publication = None
-        self._manifest = self.manifest_id = self._frozen_names = None
+        self._manifest = self.manifest_id = self._frozen_names = self._frozen_aliases = None
         self._paths.clear()
         self._canonical.clear()
         self._identities.clear()

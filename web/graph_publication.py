@@ -215,6 +215,23 @@ def project_chains(row, graphs, maps, doc):
     return projection
 
 
+def scope_members(doc, files):
+    """按冻结清单定位回执，不允许同一实体通过两个名字重复声明。"""
+    from tools.input_manifest import alias_index
+    aliases = alias_index(doc)
+    declared = {}
+    for path, item in files.items():
+        key = aliases.get(path)
+        if not key:
+            raise BatchConflict('分片文件不在清单或名称不唯一')
+        entry = doc['files'][key]
+        physical = entry['physical']
+        if physical in declared or (item['status'] == 'success' and item.get('digest') != entry['version']):
+            raise BatchConflict('分片文件重复或版本不符')
+        declared[physical] = {'reason': None, **item}
+    return declared
+
+
 def prepare(pk, attempt):
     row = TaskInputManifest.objects.filter(task_id=pk, execution_attempt=attempt, graph_plan__isnull=False).first()
     if not row or not ScanTask.objects.filter(pk=pk, execution_attempt=attempt, is_finished=2).exists():
@@ -256,7 +273,7 @@ def prepare(pk, attempt):
                    versions=graph['build_versions'] if 'build_versions' in graph.attributes() else {},
                    parsers=graph['parser_identity'] if 'parser_identity' in graph.attributes() else {})
         facts = graph['scope_evidence']
-        declared = {path: dict({'reason': None}, **item) for path, item in part['scope_files'].items()}
+        declared = scope_members(doc, part['scope_files'])
         versions = {entry['physical']:entry['version'] for entry in doc['files'].values()}
         if any(path not in versions or (entry['status']=='success' and entry['digest'] != versions[path])
                for path, entry in facts['files'].items()):

@@ -616,6 +616,21 @@ class PublicationTests(TestCase):
         self.finish()
         self.assertTrue(settle_success(self.pk, self.attempt).ok)
 
+    def test_scope_alias_conflicts(self):
+        import json
+        from web.graph_publication import scope_members
+        from tools.input_manifest import alias_index
+        doc = json.loads(self.doc.document)
+        key = alias_index(doc)['book.py']
+        rec = doc['files'][key]
+        item = dict(status='success', digest=rec['version'])
+        expected = {rec['physical']:dict(item, reason=None)}
+        self.assertEqual(scope_members(doc, {'book.py':item}), expected)
+        for bad in [{'book.py':dict(item, digest='0'*64)}, {'card.php':item},
+                    {'book.py':item, rec['physical']:item}, {'other/book.py':item}]:
+            with self.subTest(bad=bad), self.assertRaises(BatchConflict):
+                scope_members(doc, bad)
+
     def test_archive(self):
         import json
         import tarfile
@@ -799,8 +814,14 @@ class PublicationTests(TestCase):
             for lang in ['php','python']:
                 graph, source = pub.cached(self.ctx,lang,self.digest)
                 self.assertEqual(source['publication'],old.pk)
-                self.assertEqual(graph['input_catalog'][str(self.root/'intro.txt')][0],
-                                 self.digest.catalog[str(self.root/'intro.txt')][0])
+                from tools.input_manifest import alias_index
+                import json
+                doc = json.loads(self.doc.document)
+                physical = str((self.root/'intro.txt').resolve())
+                key = alias_index(doc)[str(self.root/'intro.txt')]
+                self.assertEqual(doc['files'][key]['physical'], physical)
+                self.assertEqual(len(graph['input_catalog']), len(doc['files']))
+                self.assertEqual(graph['input_catalog'][physical][0], self.digest.catalog[physical][0])
                 self.assertEqual(graph.vcount(),source['node_count'])
                 pub.stage(self.ctx,self.pk,lang,graph,self.digest,source)
         self.assertEqual(comparison_task(self.pk)['publication_id'],old.pk)
