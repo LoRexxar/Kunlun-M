@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import logging
 import time
+from threading import RLock
+
+_lock = RLock()
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -37,11 +40,18 @@ def load_session(scan_id: int) -> tuple[Any | None, str | None]:
     Returns (session, error_message)。
     成功时 session 可用，失败时 session=None, error_message 描述原因。
     """
-    # 已加载，直接复用
-    if scan_id in _sessions and _sessions[scan_id].is_loaded:
-        _last_access[scan_id] = time.time()
-        return _sessions[scan_id], None
+    with _lock:
+        try:
+            for _ in range(3):
+                session, error = _load_current(scan_id)
+                if error != 'generation_changed':
+                    return session, error
+            return None, 'generation_changed'
+        except Exception as exc:
+            return None, str(exc)
 
+
+def _load_current(scan_id):
     # 检查 graph 文件是否存在
     from core.graph.workspace import get_scan_dir, get_workspace_db
     from core.graph.graph_io import AstGraphIO
@@ -51,13 +61,18 @@ def load_session(scan_id: int) -> tuple[Any | None, str | None]:
     if not AstGraphIO(graph_dir).exists():
         return None, f"Graph not found for scan {scan_id}"
 
+    io = AstGraphIO(graph_dir)
+    generation = io.generation()
+    previous = _sessions.get(scan_id)
+    if previous and previous.is_loaded and previous.generation == generation:
+        _last_access[scan_id] = time.time()
+        return previous, None
     workspace_db = get_workspace_db()
     sr = ScanRecord(workspace_db)
     info = sr.get_by_id(scan_id)
     language = info.get("language", "php") if info else "php"
 
-    # 如果当前有其他 session，先释放（内存有限，只保留一个）
-    _release_all()
+
 
     # 内存预检：确保有足够的可用内存加载图
     # igraph 加载 graphmlz 大约需要文件大小 × 100-150 倍的内存
@@ -80,6 +95,14 @@ def load_session(scan_id: int) -> tuple[Any | None, str | None]:
         session = AstGraphSession(graph_dir, db_path=workspace_db, language=language)
         session.load()
 
+        if generation != io.generation():
+            session.close()
+            return None, 'generation_changed'
+        session.generation = generation
+        # 替换索引引用，不关闭仍被并发请求引用的旧图。
+        _sessions.clear()
+        _last_access.clear()
+        _load_times.clear()
         _sessions[scan_id] = session
         _load_times[scan_id] = time.time()
         _last_access[scan_id] = time.time()
@@ -105,7 +128,7 @@ def get_session(scan_id: int) -> Any | None:
             _release_one(scan_id)
         else:
             _last_access[scan_id] = time.time()
-            return _sessions.get(scan_id)
+            return load_session(scan_id)[0]
     return None
 
 
@@ -146,10 +169,18 @@ def session_info() -> dict[str, Any]:
         "loaded": [],
         "idle_timeout_minutes": _IDLE_TIMEOUT // 60,
     }
-    for sid, sess in _sessions.items():
+    for sid in list(_sessions):
+        last = _last_access.get(sid)
+        sess, error = load_session(sid)
+        if error:
+            result.setdefault("errors", {})[sid] = error
+            continue
+        if last:
+            _last_access[sid] = last
         info = {
             "scan_id": sid,
             "is_loaded": sess.is_loaded,
+            "generation": sess.generation,
             "loaded_at": _load_times.get(sid),
             "last_access": _last_access.get(sid),
             "idle_seconds": int(time.time() - _last_access.get(sid, time.time())),

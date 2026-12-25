@@ -109,3 +109,47 @@ def test_session(tmp_path):
     assert 'first' in old.graph.vs['name']
     assert m.session_info()['loaded'][0]['generation'] == fresh.generation
     m.release_session(912)
+
+
+def test_publish_during_read(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from web.api import graph_session_manager as m
+    from core.graph.graph_io import AstGraphIO
+    path = tmp_path / 'title.py'
+    path.write_text('def previous():return 1')
+    build(tmp_path, [('.py', {'list': ['title.py']})], 'python', 913)
+    io = AstGraphIO(workspace.get_scan_dir(913))
+    load = AstGraphIO.load
+    snapshots = []
+
+    def paused(reader):
+        graph = load(reader)
+        if reader.index_path == io.index_path and not snapshots:
+            snapshots.append(graph)
+            subprocess.run([sys.executable, '-B', '-c', """
+import sys,django
+django.setup()
+from pathlib import Path
+from core.graph import graph_pipeline as p, workspace
+workspace.WORKSPACE_ROOT=sys.argv[1]
+(Path(sys.argv[2])/'title.py').write_text('def latest():return 2')
+p.build_ast_graph(files=[('.py',{'list':['title.py']})], language=['python'],
+                  target_directory=sys.argv[2],scan_id=913)
+""", str(workspace.WORKSPACE_ROOT), str(tmp_path)], check=True)
+        return graph
+
+    monkeypatch.setattr(AstGraphIO, 'load', paused)
+    current, error = m.load_session(913)
+    assert not error and current.generation == io.generation()
+    assert 'previous' in snapshots[0].vs['name'] and 'latest' in current.graph.vs['name']
+    import sqlite3
+    with sqlite3.connect(io.index_path) as conn:
+        conn.execute("UPDATE parts SET directory='broken'")
+        conn.rollback()
+    assert m.get_session(913) is current
+    path.write_text('def newer():return 3')
+    build(tmp_path, [('.py', {'list': ['title.py']})], 'python', 913)
+    monkeypatch.setattr(AstGraphIO, 'load', lambda reader: None)
+    assert m.get_session(913) is None and m.session_info()['errors'][913]
+    m.release_session(913)

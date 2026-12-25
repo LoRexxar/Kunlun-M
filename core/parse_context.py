@@ -345,11 +345,14 @@ class ParseContext:
     def counts(self, stage):
         return Counter(status for (name, _), (status, _) in self.events.items() if name == stage)
 
-    def parse(self, path, language, *, stage='graph', skip=False, config=None):
-        source = self.snapshot(path)
+    def config(self, language):
         if language not in self._configs:
             self._configs[language] = default_config(language)
-        default = self._configs[language]
+        return self._configs[language]
+
+    def parse(self, path, language, *, stage='graph', skip=False, config=None):
+        source = self.snapshot(path)
+        default = self.config(language)
         config = config or default
         if (config.language, config.dialect, config.parser, config.options) != (
                 language, default.dialect, default.parser, default.options):

@@ -187,6 +187,13 @@ def _language_scope(languages):
                             for lang in languages or [] if lang}))
 
 
+def parser_identity(language, context=None):
+    from core import parse_context
+    from dataclasses import asdict
+    config = context.config(language) if context else parse_context.default_config(language)
+    return dict(asdict(config), normalizer=_graph_build_version(language))
+
+
 def save_scan_graph(graph, scan_id, target, languages, digest, file_count):
     from core.graph.workspace import ensure_scan_dir, get_workspace_db
     from core.graph.graph_io import AstGraphIO
@@ -749,6 +756,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         graph["input_snapshot_version"] = 1
     if built_languages:
         # 随图持久化每种实际构建语言的版本；读取时逐语言核对，未变更语言互不影响。
+        if manifest is not None or getattr(pretreatment, "parse_context", None) is parse_context:
+            graph["parser_identity"] = {lang: parser_identity(lang, parse_context)
+                                        for lang in built_languages if lang in ('python', 'php')}
         graph["build_versions"] = {
             lang: _graph_build_version(lang) for lang in built_languages}
     if normalizer_cache.get("php") is not None:
@@ -1022,6 +1032,23 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     # 2. 加载图（AstGraphIO.load 会验证 content_hash）
     graph_dir = os.path.dirname(graph_path)
     gio = AstGraphIO(graph_dir)
+    if not scope and graph_path == gio.index_path:
+        generation = gio.generation()
+        with sqlite3.connect(graph_path) as conn:
+            parts = dict(conn.execute('SELECT scope,digest FROM parts'))
+        if len(parts) > 1:
+            if not isinstance(input_digest, dict) or set(parts) != set(input_digest):
+                return None, dict(info, reason='unverified_scope')
+            for name in parts:
+                part_graph, detail = load_cached_graph(target, name, input_digest[name])
+                if part_graph is None or detail.get('scan_id') != info['scan_id']:
+                    return None, dict(info, reason=detail.get('reason') or 'scope_or_inputs_changed')
+            merged = gio.load()
+            if generation != gio.generation() or merged is None:
+                return None, dict(info, reason='generation_changed')
+            return merged, info
+    else:
+        parts = {}
     if scope:
         # 老任务可能已经把其他语言图登记成当前语言，供查看但不复用。
         if graph_path != gio.index_path or not input_digest:
@@ -1104,13 +1131,32 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             and not _legacy_order_proven(graph)):
         info['reason'] = 'input_order_unverified'
         return None, info
+    for lang in languages.intersection(('python', 'php')):
+        evidence = graph['parser_identity'] if 'parser_identity' in graph_attrs else None
+        if not isinstance(evidence, dict) or not evidence.get(lang):
+            return None, dict(info, reason='parser_unverified')
+        if evidence[lang] != parser_identity(lang):
+            return None, dict(info, reason='parser_changed')
     if scope:
+        return graph, info
+    if not parts:
+        return None, dict(info, reason='unverified_scope')
+    part_digest = next(iter(parts.values()))
+    if input_digest is not None:
+        if isinstance(input_digest, dict):
+            input_digest = input_digest.get(next(iter(parts)))
+        if not input_digest or part_digest != input_digest:
+            return None, dict(info, reason='scope_or_inputs_changed')
         return graph, info
 
     # 3. 检查源文件是否有变动（仅检查该 scan 关联的文件）
     fh = FileHash(db_path)
     cached_scan_id = record.get("id", 0)
     all_hashes = fh.get_hashes_by_scan_id(cached_scan_id)
+    if not all_hashes:
+        return None, dict(info, reason='input_unverified')
+    if _manifest_digest(list(all_hashes), None) != part_digest:
+        return None, dict(info, reason='scope_or_inputs_changed')
     changed_files = []
     for filepath, stored_hash in all_hashes.items():
         if not os.path.isfile(filepath):

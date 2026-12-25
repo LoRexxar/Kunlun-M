@@ -125,6 +125,15 @@ class AstGraphIO:
 
         return meta
 
+    def generation(self):
+        """每次发布都引用新建的不可变分片目录，一条查询读取完整已提交版本。"""
+        import hashlib
+        if not os.path.isfile(self.index_path):
+            return None
+        with sqlite3.connect(self.index_path) as conn:
+            parts = conn.execute('SELECT scope,digest,directory FROM parts ORDER BY scope').fetchall()
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
     def load(self) -> "igraph.Graph | None":  # type: ignore[name-defined]
         """从文件加载图。
 
