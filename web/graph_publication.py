@@ -26,10 +26,9 @@ def checksum(path):
 
 
 def guard_standalone(pk):
-    from web.index.models import current_execution_attempt
-    owner = current_execution_attempt(pk)
-    if owner and TaskInputManifest.objects.filter(task_id=pk, execution_attempt=owner,
-                                                  graph_plan__isnull=False).exists():
+    from django.db import connection
+    if (TaskPublication._meta.db_table in connection.introspection.table_names()
+            and TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists()):
         raise BatchConflict('受管执行缺少图上下文')
 
 
@@ -114,7 +113,9 @@ def cached(context, language, digest):
 def stage(context, pk, language, graph, digest, source=None):
     task, attempt, manifest, project = context.publication
     lang = language_key(language)
-    if int(pk) != task or context.manifest_id != manifest:
+    from web.index.models import current_execution_attempt
+    if (context.closed or current_execution_attempt(task) != attempt
+            or int(pk) != task or context.manifest_id != manifest):
         raise BatchConflict('任务或清单不符')
     verify(graph, lang)
     dependency = digest.dependency(lang)

@@ -46,11 +46,15 @@ def task_rows(task):
     if getattr(task, 'current_publication_id', None):
         from web.graph_publication import current, snapshot
         from web.index.models import ScanResultTask
-        details = snapshot(current(task.pk, task.current_publication_id))['details']
-        reviews = dict(ScanResultTask.objects.filter(pk__in=[r['id'] for r in details],
-                       scan_project_id=task.project_id).values_list('id', 'verification_status'))
+        version = current(task.pk, task.current_publication_id)
+        details = snapshot(version)['details']
+        reviews = {pk:(status, at) for pk, status, at in ScanResultTask.objects.filter(
+            pk__in=[r['id'] for r in details], scan_project_id=task.project_id
+        ).values_list('id', 'verification_status', 'verified_at')}
         for row in details:
-            row['verification_status'] = reviews.get(row['id'])
+            status, at = reviews.get(row['id'], (None, None))
+            row.update(verification_status=status, verified_at=at,
+                       reviewed_after_publication=at > version.created_at if at else None)
         return details
     rows = list(task_queryset(task).values())
     evidence, pending = _task_evidence(task)

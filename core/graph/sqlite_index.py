@@ -470,10 +470,6 @@ class ScanRecord:
                 scope TEXT PRIMARY KEY, digest TEXT, directory TEXT NOT NULL,
                 file_count INTEGER, node_count INTEGER, edge_count INTEGER, file_size INTEGER
             )""")
-            conn.execute("""INSERT OR REPLACE INTO task.parts
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (scope, digest, os.path.basename(directory), file_count,
-                 meta["node_count"], meta["edge_count"], meta["file_size"]))
             import json
             conn.execute("""CREATE TABLE IF NOT EXISTS task.dependencies (
                 scope TEXT PRIMARY KEY, dependency TEXT, files TEXT, catalog TEXT, directory TEXT)""")
@@ -485,9 +481,33 @@ class ScanRecord:
             if catalogue is None:
                 catalogue = dict.fromkeys(roots)
             encoded = json.dumps(catalogue, ensure_ascii=False, separators=(',', ':'))
-            conn.execute("""INSERT OR REPLACE INTO task.dependencies
-                          (scope,dependency,files,catalog,directory) VALUES (?,?,?,?,?)""",
-                         (scope, meta.get('dependency'), json.dumps(roots), encoded, os.path.basename(directory)))
+            part = [scope, digest, os.path.basename(directory), file_count,
+                    meta['node_count'], meta['edge_count'], meta['file_size']]
+            dependency = [scope, meta.get('dependency'), json.dumps(roots), encoded, part[2]]
+            writes = [(part, dependency)]
+            # 显式计划首次发布及旧共用完整目录的换版，都在同一事务内切换整套引用。
+            existing = dict(conn.execute('SELECT scope,digest FROM task.parts'))
+            roster = meta.get('roster')
+            if not roster and (len(existing)>1 and scope in existing and len(set(existing.values()))==1
+                               and existing[scope]!=digest and meta.get('catalog') is not None):
+                roster = sorted(existing)
+            if roster:
+                if existing and set(existing) != set(roster):
+                    raise ValueError('独立计划与原语种不符')
+                conn.execute("""CREATE TABLE IF NOT EXISTS task.candidates (
+                    plan TEXT, scope TEXT, payload TEXT, PRIMARY KEY(plan,scope))""")
+                key = json.dumps([meta.get('owner'), sorted(roster), digest, encoded,
+                                  list(conn.execute('SELECT directory FROM task.parts ORDER BY scope').fetchone() or [])])
+                conn.execute('INSERT OR REPLACE INTO task.candidates VALUES (?,?,?)',
+                             (key, scope, json.dumps(writes[0])))
+                writes = [json.loads(row[0]) for row in conn.execute(
+                    'SELECT payload FROM task.candidates WHERE plan=? ORDER BY scope', (key,))]
+                if [item[0][0] for item in writes] != sorted(roster):
+                    return
+            for part_row, dep_row in writes:
+                conn.execute('INSERT OR REPLACE INTO task.parts VALUES (?,?,?,?,?,?,?)', part_row)
+                conn.execute("""INSERT OR REPLACE INTO task.dependencies
+                              (scope,dependency,files,catalog,directory) VALUES (?,?,?,?,?)""", dep_row)
             conn.execute("CREATE TABLE IF NOT EXISTS task.catalog (id INTEGER PRIMARY KEY, data TEXT)")
             directory_map = {}
             for row in conn.execute("""SELECT DISTINCT catalog FROM task.dependencies

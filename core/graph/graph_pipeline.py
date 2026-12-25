@@ -949,6 +949,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             else:
                 save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
         except Exception as e:
+            if managed:
+                raise
             logger.warning("[GraphPipeline] Failed to save graph: %s", e)
 
     return graph
@@ -1118,6 +1120,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
                     if detail.get('reason') == 'php_output_version_changed':
                         return None, detail
                 return None, dict(info, reason='unverified_scope')
+            if len(set(parts.values())) == 1 and len(set(input_digest.values())) > 1:
+                return None, dict(info, reason='scope_or_inputs_changed')
             for name in parts:
                 part_graph, detail = load_cached_graph(target, name, input_digest[name])
                 if part_graph is None or detail.get('scan_id') != info['scan_id']:
@@ -1125,6 +1129,9 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
             merged = gio.load()
             if generation != gio.generation() or merged is None:
                 return None, dict(info, reason='generation_changed')
+            issue = graph_build_issue(merged, details=info)
+            if issue:
+                return None, dict(info, reason=issue)
             return merged, info
     else:
         parts = {}
