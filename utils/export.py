@@ -747,11 +747,7 @@ def _render_html(report, template_path=None):
 
 
 # 空列表没有首行，沿用标准结果经过归一化后的列顺序。
-_EMPTY_CSV_HEADER = (
-    'target', 'analysis', 'chain', 'code_content', 'commit_author', 'file_path',
-    'id', 'indirect_map', 'is_unconfirm', 'language', 'line_number', 'location',
-    'relative_file', 'rule_name', 'severity',
-)
+from tools.receipt_evidence import HEADER as _EMPTY_CSV_HEADER
 
 
 def dict_to_csv(vul_list, filename):

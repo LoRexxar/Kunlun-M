@@ -1,5 +1,10 @@
 """按冻结身份和显式任务清单核账。输入约定见同目录 FP核账.md。"""
 import argparse
+
+if __package__:
+    from .receipt_evidence import prepare
+else:
+    from receipt_evidence import prepare
 import hashlib
 import json
 import re
@@ -134,7 +139,10 @@ def execution(task):
     return complete, good
 
 
-def compare(snapshot, tasks):
+def compare(snapshot, tasks, *, external=False):
+    # 旧的进程内接口由调用方提供已经核验的行。外部文件必须重核交付物。
+    if external or any('manifest' in t or 'proof' in t for t in tasks):
+        snapshot, tasks = prepare(snapshot, tasks)
     fields = ("batch", "project", "unit", "expected_units")
     if not any(k in t for t in tasks for k in fields):
         return compare_project(snapshot, tasks)
@@ -213,7 +221,7 @@ def compare_project(snapshot, tasks, issues=None):
     for task in tasks:
         tid, status = task["id"], task["status"]
         if not valid_id(tid) or tid in states or status not in (
-                "success", "timeout", "failed", "incomplete"):
+                "success", "timeout", "failed", "incomplete", "cancelled", "unknown"):
             raise ValueError("任务 ID 重复或任务信息无效")
         export = export_state(task)
         complete, good = execution(task)
@@ -222,7 +230,13 @@ def compare_project(snapshot, tasks, issues=None):
         states[tid] = {"状态": status, "导出": export, "有效覆盖条目": 0}
         if issues is not None:
             states[tid]["分片"] = task["unit"]
-        states[tid]["执行完整"] = complete
+        reasons = task.get('_problems', [])
+        states[tid]['证据问题'] = reasons
+        states[tid]['证据等级'] = task.get('_level', '调用方核验')
+        states[tid]['执行号'] = task.get('attempt')
+        states[tid]['实际执行完成'] = task.get('_executed', complete)
+        states[tid]["执行完整"] = complete and not reasons
+        complete = complete and not reasons
         if export != "核验一致" or not (complete or good):
             continue
         if "rows" not in task:
@@ -275,7 +289,7 @@ def compare_project(snapshot, tasks, issues=None):
         parts = task.get("result", {}).get("coverage", {}).get("shards", [])
         partial = {part["language"]: part.get("scope_files") for part in parts
                    if part.get("coverage_state") == "partial" and part.get("language") in good}
-        if partial and task["status"] == "success" and task.get("code", 1001) == 1001:
+        if not reasons and partial and task["status"] == "success" and task.get("code", 1001) == 1001:
             result = task["result"]
             plan = task.get("expected_shards", result["language"].split(","))
             declared = result['language'].split(',')
@@ -343,6 +357,7 @@ def compare_project(snapshot, tasks, issues=None):
             state = "缺覆盖证据"
         results.append({"原ID": rid, "结果": state, "匹配任务及ID": sorted(matches),
                         "覆盖任务": sorted(covered), "原处置": row.get("disposition")})
+    plan_blocked = bool(issues)
     extra = {}
     incomplete = any(t.get("明细") != "已提供" or not t["执行完整"] for t in states.values())
     if issues is not None:
@@ -358,10 +373,19 @@ def compare_project(snapshot, tasks, issues=None):
     # 策略跳过不抹去同一任务中有完整文件凭据的项。缺少计划、失败等仍整批阻断。
     blocked = any(t.get("明细") != "已提供" or (not t["执行完整"] and tid not in partial_tasks)
                   for tid, t in states.items())
-    if blocked or issues:
+    if blocked or plan_blocked or (issues and not any('_level' in t for t in tasks)):
         for result in results:
             if result["结果"] == "覆盖内未见":
                 result["结果"] = "缺覆盖证据"
+                result['覆盖任务'] = []
+    for item in results:
+        item['理由'] = sorted({r for t in states.values() for r in t['证据问题']})
+        if item['结果'] == '缺覆盖证据' and not item['理由']:
+            item['理由'] = ['计划不全' if plan_blocked else '缺同版处理位置']
+        if item['结果'] == '仍见':
+            item['理由'].append('匹配库行')
+        elif item['结果'] == '覆盖内未见':
+            item['理由'].append('同版处理位置已核验')
     additions = defaultdict(list)
     for (tid, i, key), decisions in sorted(fresh.items()):
         if len(seen[i]) != 1 or key in ambiguous_keys or i in ambiguous_ids or incompatible(key):
@@ -389,7 +413,7 @@ def main():
     parser.add_argument("batch", type=Path)
     args = parser.parse_args()
     inputs = [p.read_bytes() for p in (args.snapshot, args.batch)]
-    result = compare(*(json.loads(b) for b in inputs))
+    result = compare(*(json.loads(b) for b in inputs), external=True)
     result["快照与批次摘要"] = [hashlib.sha256(b).hexdigest() for b in inputs]
     print(json.dumps(result, ensure_ascii=False, indent=2))
 

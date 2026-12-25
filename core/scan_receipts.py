@@ -1,6 +1,9 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
+from tools.receipt_evidence import scope_errors, fingerprint
+
+
 def _coverage_status(result):
     """区分覆盖信息完整、明确不完整、缺失未知与完整/受限冲突。"""
     if 'coverage' not in result:
@@ -29,6 +32,8 @@ def _coverage_status(result):
                  or cov.get('php_incomplete_files') or cov.get('edges_complete') is False)):
         reasons.append('graph_incomplete')
     scope = cov.get('scope')
+    if scope is not None:
+        reasons.extend(scope_errors(scope, result.get('scope_files')))
     limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
     if isinstance(scope, dict) and (scope.get('failed') or scope.get('state') == 'failed'):
         reasons.append('scope_failed')
@@ -72,6 +77,8 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         elif coverage_state == 'incomplete':
             error = error or '覆盖不完整'
         coverage['complete'] = coverage_complete
+        if any(p['language'] == language for p in parts):
+            error = '重复分片'
         push_rules = result.get('push_rules', 0)
         if type(push_rules) is not int or push_rules < 0:
             push_rules = 0
@@ -84,8 +91,9 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         if error:
             errors.append(f'{language} 分片未完成（{error}）')
         rows.extend(findings)
-        parts.append(dict(language=language, complete=not error, error=error,
+        parts.append(dict(language=language, code=data.get('code'), complete=not error, error=error,
                           count=len(findings), push_rules=push_rules,
+                          raw_digests=[fingerprint('raw', row) for row in findings],
                           coverage=coverage, coverage_state=coverage_state,
                           scope_files=result.get('scope_files'), coverage_reasons=reasons))
     if not parts:
@@ -96,12 +104,12 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         aggregate_state = 'incomplete'
     elif states and all(state == 'complete' for state in states):
         aggregate_state = 'complete'
-    elif 'partial' in states:
-        aggregate_state = 'partial'
     elif 'conflict' in states:
         aggregate_state = 'conflict'
     elif 'unknown' in states:
         aggregate_state = 'unknown'
+    elif 'partial' in states:
+        aggregate_state = 'partial'
     else:
         aggregate_state = 'incomplete'
     coverage.update(

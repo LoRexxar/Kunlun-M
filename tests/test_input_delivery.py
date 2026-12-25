@@ -1,0 +1,240 @@
+"""真实暂存、交付、重试与独立核账。只使用临时书目和 Django 测试库。"""
+import csv
+import json
+import os
+import subprocess
+import sys
+from copy import deepcopy
+from pathlib import Path
+from tempfile import mkdtemp
+from unittest.mock import patch
+
+from django.test import TestCase
+
+from Kunlun_M.const import VulnerabilityResult
+from core.graph import graph_pipeline, workspace
+from core.parse_context import ParseContext
+from core.scan_receipts import aggregate_receipts
+from tools.fp_compare import compare
+from tools.receipt_evidence import seal
+from utils.export import _export_csv, retry_task_export, stage_task_export
+from web.index.models import (Project, ScanTask, TaskResultStage, clear_execution_attempt,
+                              set_execution_attempt)
+from web.index.task_lifecycle import start_task, settle_success
+from web.input_evidence import comparison_task, record_receipt, register_input
+from web.result_occurrences import persist_results
+from web.write_batches import (BatchConflict, begin_batch, commit_batch, freeze_roster,
+                               graph_batch_key)
+
+
+class DeliveryTests(TestCase):
+    def setUp(self):
+        self.base = getattr(self, 'output', None) or Path(mkdtemp())
+        self.store = patch.object(workspace, 'WORKSPACE_ROOT', str(self.base/'store'))
+        self.store.start()
+        self.addCleanup(self.store.stop)
+        self.project = Project.objects.create(project_name='书目', project_hash='book')
+
+    def produce(self, folder, mode='none', partial=False, path_kind='absolute',
+                language='python', skipped=False, delayed=False, destination=None):
+        root = self.base/folder
+        root.mkdir()
+        ext = '.py' if language == 'python' else '.js'
+        primary = root/('book'+ext)
+        extra = root/(('jquery' if partial else 'shelf')+ext)
+        content = 'title(5)\ntitle(6)\n\n\n\n'
+        for path in (primary, extra):
+            path.write_bytes(content.encode())
+        target = str(root) + (os.sep if path_kind == 'trailing' else '')
+        if path_kind == 'single':
+            target = str(primary)
+        items = [str(primary)] if path_kind == 'single' else [str(primary), str(extra)]
+        files = [(ext, dict(list=items))]
+        task = ScanTask.objects.create(task_name='价格', project_id=self.project.pk,
+                                       target_path=target, parameter_config='[]', is_finished=3)
+        pk = task.pk
+        attempt = start_task(pk).execution_attempt
+        set_execution_attempt(pk, attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        start = begin_batch(pk, 'start', 'all', 0, marker=True)
+        freeze_roster(pk, [language])
+        key = graph_batch_key(language)
+        scan = begin_batch(pk, 'scan', key, 0, marker=True)
+        with ParseContext(target) as context:
+            digest = graph_pipeline.scan_input_digest(target, files, context)
+            manifest = register_input(pk, self.project.pk, context, files)
+            graph = graph_pipeline.build_ast_graph(
+                files=files, language=[language], target_directory=target, scan_id=pk,
+                input_digest=digest, parse_context=context)
+            scope = deepcopy(graph['scope_evidence'])
+            facts = scope.pop('files')
+            scope.update(state='partial' if partial else 'full')
+            self.assertEqual(scope['skipped'], int(partial))
+            sources = context.source_index(files, facts)
+
+        def finding(line, explanation):
+            obj = VulnerabilityResult.from_match((str(extra if skipped else primary), line, 'title'), '42', language)
+            obj.analysis = explanation
+            return obj
+
+        item = finding(1, '书目')
+        objects = [] if mode == 'none' else [item]
+        if mode == 'duplicate':
+            objects.extend([finding(1, '价格'), finding(2, '版本')])
+        stages = persist_results(pk, target, objects, None, batch_key=key,
+                                 source_files=files, sources=sources)
+        self.assertEqual(len(stages), len(objects))
+        commit_batch(scan, [])
+        cov = dict(scope=scope, analysis_state='finished', complete=not partial, execution_complete=True)
+        result = dict(vulnerabilities=[v.__dict__ for v in objects], coverage=cov, scope_files=facts)
+        receipt = aggregate_receipts([(language, dict(code=1001, result=result), None)], len(items), 1, target)
+        old = dict(item.to_db_params('' if path_kind == 'absolute' else target),
+                   id=990, scan_project_id=self.project.pk, version=facts[item.file_path].get('digest'))
+        positions = [] if skipped else [dict(old, processed=True, scan_task_id=pk)]
+        record_receipt(manifest, receipt, target, positions)
+        commit_batch(start, [])
+
+        def writer(**kwargs):
+            data = deepcopy(receipt)
+            if mode == 'missing':
+                data['result']['vulnerabilities'] = []
+            if mode == 'substitution':
+                data['result']['vulnerabilities'][0]['line_number'] = 2
+            _export_csv(data, target, kwargs['filename'])
+            return True
+
+        self.assertTrue(stage_task_export(target, 'sample', 'csv', str(destination or root/'sheet.csv'),
+                                          None, pk, attempt, writer))
+        with self.captureOnCommitCallbacks(execute=not delayed):
+            self.assertTrue(settle_success(pk, attempt).ok)
+        self.assertEqual(TaskResultStage.objects.filter(task_id=pk, published=True).count(), len(objects))
+        return old, comparison_task(pk)
+
+    def test_delivery(self):
+        for mode, expected in [('none', '覆盖内未见'), ('positive', '仍见'),
+                               ('duplicate', '仍见'), ('missing', '缺覆盖证据'),
+                               ('substitution', '缺覆盖证据')]:
+            with self.subTest(mode=mode):
+                old, task = self.produce(mode, mode)
+                result = compare([old], [task])
+                self.assertEqual(result['逐项'][0]['结果'], expected, result)
+                with open(task['export']['path'], encoding='utf8', newline='') as f:
+                    self.assertEqual(len(next(csv.reader(f))), 15)
+                if mode == 'duplicate':
+                    self.assertEqual([x['ordinal'] for x in task['proof']], [0, 1, 2])
+                    self.assertEqual(task['export']['in_db'], 2)
+                    self.assertEqual(task['proof'][1]['disposition'], 'same_identity')
+
+    def test_retry_and_overwrite(self):
+        destination = self.base/'output.csv'
+        old, task = self.produce('first', delayed=True, destination=destination)
+        self.assertEqual(compare([old], [task])['逐项'][0]['结果'], '缺覆盖证据')
+        self.assertTrue(retry_task_export(task['id']))
+        task = comparison_task(task['id'])
+        self.assertEqual(compare([old], [task])['逐项'][0]['结果'], '覆盖内未见')
+        self.produce('second', 'positive', destination=destination)
+        self.assertEqual(compare([old], [task])['逐项'][0]['结果'], '缺覆盖证据')
+        self.assertEqual(comparison_task(task['id'])['export']['status'], 'superseded')
+
+    def test_identity(self):
+        old, task = self.produce('one', path_kind='single')
+        for fault in ('timeout', 'cancelled', 'version', 'position', 'plan', 'attempt', 'hash'):
+            with self.subTest(fault=fault):
+                current = deepcopy(task)
+                if fault in ('timeout', 'cancelled'):
+                    current['status'] = fault
+                elif fault == 'version':
+                    current['coverage'][0]['version'] = '0'*64
+                elif fault == 'position':
+                    current['coverage'][0]['vulfile_path'] = 'book.py:2'
+                elif fault == 'plan':
+                    current['expected_shards'].append('php')
+                elif fault == 'attempt':
+                    current['export']['attempt'] = 'older'
+                else:
+                    current['export']['file_sha256'] = '0'*64
+                current['evidence_digest'] = seal(current)
+                self.assertEqual(compare([old], [current])['逐项'][0]['结果'], '缺覆盖证据')
+
+    def test_plan(self):
+        pk = ScanTask.objects.create(task_name='价格', project_id=self.project.pk, target_path='books',
+                                     parameter_config='[]', is_finished=3).pk
+        set_execution_attempt(pk, start_task(pk).execution_attempt)
+        self.addCleanup(clear_execution_attempt, pk)
+        begin_batch(pk, 'start', 'all', 0, marker=True)
+        freeze_roster(pk, ['python'])
+        for plan in (['python', 'php'], ['Python', 'python']):
+            with self.assertRaises(BatchConflict):
+                freeze_roster(pk, plan)
+
+
+    def test_book_matrix(self):
+        """手写期望，实际比较结果不参与生成输入。"""
+        absent, hit, unknown = '覆盖内未见', '仍见', '缺覆盖证据'
+        cases = [
+            ('absolute', 'none', False, '', absent, True),
+            ('directory', 'none', False, '', absent, True),
+            ('trailing', 'none', False, '', absent, True),
+            ('directory', 'positive', False, '', hit, True),
+            ('absolute', 'none', False, 'digest', unknown, False),
+            ('absolute', 'none', False, 'summary', unknown, False),
+            ('absolute', 'none', False, 'count', unknown, False),
+            ('absolute', 'none', False, 'failed', unknown, False),
+            ('absolute', 'missing', False, '', unknown, False),
+            ('absolute', 'none', False, 'unknown', unknown, False),
+            ('absolute', 'none', False, 'timeout', unknown, False),
+            ('absolute', 'none', True, '', absent, False),
+            ('absolute', 'positive', True, '', hit, False),
+        ]
+        for partial in (False, True):
+            for kind in ('absolute', 'directory'):
+                for mode, expected in [('none', absent), ('missing', unknown), ('positive', hit)]:
+                    cases.append((kind, mode, partial, '', expected, not partial and mode != 'missing'))
+        cases.extend((kind, 'none', True, 'skipped', unknown, False)
+                     for kind in ('absolute', 'directory'))
+        for i, (kind, mode, partial, fault, expected, complete) in enumerate(cases):
+            folder = 'case%02d' % (i+1)
+            language = 'python' if i < 13 else 'javascript'
+            old, task = self.produce(folder, mode, partial, kind, language, fault == 'skipped')
+            top = task['result']['coverage']
+            part = top['shards'][0]
+            facts = part['scope_files']
+            if fault == 'digest':
+                next(iter(facts.values()))['digest'] = '1'*64
+            elif fault == 'summary':
+                part['coverage']['scope'].update(selected=0, success=0, skipped=2, state='skipped')
+            elif fault == 'count':
+                part['coverage']['scope']['success'] = 0
+            elif fault == 'failed':
+                facts[next(k for k in facts if 'shelf' in Path(k).name)]['status'] = 'failed'
+            elif fault == 'unknown':
+                top['coverage_state'] = 'unknown'
+            elif fault == 'timeout':
+                part['timeout'] = True
+            task['evidence_digest'] = seal(task)
+            results = []
+            for grouped in (False, True):
+                with self.subTest(folder=folder, group=grouped):
+                    dst = self.base/folder/('分组' if grouped else '平铺')
+                    dst.mkdir()
+                    batch = dict(task, batch='甲', project=str(self.project.pk), unit='volume',
+                                 expected_units=['volume']) if grouped else task
+                    inputs = [dst/'快照.json', dst/'任务.json']
+                    for path, record in zip(inputs, (old, batch)):
+                        path.write_text(json.dumps([record], ensure_ascii=False, indent=2), encoding='utf8')
+                    proc = subprocess.run([sys.executable, '-B', '-X', 'utf8', 'tools/fp_compare.py',
+                                           *map(str, inputs)], capture_output=True, check=True)
+                    (dst/'输出.json').write_bytes(proc.stdout)
+                    report = json.loads(proc.stdout)
+                    if grouped:
+                        report = report['批次']['甲']['项目'][str(self.project.pk)]
+                        self.assertIs(report['完整'], complete, report)
+                    item = report['逐项'][0]
+                    results.append(item)
+                    self.assertEqual(item['结果'], expected, report)
+                    self.assertTrue(item['理由'])
+                    self.assertEqual(item['覆盖任务'], [] if expected == unknown else [task['id']])
+                    if expected == hit:
+                        self.assertEqual(item['匹配任务及ID'], [[task['id'],task['rows'][0]['id']]])
+            self.assertEqual(results[:1], results[1:])
+
