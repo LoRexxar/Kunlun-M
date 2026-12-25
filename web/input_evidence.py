@@ -18,6 +18,9 @@ def register_input(pk, project, context, files, derived=None, *, graph_protocol=
     roster = json.loads(marker.shard_manifest)
     plan = [json.loads(item.removeprefix('graph:'))[0] for item in roster]
     doc = freeze(context, files, project, pk, attempt, plan, derived)
+    if graph_protocol:
+        from core.graph.graph_pipeline import scan_input_digest
+        digest = scan_input_digest(context.target, files, context, include_empty=True)
     with transaction.atomic():
         task = lock_task(pk)
         if (task.execution_attempt != attempt or task.project_id != project or task.is_finished != 2
@@ -32,7 +35,7 @@ def register_input(pk, project, context, files, derived=None, *, graph_protocol=
             raise BatchConflict('本次输入清单已冻结')
         if graph_protocol:
             from web.graph_publication import activate
-            activate(row, task, context, files)
+            activate(row, task, context, digest)
         elif row.graph_plan:
             raise BatchConflict('执行已启用图发布协议')
     context.bind_input(doc)

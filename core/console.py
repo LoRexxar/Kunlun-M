@@ -1613,7 +1613,12 @@ Tamper Name:
         from core.graph.workspace import get_scan_dir
         from core.graph.graph_io import AstGraphIO
 
-        scan_dir = get_scan_dir(scan_id)
+        from web.graph_publication import resolve
+        try:
+            scan_dir, generation, language = resolve(scan_id)
+        except Exception as error:
+            logger.error(f"图不可用 {error}")
+            return
         graph_io = AstGraphIO(scan_dir)
 
         if not graph_io.exists():
@@ -1629,8 +1634,7 @@ Tamper Name:
         logger_console.info("Type 'help' for available commands, 'exit' to return to console.")
 
         # 获取语言
-        language = ""
-        if self.result_obj and hasattr(self.result_obj, 'language'):
+        if not language and self.result_obj and hasattr(self.result_obj, 'language'):
             language = self.result_obj.language or ""
 
         # 创建 GraphTraversal 实例

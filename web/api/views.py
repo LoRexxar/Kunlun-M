@@ -35,23 +35,6 @@ from web.status_contract import (task_status_counts, rule_level_name,
                                  vendor_vul_id_from_path, LEVEL_ORDER)
 
 
-def _get_cached_session(scan_id):
-    """获取已缓存的 graph session（不会触发加载）。
-
-    Returns (session, error_response) tuple.
-    session=None + error_response=JsonResponse 表示 session 未加载或不可用。
-    """
-    try:
-        scan_id = int(scan_id)
-    except (TypeError, ValueError):
-        pass
-    from web.api.graph_session_manager import get_session
-    session = get_session(scan_id)
-    if session is None or not session.is_loaded:
-        return None, JsonResponse({"code": 412, "error": "Graph not loaded. Please load graph first via /api/graph/load."})
-    return session, None
-
-
 def index(request):
     return HttpResponse("Nothing here.")
 
@@ -125,7 +108,7 @@ class TaskResultApiView(View):
         if not scantask or scantask.is_finished != 1:
             return _unavailable(scantask)
 
-        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask),
+        return JsonResponse({"code": 200, "status": True, "message": task_rows(scantask), "publication_id":scantask.current_publication_id,
                              "scope_note": SCOPE_NOTE,
                              "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
                              "verification_scope": "项目当前人工判定（同一结果跨任务共享）",
@@ -814,6 +797,22 @@ class GraphScansApiView(View):
                 gp = s_.get("graph_path") or ""
                 s_["graph_exists"] = bool(gp) and os.path.isfile(gp)
 
+            from web.graph_publication import current, index, checksum
+            from web.index.models import TaskInputManifest
+            from core.graph.graph_io import AstGraphIO
+            ids = set(TaskInputManifest.objects.filter(graph_plan__isnull=False).values_list('task_id', flat=True))
+            scans = [row for row in scans if row['id'] not in ids]
+            for task in ScanTask.objects.filter(current_publication_id__isnull=False):
+                version = current(task.pk, task.current_publication_id)
+                plan = index(version)
+                if 'graph' in plan:
+                    path = AstGraphIO(version.directory).graph_path
+                    scans.append(dict(id=task.pk, language=','.join(plan['parts']),
+                        target=task.target_path, graph_path=path, generation=version.pk,
+                        file_count=len(plan['catalog']), created_at=version.created_at,
+                        graph_exists=os.path.isfile(path) and checksum(path)==plan['graph'],
+                        **plan['size']))
+            scans.sort(key=lambda item:item['id'], reverse=True)
             # 反查 project_id（scan_id 即 ScanTask.id）
             scan_ids = [s["id"] for s in scans if s.get("id")]
             if scan_ids:
@@ -853,29 +852,18 @@ class GraphLoadApiView(View):
         except ValueError:
             return JsonResponse({"code": 400, "error": "invalid scan_id"})
 
-        from web.api.graph_session_manager import load_session, session_info
-
-        # 如果已经加载，直接返回
-        existing = session_info()
-        for s in existing.get("loaded", []):
-            if s.get("scan_id") == scan_id:
-                return JsonResponse({
-                    "code": 200,
-                    "message": "Already loaded",
-                    "scan_id": scan_id,
-                    **s,
-                })
-
-        session, error = load_session(scan_id)
-        if error:
-            return JsonResponse({"code": 500, "error": error})
-
-        info = session_info()
-        for s in info.get("loaded", []):
-            if s.get("scan_id") == scan_id:
-                return JsonResponse({"code": 200, **s})
-
-        return JsonResponse({"code": 200, "message": "Loaded"})
+        from web.api.graph_session_manager import borrow, session_info
+        existing = {r['scan_id']:r for r in session_info()['loaded']}
+        try:
+            with borrow(scan_id, load=True) as reader:
+                info = existing.get(scan_id, {})
+                same = info.get('generation') == reader.generation
+                return JsonResponse({**(info if same else {}), "code":200, "scan_id":scan_id,
+                    "message":"Already loaded" if same else "Loaded", "is_loaded":True,
+                    "generation":reader.generation, "node_count":reader.graph.vcount(),
+                    "edge_count":reader.graph.ecount()})
+        except RuntimeError as error:
+            return JsonResponse({"code":500, "error":str(error)})
 
 
 class GraphReleaseApiView(View):
@@ -929,43 +917,47 @@ class GraphQueryApiView(View):
         if not scan_id:
             return JsonResponse({"code": 400, "error": "scan_id required"})
 
-        session, err = _get_cached_session(scan_id)
-        if err:
-            return err
-
+        from web.api.graph_session_manager import borrow
         try:
-            if query_type == "overview":
-                result = session.query.overview()
-            elif query_type == "file":
-                result = session.query.get_file(query_arg)
-            elif query_type == "function":
-                result = session.query.get_function(query_arg)
-            elif query_type == "trace":
-                parts = query_arg.rsplit(":", 1)
-                if len(parts) != 2:
-                    return JsonResponse({"code": 400, "error": "trace format: file:line"})
-                result = session.query.trace(parts[0], int(parts[1]))
-            elif query_type == "search":
-                label = request.GET.get("label") or (query_arg.split(":", 2)[0] if query_arg else None) or None
-                name = request.GET.get("name") or (query_arg.split(":", 2)[1] if query_arg and ":" in query_arg else None) or None
-                result = session.query.search(label=label, name=name)
-            elif query_type == "call_graph":
-                depth = int(request.GET.get("depth", "2"))
-                direction = request.GET.get("direction", "both")
-                result = session.query.get_call_graph(
-                    func_name=query_arg, depth=depth, direction=direction,
-                )
-            elif query_type == "trace_variable":
-                var_file = request.GET.get("file_path", "")
-                result = session.query.trace_variable(
-                    var_name=query_arg, file_path=var_file or None,
-                )
-            else:
-                return JsonResponse({"code": 400, "error": f"Unknown query type: {query_type}"})
+            with borrow(int(scan_id)) as session:
+                if not session:
+                    return JsonResponse({"code":412,"error":"Graph not loaded"})
 
-            return JsonResponse({"code": 200, "data": result})
-        except Exception as e:
-            return JsonResponse({"code": 500, "error": str(e)})
+                try:
+                    if query_type == "overview":
+                        result = session.query.overview()
+                    elif query_type == "file":
+                        result = session.query.get_file(query_arg)
+                    elif query_type == "function":
+                        result = session.query.get_function(query_arg)
+                    elif query_type == "trace":
+                        parts = query_arg.rsplit(":", 1)
+                        if len(parts) != 2:
+                            return JsonResponse({"code": 400, "error": "trace format: file:line"})
+                        result = session.query.trace(parts[0], int(parts[1]))
+                    elif query_type == "search":
+                        label = request.GET.get("label") or (query_arg.split(":", 2)[0] if query_arg else None) or None
+                        name = request.GET.get("name") or (query_arg.split(":", 2)[1] if query_arg and ":" in query_arg else None) or None
+                        result = session.query.search(label=label, name=name)
+                    elif query_type == "call_graph":
+                        depth = int(request.GET.get("depth", "2"))
+                        direction = request.GET.get("direction", "both")
+                        result = session.query.get_call_graph(
+                            func_name=query_arg, depth=depth, direction=direction,
+                        )
+                    elif query_type == "trace_variable":
+                        var_file = request.GET.get("file_path", "")
+                        result = session.query.trace_variable(
+                            var_name=query_arg, file_path=var_file or None,
+                        )
+                    else:
+                        return JsonResponse({"code": 400, "error": f"Unknown query type: {query_type}"})
+
+                    return JsonResponse({"code": 200, "data": result})
+                except Exception as e:
+                    return JsonResponse({"code": 500, "error": str(e)})
+        except (RuntimeError, ValueError) as exc:
+            return JsonResponse({"code": 412, "error": str(exc)})
 
 
 class GraphSubgraphApiView(View):
@@ -996,24 +988,29 @@ class GraphSubgraphApiView(View):
         if not vid and not file_path:
             return JsonResponse({"code": 400, "error": "vid or file_path required"})
 
-        session, err = _get_cached_session(scan_id)
-        if err:
-            return err
-
-        edge_labels = [x.strip() for x in edge_labels_str.split(",") if x.strip()] or None
-
+        from web.api.graph_session_manager import borrow
         try:
-            if file_path:
-                result = session.query.get_file_subgraph(
-                    file_path, include_cross_edges=True, max_nodes=max_nodes
-                )
-            else:
-                result = session.query.get_subgraph(
-                    int(vid), depth=depth, edge_labels=edge_labels, max_nodes=max_nodes
-                )
-            return JsonResponse({"code": 200, "data": result})
-        except Exception as e:
-            return JsonResponse({"code": 500, "error": str(e)})
+            with borrow(int(scan_id)) as session:
+                if not session:
+                    return JsonResponse({"code":412,"error":"Graph not loaded"})
+
+                edge_labels = [x.strip() for x in edge_labels_str.split(",") if x.strip()] or None
+
+                try:
+                    if file_path:
+                        result = session.query.get_file_subgraph(
+                            file_path, include_cross_edges=True, max_nodes=max_nodes
+                        )
+                    else:
+                        result = session.query.get_subgraph(
+                            int(vid), depth=depth, edge_labels=edge_labels, max_nodes=max_nodes
+                        )
+                    return JsonResponse({"code": 200, "data": result})
+                except Exception as e:
+                    return JsonResponse({"code": 500, "error": str(e)})
+        except (RuntimeError, ValueError) as exc:
+            return JsonResponse({"code": 412, "error": str(exc)})
+
 
 class GraphChainSubgraphApiView(View):
     """传播链子图 API — 给定一组 vid，返回它们之间的子图用于链路可视化。
@@ -1034,30 +1031,36 @@ class GraphChainSubgraphApiView(View):
         if not vids_str:
             return JsonResponse({"code": 400, "error": "vids required"})
 
-        session, err = _get_cached_session(scan_id)
-        if err:
-            return err
-
-        vids = []
-        for part in vids_str.split(","):
-            part = part.strip()
-            if part:
-                try:
-                    vids.append(int(part))
-                except ValueError:
-                    pass
-
-        if not vids:
-            return JsonResponse({"code": 400, "error": "No valid vids"})
-
+        from web.api.graph_session_manager import borrow
         try:
-            result = session.query.get_chain_subgraph(vids)
-            return JsonResponse({"code": 200, "data": result})
-        except Exception as e:
-            return JsonResponse({"code": 500, "error": str(e)})
+            with borrow(int(scan_id)) as session:
+                if not session:
+                    return JsonResponse({"code":412,"error":"Graph not loaded"})
+
+                vids = []
+                for part in vids_str.split(","):
+                    part = part.strip()
+                    if part:
+                        try:
+                            vids.append(int(part))
+                        except ValueError:
+                            pass
+
+                if not vids:
+                    return JsonResponse({"code": 400, "error": "No valid vids"})
+
+                try:
+                    result = session.query.get_chain_subgraph(vids)
+                    return JsonResponse({"code": 200, "data": result})
+                except Exception as e:
+                    return JsonResponse({"code": 500, "error": str(e)})
 
 
-# --- 查询节点关联漏洞 ---
+        # --- 查询节点关联漏洞 ---
+        except (RuntimeError, ValueError) as exc:
+            return JsonResponse({"code": 412, "error": str(exc)})
+
+
 class GraphNodeVulnsApiView(View):
     """Return vulnerabilities associated with a specific graph node vid."""
 
@@ -1074,9 +1077,14 @@ class GraphNodeVulnsApiView(View):
 
         try:
             from web.index.models import TaintChain
-            chains = TaintChain.objects.filter(scan_task=scan_id, vid=vid).values(
-                "vul_result", "node_name", "file_path", "lineno", "node_label"
-            )[:20]
+            from web.graph_publication import current, snapshot
+            version = current(scan_id)
+            if version:
+                chains = [r for r in snapshot(version)['chains'] if r.get('vid') == vid][:20]
+            else:
+                chains = TaintChain.objects.filter(scan_task=scan_id, vid=vid).values(
+                    "vul_result", "node_name", "file_path", "lineno", "node_label"
+                )[:20]
         except Exception as e:
             return JsonResponse({"code": 404, "error": str(e)})
 
@@ -1114,12 +1122,16 @@ class GraphNodeSourceApiView(View):
             return JsonResponse({"code": 400, "error": "scan_id and vid required"})
 
         vid = int(vid)
-        session, err = _get_cached_session(scan_id)
-        if err:
-            return err
-
+        from web.api.graph_session_manager import borrow
         try:
-            result = session.query.get_node_source_context(vid, context_lines=context_lines)
-            return JsonResponse({"code": 200, "data": result})
-        except Exception as e:
-            return JsonResponse({"code": 500, "error": str(e)})
+            with borrow(int(scan_id)) as session:
+                if not session:
+                    return JsonResponse({"code":412,"error":"Graph not loaded"})
+
+                try:
+                    result = session.query.get_node_source_context(vid, context_lines=context_lines)
+                    return JsonResponse({"code": 200, "data": result})
+                except Exception as e:
+                    return JsonResponse({"code": 500, "error": str(e)})
+        except (RuntimeError, ValueError) as exc:
+            return JsonResponse({"code": 412, "error": str(exc)})

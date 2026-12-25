@@ -41,9 +41,7 @@ def current(pk, version=None):
     return TaskPublication.objects.get(pk=version, task_id=pk)
 
 
-def activate(row, task, context, files):
-    from core.graph.graph_pipeline import scan_input_digest
-    digest = scan_input_digest(context.target, files, context, include_empty=True)
+def activate(row, task, context, digest):
     if not digest:
         raise BatchConflict('输入无法核验')
     if not row.graph_plan:
@@ -181,7 +179,8 @@ def prepare(pk, attempt):
             raise BatchConflict('缺必要分片')
         graph = graphs[lang] = read_part(plan['parts'][lang], lang)
         facts = graph['scope_evidence']
-        if facts['files'] != part['scope_files']:
+        declared = {path: dict({'reason': None}, **item) for path, item in part['scope_files'].items()}
+        if facts['files'] != declared:
             raise BatchConflict('分片明细不符')
         plan['states'][lang] = cov['scope']['state']
     root = Path(workspace.WORKSPACE_ROOT)/'sealed'
@@ -191,6 +190,7 @@ def prepare(pk, attempt):
         graph = AstGraphIO.merge(graphs, doc) if len(graphs)>1 else next(iter(graphs.values()))
         io = AstGraphIO(str(path))
         io.save(graph)
+        plan['size'] = dict(node_count=graph.vcount(), edge_count=graph.ecount())
         plan['graph'] = checksum(io.graph_path)
         from core.graph.graph_pipeline import graph_build_issue
         if graph_build_issue(io.load()):
@@ -215,7 +215,20 @@ def commit(task, attempt, prepared):
             or sorted(graph_batch_key(x) for x in json.loads(row.document)['plan']) != json.loads(marker.shard_manifest)):
         raise BatchConflict('封存后计划变化')
     data = staged_task(task.pk)
+    from django.core.serializers.json import DjangoJSONEncoder
+    from web.index.models import ScanResultTask, TaintChain
+    from web.task_results import analysis_fields
     data['publication_id'] = plan['publication']
+    by_id = {}
+    for item in data['rows']:
+        by_id.setdefault(item['id'], set()).add(item['result_type'])
+    details = list(ScanResultTask.objects.filter(pk__in=by_id).order_by('id').values())
+    for detail in details:
+        detail.update(analysis_fields(detail['result_type'], sorted(by_id[detail['id']])))
+        detail.update(scan_task_id=task.pk, publication_id=plan['publication'])
+    chains = list(TaintChain.objects.filter(scan_task=task.pk, vul_result__in=by_id)
+                  .order_by('id').values())
+    data['details'], data['chains'] = json.loads(json.dumps([details, chains], cls=DjangoJSONEncoder))
     body = encode(data)
     version = TaskPublication.objects.create(publication_id=plan['publication'], task_id=task.pk,
         execution_attempt=attempt, manifest_id=row.manifest_id, plan_digest=row.plan_digest,
@@ -242,7 +255,36 @@ def snapshot(version):
         raise BatchConflict('发布明细损坏')
     task = ScanTask.objects.get(pk=version.task_id)
     export = data['export']
-    if task.export_attempt == version.execution_attempt:
+    if (task.export_attempt == version.execution_attempt and task.export_digest == export['file_sha256']
+            and task.export_path == export['path']):
         export.update(status=task.export_status, file_sha256=task.export_digest, path=task.export_path)
+        if task.export_delivered_at and ScanTask.objects.filter(
+                export_target_key=task.export_target_key, export_status='delivered',
+                export_delivered_at__gte=task.export_delivered_at).exclude(pk=task.pk).exists():
+            export['status'] = 'superseded'
     data['evidence_digest'] = seal(data)
     return data
+
+
+def resolve(pk):
+    """有受管记录时只能读取业务库指向的整版。独立解释器允许无任务表。"""
+    from django.db import connection
+    from core.graph.sqlite_index import ScanRecord
+    if TaskPublication._meta.db_table in connection.introspection.table_names():
+        version = current(pk)
+        if version:
+            plan = index(version)
+            if not plan.get('graph'):
+                raise BatchConflict('本次未要求图')
+            io = AstGraphIO(version.directory)
+            if checksum(io.graph_path) != plan['graph'] or Path(io.index_path).exists():
+                raise BatchConflict('当前图损坏')
+            return version.directory, version.pk, ','.join(sorted(plan['parts']))
+        if TaskInputManifest.objects.filter(task_id=pk, graph_plan__isnull=False).exists():
+            raise BatchConflict('尚无已提交版本')
+    path = workspace.get_scan_dir(pk)
+    io = AstGraphIO(path)
+    if not io.exists():
+        raise FileNotFoundError(f'Graph not found for scan {pk}')
+    info = ScanRecord(workspace.get_workspace_db()).get_by_id(pk)
+    return path, io.generation(), info['language'] if info else 'php'

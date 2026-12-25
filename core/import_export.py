@@ -1171,8 +1171,23 @@ def export_project(project_id_or_name, output_dir=None):
     missing_graph_files = []
     graph_scan_dirs = 0
     graph_files_to_copy = []
-    for sid in scan_ids:
+    from web.graph_publication import current, index, checksum, snapshot
+    from core.graph.graph_io import AstGraphIO
+    versions = {}
+    for st in scantasks:
+        sid = st.pk
         ws_dir = os.path.join(WORKSPACE_ROOT, str(sid))
+        if st.current_publication_id:
+            version = current(sid, st.current_publication_id)
+            plan = index(version)
+            versions[str(sid)] = snapshot(version)
+            if not plan.get('graph'):
+                continue
+            ws_dir = version.directory
+            if checksum(AstGraphIO(ws_dir).graph_path) != plan['graph']:
+                raise ValueError('当前图损坏')
+        elif st.execution_attempt:
+            continue
         if not os.path.isdir(ws_dir):
             continue
         files_here = []
@@ -1252,11 +1267,13 @@ def export_project(project_id_or_name, output_dir=None):
     scantask_dicts = []
     for st in scantasks:
         item = _model_to_dict(st)
+        item.pop('current_publication_id', None)
         item['is_finished'] = _effective_source_task_state(st)
         scantask_dicts.append(item)
     db_data = {
         "project.json": [_model_to_dict(project)],
         "receipts.json": receipts,
+        "publications.json": versions,
         "scantasks.json": scantask_dicts,
         "results.json": result_rows,
         "analyses.json": [_model_to_dict(a) for a in analyses],
@@ -1516,6 +1533,7 @@ def import_project(archive_path, force=False):
             # 5a. 导入 scantasks
             for st_data in scantasks_data:
                 fields = _dict_to_model_fields(st_data)
+                fields.pop('current_publication_id', None)
                 old_sid = fields.pop('id', None)
                 if not isinstance(st_data, dict) or 'ordering_time_valid' not in st_data:
                     fields['ordering_time_valid'] = bool(

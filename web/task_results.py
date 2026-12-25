@@ -43,6 +43,15 @@ def task_queryset(task):
 
 
 def task_rows(task):
+    if getattr(task, 'current_publication_id', None):
+        from web.graph_publication import current, snapshot
+        from web.index.models import ScanResultTask
+        details = snapshot(current(task.pk, task.current_publication_id))['details']
+        reviews = dict(ScanResultTask.objects.filter(pk__in=[r['id'] for r in details],
+                       scan_project_id=task.project_id).values_list('id', 'verification_status'))
+        for row in details:
+            row['verification_status'] = reviews.get(row['id'])
+        return details
     rows = list(task_queryset(task).values())
     evidence, pending = _task_evidence(task)
     ai_records = _task_ai_records(task, rows)
@@ -52,6 +61,8 @@ def task_rows(task):
 
 def task_row(task, result_id):
     """按任务和结果编号读取一行，保持与任务列表相同的归属与说明规则。"""
+    if getattr(task, 'current_publication_id', None):
+        return next((r for r in task_rows(task) if str(r['id']) == str(result_id)), None)
     row = task_queryset(task).filter(pk=result_id).values().first()
     if not row:
         return None

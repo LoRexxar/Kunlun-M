@@ -199,7 +199,7 @@ class AstGraphIO:
             scopes = [r['scope_evidence'] for r in records]
             merged['scope_evidence'] = dict(
                 {k: sum(x[k] for x in scopes) for k in ('candidate','selected','skipped','success','failed','directory')},
-                files=[item for x in scopes for item in x['files']])
+                files={lang: r['scope_evidence']['files'] for lang, r in metadata.items()})
         return merged
 
     def load(self) -> "igraph.Graph | None":  # type: ignore[name-defined]

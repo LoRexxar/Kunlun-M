@@ -158,7 +158,7 @@ class LeaseTests(TestCase):
                 def run():
                     ready.wait(4)
                     return m.release_session(809)
-                with patch.object(session, 'close', wraps=session.close) as close:
+                with patch.object(m._sessions[809], 'close', wraps=m._sessions[809].close) as close:
                     with m.borrow(809) as reader:
                         self.assertEqual(sorted(pool.map(lambda _:run(), range(2))), [False,True])
                         self.assertIsNone(m.get_session(809))
@@ -177,7 +177,8 @@ class LeaseTests(TestCase):
             m._last_access[809] -= m._IDLE_TIMEOUT+1
             self.assertFalse(m.session_info()['loaded'])
             self.assertTrue(reader.is_loaded)
-        self.assertFalse(old.is_loaded)
+        self.assertFalse(reader.is_loaded)
+        self.assertTrue(old.is_loaded)
 
     def test_slow(self):
         from concurrent.futures import ThreadPoolExecutor
