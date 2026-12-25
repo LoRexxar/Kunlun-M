@@ -115,11 +115,21 @@ def inspect_archive(tar, meta, sections):
     results = {r['id']:r for r in sections.get('results.json', [])}
     members = {m.name for m in tar if m.isfile() and m.name.startswith('workspace/')}
     missing = set(meta.get('missing_graph_files') or [])
+    gaps = meta.get('graph_gaps', {})
+    require(gaps.keys() <= tasks.keys(), '缺件任务')
     for sid, task in tasks.items():
         prefix = 'workspace/' + sid + '/'
         names = {p[len(prefix):] for p in members if p.startswith(prefix)}
         items = [x for x in meta.get('workspace_files') or [] if str(x['scan_id']) == sid]
         declared = {x['path']:x for x in items}
+        if sid in gaps:
+            require(not names and not items and sid not in versions and sid not in refs
+                    and gaps[sid], '缺件任务混入实物')
+            for gap in gaps[sid]:
+                require(gap['missing'] and gap['archive'] and gap['task'] and gap['project']
+                        and set(gap['missing']) <= FILES | {'db/publications.json'}, '缺件成员')
+                missing.update(prefix+leaf for leaf in gap['missing'])
+            continue
         if sid in refs and sid not in versions:
             missing.add(prefix+'db/publications.json')
             continue
@@ -225,3 +235,36 @@ def projected(task, payload):
     for chain in data['chains']:
         chain.update(scan_task=task.pk, vul_result=mapping[str(chain['vul_result'])])
     return data
+
+
+def retain_gaps(meta, sections, scan_map, project, missing, digest, conflicts):
+    from web.index.models import ArchivedGraphGap, ArchivedPublication
+    for old, pk in scan_map.items():
+        if old in conflicts:
+            continue
+        sid = str(old)
+        prefix = 'workspace/' + sid + '/'
+        leaves = sorted({p[len(prefix):] for p in missing if p.startswith(prefix)})
+        data = sections.get('publications.json', {}).get(sid)
+        ref = meta.get('publication_sources', {}).get(sid)
+        if data:
+            ref = references(meta, sid, data)
+        gaps = meta.get('graph_gaps', {}).get(sid)
+        if not gaps and leaves and (ref or 'db/publications.json' in leaves):
+            ref = ref or {}
+            gaps = [dict(project=ref.get('project', meta['project_id']), task=ref.get('task', old),
+                         publication=ref.get('publication'), snapshot=ref.get('digest'),
+                         archive=digest, missing=leaves, reason='归档成员缺失')]
+        if gaps:
+            for gap in gaps:
+                ArchivedGraphGap.objects.get_or_create(
+                    task_id=pk, project_id=project, identity=fingerprint('graph-gap', gap),
+                    defaults=dict(origin=json.dumps(gap, ensure_ascii=False, sort_keys=True)))
+        elif data and ArchivedPublication.objects.filter(task_id=pk, project_id=project).exists():
+            pending = ArchivedGraphGap.objects.filter(task_id=pk, project_id=project, repaired_by='')
+            for row in pending:
+                gap = json.loads(row.origin)
+                require(gap['snapshot'] and gap['snapshot'] == ref['digest']
+                        and gap['publication'] == ref['publication'] and gap['project'] == ref['project']
+                        and gap['task'] == ref['task'], '补证来源')
+            pending.update(repaired_by=digest)

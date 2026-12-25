@@ -691,7 +691,16 @@ class PublicationTests(TestCase):
                 again = ie.export_project(pid, self.target)
                 self.assertEqual(ie.preview_import_project(again)['missing_graph_files'],
                                  [f'workspace/{local.pk}/{leaf}'])
+                from web.index.models import ArchivedGraphGap, ArchivedPublication
+                gap = ArchivedGraphGap.objects.get(task=local)
+                self.assertFalse(gap.repaired_by)
+                with patch('core.archive_graph.retain_gaps', side_effect=ValueError('补证中止')):
+                    with self.assertRaises(ValueError):
+                        ie.import_project(source, force=True)
+                self.assertFalse(ArchivedPublication.objects.filter(task=local).exists())
                 self.assertTrue(ie.import_project(source, force=True)['complete'])
+                gap.refresh_from_db()
+                self.assertTrue(gap.repaired_by)
                 self.assertEqual(ScanTask.objects.get(project_id=pid).pk, local.pk)
                 self.assertEqual(ie.preview_import_project(ie.export_project(pid, self.target))['missing_graph_files'], [])
                 Project.objects.filter(pk=pid).update(project_hash=f'独立书架{i}')

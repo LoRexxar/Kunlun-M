@@ -1041,6 +1041,18 @@ class ArchivedReceiptIssue(models.Model):
         unique_together = (('project_id', 'issue_key'),)
 
 
+class ArchivedGraphGap(models.Model):
+    """每次缺件的原始凭据独立留存。补齐只登记核验过的包摘要。"""
+    task = models.ForeignKey(ScanTask, on_delete=models.CASCADE)
+    project_id = models.IntegerField()
+    origin = models.TextField()
+    identity = models.CharField(max_length=64)
+    repaired_by = models.CharField(max_length=64, default='')
+
+    class Meta:
+        unique_together = (('task', 'identity'),)
+
+
 class ArchivedPublication(models.Model):
     """外来发布原文与本库编号对照。没有执行、缓存或交付权限。"""
     task = models.OneToOneField(ScanTask, primary_key=True, on_delete=models.CASCADE)

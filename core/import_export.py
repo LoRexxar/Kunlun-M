@@ -1176,6 +1176,10 @@ def export_project(project_id_or_name, output_dir=None):
     from web.graph_publication import current, index, checksum, snapshot
     from core.graph.graph_io import AstGraphIO
     from core.archive_graph import history, source_map, restored_plan, states
+    from web.index.models import ArchivedGraphGap
+    gaps = {}
+    for item in ArchivedGraphGap.objects.filter(project_id=pid, repaired_by='').order_by('pk'):
+        gaps.setdefault(str(item.task_id), []).append(json.loads(item.origin))
     versions = {}
     sources = {}
     for st in scantasks:
@@ -1194,6 +1198,10 @@ def export_project(project_id_or_name, output_dir=None):
                     or os.path.exists(io.index_path)):
                 raise ValueError('当前图损坏')
         elif st.execution_attempt:
+            continue
+        elif str(sid) in gaps and not history(st):
+            missing_graph_files.extend(sorted({f'workspace/{sid}/{leaf}' for gap in gaps[str(sid)]
+                                               for leaf in gap['missing']}))
             continue
         elif (saved := history(st)):
             data = versions[str(sid)] = saved['snapshot']
@@ -1262,6 +1270,7 @@ def export_project(project_id_or_name, output_dir=None):
         "graph_files": len(workspace_files),
         "graph_scan_dirs": graph_scan_dirs,
         "workspace_files": workspace_files,
+        "graph_gaps": {key:value for key,value in gaps.items() if key not in versions},
         "publication_sources": sources,
         "publication_count": len(sources),
         "missing_graph_files": missing_graph_files,
@@ -1540,7 +1549,7 @@ def import_project(archive_path, force=False):
             reuse_existing = bool(
                 force and existing
                 and old_project_hash == existing.project_hash)
-            force_merge_origin = bool(force or (not existing and sections.get("publications.json")))
+            force_merge_origin = bool(force or (not existing and (sections.get("publications.json") or manifest.get("publication_sources") or manifest.get("graph_gaps"))))
             reused_result_old_ids = set()
             reused_conflict_old_ids = set()
             reused_skip_verdict_old_ids = set()
@@ -2607,6 +2616,8 @@ def import_project(archive_path, force=False):
         workspace_manifest = manifest.get("workspace_files")
         from web.graph_publication import current, snapshot, verified_graph
         untouched = set(conflict_task_old_ids)
+        untouched.update(int(s) for s in missing_by_scan if s.isdecimal()
+                         and f'workspace/{s}/db/publications.json' in archive_missing)
         for sid, data in sections.get('publications.json', {}).items():
             old = int(sid)
             if old in untouched:
@@ -2735,6 +2746,9 @@ def import_project(archive_path, force=False):
         from core.archive_graph import record
         record(manifest, sections, scan_id_map, result_id_map, new_project_id,
                untouched | {int(i) for i in missing_by_scan if i.isdecimal()}, archive_digest)
+        from core.archive_graph import retain_gaps
+        retain_gaps(manifest, sections, scan_id_map, new_project_id, archive_missing,
+                    archive_digest, conflict_task_old_ids)
         # 报告构造、最终有效批次凭据与可见数据在同一事务内提交。
         base_counts_match = (
             results_imported == len(results_data)
@@ -2870,7 +2884,7 @@ def preview_import_project(archive_path, force=False):
     reuse_existing = bool(
         force and existing
         and old_project_hash == existing.project_hash)
-    force_merge_origin = bool(force or (not existing and sections.get("publications.json")))
+    force_merge_origin = bool(force or (not existing and (sections.get("publications.json") or manifest.get("publication_sources") or manifest.get("graph_gaps"))))
     project_id = existing.id if existing else 0
     plans, legacy_corrections = _compute_import_task_decisions(
         manifest, scantasks_data, project_id, old_project_id,
