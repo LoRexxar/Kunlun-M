@@ -459,3 +459,29 @@ class DeliveryTests(TestCase):
                 item = dict(code=1001, result=dict(coverage=cov, vulnerabilities=[]))
                 report = aggregate_receipts([('python', item, None)], count, 1, '')
                 self.assertIs(report['result']['coverage']['complete'], expected)
+
+    def test_shard_provenance(self):
+        def part(lang, declared, rows):
+            data = dict(vulnerabilities=rows, coverage=dict(complete=True))
+            if declared is not None:
+                data['language'] = declared
+            return lang, dict(code=1001, result=data), None
+        row = dict(id=42, language='python')
+        for declared, here, there, code in [
+                ('py', [row], [], 1001), (None, [row], [], 1001),
+                ('php', [], [], 1002), ('python', [], [row], 1002),
+                ('python', [], [row]*3, 1002)]:
+            with self.subTest(declared=declared, count=len(there)):
+                answer = aggregate_receipts([part('python', declared, here),
+                                             part('javascript', 'js', there)], 2, 2, '')
+                self.assertEqual(answer['code'], code)
+                self.assertIs(answer['result']['coverage']['complete'], code == 1001)
+
+    def test_shard_order(self):
+        old, task = self.produce('shards', 'duplicate')
+        part = task['result']['coverage']['shards'][0]
+        part['raw_digests'].reverse()
+        task['evidence_digest'] = seal(task)
+        report = compare([old], [task])
+        self.assertFalse(report['任务'][task['id']]['执行完整'])
+        self.assertIn('raw_order', report['任务'][task['id']]['证据问题'])
