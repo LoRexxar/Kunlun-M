@@ -231,3 +231,28 @@ def test_platform_source_identity(tmp_path):
             assert entries[item] is entries[os.path.relpath(item, target)]
             assert entries[item].raw_digest == hashlib.sha256(Path(item).read_bytes()).hexdigest()
         assert (entries[names[0]] is entries[names[-1]]) == (os.name == 'nt')
+
+
+@pytest.mark.parametrize('script,ok', [
+    ('def test_book(): pass', True),
+    ('title = "Book"', False),
+    ('import pytest\ndef test_book(): pytest.skip("未验")', False),
+    ('def test_book(): assert False', False),
+])
+def test_graph_acceptance_execution(tmp_path, script, ok):
+    sample = tmp_path / '中文 书目.py'
+    sample.write_text(script, encoding='utf8')
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=str(root))
+    run = subprocess.run([sys.executable, '-B', '-m', 'pytest', '-p', 'no:cacheprovider',
+                          '-p', 'tools.graph_acceptance', sample.name], cwd=tmp_path,
+                         env=env, capture_output=True)
+    assert (run.returncode == 0) == ok, run.stdout
+
+
+@pytest.mark.parametrize('codes', [(1, 0), (0, 2), (0, 0)])
+def test_architecture_exit_codes(monkeypatch, codes):
+    from tools import architecture_acceptance
+    results = iter(codes)
+    monkeypatch.setattr(subprocess, 'call', lambda *args, **kwargs: next(results))
+    assert architecture_acceptance.main() == (codes[1] or codes[0])

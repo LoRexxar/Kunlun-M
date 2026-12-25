@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from django.test.runner import DiscoverRunner, iter_test_cases
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = [
@@ -30,16 +32,51 @@ MODULES = [
     'tests.test_architecture_project_archive',
     'tests.test_architecture_readonly_queries',
     'tests.test_arch8_nine_items',
+    'tests.test_task_attempts',
+    'tests.test_architecture_project_identity',
+    'tests.test_arch4_issue02_late_receipts',
+    'tests.test_arch4_issue04_export_pairing',
+    'tests.test_input_delivery',
+    'tests.test_publications',
 ]
 
 
+class AcceptanceRunner(DiscoverRunner):
+    def build_suite(self, test_labels=None, **kwargs):
+        suite = super().build_suite(test_labels, **kwargs)
+        ids = [case.id() for case in iter_test_cases(suite)]
+        for label in test_labels:
+            selected = [name for name in ids if name.startswith(label + '.')]
+            if not selected:
+                raise RuntimeError(f'架构验收未收集 {label}')
+            for name in selected:
+                print('收集', name, flush=True)
+        return suite
+
+    def run_suite(self, suite, **kwargs):
+        expected = suite.countTestCases()
+        result = super().run_suite(suite, **kwargs)
+        if result.testsRun != expected or result.skipped or result.expectedFailures:
+            raise RuntimeError(f'架构验收未完整执行 {result.testsRun}/{expected}，'
+                               f'跳过 {result.skipped}，预期失败 {result.expectedFailures}')
+        return result
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError('必须开启断言')
     env = dict(os.environ)
     env['DJANGO_SETTINGS_MODULE'] = 'Kunlun_M.settings_ci'
     cmd = [sys.executable, '-B', '-X', 'utf8', '-m', 'django', 'test',
-           *MODULES, '--settings=Kunlun_M.settings_ci']
+           *MODULES, '--verbosity=2', '--testrunner=tools.architecture_acceptance.AcceptanceRunner',
+           '--settings=Kunlun_M.settings_ci']
     nine = subprocess.call([sys.executable, '-B', '-X', 'utf8', 'tests/architecture_nine.py'], cwd=str(ROOT))
-    return subprocess.call(cmd, cwd=str(ROOT), env=env) or nine
+    if nine:
+        print('tests/architecture_nine.py 失败', nine, file=sys.stderr)
+    status = subprocess.call(cmd, cwd=str(ROOT), env=env)
+    if status:
+        print('Django 架构验收失败', status, *MODULES, file=sys.stderr)
+    return status or nine
 
 
 if __name__ == '__main__':

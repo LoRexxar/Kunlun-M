@@ -11,7 +11,24 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITE = ('graph_assembly graph_build_cache_versions graph_books graph_registry_compat '
          'php_graph_cache scan_coverage graph_review_regressions python_declarations '
          'graph_collections python_comparisons engine_artifact_contract php_lexer '
-         'graph_persistence semantic_readers frontend_review graph_delivery').split()
+         'graph_persistence semantic_readers frontend_review graph_delivery '
+         'manifest_contract fp_reconcile csv_export').split()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    '''验收进程必须实际执行每一项，拒绝过滤、跳过和预期失败。'''
+    if exitstatus:
+        return
+    from collections import Counter
+    stats = session.config.pluginmanager.get_plugin('terminalreporter').stats
+    expected = Counter(item.nodeid for item in session.items)
+    passed = Counter(r.nodeid for r in stats.get('passed', ()) if r.when == 'call')
+    files = {node.split('::', 1)[0] for node in passed}
+    missing = set(session.config.args) - files
+    if missing or not expected or expected != passed or stats.get('deselected') or stats.get('skipped'):
+        print('图验收未完整执行', missing, expected - passed, '被过滤', len(stats.get('deselected', ())))
+        session.exitstatus = 1
+
 
 
 def run(args):
@@ -70,17 +87,20 @@ def main():
         return
     if not options.other or not Path(options.other).is_file():
         parser.error('缺少第二解释器')
-    run([options.other, '-c', 'import sys; assert sys.version_info[:2]==(3,12)'])
+    options.other = str(Path(options.other).absolute())
+    run([options.other, '-c', 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'])
     if sys.version_info[:2] != (3, 11):
         parser.error('主解释器须为 Python 3.11')
     files = ['tests/test_' + x + '.py' for x in SUITE]
     command = [sys.executable, '-B', '-m', 'pytest', '-p', 'no:cacheprovider', *files]
+    print('收集图验收', *files, flush=True)
     collected = subprocess.check_output(command + ['--collect-only', '-q'], cwd=ROOT)
     names = [x for x in collected.splitlines() if b'::' in x]
-    if not all(any(n.startswith(path.encode() + b'::') for n in names) for path in files):
-        parser.error('存在未收集的测试文件')
+    missing = [path for path in files if not any(n.startswith(path.encode() + b'::') for n in names)]
+    if missing:
+        parser.error(f'未收集测试文件 {missing}')
     print(collected.decode('utf8'), len(names), hashlib.sha256(collected).hexdigest(), flush=True)
-    run(command + ['-v', '-s', '--tb=short'])
+    run(command + ['-p', 'tools.graph_acceptance', '-v', '-s', '--tb=short'])
     for name, writer, reader in [('311', sys.executable, options.other), ('312', options.other, sys.executable)]:
         folder = Path(tempfile.mkdtemp(prefix='book-')) / name
         for exe, mode in [(writer, 'write'), (reader, 'read')]:
