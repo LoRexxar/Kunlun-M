@@ -162,7 +162,8 @@ def delivery(task):
     """复核封存清单、实际 CSV、暂存原序号到库行的映射。"""
     doc, proof, export = task['manifest'], task['proof'], task['export']
     if (doc['protocol'] != 1 or doc['task'] != task['id'] or not doc['attempt']
-            or task['attempt'] != doc['attempt'] or export['attempt'] != doc['attempt']
+            or task['attempt'] != doc['attempt']
+            or task.get('execution_attempt', task['attempt']) != task['attempt'] or export['attempt'] != doc['attempt']
             or export['task_id'] != task['id'] or export['status'] != 'delivered'
             or doc['rejected']
             or doc['plan_digest'] != fingerprint('plan', doc['plan'])
@@ -225,6 +226,13 @@ def seal(task):
 
 
 
+def position_errors(entry, attempt, manifest_id):
+    expected = dict(execution_attempt=attempt, manifest_id=manifest_id)
+    if 'attempt' in entry:
+        expected['attempt'] = attempt
+    return ['position.'+field for field, value in expected.items() if entry.get(field) != value]
+
+
 def prepare(snapshot, tasks):
     """不改变导入的原件。只在同一项目、同一份清单有唯一路径证据时转换。"""
     from copy import deepcopy
@@ -253,6 +261,10 @@ def prepare(snapshot, tasks):
             accepted = []
             for entry in task['coverage']:
                 if entry.get('processed') is not True or entry.get('scan_task_id') != task['id']:
+                    continue
+                conflicts = position_errors(entry, doc['attempt'], doc['manifest_id'])
+                if conflicts:
+                    reasons.extend(conflicts)
                     continue
                 record = comparable(entry, doc, index)
                 source = doc['files'][record['file_id']]

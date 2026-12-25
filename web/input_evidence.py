@@ -40,13 +40,27 @@ def record_receipt(row, receipt, target, positions=()):
     attempt = current_execution_attempt(row.task_id)
     if not attempt or attempt != row.execution_attempt:
         raise BatchConflict('回执归属不符')
-    payload = json.dumps(dict(receipt=receipt, positions=list(positions), target=str(target)),
+    from tools.receipt_evidence import position_errors
+    bound = []
+    for position in positions:
+        entry = dict(position)
+        entry.setdefault('execution_attempt', attempt)
+        entry.setdefault('manifest_id', row.manifest_id)
+        errors = position_errors(entry, attempt, row.manifest_id)
+        if entry.get('scan_task_id') != row.task_id:
+            errors.append('position.scan_task_id')
+        if errors:
+            raise BatchConflict(', '.join(errors))
+        bound.append(entry)
+    payload = json.dumps(dict(receipt=receipt, positions=bound, target=str(target)),
                          ensure_ascii=False, default=str, sort_keys=True)
     with transaction.atomic():
         task = lock_task(row.task_id)
         if task.execution_attempt != attempt or task.is_finished != 2:
             raise BatchConflict('执行已结束')
         current = TaskInputManifest.objects.select_for_update().get(pk=row.pk, execution_attempt=attempt)
+        if current.manifest_id != row.manifest_id:
+            raise BatchConflict('position.manifest_id')
         if current.receipt is None:
             current.receipt = payload
             current.save(update_fields=['receipt'])
