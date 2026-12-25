@@ -799,6 +799,24 @@ def scan_single(target_directory, single_rule, files=None, language=None, tamper
         raise
 
 
+def _confirm_cache(info):
+    print(
+        f"\n[Cache] 发现已扫描过的图缓存 (scan #{info['scan_id']}, "
+        f"{info['node_count']} nodes, {info['edge_count']} edges, "
+        f"{info['created_at']})"
+    )
+    try:
+        choice = input("       加载缓存? [Y/n] ").strip().lower()
+    except EOFError:
+        choice = ''
+    return choice not in ('n', 'no')
+
+
+def _managed_cache(context, language, digest, auto_yes):
+    from web.graph_publication import cached
+    return cached(context, language, digest, approve=None if auto_yes else _confirm_cache)
+
+
 def _select_cached_graph(graph, info, auto_yes):
     """候选图通过校验且实际采用后才记录来源。"""
     if graph is None or info.get('reason'):
@@ -807,19 +825,9 @@ def _select_cached_graph(graph, info, auto_yes):
         logger.info('[SCAN] [GRAPH] 重建图，原因=%s%s',
                     info.get('reason') or 'cache_unavailable', detail)
         return None
-    if not auto_yes:
-        print(
-            f"\n[Cache] 发现已扫描过的图缓存 (scan #{info['scan_id']}, "
-            f"{info['node_count']} nodes, {info['edge_count']} edges, "
-            f"{info['created_at']})"
-        )
-        try:
-            choice = input("       加载缓存? [Y/n] ").strip().lower()
-        except EOFError:
-            choice = ''
-        if choice in ('n', 'no'):
-            logger.info('[SCAN] [GRAPH] 重建图，原因=user_declined')
-            return None
+    if not auto_yes and not _confirm_cache(info):
+        logger.info('[SCAN] [GRAPH] 重建图，原因=user_declined')
+        return None
     logger.info('[SCAN] [GRAPH] 已采用图缓存，来源任务=%s，语言=%s',
                 info['scan_id'], info['language'])
     return graph
@@ -1017,11 +1025,11 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         else:
             try:
                 if getattr(context, 'publication', None):
-                    from web.graph_publication import cached
-                    cached_graph, cache_info = cached(context, languages[0], input_digest)
+                    cached_graph, cache_info = _managed_cache(context, languages[0], input_digest, auto_yes)
+                    graph = _select_cached_graph(cached_graph, cache_info, True)
                 else:
                     cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
-                graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
+                    graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
                 if graph is not None:
                     graph_source = 'cache'
                     cache_source = cache_info['scan_id']

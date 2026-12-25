@@ -126,7 +126,7 @@ class _VerifiedPart(NamedTuple):
     metadata: str
 
 
-def cached(context, language, digest):
+def cached(context, language, digest, *, approve=None):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
     candidates = TaskPublication.objects.filter(
@@ -142,11 +142,19 @@ def cached(context, language, digest):
                 dependency = digest.dependency(lang)
             if ref['dependency'] == dependency:
                 graph = read_part(ref, lang)
+                metadata = checksum(AstGraphIO(ref['path']).meta_path)
+                if approve is not None:
+                    # 只给选择器提供提示字段，绝不提前交出图或可变引用。
+                    summary = dict(scan_id=version.task_id, node_count=graph.vcount(),
+                                   edge_count=graph.ecount(), created_at=version.created_at)
+                    if not approve(summary):
+                        context.verified_parts.pop(lang, None)
+                        return None, dict(reason='user_declined')
                 graph['input_catalog'] = digest.catalog
                 # 只保留最近一次通过结构校验的投影摘要，不保留图、可变引用或目录。
                 context.verified_parts[lang] = _VerifiedPart(
                     context.publication, version.pk, version.index_digest, str(digest), dependency,
-                    _payload(graph), checksum(AstGraphIO(ref['path']).meta_path))
+                    _payload(graph), metadata)
                 return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
                                    node_count=graph.vcount(), edge_count=graph.ecount(), created_at=version.created_at,
                                    language=lang, file_count=graph['applicable_files'], reason=None)
