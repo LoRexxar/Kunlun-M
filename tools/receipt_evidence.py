@@ -77,6 +77,62 @@ def scope_errors(scope, files):
     return errors
 
 
+def declarations(**layers):
+    """保留聚合后会被覆盖的原声明，不带入行或文件正文。"""
+    fields = ('complete', 'coverage_state', 'applicable_files', 'incomplete_files',
+              'execution_complete', 'status', 'timeout', 'timed_out', 'cancelled',
+              'analysis_state', 'graph_required', 'edges_complete', 'graph_issue',
+              'analysis_warnings', 'error', 'pb_budget_tripped', 'php_incomplete_files')
+    return {name: {k: data[k] for k in fields if k in data} for name, data in layers.items()}
+
+
+def declaration_errors(layers, scope, partial, *, aggregate_part=False):
+    """原始声明表示覆盖。已汇总的分片 complete 单独表示执行。"""
+    errors = []
+    for level, data in layers.items():
+        required = {'coverage_state': 'partial' if partial else 'complete',
+                    'complete': True if aggregate_part else not partial}
+        for key, expected in required.items():
+            if key in data and (type(data[key]) is not type(expected) or data[key] != expected):
+                errors.append(f'{level}.{key}={data[key]!r}')
+        for key, count in [('applicable_files', 'selected'), ('incomplete_files', 'failed')]:
+            value = data.get(key)
+            if value is None:
+                continue
+            if (type(value) is not int or value < 0
+                    or isinstance(scope, dict) and value != scope.get(count)):
+                errors.append(f'{level}.{key}={value!r}')
+    return errors
+
+
+def assess_shard(raw, files, declared, *, managed=False):
+    """聚合与离线回读共用原始证据，仅对有逐文件依据的策略跳过承认部分覆盖。"""
+    coverage = raw if isinstance(raw, dict) else {}
+    layers = dict(declared, coverage=coverage)
+    failed, conflicts = signals(**layers)
+    scope = coverage.get('scope')
+    limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
+    partial = limited and coverage.get('execution_complete') is True and coverage.get('complete') is False
+    conflicts.extend(declaration_errors(layers, scope, partial))
+    if managed or scope is not None or files is not None:
+        conflicts.extend(scope_errors(scope, files))
+    if raw is not None and not isinstance(raw, dict):
+        failed.append('coverage')
+    if coverage.get('complete') is False and not partial:
+        failed.append('coverage.complete=False')
+    if failed:
+        return 'incomplete', failed, conflicts
+    if conflicts:
+        return 'conflict', [], conflicts
+    if 'complete' not in coverage:
+        return 'unknown', [], ['coverage.complete 缺失']
+    if partial:
+        return 'partial', [], ['策略跳过']
+    if limited and not (coverage.get('graph_required') is False and coverage.get('analysis_state') == 'not_required'):
+        return 'conflict', [], ['scope_incomplete']
+    return 'complete', [], []
+
+
 def shard_errors(language, result, rows):
     if not isinstance(language, str) or not language.strip():
         return ['shard.language']
@@ -114,14 +170,16 @@ def audit(task):
         cov = part['coverage']
         lang = part.get('language')
         names.append(lang)
-        errors.extend(faults(shard=part, coverage=cov))
-        scope = cov.get('scope')
-        errors.extend(scope_errors(scope, part.get('scope_files')))
-        limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
+        errors.extend(faults(shard=part))
+        state, failed, reasons = assess_shard(cov, part.get('scope_files'),
+                                                part.get('declarations', {}), managed=True)
+        limited = state == 'partial'
         partial |= limited
-        if (part.get('complete') is not True or cov.get('complete') is not (not limited)
-                or part.get('coverage_state') != ('partial' if limited else 'complete')
-                or part.get('code') != 1001 or (limited and cov.get('execution_complete') is not True)):
+        if state not in ('complete', 'partial'):
+            errors.extend(f'{lang}.{reason}' for reason in failed + reasons)
+        errors.extend(declaration_errors({'part':part}, cov.get('scope'), limited, aggregate_part=True))
+        if (part.get('complete') is not True or part.get('coverage_state') != state
+                or part.get('code') != 1001):
             errors.append('shard_state')
         rows = part.get('raw_digests')
         if (type(part.get('count')) is not int or not isinstance(rows, list)
@@ -142,6 +200,7 @@ def audit(task):
             or len(names) != len(set(names)) or result.get('language') != ','.join(names)
             or sorted(names) != task.get('expected_shards')):
         errors.append('plan')
+    errors.extend(declaration_errors(dict(task=task, result=result, top=top), top.get('scope'), partial))
     if (task.get('code') != 1001 or task.get('status') != 'success'
             or top.get('execution_complete') is not True or top.get('complete') is not (not partial)
             or top.get('coverage_state') != ('partial' if partial else 'complete')

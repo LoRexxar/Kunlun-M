@@ -1,37 +1,7 @@
 """按语言汇总本次调用的回执，保留每次出现。"""
 
 
-from tools.receipt_evidence import scope_errors, fingerprint, signals, shard_errors, language_key
-
-
-def _coverage_status(result):
-    """区分覆盖信息完整、明确不完整、缺失未知与完整/受限冲突。"""
-    if 'coverage' not in result:
-        return {}, 'unknown', False, ['缺少覆盖信息'], False
-    raw = result.get('coverage')
-    if not isinstance(raw, dict):
-        return {}, 'invalid', False, ['覆盖字段损坏'], True
-    cov = dict(raw)
-    reasons = []
-    graph_not_required = (cov.get('graph_required') is False
-                          and cov.get('analysis_state') == 'not_required')
-    scope = cov.get('scope')
-    if scope is not None:
-        reasons.extend(scope_errors(scope, result.get('scope_files')))
-    limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
-    if isinstance(scope, dict) and (scope.get('failed') or scope.get('state') == 'failed'):
-        reasons.append('scope_failed')
-    if cov.get('complete') is False:
-        if not reasons and limited and cov.get('execution_complete') is True:
-            return cov, 'partial', False, ['策略跳过'], False
-        return cov, 'incomplete', False, reasons or ['覆盖不完整'], True
-    if cov.get('complete') is not True:
-        return cov, 'unknown', False, ['覆盖信息不完整'], False
-    if limited and not graph_not_required:
-        reasons.append('scope_incomplete')
-    if reasons:
-        return cov, 'conflict', False, reasons, False
-    return cov, 'complete', True, [], False
+from tools.receipt_evidence import assess_shard, declarations, fingerprint, shard_errors, language_key
 
 
 def aggregate_receipts(shards, file_count, extension_count, target_directory):
@@ -54,19 +24,13 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
             error = error or '判定数量与结果不符'
             details = [None] * len(findings)
         decisions.extend(details)
-        coverage, coverage_state, coverage_complete, reasons, coverage_error = (
-            _coverage_status(result))
-        failed, conflicts = signals(shard=data, result=result, coverage=coverage)
-        if failed or conflicts:
-            reasons.extend(failed + conflicts)
-            coverage_state, coverage_complete = 'conflict', False
+        declared = declarations(shard=data, result=result)
+        raw = result.get('coverage', {})
+        coverage = dict(raw) if isinstance(raw, dict) else {}
+        coverage_state, failed, conflicts = assess_shard(raw, result.get('scope_files'), declared)
+        reasons = failed + conflicts
         if failed:
             error = error or ', '.join(failed)
-        if coverage_error:
-            error = error or '覆盖字段损坏'
-        elif coverage_state == 'incomplete':
-            error = error or '覆盖不完整'
-        coverage['complete'] = coverage_complete
         mismatches = shard_errors(language, result, findings)
         if mismatches:
             error = error or ', '.join(mismatches)
@@ -89,7 +53,7 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
                           code=data.get('code'), complete=not error, error=error,
                           count=len(findings), push_rules=push_rules,
                           raw_digests=[fingerprint('raw', row) for row in findings],
-                          coverage=coverage, coverage_state=coverage_state,
+                          coverage=coverage, coverage_state=coverage_state, declarations=declared,
                           scope_files=result.get('scope_files'), coverage_reasons=reasons))
     if not parts:
         errors.append('没有语言分片')
