@@ -644,7 +644,7 @@ class Normalizer:
             return self._walk_unaryop(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
-        if isinstance(ast_node, ast.Assign):
+        if isinstance(ast_node, (ast.Assign, ast.AnnAssign)):
             return self._walk_assign(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
@@ -1953,13 +1953,15 @@ class Normalizer:
     # Operators: Assign
     # ===================================================================
 
-    def _walk_assign(self, node: ast.Assign, add_node, add_edge,
+    def _walk_assign(self, node: ast.Assign | ast.AnnAssign, add_node, add_edge,
                      ctx_stack, file_path, depth) -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
-        targets_text = ", ".join(self._expr_text(t) for t in node.targets)
-        name = f"{targets_text} = ..."
+        annotated = isinstance(node, ast.AnnAssign)
+        targets = [node.target] if annotated else node.targets
+        targets_text = ", ".join(self._expr_text(t) for t in targets)
+        name = f"{targets_text} = ..." if node.value is not None else targets_text
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
@@ -1968,15 +1970,16 @@ class Normalizer:
             "end_lineno": end_lineno,
             "language": self.language,
             "attrs": {
-                "type": OperatorType.ASSIGN.value,
-                "raw_type": "Assign",
+                "type": OperatorType.ASSIGN.value if node.value is not None else "declaration",
+                "raw_type": type(node).__name__,
+                **({"annotation": self._expr_text(node.annotation)} if annotated else {}),
             },
         })
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # targets → LHS
-        for t_idx, target in enumerate(node.targets):
+        for t_idx, target in enumerate(targets):
             # Fix 96a (CVE-2026-29080): tuple/list assign targets
             # (`key, oper, value = and_group` /
             # `self.a, self.b = self._f(...)`) fell through the generic
@@ -2000,6 +2003,8 @@ class Normalizer:
                     self._ast_edge(add_edge, pos, t_pos, AstRole.LHS.value)
 
         # value → RHS
+        if node.value is None:
+            return pos
         val_pos = self._walk_node(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
@@ -2044,6 +2049,8 @@ class Normalizer:
             self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
 
         # value → RHS
+        if node.value is None:
+            return pos
         val_pos = self._walk_node(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
@@ -2093,6 +2100,8 @@ class Normalizer:
             self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
 
         # value → RHS
+        if node.value is None:
+            return pos
         val_pos = self._walk_node(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
