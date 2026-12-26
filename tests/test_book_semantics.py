@@ -246,3 +246,52 @@ def test_r2_inside_quotes(build):
     a, b, c = view.items
     assert (a.key, a.value) == ('/*,*/', '//,=>/*a*/"')
     assert b.value_kind == 'dynamic' and c.value_kind == 'unresolved'
+
+
+@pytest.mark.parametrize('case', ['self', 'shared', 'bounds', 'missing', 'type', 'cross', 'conversion', 'order'])
+def test_r3_corrupt(build, case):
+    g = build(py='a=f"{x:{width}}{x}"\nb=f"{y}"\nc=shelf[i:i]')
+    formats = g.vs.select(raw_type='JoinedStr')
+    parent = formats[0]
+    read = semantic_view.python_format
+    if case in ('bounds', 'missing', 'type'):
+        parent = g.vs.find(raw_type='Slice')
+        read = semantic_view.python_slice
+
+    def edge(role, n=0):
+        return g.es.select(label_eq='ast', role_eq=role)[n]
+
+    def redirect(link, target):
+        g.add_edge(link.source, target, **link.attributes())
+        g.delete_edges([link.index])
+
+    if case == 'self':
+        redirect(edge('format_spec'), parent.index)
+    elif case == 'shared':
+        redirect(edge('segment', 1), edge('segment', 2).target)
+    elif case == 'cross':
+        redirect(edge('segment', 1), edge('segment', -1).target)
+    elif case == 'conversion':
+        g.vs.find(raw_type='FormattedValue')['conversion'] = 'x'
+    elif case == 'order':
+        edge('segment', 1)['index'] = '1'
+    elif case == 'bounds':
+        redirect(edge('lower'), edge('upper').target)
+    else:
+        if case == 'type':
+            g.vs.find(raw_type='Subscript')['type'] = 'call'
+        edge('index')['role'] = 'container'
+    assert p.graph_build_issue(g) == 'structure_invalid'
+    with pytest.raises(ValueError):
+        read(g, parent.index)
+
+
+@pytest.mark.parametrize('expr', ['shelf[i:i]', 'f"{price}{price}"', 'f"{shelf[i:i]:{width}}"'])
+def test_r3_distinct_occurrences(build, expr):
+    g = build(py='out=' + expr)
+    for root in g.vs.select(raw_type='Slice'):
+        lo, hi, step = semantic_view.python_slice(g, root.index)
+        assert lo != hi and step is None
+    for root in g.vs.select(raw_type='JoinedStr'):
+        ids = [v for v, _, _ in semantic_view.python_format(g, root.index)]
+        assert len(set(ids)) == len(ids)
