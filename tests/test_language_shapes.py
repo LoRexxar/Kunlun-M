@@ -347,3 +347,18 @@ def test_java_array_field(tmp_path, base):
         value = child(g, value, 'base')
     assert value['name'] == base
     assert not targets(g, value, 'use')
+
+
+@pytest.mark.parametrize('expr', ['i++', 'i--', '++i', '--i'])
+def test_java_update(tmp_path, expr):
+    g = build(tmp_path, 'java', 'java', 'class Book {int pages(){int i=4; int a='
+              + expr + '; return a*10+i;}}')
+    initial, save = [v for v in g.vs if v['name'] == 'var']
+    op = child(g, save, 'rhs')
+    assert op['name'] == expr.replace('i', '')
+    assert op['result_version'] == ('old' if expr.startswith('i') else 'new')
+    target = child(g, op, 'lhs')
+    assert target == child(g, op, 'operand')
+    assert target in targets(g, child(g, initial, 'lhs'), 'dfg')
+    ret = child(g, g.vs.select(label_eq='return')[0], 'value')
+    assert child(g, ret, 'right') in targets(g, target, 'dfg')
