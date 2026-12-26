@@ -384,3 +384,20 @@ def test_java_array_create(tmp_path, expr):
         assert [(int(e['index']), g.vs[e.target]['name']) for e in edges] == (
             [] if '{}' in expr else [(0, 'x'), (1, 'x'), (2, '3')])
         assert len({e.target for e in edges}) == len(edges)
+
+
+@pytest.mark.parametrize('target', ['counts[0]', 'counts[:1]', 'counts["title"]'])
+def test_python_delete(tmp_path, target):
+    for action in ('', 'del '):
+        g = build(tmp_path, 'python', 'py', 'def pages(counts):\n    ' + action + target +
+                  '\n    counts[0]=8\n    return counts[0]')
+        deletes = [v for v in g.vs if v['raw_type'] == 'Delete']
+        assert len(deletes) == bool(action)
+        if action:
+            sub = child(g, deletes[0], 'target')
+            assert sub['raw_type'] == 'Subscript'
+            assert child(g, sub, 'container')['name'] == 'counts'
+            assert child(g, sub, 'index') != child(g, sub, 'container')
+            write, = [v for v in g.vs if v['type'] == 'assign']
+            assert child(g, write, 'rhs')['name'] == '8'
+            assert child(g, write, 'lhs') != sub
