@@ -54,7 +54,7 @@ def _register(pk, project, context, files, derived, graph_protocol):
 
 
 
-def record_receipt(row, receipt, target, positions=()):
+def record_receipt(row, receipt, target, positions=(), *, verify_parts=False):
     """随生产回执登记显式位置证明。不得从文件成功或旧结果反推位置。"""
     attempt = current_execution_attempt(row.task_id)
     if not attempt or attempt != row.execution_attempt:
@@ -89,6 +89,14 @@ def record_receipt(row, receipt, target, positions=()):
         current = TaskInputManifest.objects.select_for_update().get(pk=row.pk, execution_attempt=attempt)
         if current.manifest_id != row.manifest_id:
             raise BatchConflict('position.manifest_id')
+        if verify_parts and current.graph_plan and receipt.get('code') == 1001:
+            shards = receipt['result']['coverage']['shards']
+            required = {part['language'] for part in shards
+                        if part['coverage'].get('graph_required') is not False
+                        or part['coverage'].get('analysis_state') != 'not_required'}
+            if (sorted(part['language'] for part in shards) != doc['plan']
+                    or not required.issubset(json.loads(current.graph_plan)['parts'])):
+                raise BatchConflict('成功回执缺必要分片')
         if current.receipt is None:
             current.receipt = payload
             current.save(update_fields=['receipt'])

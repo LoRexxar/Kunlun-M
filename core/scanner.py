@@ -1020,33 +1020,37 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         if (a_sid or not no_cache) and (input_digest is None or verify):
             input_digest = scan_input_digest(target_directory, files, context)
 
+        from web.write_batches import BatchConflict
+        managed = getattr(context, 'publication', None)
+        failed = None
         if no_cache:
             logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
+        elif managed:
+            candidate, info = _managed_cache(context, languages[0], input_digest, auto_yes)
+            if candidate is not None:
+                from web.graph_publication import stage
+                try:
+                    stage(context, a_sid, languages[0], candidate, input_digest, info)
+                except BatchConflict:
+                    raise
+                except OSError as exc:
+                    failed = exc
+                else:
+                    graph = _select_cached_graph(candidate, info, True)
+                    graph_source, cache_source = 'cache', info['scan_id']
         else:
             try:
-                if getattr(context, 'publication', None):
-                    cached_graph, cache_info = _managed_cache(context, languages[0], input_digest, auto_yes)
-                    graph = _select_cached_graph(cached_graph, cache_info, True)
-                else:
-                    cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
-                    graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
+                cached_graph, cache_info = load_cached_graph(target_directory, language, input_digest)
+                graph = _select_cached_graph(cached_graph, cache_info, auto_yes)
                 if graph is not None:
-                    graph_source = 'cache'
-                    cache_source = cache_info['scan_id']
-            except Exception as e:
-                logger.warning('[SCAN] [GRAPH] 重建图，原因=cache_check_failed (%s)', type(e).__name__)
-            if graph is not None and a_sid:
-                try:
-                    if getattr(context, 'publication', None):
-                        from web.graph_publication import stage
-                        stage(context, a_sid, languages[0], graph, input_digest, cache_info)
-                    else:
+                    graph_source, cache_source = 'cache', cache_info['scan_id']
+                    if a_sid:
                         save_scan_graph(graph, a_sid, target_directory, language, input_digest,
                                         cache_info["file_count"])
-                except Exception as e:
-                    logger.warning('[SCAN] [GRAPH] 缓存图转存失败，任务=%s (%s)', a_sid, type(e).__name__)
+            except Exception as e:
+                logger.warning('[SCAN] [GRAPH] 独立缓存读取或转存失败 (%s)', type(e).__name__)
 
-        if graph is None:
+        if graph is None and failed is None:
             try:
                 from core.graph.graph_pipeline import build_ast_graph
                 from Kunlun_M.settings import BASE_DIR
@@ -1057,8 +1061,22 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                                         db_path=db_path, scan_id=a_sid, input_digest=input_digest,
                                         parse_context=context)
                 logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
+            except BatchConflict:
+                raise
             except Exception as e:
+                if managed:
+                    failed = e
                 logger.warning('[SCAN] [GRAPH] Build failed: %s', e)
+
+        if failed is not None:
+            reason = 'graph_registration_failed:' + type(failed).__name__
+            logger.error('[SCAN] %s 语言=%s 执行=%s', reason, languages[0], managed[1])
+            if s_sid is not None:
+                Running(s_sid).data(dict(code=1002, msg=reason, result=dict(
+                    language=languages[0], vulnerabilities=[], coverage=dict(
+                        complete=False, graph_required=True, analysis_state='failed',
+                        graph_source=graph_source, graph_issue=reason))))
+            return False
 
         scope = (graph['scope_evidence'] if graph is not None and 'scope_evidence' in graph.attributes()
                  else {})

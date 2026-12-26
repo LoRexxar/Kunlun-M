@@ -407,7 +407,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         receipt = aggregate_receipts(shards, file_count, len(files), target_directory)
         if manifest is not None:
             from web.input_evidence import record_receipt
-            record_receipt(manifest, receipt, target)
+            record_receipt(manifest, receipt, target, verify_parts=True)
         Running(s_sid).data(receipt)
         if receipt['code'] != 1001:
             raise RuntimeError(receipt['msg'])
