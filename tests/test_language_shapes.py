@@ -572,3 +572,13 @@ def test_expand_j3(tmp_path, methods, arg, expected):
     _, _, actual = _expanded_pick(tmp_path, 'class Book {' + methods + ' int pick(' + alt +
                                   ' b){return 5;} int pages(){Integer x=1;return pick(' + arg + ');}}')
     assert actual == ([f'int pick({expected})'] if expected else [])
+
+
+# 实参只连接确定的声明并展开尾参
+@pytest.mark.parametrize('args', ['3,4', 'unknown()', '3'])
+def test_expand_j4(tmp_path, args):
+    g, call, _ = _expanded_pick(tmp_path, 'class Book {int pick(int... many){return 3;}'
+                                'int pick(int one){return 8;} int pages(){return pick(' + args + ');}}')
+    actual = [[v['name'] for v in targets(g, g.vs[e.target], 'dfg') if v['label'] == 'parameter']
+              for e in g.es.select(_source=call.index) if e['label'] == 'ast' and e['role'] == 'arg']
+    assert actual == {'3,4': [['many'], ['many']], 'unknown()': [[]], '3': [['one']]}[args]
