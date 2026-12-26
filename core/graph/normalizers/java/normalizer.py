@@ -1428,6 +1428,9 @@ class Normalizer:
                 self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
                                extra={"arg_index": idx})
 
+        return self._selectors(pos, selectors, lineno, add_node, add_edge, ctx_stack, file_path, depth)
+
+    def _selectors(self, pos, selectors, lineno, add_node, add_edge, ctx_stack, file_path, depth):
         # 逐层接续调用结果。遇到未知选择器时不可跨过它连接后面的下标。
         indexed = any(type(sel).__name__ == "ArraySelector" for sel in selectors)
         for sel in selectors:
@@ -1783,8 +1786,6 @@ class Normalizer:
         qualifier = getattr(node, "qualifier", None)
         member = getattr(node, "member", "")
         selectors = getattr(node, "selectors", []) or []
-        postfix = getattr(node, "postfix_operators", []) or []
-        prefix = getattr(node, "prefix_operators", []) or []
 
         # 无 qualifier 的 MemberReference 实际上是简单变量引用（如 "cmd"、"user"）
         # 不应作为 operator(method_call) 处理，而是作为 identifier(variable)
@@ -1797,6 +1798,8 @@ class Normalizer:
             # (index-dependent reads) were invisible.  Walk the index and
             # attach it to the container identifier via an ast operand edge
             # (consumed by the const-table read pass in the dfg builder).
+            if len(selectors) > 1:
+                return self._selectors(var_pos, selectors, lineno, add_node, add_edge, ctx_stack, file_path, depth)
             if var_pos is not None and selectors:
                 for sel in selectors:
                     idx_expr = getattr(sel, "index", None)
@@ -1843,10 +1846,7 @@ class Normalizer:
                                               IdentifierType.PROPERTY)
             self._ast_edge(add_edge, pos, mem_pos, AstRole.RIGHT.value)
 
-        for sel in selectors:
-            self._walk_node(sel, add_node, add_edge, ctx_stack, file_path, 0)
-
-        return pos
+        return self._selectors(pos, selectors, lineno, add_node, add_edge, ctx_stack, file_path, depth)
 
     # ===================================================================
     # Operator: Cast
