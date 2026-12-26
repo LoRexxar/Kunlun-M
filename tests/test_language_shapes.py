@@ -538,3 +538,22 @@ def test_expand_j1(tmp_path, base):
               + base + ' x[],y; return 1;}}')
     assert {v['name']: v['java_type'] for v in g.vs if v['name'] in ('x', 'y', 'f', 'h')} == {
         'x': base + '[]', 'y': base, 'f': 'int[]', 'h': 'int'}
+
+
+# 数值字面量与类型转换按语法选重载
+def _expanded_pick(tmp_path, code):
+    g = build(tmp_path, 'java', 'java', code)
+    call = child(g, g.vs.select(label_eq='return')[-1], 'value')
+    return g, call, [v['signature'] for v in targets(g, call, 'use')]
+
+
+@pytest.mark.parametrize('arg,types,selected', [
+    ('0xff', 'int long', 'int'), ('0x1d', 'long int', 'int'), ('-7L', 'int long', 'long'),
+    ('(long)7', 'int long', 'long'), ('1.25F', 'double float', 'float'),
+    ('"art"', 'String java.lang.String', 'java.lang.String'), ('unknown()', 'int long', None),
+])
+def test_expand_j2(tmp_path, arg, types, selected):
+    code = 'class String {} class Book {' + ''.join(
+        f'int pick({s} x){{return 1;}}' for s in types.split()) + 'int pages(){return pick(' + arg + ');}}'
+    _, _, actual = _expanded_pick(tmp_path, code)
+    assert actual == ([f'int pick({selected} x)'] if selected else [])
