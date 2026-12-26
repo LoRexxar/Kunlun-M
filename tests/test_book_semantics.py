@@ -869,3 +869,26 @@ def test_array_origin_delivery(build, tmp_path, code, expected):
                 start, opening, end = node.array_span
                 assert src[start:end + 1] == text and src[opening] in '[('
                 assert heads[id(node)][0] is not None
+
+
+@pytest.mark.parametrize('damage', ['source', 'missing', 'foreign'])
+def test_array_origin_conflict_is_local(build, monkeypatch, damage):
+    from core.graph.normalizers.php import normalizer
+    original = normalizer._array_heads
+
+    def conflict(tree, source):
+        if damage == 'source':
+            source = source.replace("'art'", "'ink'")
+        elif damage == 'missing':
+            tree[0].expr.nodes[0].arrow_pos = None
+        else:
+            tree[0].expr.nodes[0].array_span = tree[1].expr.array_span
+        return original(tree, source)
+
+    monkeypatch.setattr(normalizer, '_array_heads', conflict)
+    code = "$a=['genre'=>'art','title'=>'Atlas'];$b=['genre'=>'book'];"
+    g = build(php=code)
+    a, b = [semantic_view.php_array(g, e.target) for e in g.es if e.attributes().get('role') == 'rhs']
+    assert not a.exact and a.items[0].value is None
+    assert (a.items[1].key, a.items[1].value) == ('title', 'Atlas')
+    assert b.exact and b.items[0].value == 'book'
