@@ -480,3 +480,59 @@ def test_offset_group_local_evidence(build, tmp_path):
     tree[1].expr.offset_span = None
     assert [[t.value for t in _offset_tokens(stmt.expr, ranges)] for stmt in tree] == [
         ["'a'"], [], ["'c'"]]
+
+
+@pytest.mark.parametrize('literal,value', [
+    ("'author'", 'author'), ('"author"', 'author'), ("'x[y]'", 'x[y]'),
+    (r'"\x42ook"', 'Book'), (r"'a\'b'", "a'b"), ('"书"', '书'),
+])
+def test_literal_offset_positions(build, tmp_path, literal, value):
+    from unittest.mock import patch
+    from core import pretreatment
+    from core.parse_context import ParseContext
+
+    source = f'$out={literal} /* 注释 */\n [0]; $other=$books["art"];'
+    graph = build(php=source)
+    path = tmp_path / 'php.php'
+    raw = path.read_bytes()
+    text = '<?php ' + source
+    direct = p._parse_source(str(path), 'php')
+    offset = direct[0].expr
+    assert offset.node == value and offset.expr == 0
+    assert offset.offset_span == (text.index('[0]'), text.index('[0]') + 2)
+    with ParseContext(str(tmp_path)) as ctx, patch.object(
+            pretreatment, 'make_parser', wraps=pretreatment.make_parser) as parser:
+        assert repr(ctx.parse(str(path), 'php').tree()) == repr(direct)
+        assert not p.graph_build_issue(p.build_ast_graph(
+            files=[('.php', {'list': [str(path)]})], language=['php'],
+            target_directory=str(tmp_path), parse_context=ctx))
+        assert parser.call_count == 1
+    assert raw == path.read_bytes()
+    (container, member), (books, key) = pairs(graph, 'member')
+    assert container['name'] == repr(value) and container['lineno'] == 1
+    assert member['lineno'] == 2 and int(container['literal_start']) == text.index(literal)
+    assert container['literal_raw'] == literal and container['php_value'] == value
+    assert semantic_view.php_offset(graph, member.index) == {
+        'container': container.index, 'depth': 0, 'kind': 'int', 'value': 0}
+    assert books['name'] == '$books' and semantic_view.php_offset(graph, key.index)['value'] == 'art'
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_literal_offset_order(build, reverse):
+    parts = ["$out='author'[-1];", "$a=$map['ab'[1]];", "$b='text'[1][0];", "$c=$name[$loc];"]
+    graph = build(php="""/* 'note'[2] */ $s="'x'[1]"; """ + ''.join(reversed(parts) if reverse else parts))
+    groups = {}
+    for node, member in pairs(graph, 'member'):
+        groups.setdefault(node['name'], []).append(semantic_view.php_offset(graph, member.index))
+    assert set(groups) == {"'author'", "'text'", '$name', '$map'}
+    assert groups["'author'"][0]['value'] == -1
+    assert [(x['depth'], x['value']) for x in groups["'text'"]] == [(0, 1), (1, 0)]
+    assert groups['$map'][0]['base'] == {'kind': 'string', 'value': 'ab'}
+    assert groups['$map'][0]['index'] == {'kind': 'int', 'value': 1}
+    assert groups['$name'][0]['value'] == '$loc'
+
+
+def test_literal_offset_invalid(tmp_path):
+    path = tmp_path / 'broken.php'
+    path.write_text("<?php $bad='author'[0; $other=$books['art'];", encoding='utf8')
+    assert p._parse_source(str(path), 'php') is None
