@@ -36,3 +36,16 @@ def test_go_groups(tmp_path, args):
     expected = [(0, 'a', 'int'), (1, 'b', 'int'), (2, 'shelf', '[]int')][:args.count(',') + bool(args)]
     assert actual == expected
     assert fn['signature'] == 'int pages(' + ', '.join(t + ' ' + n for _, n, t in expected) + ')'
+
+
+@pytest.mark.parametrize('args', ['', 'int a,int b', 'int a,int b,Book shelf'])
+def test_csharp_owners(tmp_path, args):
+    code = f'class Book {{static int pages({args}){{return 1;}} int read(int a){{return a;}}}}'
+    g = build(tmp_path, 'csharp', 'cs', code)
+    fn, actual = parameters(g, 'pages', 'csharp_type')
+    expected = [(0, 'a', 'int'), (1, 'b', 'int'), (2, 'shelf', 'Book')][:args.count(',') + bool(args)]
+    assert actual == expected
+    assert fn['signature'] == 'int pages(' + args.replace(',', ', ') + ')'
+    assert parameters(g, 'read', 'csharp_type')[1] == [(0, 'a', 'int')]
+    assert sum(v['label'] == 'parameter' for v in g.vs) == len(expected) + 1
+    assert any(v['label'] == 'identifier' and v['name'] == 'a' for v in g.vs)
