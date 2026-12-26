@@ -1020,7 +1020,7 @@ class PublicationTests(TestCase):
 
     def test_skip_private(self):
         from web import graph_publication as pub
-        with patch.object(pub, 'cached') as lookup, patch.object(pub, 'stage') as stage:
+        with patch.object(pub, 'cached', wraps=pub.cached) as lookup, patch.object(pub, 'stage', wraps=pub.stage) as stage:
             for lang in ('php', 'python'):
                 ok, receipt = self.scan_book(lang, 'only-keyword', auto_yes=True)
                 self.assertTrue(ok)
