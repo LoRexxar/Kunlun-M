@@ -394,6 +394,27 @@ class Normalizer:
             "attrs": {"type": id_type.value},
         })
 
+    @staticmethod
+    def _literal_type(text):
+        if text.startswith('"'):
+            return "java.lang.String"
+        if text.startswith("'"):
+            return "char"
+        if text in ("true", "false"):
+            return "boolean"
+        if not text or not (text[0].isdigit() or text.startswith(".")):
+            return ""
+        token = text.lower()
+        if token.endswith("l"):
+            return "long"
+        if token.startswith("0x") and "p" not in token:
+            return "int"
+        if token.endswith("f"):
+            return "float"
+        if token.endswith("d") or any(c in token for c in ".ep"):
+            return "double"
+        return "int"
+
     def _emit_const(self, add_node, name: str, lineno: int,
                      const_type: ConstType) -> int:
         return add_node({
@@ -401,7 +422,7 @@ class Normalizer:
             "name": name,
             "lineno": lineno,
             "language": self.language,
-            "attrs": {"type": const_type.value},
+            "attrs": {"type": const_type.value, "java_type": self._literal_type(name)},
         })
 
     def _own_edge(self, add_edge, ctx_stack, pos, depth):
@@ -1906,7 +1927,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": OperatorType.TYPE_CAST.value,
-                "raw_type": "Cast",
+                "raw_type": "Cast", "java_type": type_text,
             },
         })
 

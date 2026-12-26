@@ -113,6 +113,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vfile_path: list[str] = [""] * n
         self._vis_external: list[bool] = [False] * n
         self._vfullname: list[str] = [""] * n
+        self._java_classes = {}
         self._vjava_type: list[str] = [""] * n
         self._vdtype: list[str] = [""] * n
         self._vtype_hint: list[str] = [""] * n
@@ -135,6 +136,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._vreturn_type[i] = _vattr(v, "return_type", "") or ""
             self._vvalue[i] = _vattr(v, "value", "") or ""
             self._vraw_type[i] = _vattr(v, "raw_type", "") or ""
+
+            if self._vlabel[i] == "class" and not self._vis_external[i] and _vattr(v, "language", "") == "java":
+                self._java_classes[self._vname[i]] = i
 
         for e in graph.es:
             elabel = _vattr(e, "label", "")
@@ -1951,6 +1955,15 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             hidden.update(local)
         return visible
 
+    def _java_type_key(self, text):
+        if not text:
+            return None
+        base = text.split("[", 1)[0]
+        if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
+                    "Character", "Byte", "Short"} and base not in self._java_classes:
+            return "java.lang." + text
+        return text
+
     def _java_exact_overload(self, graph, call, candidates):
         """仅用明确的字面量及声明类型消歧，不推测转换或动态类型。"""
         def parameters(fn):
@@ -1962,15 +1975,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
                 if len(operand) == 1 and self._vlabel[operand[0]] == 'const':
                     return argument_type(operand[0])
-            if self._vlabel[v] == 'const':
-                if name.startswith('"'):
-                    return 'String'
-                if name.startswith("'"):
-                    return 'char'
-                if name.isdecimal():
-                    return 'int'
-                if name in ('true', 'false'):
-                    return 'boolean'
+            if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
+                return self._vjava_type[v] or None
             if self._vlabel[v] == 'identifier' and not self._ast_src_from.get(v):
                 types = {self._vjava_type[s] for s in self._dfg_to.get(v, ())
                          if self._vjava_type[s]}
@@ -1982,7 +1988,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
 
         args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
-        matches = [f for f in candidates if all(not a or a == self._vjava_type[p]
+        matches = [f for f in candidates if all(not a or self._java_type_key(a) == self._java_type_key(self._vjava_type[p])
                                                for a, p in zip(args, parameters(f)))]
         return matches[0] if len(matches) == 1 else None
 
