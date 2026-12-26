@@ -49,3 +49,14 @@ def test_csharp_owners(tmp_path, args):
     assert parameters(g, 'read', 'csharp_type')[1] == [(0, 'a', 'int')]
     assert sum(v['label'] == 'parameter' for v in g.vs) == len(expected) + 1
     assert any(v['label'] == 'identifier' and v['name'] == 'a' for v in g.vs)
+
+
+@pytest.mark.parametrize('declaration,kind', [
+    ('price', 'int'), ('*price', 'int*'), ('**price', 'int**'),
+    ('* * price', 'int**'), ('price[3]', 'int[3]'), ('(*price)(int)', 'int(*)(int)'),
+])
+def test_c_declarators(tmp_path, declaration, kind):
+    g = build(tmp_path, 'c', 'c', f'int pages(int {declaration}){{return 1;}}')
+    fn, actual = parameters(g, 'pages', 'c_type')
+    assert actual == [(0, 'price', kind)]
+    assert fn['signature'] == f'int pages({kind} price)'
