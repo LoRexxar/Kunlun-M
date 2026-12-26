@@ -37,7 +37,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 各语言图构建兼容版本：覆盖解析规范化与构图边构建两个阶段。
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
-    "php": 43,  # 独立前缀串与相邻语句无关
+    "php": 44,  # 取字分组不能作为真实调用
     "java": 1,
     "javascript": 1,
     "typescript": 1,

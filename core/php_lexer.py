@@ -36,6 +36,21 @@ def bind_literals(parser, stream, source):
     group_literal_offsets(stream)
     parser.productions = list(parser.productions)
     for i, rule in enumerate(parser.productions):
+        # 仅允许取字产生式消费虚拟左括号，真实调用和控制结构必须来自源码。
+        symbols = rule.str.split()[2:]
+        if 'LPAREN' in symbols and rule.str != 'variable -> LPAREN expr RPAREN LBRACKET dim_offset RBRACKET':
+            slots = tuple(j for j, symbol in enumerate(symbols, 1) if symbol == 'LPAREN')
+
+            def reduce_parentheses(parts, reduce=rule.callable, positions=slots):
+                for pos in positions:
+                    if getattr(parts.slice[pos], 'literal_group', False):
+                        stream.invalid_literal_line = parts.lineno(pos)
+                reduce(parts)
+
+            local = copy(rule)
+            local.callable = reduce_parentheses
+            parser.productions[i] = local
+            continue
         assignment = rule.str == 'expr -> variable EQUALS expr'
         if not assignment and rule.str not in (
                 'scalar -> STRING QUOTE encaps_list QUOTE',
@@ -62,7 +77,6 @@ def group_literal_offsets(stream):
     from copy import copy
 
     read = stream.token
-    previous = None
 
     def tokens():
         token = read()
@@ -98,19 +112,11 @@ def group_literal_offsets(stream):
             if prefix is not None:
                 stream.binary_literals[literal[0].lexpos] = (
                     prefix.lexpos, literal[-1].lexpos + len(literal[-1].value))
-            # 不能让虚拟左括号成为前一个名字或变量的实参列表。
-            # 前缀已按连续位置合并，此时 previous 位于整个字面量之前。
-            if (prefix is not None or (token is not None and token.type == 'LBRACKET')) and (
-                    previous is not None and previous.type in (
-                        'STRING', 'VARIABLE', 'NS_SEPARATOR', 'OBJECT_OPERATOR',
-                        'NULLSAFE_OBJECT_OPERATOR', 'DOUBLE_COLON')):
-                error = SyntaxError('字符串字面量前缺少运算符')
-                error.lineno = literal[0].lineno
-                raise error
             if token is None or token.type != 'LBRACKET':
                 yield from literal
                 continue
             left, right = copy(literal[0]), copy(literal[-1])
+            left.literal_group = True
             left.type, left.value = 'LPAREN', '('
             right.type, right.value = 'RPAREN', ')'
             right.lexpos += len(literal[-1].value)
@@ -119,12 +125,7 @@ def group_literal_offsets(stream):
             yield right
 
     grouped = tokens()
-    def next_token():
-        nonlocal previous
-        previous = next(grouped, None)
-        return previous
-
-    stream.token = next_token
+    stream.token = lambda: next(grouped, None)
 
 
 def bind_nullsafe(parser):

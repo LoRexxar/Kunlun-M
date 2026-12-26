@@ -1727,7 +1727,11 @@ class Normalizer:
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
         # ast[callee] edge for plain FunctionCall (e.g. strlen, array_key_exists)
-        if node_type_name == "FunctionCall" and isinstance(callee_name, str) and callee_name:
+        if node_type_name == "FunctionCall" and isinstance(node.name, phpast.ArrayOffset):
+            callee_pos = self._walk_node(node.name, add_node, add_edge, ctx_stack, file_path, 0)
+            if callee_pos is not None:
+                self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
+        elif node_type_name == "FunctionCall" and isinstance(callee_name, str) and callee_name:
             callee_pos = self._emit_identifier(
                 add_node, name=callee_name, lineno=lineno,
                 id_type=IdentifierType.VARIABLE, file_path=file_path,
