@@ -1,5 +1,6 @@
 """图私有写入和事务发布。业务库是当前版本的唯一依据。"""
 import gzip
+import logging
 import hashlib
 import pickle
 import json
@@ -131,6 +132,7 @@ def cached(context, language, digest, *, approve=None):
     pk, attempt, manifest, project = context.publication
     candidates = TaskPublication.objects.filter(
         task_id__in=ScanTask.objects.filter(project_id=project).values('id')).defer('evidence').order_by('-created_at')
+    context.verified_parts.pop(lang, None)
     dependency = None
     for version in candidates.iterator():
         try:
@@ -143,23 +145,26 @@ def cached(context, language, digest, *, approve=None):
             if ref['dependency'] == dependency:
                 graph = read_part(ref, lang)
                 metadata = checksum(AstGraphIO(ref['path']).meta_path)
-                if approve is not None:
-                    # 只给选择器提供提示字段，绝不提前交出图或可变引用。
-                    summary = dict(scan_id=version.task_id, node_count=graph.vcount(),
-                                   edge_count=graph.ecount(), created_at=version.created_at)
-                    if not approve(summary):
-                        context.verified_parts.pop(lang, None)
-                        return None, dict(reason='user_declined')
-                graph['input_catalog'] = digest.catalog
-                # 只保留最近一次通过结构校验的投影摘要，不保留图、可变引用或目录。
-                context.verified_parts[lang] = _VerifiedPart(
-                    context.publication, version.pk, version.index_digest, str(digest), dependency,
-                    _payload(graph), metadata)
-                return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
-                                   node_count=graph.vcount(), edge_count=graph.ecount(), created_at=version.created_at,
-                                   language=lang, file_count=graph['applicable_files'], reason=None)
-        except (OSError, ValueError, BatchConflict, KeyError):
+            else:
+                continue
+        except (OSError, ValueError, BatchConflict, KeyError, EOFError, pickle.UnpicklingError) as exc:
+            logging.getLogger(__name__).warning('跳过损坏候选 版本=%s 原因=%s', version.pk, type(exc).__name__)
             continue
+        if approve is not None:
+            # 只给选择器提供提示字段，绝不提前交出图或可变引用。
+            summary = dict(scan_id=version.task_id, node_count=graph.vcount(),
+                           edge_count=graph.ecount(), created_at=version.created_at)
+            if not approve(summary):
+                context.verified_parts.pop(lang, None)
+                return None, dict(reason='user_declined')
+        graph['input_catalog'] = digest.catalog
+        # 只保留最近一次通过结构校验的投影摘要，不保留图、可变引用或目录。
+        context.verified_parts[lang] = _VerifiedPart(
+            context.publication, version.pk, version.index_digest, str(digest), dependency,
+            _payload(graph), metadata)
+        return graph, dict(scan_id=version.task_id, publication=version.pk, ref=ref,
+                           node_count=graph.vcount(), edge_count=graph.ecount(), created_at=version.created_at,
+                           language=lang, file_count=graph['applicable_files'], reason=None)
     return None, dict(reason='no_record')
 
 
@@ -217,6 +222,8 @@ def _private_part(root, owner, lang, graph, dependency, payload):
         raise BatchConflict('私有目录冲突')
     raw = _payload(graph, storage=True)
     metadata = io.get_meta()
+    if metadata is None and Path(io.meta_path).exists():
+        raise BatchConflict('私有分片元数据损坏')
     if Path(io.graph_path).exists():
         identity = claim.read_text('ascii').splitlines() if claim.exists() else []
         if len(identity) not in (1, 2):

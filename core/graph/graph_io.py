@@ -368,7 +368,12 @@ class AstGraphIO:
             return None
         try:
             with open(self.meta_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError) as e:
+                meta = json.load(f)
+                if (not isinstance(meta, dict) or not isinstance(meta.get('content_hash'), str)
+                        or any(type(meta[k]) is not int or meta[k] < 0
+                               for k in ('node_count', 'edge_count', 'file_size') if k in meta)):
+                    return None
+                return meta
+        except (OSError, ValueError) as e:
             print(f"[AstGraphIO] warning: failed to read meta.json: {e}")
             return None
