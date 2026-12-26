@@ -145,3 +145,21 @@ def test_b7_format(build, conversion):
     edge = g.es.select(label_eq='ast', role_eq='format_spec')[0]
     edge['role'] = 'value'
     assert p.graph_build_issue(g)
+
+
+@pytest.mark.parametrize('expr,slots', [('k:', ('k', None, None)), (':k', (None, 'k', None)),
+                                       ('::k', (None, None, 'k')), (':', (None, None, None)),
+                                       ('0:None:-1', ('0', 'None', '-')), ('lo:hi:step', ('lo', 'hi', 'step'))])
+def test_b8_slice(build, expr, slots):
+    g = build(py=f'out=books[{expr}]')
+    op = g.vs.find(raw_type='Subscript')
+    assert not pairs(g, 'use')
+    root = children(g, op)['index']
+    assert root['raw_type'] == 'Slice'
+    ids = semantic_view.python_slice(g, root.index)
+    assert tuple(g.vs[i]['name'] if i is not None else None for i in ids) == slots
+    if slots[-1] == '-':
+        assert children(g, g.vs[ids[-1]])['operand']['name'] == '1'
+    edge = g.es.select(label_eq='ast', role_eq='index')[0]
+    edge['role'] = 'container'
+    assert p.graph_build_issue(g) == 'structure_invalid'
