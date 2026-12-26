@@ -84,43 +84,58 @@ def _read_task(request, pk=None):
     if not str(pk).isdecimal():
         return None
     task = ScanTask.objects.filter(pk=pk).first()
-    if task and not version and (key is not None or not task.current_publication_id):
+    if not task:
+        return None
+    if version:
+        task.current_publication_id = version.pk
+    selected = _resolve(task, version, key)
+    if selected:
+        task._publication = selected
+    elif key is not None:
+        return None
+    else:
+        task._legacy_read = True
+    return task
+
+
+def _resolve(task, version=None, key=None):
+    from web.graph_publication import current, snapshot
+    if hasattr(task, '_publication'):
+        return task._publication
+    pointer = getattr(task, 'current_publication_id', None)
+    if version or (key is None and pointer):
+        version = version or current(task.pk, pointer)
+        data = snapshot(version)
+        if version.task_id != task.pk or data['manifest']['project'] != task.project_id:
+            raise BatchConflict('发布不属于本任务或项目')
+        return version, data
+    if not getattr(task, '_legacy_read', False):
         from core.archive_graph import history, projected
         saved = history(task)
         if saved and key in (None, saved['snapshot']['publication_id']):
-            task._publication = None, projected(task, saved)
-            return task
-        if key is not None:
-            return None
-    if task and (version or task.current_publication_id):
-        version = version or TaskPublication.objects.filter(
-            pk=task.current_publication_id, task_id=task.pk).first()
-        if not version:
-            return None
-        task.current_publication_id = version.pk
-        task._publication = version, snapshot(version)
-    return task
+            return None, projected(task, saved)
+    return None
 
 
 def task_chains(task, ids):
     from types import SimpleNamespace
-    if hasattr(task, '_publication') or task.current_publication_id:
+    frozen = _resolve(task)
+    if frozen:
         selected = set(ids)
-        return [SimpleNamespace(**c) for c in task._publication[1]['chains']
+        return [SimpleNamespace(**c) for c in frozen[1]['chains']
                 if c['vul_result'] in selected]
     return TaintChain.objects.filter(scan_task=task.pk, vul_result__in=ids).order_by(
         'vul_result', 'chain_index', 'step_order')
 
 
 def task_rows(task):
-    if hasattr(task, '_publication') or getattr(task, 'current_publication_id', None):
-        from web.graph_publication import current, snapshot
+    return _rows(task, _resolve(task))
+
+
+def _rows(task, frozen):
+    if frozen:
         from web.index.models import ScanResultTask
-        if hasattr(task, '_publication'):
-            version, data = task._publication
-        else:
-            version = current(task.pk, task.current_publication_id)
-            data = snapshot(version)
+        version, data = frozen
         details = [dict(row) for row in data['details']]
         reviews = {pk: (status, at, actor, notes)
                    for pk, status, at, actor, notes in ScanResultTask.objects.filter(
@@ -141,8 +156,9 @@ def task_rows(task):
 
 def task_row(task, result_id):
     """按任务和结果编号读取一行，保持与任务列表相同的归属与说明规则。"""
-    if hasattr(task, '_publication') or getattr(task, 'current_publication_id', None):
-        return next((r for r in task_rows(task) if str(r['id']) == str(result_id)), None)
+    frozen = _resolve(task)
+    if frozen:
+        return next((r for r in _rows(task, frozen) if str(r['id']) == str(result_id)), None)
     row = task_queryset(task).filter(pk=result_id).values().first()
     if not row:
         return None

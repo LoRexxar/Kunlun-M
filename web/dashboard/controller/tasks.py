@@ -356,20 +356,16 @@ class TaskDetailView(View):
 
         # 加载漏洞链数据
         chain_map = {}
-        try:
-            srt_ids = [tr.id for tr in taskresults]
-            for tc in task_chains(task, srt_ids):
-                chain_map.setdefault(tc.vul_result, []).append({
-                    'type': tc.node_label,
-                    'content': tc.node_name or '',
-                    'path': tc.file_path or '',
-                    'lineno': str(tc.lineno or ''),
-                    'source': tc.source_code or '',
-                    'vid': tc.vid,
-                })
-        except Exception as e:
-            import logging
-            logging.getLogger('django').warning('[chain] load chain data failed: %s', e)
+        srt_ids = [tr.id for tr in taskresults]
+        for tc in task_chains(task, srt_ids):
+            chain_map.setdefault(tc.vul_result, []).append({
+                'type': tc.node_label,
+                'content': tc.node_name or '',
+                'path': tc.file_path or '',
+                'lineno': str(tc.lineno or ''),
+                'source': tc.source_code or '',
+                'vid': tc.vid,
+            })
 
         task.is_finished = int(task.is_finished)
         task.parameter_config = del_sensitive_for_config(task.parameter_config)
