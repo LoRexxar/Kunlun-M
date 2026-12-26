@@ -90,6 +90,23 @@ def downloadlog(req, task_id):
     return response
 
 
+def _markdown_cell(value):
+    """先保护原文，再插入换行标签，避免表格解析器把正文当作行列边界。"""
+    if value is None:
+        return ''
+    from html import escape as escape_text
+    text = str(value).replace('\r\n', '\n').replace('\r', '\n')
+    lines = []
+    for line in text.split('\n'):
+        safe = escape_text(line, quote=False).replace('\\', '&#92;').replace('|', '&#124;')
+        if safe.startswith(' '):
+            safe = '&#32;' + safe[1:]
+        if safe.endswith(' '):
+            safe = safe[:-1] + '&#32;'
+        lines.append(safe)
+    return '<br>'.join(lines)
+
+
 @login_or_token_required
 def exportresult(req, task_id):
     from web.task_results import read_task
@@ -165,7 +182,7 @@ def exportresult(req, task_id):
             md_parts.append("| " + " | ".join(headers) + " |")
             md_parts.append("| " + " | ".join(["---"] * len(headers)) + " |")
             for r in rows:
-                md_parts.append("| " + " | ".join(str(r[k]) if r.get(k) is not None else '' for k in columns) + " |")
+                md_parts.append("| " + " | ".join(_markdown_cell(r.get(k)) for k in columns) + " |")
         md_parts.append("")
 
         resp = HttpResponse('\n'.join(md_parts), headers=download_headers, content_type="text/markdown; charset=utf-8")
