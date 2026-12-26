@@ -264,6 +264,60 @@ def _bind_member_spans(node, properties):
         node = node.node
 
 
+def bind_array_literals(parser):
+    """本次归约的定界符和逗号只属于本层数组，嵌套表达式另行归约。"""
+    from copy import copy
+    from phply.phpast import ArrayOffset
+
+    def pair(parts, reduce):
+        reduce(parts)
+        previous = parts.slice[1]
+        commas = getattr(previous, 'array_commas', [])
+        for symbol in parts.slice[1:]:
+            if symbol.type == 'COMMA':
+                commas.append(symbol.lexpos)
+        parts.slice[0].array_commas = commas
+        entry = parts[0][-1]
+        if entry is not None:
+            entry.array_index = len(parts[0]) - 1
+            entry.arrow_pos = next((s.lexpos for s in parts.slice[1:] if s.type == 'DOUBLE_ARROW'), None)
+
+    def contents(parts, reduce):
+        reduce(parts)
+        parts.slice[0].array_commas = getattr(parts.slice[1], 'array_commas', [])
+
+    def literal(parts, reduce):
+        reduce(parts)
+        node = parts[0]
+        if isinstance(node, ArrayOffset):
+            node = node.node
+        opening = 2 if parts.slice[1].type == 'ARRAY' else 1
+        node.array_span = (parts.lexpos(1), parts.lexpos(opening), parts.lexpos(opening + 2))
+        node.array_commas = tuple(parts.slice[opening + 1].array_commas)
+        for entry in node.nodes:
+            if entry is not None:
+                entry.array_span = node.array_span
+
+    parser.productions = list(parser.productions)
+    for i, rule in enumerate(parser.productions):
+        if rule.name in ('non_empty_array_pair_list', 'static_non_empty_array_pair_list'):
+            handler = pair
+        elif rule.name in ('array_pair_list', 'static_array_pair_list'):
+            handler = contents
+        elif rule.str in (
+                'array_literal -> LBRACKET array_pair_list RBRACKET',
+                'expr -> ARRAY LPAREN array_pair_list RPAREN',
+                'variable -> ARRAY LPAREN array_pair_list RPAREN LBRACKET dim_offset RBRACKET',
+                'static_scalar -> ARRAY LPAREN static_array_pair_list RPAREN',
+                'static_scalar -> LBRACKET static_array_pair_list RBRACKET'):
+            handler = literal
+        else:
+            continue
+        local = copy(rule)
+        local.callable = lambda parts, apply=handler, reduce=rule.callable: apply(parts, reduce)
+        parser.productions[i] = local
+
+
 def bind_array_offsets(parser):
     """只包装当前解析器的取键归约，记录左右括号在原文中的位置。"""
     from copy import copy

@@ -10,7 +10,6 @@ representation used by the AST graph engine.  Each PHP file produces:
 
 from __future__ import annotations
 
-from collections import defaultdict
 import hashlib
 import json
 import os
@@ -733,105 +732,75 @@ def _offset_expr(expr, tokens, source, ranges):
 
 
 def _array_heads(roots, source):
-    """先按完整语法树路径对位，再由原生节点身份读取。默认值也占用自己的区间。"""
+    """只从原生数组自己的归约位置取证，缺证项不能借用其他数组的文本。"""
     from core.php_lexer import new_php_lexer
 
     if not source:
         return {}
-
-    # 路径由外层数组、所在项序号和该项内的数组序号组成。不能用归一化访问
-    # 次序代替原生结构，某些子树（例如形参默认值）并不生成图节点。
-    native = {}
-    counts = defaultdict(int)
-
-    def collect(node, parent=()):
+    arrays = []
+    pending = [roots]
+    while pending:
+        node = pending.pop()
         if isinstance(node, list):
-            for child in node:
-                collect(child, parent)
-        elif isinstance(node, phpast.Array):
-            path = parent + (counts[parent],)
-            counts[parent] += 1
-            native[path] = node
-            for index, entry in enumerate(node.nodes):
-                collect(entry, path + (index,))
+            pending.extend(node)
         elif isinstance(node, phpast.Node):
-            fields = node.fields
-            if isinstance(node, phpast.AnonymousClass):
-                fields = ('params', 'nodes')
-            for field in fields:
-                collect(getattr(node, field), parent)
-
-    collect(roots)
-    if not native:
+            if isinstance(node, phpast.Array) and hasattr(node, 'array_span'):
+                arrays.append(node)
+            fields = ('params', 'nodes') if isinstance(node, phpast.AnonymousClass) else node.fields
+            pending.extend(getattr(node, field) for field in fields)
+    if not arrays:
         return {}
 
-    # lphply 将 & 和 ... 都存为 is_ref，只有词法首项能消除这个歧义。
     stream = new_php_lexer()
     stream.input(source)
-    frames = []
-    active = []
-    lexical = {}
-    occurrences = defaultdict(int)
-    previous = None
-    previous_line = None
-    tokens = []
-    for token in iter(stream.token, None):
-        kind = token.type
-        current = len(tokens)
-        tokens.append(token)
-        if frames and frames[-1] is not None:
-            heads = lexical[frames[-1]][1]
-            head = heads[-1]
-            if kind in ('COMMA', 'RBRACKET', 'RPAREN', 'DOUBLE_ARROW'):
-                if head:
-                    span = _quoted_span(tokens, head[4], current, source)
-                    if kind == 'DOUBLE_ARROW':
-                        if span:
-                            head[2:4] = span
-                        head[4] = current + 1
-                    else:
-                        head[4:6] = span or (None, None)
-                if kind == 'COMMA':
-                    heads.append(None)
-            elif head is None:
-                heads[-1] = [token.lineno, kind, token.lexpos, None, current, None]
-        if kind in ('LBRACKET', 'LPAREN', 'LBRACE'):
-            if (kind == 'LPAREN' and previous == 'ARRAY') or (
-                    kind == 'LBRACKET' and previous not in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING')):
-                parent = ()
-                if active:
-                    outer = active[-1]
-                    parent = outer + (len(lexical[outer][1]) - 1,)
-                path = parent + (occurrences[parent],)
-                occurrences[parent] += 1
-                lexical[path] = (previous_line if kind == "LPAREN" else token.lineno, [None])
-                frames.append(path)
-                active.append(path)
-            else:
-                frames.append(None)
-        elif frames and kind in ('RBRACKET', 'RPAREN', 'RBRACE'):
-            if frames.pop() is not None:
-                active.pop()
-        previous, previous_line = kind, token.lineno
+    tokens = list(iter(stream.token, None))
+    positions = {token.lexpos: i for i, token in enumerate(tokens)}
+
+    def locate(pos, kind):
+        i = positions.get(pos)
+        return i if i is not None and tokens[i].type == kind else None
+
+    def head(entry, index, bounds, span):
+        if (entry is None or getattr(entry, 'array_span', None) != span
+                or getattr(entry, 'array_index', None) != index):
+            return None
+        if index + 1 >= len(bounds) or not hasattr(entry, 'arrow_pos'):
+            return None
+        left, right = bounds[index:index + 2]
+        if left is None or right is None or not bounds[0] <= left < right - 1 < bounds[-1]:
+            return None
+        first = tokens[left + 1]
+        arrow = locate(entry.arrow_pos, 'DOUBLE_ARROW')
+        if entry.key is None:
+            if entry.arrow_pos is not None or bool(entry.is_ref) != (first.type in ('AND', 'ELLIPSIS')):
+                return None
+            key = first.lexpos, None
+            start = left + 1
+        else:
+            if arrow is None or not left + 1 < arrow < right - 1:
+                return None
+            key = _quoted_span(tokens, left + 1, arrow, source) or (first.lexpos, None)
+            start = arrow + 1
+        value = _quoted_span(tokens, start, right, source) or (None, None)
+        return [first.lineno, first.type, *key, *value]
 
     matched = {}
-    for path, node in native.items():
-        if len(path) > 1 and id(native[path[:-2]]) not in matched:
+    for node in arrays:
+        start, opening, end = node.array_span
+        long = start != opening
+        begin = locate(opening, 'LPAREN' if long else 'LBRACKET')
+        stop = locate(end, 'RPAREN' if long else 'RBRACKET')
+        if begin is None or stop is None or begin >= stop:
             continue
-        if path not in lexical or counts[path[:-1]] != occurrences[path[:-1]]:
+        if long and locate(start, 'ARRAY') != begin - 1:
             continue
-        line, heads = lexical[path]
-        if heads[-1] is None:
-            heads.pop()
-        size = len(node.nodes) - int(bool(node.nodes) and node.nodes[-1] is None)
-        if node.lineno != line or size != len(heads):
-            continue
-        # 无键项的引用标志必须与首词相符，结构有歧义时不借用其他项的位置。
-        if any(bool(entry.is_ref) != (head[1] in ('AND', 'ELLIPSIS'))
-               for entry, head in zip(node.nodes, heads)
-               if entry is not None and entry.key is None and head):
-            continue
-        matched[id(node)] = heads
+        commas = [locate(pos, 'COMMA') for pos in node.array_commas]
+        # 末尾逗号可能由 possible_comma 单独归约。
+        if tokens[stop - 1].type == 'COMMA' and (not commas or commas[-1] != stop - 1):
+            stop -= 1
+        bounds = [begin, *commas, stop]
+        matched[id(node)] = [head(item, i, bounds, node.array_span)
+                             for i, item in enumerate(node.nodes)]
     return matched
 
 
@@ -2118,20 +2087,18 @@ class Normalizer:
             token = head[3] if head else None
             if key_type == "str":
                 try:
-                    if not token:
+                    if not token or _quoted_literal(token) != key:
                         raise ValueError
-                    key = key_value = _quoted_literal(token)
                 except (ValueError, OverflowError):
-                    key_kind, key_value = "unresolved", None
+                    key_kind, key_value, token = "unresolved", None, None
             value_kind, literal = _literal(value)
             raw_value = head[5] if head and value_kind == "str" else None
             if value_kind == "str":
                 try:
-                    if not raw_value:
+                    if not raw_value or _quoted_literal(raw_value) != value:
                         raise ValueError
-                    literal = value = _quoted_literal(raw_value)
                 except (ValueError, OverflowError):
-                    value_kind, literal = "unresolved", None
+                    value_kind, literal, raw_value = "unresolved", None, None
             occurrence = self._array_occurrence
             self._array_occurrence += 1
             item = add_node({

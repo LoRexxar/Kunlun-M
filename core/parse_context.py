@@ -492,6 +492,9 @@ class ParseContext:
                 if ',' in text:
                     from core.php_lexer import bind_call_arguments
                     bind_call_arguments(parser)
+                if '[' in text or 'array' in text.lower():
+                    from core.php_lexer import bind_array_literals
+                    bind_array_literals(parser)
                 if '[' in text:
                     from core.php_lexer import bind_array_offsets
                     bind_array_offsets(parser)
