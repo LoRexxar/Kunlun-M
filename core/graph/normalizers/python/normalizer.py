@@ -3011,6 +3011,7 @@ class _ExceptionFlow:
     def __init__(self, frontend):
         self.frontend = frontend
         self.reads = {}
+        self.unreachable = set()
 
     @staticmethod
     def merge(exits, kind, state):
@@ -3037,6 +3038,8 @@ class _ExceptionFlow:
                 if isinstance(n, ast.AnnAssign) and not isinstance(n.target, ast.Name):
                     return
         self.block(body, {})
+        for read in self.unreachable.difference(self.reads):
+            attrs[read] = {"try_sources": "unreachable"}
         # 文件内序号只关联同一作用域的写入和读取，不依赖源码行号。
         for read, writes in self.reads.items():
             if None in writes or not writes:
@@ -3049,8 +3052,18 @@ class _ExceptionFlow:
     def block(self, statements, state, active=None):
         exits = {"normal": state}
         for stmt in statements:
+            # 先读取右值，再考虑语句的写入或中断。终结块可能被不同出口多次访问。
+            value = stmt.test if isinstance(stmt, ast.If) else getattr(stmt, "value", None)
+            if value is not None:
+                for read in ast.walk(value):
+                    if isinstance(read, ast.Name) and isinstance(read.ctx, ast.Load):
+                        if "normal" not in exits:
+                            self.unreachable.add(read)
+                        else:
+                            sources = exits["normal"].get(read.id, {None})
+                            self.reads.setdefault(read, set()).update(sources)
             if "normal" not in exits:
-                break
+                continue
             current = exits.pop("normal")
             for kind, values in self.statement(stmt, current, active).items():
                 self.merge(exits, kind, values)
@@ -3067,8 +3080,6 @@ class _ExceptionFlow:
                 self.merge(result, None, state)
             return result
         if isinstance(stmt, ast.Return):
-            if isinstance(stmt.value, ast.Name):
-                self.reads.setdefault(stmt.value, set()).update(state.get(stmt.value.id, {None}))
             result = {"return": state}
             if stmt.value and not isinstance(stmt.value, (ast.Name, ast.Constant)):
                 result[None] = state

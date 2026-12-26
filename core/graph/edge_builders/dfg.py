@@ -4271,8 +4271,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 for i, vid in enumerate(vids_sorted):
                     if vid in assign_lhs_vids and vid not in aug_lhs_vids:
                         continue  # LHS 不向前链接（已有 dfg(RHS→LHS)）
-                    if local_writes:
+                    if python_exits:
                         direct = _vattr(self.graph.vs[vid], "try_sources", "").split(",")
+                        if direct == ["unreachable"]:
+                            continue
                         if all(t in local_writes for t in direct):
                             for token in direct:
                                 self._add_dfg_edge(local_writes[token], vid, DfgType.SAME.value)
