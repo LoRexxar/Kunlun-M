@@ -302,6 +302,20 @@ class Normalizer:
                                          file_path, depth)
 
         # ---- Binary expression -----------------------------------------
+        if ntype == "unary":
+            op = self._text(node.child_by_field_name("operator") or node.children[0])
+            pos = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": op,
+                "lineno": self._lineno(node), "language": self.language,
+                "attrs": {"raw_type": ntype, "operator": op, "type": OperatorType.UNARY_OP.value},
+            })
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            operand = self._walk_node(node.child_by_field_name("operand"), add_node,
+                                      add_edge, ctx_stack, file_path, 0)
+            if operand is not None:
+                self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
+            return pos
+
         if ntype == "binary":
             return self._walk_binary(node, add_node, add_edge, ctx_stack,
                                      file_path, depth)
