@@ -504,11 +504,13 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     # 未指定 db_path 但有 scan_id → 使用 workspace 共享 DB
     managed = getattr(parse_context, 'publication', None)
     if coverage_only:
-        from web.index.models import current_execution_attempt, TaskInputManifest
+        from web.index.models import current_execution_attempt, TaskInputManifest, ScanTask
         from web.write_batches import BatchConflict
         if (not managed or parse_context.closed or managed[0] != int(scan_id)
                 or managed[1] != current_execution_attempt(scan_id)
                 or managed[2] != parse_context.manifest_id
+                or not ScanTask.objects.filter(pk=scan_id, project_id=managed[3],
+                    execution_attempt=managed[1], is_finished=2).exists()
                 or not TaskInputManifest.objects.filter(task_id=scan_id, execution_attempt=managed[1],
                     manifest_id=managed[2], receipt__isnull=True).exists()):
             raise BatchConflict('覆盖执行已失效')

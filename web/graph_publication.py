@@ -5,7 +5,6 @@ import hashlib
 import pickle
 import json
 from pathlib import Path
-import tempfile
 import uuid
 from typing import NamedTuple
 
@@ -110,6 +109,8 @@ def index(version):
     if hashlib.sha256(raw).hexdigest() != version.index_digest:
         raise BatchConflict('索引损坏')
     plan = json.loads(raw)
+    if not isinstance(plan, dict) or not isinstance(plan.get('parts'), dict):
+        raise BatchConflict('发布索引格式不符')
     if (plan['publication'] != version.pk or plan['manifest'] != version.manifest_id
             or plan['attempt'] != version.execution_attempt or plan['plan_digest'] != version.plan_digest
             or plan['task'] != version.task_id or plan.get('protocol') != 1):
@@ -138,8 +139,10 @@ def cached(context, language, digest, *, approve=None):
         try:
             plan = index(version)
             ref = plan['parts'].get(lang)
-            if not ref:
+            if ref is None:
                 continue
+            if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):
+                raise BatchConflict('分片索引格式不符')
             if dependency is None:
                 dependency = digest.dependency(lang)
             if ref['dependency'] == dependency:
@@ -499,9 +502,11 @@ def prepare(pk, attempt):
     slot = fingerprint('seal', [pk, attempt, row.manifest_id, plan['publication']])
     path = root/slot
     file = path/'publication.json'
-    claim, done = root/(slot+'.claim'), root/(slot+'.done')
+    guards = root.parent/'seal-guards'
+    guards.mkdir(exist_ok=True)
+    claim, done = guards/(slot+'.claim'), guards/(slot+'.done')
     signature = fingerprint('seal-input', [row.document, row.graph_plan, row.receipt, plan])
-    with (root/(slot+'.lock')).open('ab') as stream:
+    with (guards/(slot+'.lock')).open('ab') as stream:
         if not locks.lock(stream, locks.LOCK_EX):
             raise BatchConflict('封存认领失败')
         if not ScanTask.objects.filter(pk=pk, execution_attempt=attempt, is_finished=2).exists():
@@ -515,8 +520,13 @@ def prepare(pk, attempt):
             claim.write_text(signature, encoding='ascii')
         if not claim.exists() or claim.read_text('ascii') != signature:
             raise BatchConflict('封存输入冲突')
+        if done.exists() and not file.is_file():
+            raise BatchConflict('封存索引缺失')
         path.mkdir(exist_ok=True)
         io = AstGraphIO(str(path))
+        if done.exists() and graph is not None and not all(
+                Path(name).is_file() for name in (io.graph_path, io.meta_path)):
+            raise BatchConflict('封存整图缺件')
         if Path(io.index_path).exists():
             raise BatchConflict('封存目录冲突')
         if graph is not None:
@@ -530,6 +540,8 @@ def prepare(pk, attempt):
                 _check_values(stored, graph)
             plan['graph'] = checksum(io.graph_path)
             plan['meta'] = checksum(io.meta_path)
+        elif Path(io.graph_path).exists() or Path(io.meta_path).exists():
+            raise BatchConflict('无需图的封存目录含图')
         expected = encode(plan)
         if not done.exists():
             file.write_text(expected, encoding='utf8')
@@ -537,7 +549,7 @@ def prepare(pk, attempt):
         if (file.read_bytes() != expected.encode('utf8')
                 or done.read_text('ascii') != fingerprint('sealed', [signature, checksum(file)])):
             raise BatchConflict('封存完成凭据不符')
-    stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
+    stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in (*path.iterdir(), claim, done)}
     return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection)
 
 

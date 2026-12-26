@@ -250,7 +250,6 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
     if (owner and ScanTask.objects.filter(pk=task_id, execution_attempt=owner, is_finished=2).exists()
             and pending(task_id, owner)):
         from web.index.models import TaskInputManifest
-        import json
         row = TaskInputManifest.objects.filter(task_id=task_id, execution_attempt=owner,
                 graph_plan__isnull=False, receipt__isnull=False).first()
         if row:

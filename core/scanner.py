@@ -1067,7 +1067,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                     stage(context, a_sid, languages[0], candidate, input_digest, info)
                 except BatchConflict:
                     raise
-                except OSError as exc:
+                except Exception as exc:
                     failed = exc
                 else:
                     graph = _select_cached_graph(candidate, info, True)
@@ -1109,7 +1109,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 Running(s_sid).data(dict(code=1002, msg=reason, result=dict(
                     language=languages[0], vulnerabilities=[], coverage=dict(
                         complete=False, graph_required=graph_required, analysis_state='failed',
-                        graph_source=graph_source, graph_issue=reason))))
+                        graph_source='failed', graph_issue=reason))))
             return False
 
         scope = (graph['scope_evidence'] if graph is not None and 'scope_evidence' in graph.attributes()
