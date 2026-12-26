@@ -1811,22 +1811,14 @@ class Normalizer:
 
         qualifier_text = self._expr_text(qualifier)
         full_name = f"{qualifier_text}.{member}" if qualifier_text else member
-        if postfix:
-            full_name += "".join(postfix)
-        if prefix:
-            full_name = "".join(prefix) + full_name
-
-        # Detect unary operators on MemberReference (e.g., x++, x--)
-        has_unary_op = bool(prefix) or bool(postfix)
-        op_type = OperatorType.UNARY_OP.value if has_unary_op else OperatorType.METHOD_CALL.value
-
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
             "name": full_name,
             "lineno": lineno,
             "language": self.language,
             "attrs": {
-                "type": op_type,
+                "type": OperatorType.BINARY_OP.value,
+                "operator": ".",
                 "raw_type": "MemberReference",
             },
         })
@@ -1834,9 +1826,11 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         if qualifier is not None:
-            q_pos = self._walk_node(qualifier, add_node, add_edge, ctx_stack,
-                                      file_path, 0)
+            q_pos = (self._emit_identifier(add_node, qualifier, lineno, IdentifierType.VARIABLE)
+                     if isinstance(qualifier, str) else
+                     self._walk_node(qualifier, add_node, add_edge, ctx_stack, file_path, 0))
             if q_pos is not None:
+                self._ast_edge(add_edge, pos, q_pos, "base")
                 add_edge({
                     "label": EdgeLabel.MEMBER.value,
                     "source": q_pos,
