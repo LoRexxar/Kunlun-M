@@ -425,12 +425,23 @@ class Normalizer:
         nodes: list[dict[str, Any]] = []
         edges: list[dict[str, Any]] = []
 
+        from core.graph.semantic_contract import EXPRESSION_ROLES, expression_slot
+
         def _add_node(node_dict: dict[str, Any]) -> int:
             pos = len(nodes)
+            attrs = node_dict.get('attrs', {})
+            if attrs.get('raw_type') in EXPRESSION_ROLES:
+                attrs['expression_position'] = pos
             nodes.append(node_dict)
             return pos
 
         def _add_edge(edge_dict: dict[str, Any]) -> None:
+            if edge_dict['label'] == 'ast':
+                parent = edge_dict['source']
+                if nodes[parent].get('attrs', {}).get('raw_type') in EXPRESSION_ROLES:
+                    attrs = edge_dict['attrs']
+                    child = nodes[edge_dict['target']].setdefault('attrs', {})
+                    child['expression_owner'] = expression_slot(parent, attrs['role'], attrs.get('index', ''))
             edges.append(edge_dict)
 
         # file_node at position 0

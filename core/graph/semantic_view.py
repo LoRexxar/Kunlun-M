@@ -10,7 +10,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping
 
-from core.graph.semantic_contract import default_matches, valid_slot, comparison_position, decode_operand, is_sequence, operand_position, relation_error, valid_keyword
+from core.graph.semantic_contract import validate_expression, default_matches, valid_slot, comparison_position, decode_operand, is_sequence, operand_position, relation_error, valid_keyword
 
 
 def _edges(graph, parent, role):
@@ -490,6 +490,7 @@ def semantic_attribute(record, name):
 
 def python_format(graph, root):
     """按出现次序返回文本或表达式节点、转换符和可选格式子串编号。"""
+    validate_expression(graph, root)
     parent = graph.vs[root]
     links = _ordered(_edges(graph, root, 'segment'), 'index')
     if parent['raw_type'] != 'JoinedStr' or len(links) != _index(parent, 'item_count'):
@@ -511,6 +512,7 @@ def python_format(graph, root):
 
 def python_slice(graph, root):
     """返回下界、上界、步长的节点编号。仅语法缺席返回空位。"""
+    validate_expression(graph, root)
     node = graph.vs[root]
     slots = ('lower', 'upper', 'step')
     names = semantic_attribute(node, 'slice_slots').value

@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 32,  # 切片三槽
+    "python": 33,  # 下标和格式片段的槽位归属
     "go": 1,
     "c": 1,
     "cpp": 1,

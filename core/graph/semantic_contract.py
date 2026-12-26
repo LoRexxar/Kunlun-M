@@ -8,6 +8,19 @@ from core.graph.semantic_fields import TYPES, decode_field
 from core.graph.node_edge_schema import PYTHON_COMPARISON_KINDS
 
 
+# 这些节点的直接语法子项分别对应独立的出现位置，不包括比较链等共享关系。
+EXPRESSION_ROLES = {
+    'Subscript': ('container', 'index'),
+    'Slice': ('lower', 'upper', 'step'),
+    'JoinedStr': ('segment',),
+    'FormattedValue': ('value', 'format_spec'),
+}
+
+
+def expression_slot(parent, role, ordinal):
+    return f'{parent}:{role}:{ordinal}'
+
+
 def comparison_position(coords):
     if coords is None or coords == []:
         return None
@@ -162,7 +175,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
         if decode_types is None:
             return data.get(key)
         tags, raw = data.get(TYPES), data.get(key)
-        if type(tags) is str and type(raw) is str:
+        if cached_field and type(tags) is str and type(raw) is str:
             decoded = cached_field(tags, key, raw)
         else:
             decoded = decode_field(data, key, decode_types=decode_types)
@@ -223,6 +236,27 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
     language = node.get('language')
     raw = node.get('raw_type')
     if language == 'python':
+        if raw in EXPRESSION_ROLES:
+            position = number(node, 'expression_position')
+            for link in links:
+                edge = link[1]
+                role = edge['role']
+                if role not in EXPRESSION_ROLES[raw]:
+                    fail('role', 'extra_role', link)
+                target = edge['target']
+                child = target_node(target)
+                attrs = child.attributes() if decode_types else child['attrs']
+                # 文件内父项先于子项创建。序号不依赖合图后重新分配的节点编号。
+                if (target == index or ('expression', target) in claimed
+                        or child['language'] != 'python'
+                        or (decode_types and node.get('file_path') != attrs.get('file_path'))
+                        or (attrs.get('raw_type') in EXPRESSION_ROLES
+                            and number(attrs, 'expression_position', link) <= position)):
+                    fail('target', 'invalid_expression_owner', link)
+                claimed.add(('expression', target))
+                ordinal = number(edge, 'index', link) if role in ('segment', 'lower', 'upper', 'step') else ''
+                if value(attrs, 'expression_owner', link) != expression_slot(position, role, ordinal):
+                    fail('target', 'expression_slot_mismatch', link)
         if roles.get('parameter'):
             ordered(roles['parameter'], 'index', len(roles['parameter']))
             for link in roles['parameter']:
@@ -240,7 +274,9 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 fail('default_state', 'missing_evidence')
             require('default', int(state != 'missing'))
             check_target('default', state)
-        elif raw == 'Subscript' and node.get('type') == 'subscript':
+        elif raw == 'Subscript':
+            if value(node, 'type') != 'subscript':
+                fail('type', 'invalid_subscript')
             require('container', 1)
             require('index', 1)
         elif raw == 'Slice':
@@ -433,6 +469,36 @@ def validate_file(path, nodes, edges):
                 raise GraphStructureError(path, None, dict(target=i), 'item', 'missing_owner')
 
 
+def validate_expression(graph, root):
+    """直接读者只复核所读语法组件，包括包围切片的下标及嵌套格式说明。"""
+    pending = [root]
+    seen = set()
+    claimed = set()
+    while pending:
+        index = pending.pop()
+        if index in seen:
+            continue
+        seen.add(index)
+        vertex = graph.vs[index]
+        node = vertex.attributes()
+        if node.get('raw_type') not in EXPRESSION_ROLES:
+            continue
+        links = []
+        owned = False
+        for edge in vertex.incident(mode='all'):
+            if edge['label'] != 'ast':
+                continue
+            if edge.source == index:
+                links.append((edge.index, dict(edge.attributes(), source=index, target=edge.target)))
+                pending.append(edge.target)
+            elif graph.vs[edge.source].attributes().get('raw_type') in EXPRESSION_ROLES:
+                pending.append(edge.source)
+                owned = True
+        if not owned and (node.get('expression_owner') or node['raw_type'] == 'FormattedValue'):
+            raise ValueError('语法子项缺少归属')
+        _validate(node.get('file_path'), index, node, links, json.loads, 0, graph.vs.__getitem__, claimed)
+
+
 def stored_errors(graph):
     """重新检查图上实际关系。历史查看不改写任何属性或凭据。"""
     from core.graph.graph_builder import GraphStructureError
@@ -463,6 +529,11 @@ def stored_errors(graph):
             continue
         node = vertex.attributes()
         path = node.get('file_path') or node.get('name', '')
+        if lang == 'python' and (node.get('expression_owner') or node.get('raw_type') == 'FormattedValue'):
+            if not any(e['label'] == 'ast' and vertices[e.source].attributes().get('raw_type') in EXPRESSION_ROLES
+                       for e in vertex.in_edges()):
+                errors.append(GraphStructureError(path, None, dict(target=vertex.index),
+                                                  'expression_owner', 'missing_owner').detail)
         if lang == 'php' and node['label'] == 'array_item':
             # 某个根若提前校验失败，后续位置尚未登记。用实际入边确认孤立项。
             if vertex.index not in claimed and not any(
