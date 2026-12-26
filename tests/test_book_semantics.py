@@ -550,3 +550,33 @@ def test_empty_string_offset(build, literal):
     assert semantic_view.php_offset(graph, other.index)['value'] == 'art'
     assert [e.target for e in graph.es if e['label'] == 'ast' and e['role'] == 'rhs'] == [
         base.index, books.index]
+
+
+@pytest.mark.parametrize('prefix', ['b', 'B'])
+@pytest.mark.parametrize('quote', ["'abc'", r'"\x61bc"'])
+@pytest.mark.parametrize('grouped', [False, True])
+def test_binary_literal_offset(build, tmp_path, prefix, quote, grouped):
+    literal = prefix + quote
+    expr = '(' + literal + ')' if grouped else literal
+    stmt = '$a=' + expr + '[1];'
+    other = "$b=$books['art'];"
+    source = stmt + other if grouped else other + stmt
+    graph = build(php=source)
+    native = p._parse_source(str(tmp_path / 'php.php'), 'php')
+    offset = native[0 if grouped else 1].expr
+    assert offset.node == 'abc' and offset.expr == 1
+    assert 'FunctionCall(' not in repr(native)
+    assert not any(v['label'] == 'call' or v.attributes().get('raw_type') == 'FunctionCall'
+                   for v in graph.vs)
+    base, member = pairs(graph, 'member')[0 if grouped else 1]
+    assert base['php_value'] == 'abc' and base['literal_raw'] == literal
+    assert int(base['literal_start']) == ('<?php ' + source).index(literal)
+    assert semantic_view.php_offset(graph, member.index) == {
+        'kind': 'int', 'value': 1, 'depth': 0, 'container': base.index}
+
+
+def test_binary_name_real_call(build, tmp_path):
+    graph = build(php="$x=b('abc')[0];")
+    node = p._parse_source(str(tmp_path / 'php.php'), 'php')[0].expr.node
+    assert node.name == 'b' and node.params[0].node == 'abc'
+    assert offsets(graph)[0]['value'] == 0
