@@ -108,3 +108,24 @@ def test_b5_string(build, source, text):
     else:
         assert a.exact and item.value == text and item.value_kind == 'str'
         assert g.vs[item.value_id]['name'] == repr(text)
+
+
+@pytest.mark.parametrize('name', ['caption', 'label'])
+def test_b6_partition(build, name):
+    from collections import Counter
+    from core.graph.graph_io import AstGraphIO
+    sources = dict(py='def caption(n): return "River"\ndef show(): return caption(1)',
+                   php=f'function {name}($n){{return "Field";}} function readBook(){{return {name}(1);}}')
+    reference = AstGraphIO.merge({'python': build(py=sources['py']), 'php': build(php=sources['php'])})
+
+    def facts(g):
+        def identity(v):
+            return tuple(v.attributes().get(k) for k in ('language', 'name', 'label', 'lineno', 'type'))
+        return (Counter(map(identity, g.vs)),
+                Counter((identity(g.vs[e.source]), e['label'], e.attributes().get('role'),
+                         identity(g.vs[e.target])) for e in g.es))
+
+    for order in (sources, dict(reversed(list(sources.items())))):
+        g = build(**order)
+        assert len(pairs(g, 'cg')) == 4
+        assert facts(g) == facts(reference)
