@@ -406,6 +406,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             1 for _tgt, _role in self._ast_src_from.get(vid, ())
                             if _role == "arg")
                     overloads = self._java_candidates(_enc, callee_name, _arity)
+                    if not overloads and len(self._func_fullname_multi.get(f"{_enc}.{callee_name}", ())) > 1:
+                        continue
                     if len(overloads) > 1:
                         _iv = self._java_exact_overload(graph, vid, overloads)
                         if _iv is None:
@@ -664,6 +666,15 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     caller_file=caller_file, enclosing_class=enc_cls or "",
                     language=language
                 )
+
+            if language == "java" and target_vid is not None and op_type != OperatorType.NEW.value:
+                declared = self._func_fullname_multi.get(self._vfullname[target_vid], ())
+                if len(declared) > 1:
+                    arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
+                    matches = [f for f in declared if self._vfile_path[f]
+                               and self._fn_param_count.get(f, 0) == arity]
+                    target_vid = (matches[0] if len(matches) == 1 else
+                                  self._java_exact_overload(graph, vid, matches))
 
             if target_vid is not None:
                 if (vid, target_vid) not in self._use_pairs:
@@ -1936,6 +1947,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         def argument_type(v):
             name = self._vname[v]
+            if self._vtype[v] == OperatorType.UNARY_OP.value and name in ('+', '-'):
+                operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
+                if len(operand) == 1 and self._vlabel[operand[0]] == 'const':
+                    return argument_type(operand[0])
             if self._vlabel[v] == 'const':
                 if name.startswith('"'):
                     return 'String'
@@ -1970,20 +1985,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         inherited methods (ByteArrayParser.endElement's setResult lives
         in TypeParserImpl).
 
-        Fix 203e (CVE-2026-133679): when the call-site argument count is
-        known (``arity``), the walk is overload-aware.  A name-only hit
-        let ProductStoreSurveyWrapper's own no-arg ``render()`` shadow the
-        inherited ``SurveyWrapper.render(String)`` — the call
-        ``this.render(surveyTemplate)`` bound to the zero-arg override,
-        ``SurveyWrapper.render`` kept no caller, and PB died at
-        "unresolved entry parameter 'templatePath'" before the sink.
-        Java dispatch picks the closest class declaring a compatible
-        overload: a class carrying the NAME but no arity match must NOT
-        terminate the walk.  On no arity match anywhere the lookup
-        returns None (bind nothing rather than bind a wrong overload);
-        the 143b caller then falls through to the generic path, which is
-        exactly where these sites went before this fix.  ``arity=None``
-        keeps the legacy name-only behavior byte-for-byte.
         """
         if not cls or not name:
             return None
@@ -1992,16 +1993,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             cands.append(cls.rsplit(".", 1)[-1])
         if arity is not None:
             for c in cands:
-                for k in [c] + self._java_superclass_chain(c):
-                    best = None
-                    for fv in self._func_fullname_multi.get(f"{k}.{name}", ()):
-                        if not self._vfile_path[fv]:
-                            continue
-                        if self._fn_param_count.get(fv, 0) == arity:
-                            best = fv
-                            break
-                    if best is not None:
-                        return best
+                matches = self._java_candidates(c, name, arity)
+                if matches:
+                    return matches[0] if len(matches) == 1 else None
             return None
         for c in cands:
             for k in [c] + self._java_superclass_chain(c):
