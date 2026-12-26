@@ -651,3 +651,13 @@ def test_expand_p4_read(tmp_path):
               '        a=2\n    except ValueError:\n        a=3\n        raise\n    b=a\n    return b')
     read, = [v for v in g.vs if v['name'] == 'a' and v['lineno'] == 9]
     assert [g.vs[e.source]['lineno'] for e in g.es.select(_target=read.index) if e['label'] == 'dfg'] == [5]
+
+
+@pytest.mark.parametrize('arg,want', [('7', ['7']), ('"book"', []), ('null', [])])
+def test_repair_R1(tmp_path, arg, want):
+    alt = 'Book(Long other){}' if arg == 'null' else ''
+    g = build(tmp_path, 'java', 'java', 'class Book {Book(){this(' + arg + ');} Book('
+              + ('Integer' if alt else 'int') + ' count){}' + alt + '}')
+    for v in g.vs.select(label_eq='parameter'):
+        incoming = [g.vs[e.source]['name'] for e in g.es.select(_target=v.index) if e['label'] == 'dfg']
+        assert incoming == want
