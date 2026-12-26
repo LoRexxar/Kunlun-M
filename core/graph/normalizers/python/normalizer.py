@@ -1622,6 +1622,24 @@ class Normalizer:
             exc = exc.func
         return self._builtin_exception(exc)
 
+    def _static_group(self, expr):
+        group = getattr(builtins, "ExceptionGroup", None)
+        if (not group or not isinstance(expr, ast.Call) or self._builtin_exception(expr.func) is not group
+                or expr.keywords or len(expr.args) != 2):
+            return None
+        message, items = expr.args
+        if not (isinstance(message, ast.Constant) and isinstance(message.value, str)
+                and isinstance(items, (ast.List, ast.Tuple)) and items.elts):
+            return None
+        members = set()
+        for item in items.elts:
+            cls = self._raised_type(item)
+            if (not isinstance(item, ast.Call) or not cls or not issubclass(cls, Exception)
+                    or issubclass(cls, group)):
+                return None
+            members.add(cls)
+        return frozenset(members)
+
     def _handler_paths(self, node, local):
         if all(self._simple_write(stmt, local) for stmt in node.body):
             return "always", ["never"] * len(node.handlers)
@@ -3059,6 +3077,8 @@ class _ExceptionFlow:
             kind = active if stmt.exc is None else self.frontend._raised_type(stmt.exc)
             if stmt.cause or (kind and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
                 kind = None
+            if not stmt.cause and stmt.exc is not None:
+                kind = self.frontend._static_group(stmt.exc) or kind
             return {kind: state}
         result = {}
         if not self.frontend._simple_write(stmt, local=True):
@@ -3069,11 +3089,36 @@ class _ExceptionFlow:
         result["normal"] = state
         return result
 
-    def handlers(self, node, kind, state):
+    def group_handlers(self, node, remaining, state):
+        # 已消费的成员不会交给后面的处理器。未消费部分携带更新后的状态。
         result = {}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
-            if kind is not None and caught is not None and not issubclass(kind, caught):
+            if caught is None:
+                return self.handlers(node, None, state)
+            matched = {cls for cls in remaining if issubclass(cls, caught)}
+            if not matched:
+                continue
+            remaining = remaining - matched
+            paths = self.block(handler.body, state, frozenset(matched))
+            state = paths.pop("normal", None)
+            for end, values in paths.items():
+                self.merge(result, end, values)
+            if state is None:
+                return result
+            if not remaining:
+                break
+        self.merge(result, remaining or "normal", state)
+        return result
+
+    def handlers(self, node, kind, state):
+        if isinstance(kind, frozenset) and not isinstance(node, ast.Try):
+            return self.group_handlers(node, kind, state)
+        raised = builtins.ExceptionGroup if isinstance(kind, frozenset) else kind
+        result = {}
+        for handler in node.handlers:
+            caught = self.frontend._caught_types(handler.type)
+            if kind is not None and caught is not None and not issubclass(raised, caught):
                 continue
             for exit_kind, values in self.block(handler.body, state, kind).items():
                 self.merge(result, exit_kind, values)
