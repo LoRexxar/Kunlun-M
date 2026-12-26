@@ -309,9 +309,8 @@ class Normalizer:
                                  file_path, depth)
 
         # ---- Call expression ------------------------------------------
-        if ntype == "call_expression":
-            return self._walk_call(node, add_node, add_edge, ctx_stack,
-                                   file_path, depth)
+        if ntype in ("call_expression", "index_expression"):
+            return self._walk_suffixes(node, add_node, add_edge, ctx_stack, file_path, depth)
 
         # ---- Binary expression (includes >=, .., +, -, etc.) ----------
         if ntype == "binary_expression":
@@ -319,9 +318,6 @@ class Normalizer:
                                      file_path, depth)
 
         # ---- Prefix expression ----------------------------------------
-        if ntype == "index_expression":
-            return self._walk_index(node, add_node, add_edge, ctx_stack, file_path, depth)
-
         if ntype in ("prefix_expression", "unary_expression"):
             return self._walk_prefix(node, add_node, add_edge, ctx_stack,
                                      file_path, depth)
@@ -1292,17 +1288,8 @@ class Normalizer:
     # Call expression
     # ===================================================================
 
-    def _walk_call(self, node, add_node, add_edge,
-                   ctx_stack, file_path, depth) -> int:
+    def _emit_call(self, node, callee, callee_pos, add_node, add_edge, ctx_stack, file_path, depth):
         lineno = self._lineno(node)
-
-        # callee + arguments
-        callee = None
-        for child in node.children:
-            if child.type in ("(", ")", "value_arguments"):
-                continue
-            callee = child
-            break
         callee_name = self._text(callee) if callee else "<call>"
 
         # Determine call type: method call when callee is a navigation/postfix
@@ -1329,12 +1316,8 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk callee
-        if callee is not None:
-            callee_pos = self._walk_node(callee, add_node, add_edge,
-                                           ctx_stack, file_path, 0)
-            if callee_pos is not None:
-                self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
+        if callee_pos is not None:
+            self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
         # Walk arguments
         arg_list = self._find_child_by_type(node, "value_arguments")
@@ -1404,12 +1387,13 @@ class Normalizer:
     # Prefix expression (unary)
     # ===================================================================
 
-    def _walk_index(self, node, add_node, add_edge, ctx_stack, file_path, depth):
-        # 当前语法树把 -a[i] 的前缀放在容器节点。后缀取值先结合，显式括号是边界。
-        indexes, prefixes = [], []
-        while node.type == "index_expression":
-            base, *args = [c for c in node.named_children if c.type not in _SKIP_TYPES]
-            indexes.append((node, args))
+    def _walk_suffixes(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        # 解析器把前缀挂在调用名或下标容器上。只沿后缀的首项展开，括号和实参独立处理。
+        suffixes, prefixes = [], []
+        while node.type in ("index_expression", "call_expression"):
+            base, *args = [c for c in node.named_children if c.type not in _SKIP_TYPES
+                           and not c.type.endswith("comment")]
+            suffixes.append((node, args))
             node = base
         while node.type == "unary_expression":
             arg = node.child_by_field_name("argument")
@@ -1418,7 +1402,11 @@ class Normalizer:
             prefixes.append(node)
             node = arg
         value = self._walk_node(node, add_node, add_edge, ctx_stack, file_path, depth)
-        for access, args in reversed(indexes):
+        for access, args in reversed(suffixes):
+            callee, node = node, access
+            if access.type == "call_expression":
+                value = self._emit_call(access, callee, value, add_node, add_edge, ctx_stack, file_path, depth)
+                continue
             pos = add_node({
                 "label": NodeLabel.OPERATOR.value, "name": "[]",
                 "lineno": self._lineno(access), "language": self.language,

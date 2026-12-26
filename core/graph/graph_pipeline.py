@@ -48,7 +48,7 @@ _GRAPH_BUILD_VERSIONS = {
     "ruby": 2,
     "rust": 1,
     "csharp": 2,
-    "kotlin": 2,
+    "kotlin": 3,
     "lua": 1,
 }
 _DEFAULT_GRAPH_BUILD_VERSION = 1
