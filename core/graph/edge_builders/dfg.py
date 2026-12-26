@@ -1310,7 +1310,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 # KNOWN arg/param type mismatch (never fires for a ctor the
                 # strict selection above already vetted, kept for symmetry).
                 param_jt = _vattr(self.graph.vs[param_vid], "java_type", "")
-                if not selected_java and param_jt and param_jt not in ("", "Object"):
+                if param_jt and param_jt not in ("", "Object"):
                     arg_jt = _vattr(self.graph.vs[arg_vid], "java_type", "")
                     if not arg_jt:
                         arg_jt = self._resolve_arg_java_type(arg_vid)
