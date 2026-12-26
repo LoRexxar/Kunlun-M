@@ -77,3 +77,21 @@ def test_b3_access(build, expr, rhs):
     members = g.es.select(label_eq='member')
     assert bool(members)
     assert bool(members[0].attributes().get('nullsafe')) == ('?->' in expr)
+
+
+@pytest.mark.parametrize('literal', ['0', '0.0', "''", 'false', 'null', '9'])
+def test_b4_slots(build, literal):
+    g = build(php=f'function pages($n={literal}){{return {literal};}} '
+                  f'if ({literal}) $a={literal} === {literal}; $b=$k ? {literal} : {literal};')
+    assert g.vs.find(label='parameter')['default_value']
+    roles = {e['role']: g.vs[e.target]['name'] for e in g.es.select(label_eq='ast')}
+    for role in ('left', 'right', 'value', 'iftrue', 'iffalse'):
+        assert roles[role] == literal
+    assert any(e['role'] == 'condition' and g.vs[e.target]['name'] == literal for e in g.es.select(label_eq='ast'))
+
+
+def test_b4_missing(build):
+    g = build(php='function pages($n){return;} $a=0 ?: 2; $b=0 ? 0 : 2;')
+    roles = [e['role'] for e in g.es.select(label_eq='ast')]
+    assert 'value' not in roles and roles.count('iftrue') == 1
+    assert g.vs.find(label='parameter')['default_value'] == ''
