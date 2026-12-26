@@ -739,6 +739,10 @@ class Normalizer:
     # ===================================================================
 
     @staticmethod
+    def _declared_type(base, declarator):
+        return base + "[]" * len(getattr(declarator, "dimensions", None) or ())
+
+    @staticmethod
     def _type_text(tnode) -> str:
         if tnode is None:
             return ""
@@ -1049,7 +1053,7 @@ class Normalizer:
                                 "raw_type": "VariableDeclarator",
                             }
                             if _vd_type:
-                                _id_attrs["java_type"] = _vd_type
+                                _id_attrs["java_type"] = self._declared_type(_vd_type, _decl)
                             _id_pos = add_node({
                                 "label": NodeLabel.IDENTIFIER.value,
                                 "name": _decl_name,
@@ -2173,7 +2177,7 @@ class Normalizer:
                 "type": IdentifierType.VARIABLE.value,
                 "raw_type": "VariableDeclarator",
             }
-            effective_type = decl_type
+            effective_type = self._declared_type(decl_type, decl)
             if decl_type == "var" and initializer is not None:
                 inferred = self._infer_var_type_from_init(initializer)
                 if inferred:
@@ -2221,7 +2225,7 @@ class Normalizer:
                 "raw_type": "FieldDeclaration",
             }
             if decl_type:
-                id_attrs["java_type"] = decl_type
+                id_attrs["java_type"] = self._declared_type(decl_type, decl)
 
             id_pos = add_node({
                 "label": NodeLabel.IDENTIFIER.value,
