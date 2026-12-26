@@ -45,3 +45,23 @@ def test_b1_namespace(build, call, target):
     assert ('show', target) in [(a['name'], b['fullname']) for a, b in pairs(g, 'cg')]
     expected = {'North\\caption': 'River', 'South\\caption': 'Field', 'other': 'Garden'}[target]
     assert [a['name'] for a, b in pairs(g, 'dfg') if b['name'] == call and a['label'] == 'const'] == [repr(expected)]
+
+
+def children(g, v):
+    return {e['role']: g.vs[e.target] for e in g.es.select(_source=v.index, label_eq='ast')}
+
+
+@pytest.mark.parametrize('expr', ['books[0]', 'books[:1]', 'books(0)'])
+def test_b2_index(build, expr):
+    g = build(py='def books(i): return "River"\ndef show(books): return ' + expr)
+    if expr == 'books(0)':
+        assert [(a['name'], b['name']) for a, b in pairs(g, 'use')] == [('books', 'books')]
+        assert any(a['name'] == "'River'" and b['name'] == 'books' for a, b in pairs(g, 'dfg'))
+        return
+    assert not pairs(g, 'use')
+    assert not any(a['name'] == 'show' for a, b in pairs(g, 'cg'))
+    assert not any(a['name'] == "'River'" and b['name'] == 'books[...]' for a, b in pairs(g, 'dfg'))
+    op = g.vs.find(name='books[...]')
+    assert children(g, op)['container']['name'] == 'books'
+    if expr == 'books[0]':
+        assert children(g, op)['index']['name'] == '0'
