@@ -605,6 +605,10 @@ def commit(task, attempt, prepared):
     version = TaskPublication.objects.create(publication_id=plan['publication'], task_id=task.pk,
         execution_attempt=attempt, manifest_id=row.manifest_id, plan_digest=row.plan_digest,
         directory=path, index_digest=digest, evidence=body, evidence_digest=fingerprint('publication', data))
+    from web.index.models import PublicationMembers
+    fields = dict(publication_id=version.pk, task_id=task.pk, project_id=task.project_id,
+                  evidence_digest=version.evidence_digest, members=sorted({item['id'] for item in details}))
+    PublicationMembers.objects.create(**fields, checksum=PublicationMembers(**fields).signature())
     if data['export']['requested']:
         from web.index.models import PublicationDelivery
         if task.export_attempt != attempt or not task.export_target_key:
@@ -628,12 +632,17 @@ def register_index(version):
     db.close()
 
 
-def snapshot(version):
+def publication_body(version):
     data = json.loads(version.evidence)
     if (fingerprint('publication', data) != version.evidence_digest
             or data['publication_id'] != version.pk or data['id'] != version.task_id
             or data['attempt'] != version.execution_attempt or data['manifest']['manifest_id'] != version.manifest_id):
         raise BatchConflict('发布明细损坏')
+    return data
+
+
+def snapshot(version):
+    data = publication_body(version)
     if data.get('chain_protocol') != 1:
         for item in data['chains']:
             item['local_vid'], item['vid'] = item.get('vid'), None

@@ -162,6 +162,61 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
     else:
         task_map = {t.pk: t for t in ScanTask.objects.filter(pk__in=ids).only(
             'pk', 'project_id', 'current_publication_id')}
+    result = {}
+    publications = {tid: task.current_publication_id for tid, task in task_map.items()
+                    if tid in ids and task.current_publication_id}
+    from web.index.models import PublicationMembers, ArchivedPublication
+    from web.graph_publication import publication_body
+    versions = TaskPublication.objects.defer('evidence').in_bulk(publications.values())
+    projections = PublicationMembers.objects.in_bulk(versions.keys())
+    legacy = TaskPublication.objects.in_bulk(versions.keys() - projections.keys())
+    members = {}
+    for tid, key in publications.items():
+        task = task_map[tid]
+        try:
+            version = versions[key]
+            if version.task_id != tid:
+                raise BatchConflict('统计任务不符')
+            if key in projections:
+                row = projections[key]
+                if (row.schema != 1 or row.task_id != tid or row.project_id != task.project_id
+                        or row.evidence_digest != version.evidence_digest or row.signature() != row.checksum
+                        or not isinstance(row.members, list) or any(type(x) is not int for x in row.members)
+                        or row.members != sorted(set(row.members))):
+                    raise BatchConflict('统计投影损坏')
+                members[tid] = row.members
+            else:
+                data = publication_body(legacy[key])
+                if data['manifest']['project'] != task.project_id:
+                    raise BatchConflict('旧版项目不符')
+                members[tid] = {item['id'] for item in data['details']}
+        except _BAD_EVIDENCE as error:
+            result[tid] = _unavailable(tid, key, error)
+    remaining = set(ids) - publications.keys()
+    archives = ArchivedPublication.objects.in_bulk(remaining)
+    for tid, archive in archives.items():
+        from core.archive_graph import archive_payload
+        try:
+            saved = archive_payload(task_map[tid], archive)
+            members[tid] = {saved['results'][str(item['id'])] for item in saved['snapshot']['details']}
+        except _BAD_EVIDENCE as error:
+            result[tid] = _unavailable(tid, archive.source_id, error)
+    # 按本地编号分批查询，项目也必须吻合。
+    all_ids = sorted({rid for group in members.values() for rid in group})
+    reviews = {}
+    for offset in range(0, len(all_ids), 900):
+        for project, rid, status in ScanResultTask.objects.filter(
+                pk__in=all_ids[offset:offset+900]).values_list('scan_project_id', 'id', 'verification_status'):
+            reviews[project, rid] = status
+    for tid, group in members.items():
+        project = task_map[tid].project_id
+        if tid in archives and any((project, rid) not in reviews for rid in group):
+            result[tid] = _unavailable(tid, archives[tid].source_id, BatchConflict('归档映射'))
+        else:
+            result[tid] = len(group), sum(reviews.get((project, rid)) in ('tp', 'fp') for rid in group)
+    ids = remaining - archives.keys()
+    if not ids:
+        return result
     receipts = defaultdict(set)
     for tid, rid in ResultAnalysis.objects.filter(
             task_id__in=ids).values_list('task_id', 'result_id'):
@@ -178,19 +233,10 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
         Q(scan_task_id__in=ids) | Q(pk__in=evidence_ids),
         is_active=True,
     ).values('id', 'scan_task_id', 'scan_project_id', 'verification_status'))
-    result = {}
     for tid in ids:
         task = task_map.get(tid)
         if task is None:
             result[tid] = (0, 0)
-            continue
-        if getattr(task, 'current_publication_id', None):
-            try:
-                frozen = task_rows(task)
-            except _BAD_EVIDENCE as error:
-                result[tid] = _unavailable(tid, task.current_publication_id, error)
-                continue
-            result[tid] = (len(frozen), sum(r['verification_status'] in ('tp','fp') for r in frozen))
             continue
         if project_ids is not None:
             project = project_ids.get(tid, 0)

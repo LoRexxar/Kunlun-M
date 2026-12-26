@@ -265,14 +265,19 @@ def history(task):
     row = ArchivedPublication.objects.filter(task_id=task.pk).first()
     if not row:
         return None
+    payload = archive_payload(task, row)
+    ids = set(payload['results'].values())
+    require(ScanResultTask.objects.filter(pk__in=ids, scan_project_id=task.project_id).count() == len(ids),
+            '本地映射')
+    return payload
+
+
+def archive_payload(task, row):
     require(task.project_id == row.project_id and row.checksum == fingerprint(
         'archived-publication', [task.pk, task.project_id, row.archive_digest, row.payload]), '历史归属')
     payload = json.loads(row.payload)
     data = payload['snapshot']
     require(row.source_id == data['publication_id'], '历史版本')
-    ids = set(payload['results'].values())
-    require(ScanResultTask.objects.filter(pk__in=ids, scan_project_id=task.project_id).count() == len(ids),
-            '本地映射')
     return payload
 
 

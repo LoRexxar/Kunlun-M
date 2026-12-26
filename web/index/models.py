@@ -2488,6 +2488,22 @@ class TaskPublication(models.Model):
         unique_together = (('task_id', 'execution_attempt'),)
 
 
+class PublicationMembers(models.Model):
+    """发布时成员，独立于当前复核、交付和原始正文。"""
+    publication_id = models.CharField(max_length=32, primary_key=True)
+    task_id = models.IntegerField()
+    project_id = models.IntegerField()
+    evidence_digest = models.CharField(max_length=64)
+    schema = models.IntegerField(default=1)
+    members = models.JSONField()
+    checksum = models.CharField(max_length=64)
+
+    def signature(self):
+        from tools.input_manifest import fingerprint
+        return fingerprint('members', [self.schema, self.pk, self.task_id, self.project_id,
+                                        self.evidence_digest, self.members])
+
+
 class PublicationDelivery(models.Model):
     """交付结果独立于不可变的发布内容，目标被接管时保留首次完成事实。"""
     publication = models.OneToOneField(TaskPublication, primary_key=True, on_delete=models.PROTECT)
