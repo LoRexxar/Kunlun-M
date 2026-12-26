@@ -643,11 +643,47 @@ def _offset_ranges(roots, source):
             if i in ends and tokens[i].lineno == node.lineno}
 
 
-def _offset_expr(expr, tokens, source):
+def _argument_ranges(tokens):
+    """只在本层参数分隔符处分割，字符串中的逗号属于词法单元。"""
+    while tokens and tokens[0].type == 'LPAREN' and tokens[-1].type == 'RPAREN':
+        tokens = tokens[1:-1]
+    if not tokens or tokens[-1].type != 'RPAREN':
+        return []
+    start = next((i + 1 for i, t in enumerate(tokens) if t.type == 'LPAREN'), None)
+    if start is None:
+        return []
+    depth = 0
+    ranges = []
+    for i in range(start, len(tokens) - 1):
+        kind = tokens[i].type
+        if kind in ('LPAREN', 'LBRACKET', 'LBRACE'):
+            depth += 1
+        elif kind in ('RPAREN', 'RBRACKET', 'RBRACE'):
+            depth -= 1
+        elif kind == 'COMMA' and depth == 0:
+            ranges.append(tokens[start:i])
+            start = i + 1
+    if start < len(tokens) - 1:
+        ranges.append(tokens[start:-1])
+    return ranges
+
+
+def _offset_expr(expr, tokens, source, ranges):
     if expr is None:
         return dict(kind='missing')
     if isinstance(expr, phpast.Variable) and isinstance(expr.name, str):
         return dict(kind='variable', value=expr.name)
+    if isinstance(expr, phpast.FunctionCall) and isinstance(expr.name, str):
+        spans = _argument_ranges(tokens)
+        if len(spans) != len(expr.params):
+            spans = [[] for _ in expr.params]
+        args = [_offset_expr(param.node, part, source, ranges)
+                if isinstance(param, phpast.Parameter) and not param.is_ref else dict(kind='unknown')
+                for param, part in zip(expr.params, spans)]
+        return dict(kind='call', name=expr.name, args=args)
+    if isinstance(expr, phpast.ArrayOffset):
+        return dict(kind='offset', base=_offset_expr(expr.node, [], source, ranges),
+                    index=_offset_expr(expr.expr, ranges.get(id(expr), []), source, ranges))
     if type(expr) is int:
         return dict(kind='int', value=expr)
     if isinstance(expr, str):
@@ -2268,7 +2304,7 @@ class Normalizer:
                         while isinstance(base, phpast.ArrayOffset):
                             base, level = base.node, level + 1
                         expr = _offset_expr(idx_expr, self._offset_ranges.get(id(ast_node), []),
-                                            self._offset_source)
+                                            self._offset_source, self._offset_ranges)
                         data = json.dumps(dict(depth=level, index=expr), separators=(',', ':'))
                         add_edge({"label": EdgeLabel.MEMBER.value, "source": arr_pos, "target": member_pos,
                                    "attrs": {"access_type": MemberAccessType.ARRAY_OFFSET.value,

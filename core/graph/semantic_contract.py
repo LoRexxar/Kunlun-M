@@ -504,6 +504,13 @@ def _valid_offset_expr(expr):
     if not isinstance(expr, dict):
         return False
     kind = expr.get('kind')
+    if kind == 'call':
+        return (set(expr) == {'kind', 'name', 'args'} and isinstance(expr['name'], str)
+                and bool(expr['name']) and isinstance(expr['args'], list)
+                and all(_valid_offset_expr(arg) and arg['kind'] != 'missing' for arg in expr['args']))
+    if kind == 'offset':
+        return (set(expr) == {'kind', 'base', 'index'} and _valid_offset_expr(expr['base'])
+                and _valid_offset_expr(expr['index']))
     if kind in ('missing', 'unknown'):
         return set(expr) == {'kind'}
     return (kind in ('variable', 'string', 'int') and set(expr) == {'kind', 'value'}

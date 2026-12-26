@@ -354,3 +354,14 @@ def test_offset_invalid_owner(build, damage):
     with pytest.raises(ValueError):
         semantic_view.php_offset(g, first.index)
     assert p.graph_build_issue(g)
+
+
+def test_offset_repeated_and_nested_keys(build):
+    g = build(php=r"""$a=$books[pick("a,b", ('x'))]; $b=$books[pick("a,b", ('x'))];
+                      $c=$books[$columns["\x42"]];""")
+    first, second, nested = offsets(g)
+    assert first['args'] == second['args'] == [
+        {'kind': 'string', 'value': 'a,b'}, {'kind': 'string', 'value': 'x'}]
+    assert first['container'] != second['container']
+    assert nested['base'] == {'kind': 'variable', 'value': '$columns'}
+    assert nested['index'] == {'kind': 'string', 'value': 'B'}
