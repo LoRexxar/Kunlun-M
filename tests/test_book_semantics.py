@@ -914,3 +914,32 @@ def test_array_key_quote_origin(build, token, quote):
             assert attrs['key_token'] == token and item.key == 'genre'
         else:
             assert not attrs['key_token'] and not attrs['key_end']
+
+
+@pytest.mark.parametrize('damage', ['intact', 'missing', 'null'])
+@pytest.mark.parametrize('body', ["['genre'=>'art']", "array('genre'=>'art','title'=>'Atlas')",
+                                  "['genre'=>'art','detail'=>array('page'=>'ink')]"])
+def test_array_separator_origin_is_local(build, monkeypatch, damage, body):
+    from core.graph.normalizers.php import normalizer
+    original = normalizer._array_heads
+
+    def inspect(tree, source):
+        target = tree[0].expr
+        assert len(target.array_commas) == len(target.nodes) - 1
+        assert tree[1].expr.array_commas == tree[2].expr.array_commas == ()
+        if damage == 'missing':
+            del target.array_commas
+        elif damage == 'null':
+            target.array_commas = None
+        return original(tree, source)
+
+    monkeypatch.setattr(normalizer, '_array_heads', inspect)
+    code = f"$a={body};$b=array('genre'=>'book');$c=[];"
+    g = build(php=code)
+    assert_book_array(g, '<?php ' + code, '$b', 'genre', 'book')
+    a, _, c = [semantic_view.php_array(g, e.target) for e in g.es if e.attributes().get('role') == 'rhs']
+    assert not c.items
+    assert (a.items[0].key, a.items[0].value) == (('genre', 'art') if damage == 'intact' else (None, None))
+    if 'detail' in body:
+        inner = semantic_view.php_array(g, a.items[1].value_id)
+        assert inner.exact and (inner.items[0].key, inner.items[0].value) == ('page', 'ink')
