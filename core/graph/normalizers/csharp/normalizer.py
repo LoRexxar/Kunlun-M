@@ -764,9 +764,25 @@ class Normalizer:
         return self._emit_parameters(self._parameters(node), add_node, add_edge, ctx_stack)
 
     def _parameters(self, node):
-        return [(child, self._text(child.child_by_field_name("name")) or "<param>",
-                 self._text(child.child_by_field_name("type")))
-                for child in node.children if child.type == "parameter"] if node else []
+        result = []
+        if node is None:
+            return result
+        for child in node.children:
+            if child.type == "parameter":
+                owner = child
+                variadic = any(c.type == "params" for c in child.children)
+            elif child.type == "params":
+                # 部分语法版本把尾参的 type 和 name 直接挂在列表上。
+                owner = node
+                variadic = True
+            else:
+                continue
+            name = owner.child_by_field_name("name")
+            kind = self._text(owner.child_by_field_name("type"))
+            if variadic:
+                kind = "params " + kind
+            result.append((name or child, self._text(name) or "<param>", kind))
+        return result
 
     def _emit_parameters(self, params, add_node, add_edge, ctx_stack):
         last_pos = None
