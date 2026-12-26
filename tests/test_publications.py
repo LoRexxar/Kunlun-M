@@ -1444,6 +1444,74 @@ class PublicationTests(TestCase):
                         self.assertEqual(grid, expected)
         self.assertEqual(sorted(len(r.get('analyses', [])) for r in rows), [0, 2])
 
+    def indirect_books(self):
+        from web import graph_publication as pub
+        from web.index.models import PublicationMembers
+        first = self.issue('旧书')
+
+        def begin():
+            self.task = ScanTask.objects.create(project_id=self.task.project_id, task_name='再版',
+                target_path=self.target, parameter_config='[]', is_finished=3)
+            self.pk = self.task.pk
+            self.addCleanup(clear_execution_attempt, self.pk)
+            self.start()
+
+        begin()
+        with patch.object(PublicationMembers.objects, 'create'):
+            original = self.issue('底本')
+        begin()
+        self.assertTrue(self.scan_book('php', auto_yes=True)[0])
+        self.part('python')
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        middle = pub.current(self.pk)
+        self.assertEqual(pub.index(middle)['parts']['php']['parent'], original.pk)
+        begin()
+        return first, original, middle
+
+    def test_indirect_origin(self):
+        from web import graph_publication as pub
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        first, original, middle = self.indirect_books()
+        for lang, expected in [('php', middle), ('php', first), ('python', middle)]:
+            with CaptureQueriesContext(connection) as queries:
+                _, info = pub.cached(self.ctx, lang, self.digest)
+            self.assertEqual(len(queries), 1)
+            self.assertNotIn('"evidence"', queries[0]['sql'])
+            self.assertEqual(info['publication'], expected.pk)
+            ScanTask.objects.filter(pk=original.task_id).update(project_id=999)
+
+    def test_indirect_confirm(self):
+        from web import graph_publication as pub
+        _, original, middle = self.indirect_books()
+
+        def move(info):
+            self.assertEqual(info['scan_id'], middle.task_id)
+            ScanTask.objects.filter(pk=original.task_id).update(project_id=999)
+            return True
+
+        graph, info = pub.cached(self.ctx, 'php', self.digest, approve=move)
+        with self.assertRaises(BatchConflict):
+            pub.stage(self.ctx, self.pk, 'php', graph, self.digest, info)
+
+    def test_indirect_commit(self):
+        from web import graph_publication as pub
+        _, original, middle = self.indirect_books()
+        for lang in ['php', 'python']:
+            self.assertTrue(self.scan_book(lang, auto_yes=True)[0])
+        self.finish()
+        prepare = pub.prepare
+
+        def moved(*args):
+            sealed = prepare(*args)
+            ScanTask.objects.filter(pk=original.task_id).update(project_id=999)
+            return sealed
+
+        with patch.object(pub, 'prepare', moved), self.assertRaises(BatchConflict):
+            settle_success(self.pk, self.attempt)
+        self.assertIsNone(pub.current(self.pk))
+
     def test_missing(self):
         self.part('php')
         self.finish()
