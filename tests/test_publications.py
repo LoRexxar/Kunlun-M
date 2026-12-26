@@ -1032,6 +1032,19 @@ class PublicationTests(TestCase):
         self.assertEqual(pub.index(pub.current(self.pk))['parts'], {})
         self.assertFalse(list(self.root.rglob('graph.pkz')))
 
+    def test_list_isolation(self):
+        from web.dashboard.controller.tasks import TaskListView, TaskDetailView
+        from web.backend.views import exportresult
+        version = self.issue('书目')
+        type(version).objects.filter(pk=version.pk).update(evidence_digest='损坏')
+        request = self.request()
+        response = TaskListView.as_view()(request)
+        response.render()
+        self.assertContains(response, '证据不可用')
+        self.assertIsNone(response.context_data['tasks'][0].result_count)
+        self.assertNotEqual(TaskDetailView.as_view()(request, task_id=self.pk).status_code, 200)
+        self.assertNotEqual(exportresult(request, self.pk).status_code, 200)
+
     def test_missing(self):
         self.part('php')
         self.finish()
