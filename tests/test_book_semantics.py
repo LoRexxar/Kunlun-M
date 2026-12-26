@@ -381,6 +381,12 @@ def test_offset_call_result(build, key, wrap):
     assert item['index'] == {'kind': 'string', 'value': 'name'}
 
 
+def test_offset_grouped_container(build):
+    item, = offsets(build(php="""$out=$shelf[(rowOf('art'))['name']];"""))
+    assert item['base']['args'] == [{'kind': 'string', 'value': 'art'}]
+    assert item['index'] == {'kind': 'string', 'value': 'name'}
+
+
 def test_offset_call_two_keys(build):
     item, = offsets(build(php=r"""$out=$shelf[(pairOf("a,b", ('\x42'))['row']['name'])];"""))
     assert item['index'] == {'kind': 'string', 'value': 'name'}
