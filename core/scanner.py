@@ -1004,6 +1004,37 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
 
     # 尝试加载缓存或构建 AST 图
     graph = None
+    # ── 非 sink-compatible 规则过滤 ──
+    from Kunlun_M.const import mm_framework_dependency as _MM_FW_DEP
+    _skip_modes = {'only-regex', 'only-keyword', 'regex-return-regex'}
+    _skip_count = 0
+    _fw_dep_rules = []
+    _file_pattern_rules = []
+    for _lang, _rules in lang_rules.items():
+        _remaining = []
+        for _rule in _rules:
+            _mm = getattr(_rule, 'match_mode', '')
+            if _mm == _MM_FW_DEP:
+                _fw_dep_rules.append(_rule)
+                continue
+            if _mm == 'file-pattern':
+                _file_pattern_rules.append(_rule)
+                continue
+            if _mm in _skip_modes:
+                _skip_count += 1
+                logger.info('[CVI-%s] [SKIP] match_mode=%s not supported by graph engine',
+                           _rule.svid, _mm)
+                continue
+            _remaining.append(_rule)
+        lang_rules[_lang] = _remaining
+    if _skip_count:
+        logger.info('[SCAN] Skipped %d non-sink-compatible rules', _skip_count)
+    if _fw_dep_rules:
+        logger.info('[SCAN] %d framework-dependency rules will be processed separately', len(_fw_dep_rules))
+    if _file_pattern_rules:
+        logger.info('[SCAN] %d file-pattern rules will be processed separately', len(_file_pattern_rules))
+
+    graph_required = any(lang_rules.values())
     graph_source = 'build'
     cache_source = None
     budget_tripped = False
@@ -1023,7 +1054,10 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         from web.write_batches import BatchConflict
         managed = getattr(context, 'publication', None)
         failed = None
-        if no_cache:
+        coverage_only = bool(managed and not graph_required)
+        if coverage_only:
+            graph_source = 'memory'
+        elif no_cache:
             logger.info('[SCAN] [GRAPH] 重建图，原因=no_cache')
         elif managed:
             candidate, info = _managed_cache(context, languages[0], input_digest, auto_yes)
@@ -1059,7 +1093,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
                 db_path = os.path.join(BASE_DIR, 'db', 'kunlun.db') if not a_sid else None
                 graph = build_ast_graph(files=files, language=language, target_directory=target_directory,
                                         db_path=db_path, scan_id=a_sid, input_digest=input_digest,
-                                        parse_context=context)
+                                        parse_context=context, **({"coverage_only": True} if coverage_only else {}))
                 logger.info('[SCAN] [GRAPH] Built graph: %d nodes, %d edges', graph.vcount(), graph.ecount())
             except BatchConflict:
                 raise
@@ -1074,7 +1108,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
             if s_sid is not None:
                 Running(s_sid).data(dict(code=1002, msg=reason, result=dict(
                     language=languages[0], vulnerabilities=[], coverage=dict(
-                        complete=False, graph_required=True, analysis_state='failed',
+                        complete=False, graph_required=graph_required, analysis_state='failed',
                         graph_source=graph_source, graph_issue=reason))))
             return False
 
@@ -1092,36 +1126,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     graph_state = 'unavailable' if graph is None else ('empty' if graph.vcount() == 0 else 'nonempty')
     if graph_state != 'nonempty':
         logger.warning('[SCAN] [GRAPH] Empty or no graph — sink-based rules skipped')
-
-    # ── 非 sink-compatible 规则过滤 ──
-    from Kunlun_M.const import mm_framework_dependency as _MM_FW_DEP
-    _skip_modes = {'only-regex', 'only-keyword', 'regex-return-regex'}
-    _skip_count = 0
-    _fw_dep_rules = []
-    _file_pattern_rules = []
-    for _lang, _rules in lang_rules.items():
-        _remaining = []
-        for _rule in _rules:
-            _mm = getattr(_rule, 'match_mode', '')
-            if _mm == _MM_FW_DEP:
-                _fw_dep_rules.append(_rule)
-                continue
-            if _mm == 'file-pattern':
-                _file_pattern_rules.append(_rule)
-                continue
-            if _mm in _skip_modes:
-                _skip_count += 1
-                logger.info('[CVI-%s] [SKIP] match_mode=%s not supported by graph engine',
-                           _rule.svid, _mm)
-                continue
-            _remaining.append(_rule)
-        lang_rules[_lang] = _remaining
-    if _skip_count:
-        logger.info('[SCAN] Skipped %d non-sink-compatible rules', _skip_count)
-    if _fw_dep_rules:
-        logger.info('[SCAN] %d framework-dependency rules will be processed separately', len(_fw_dep_rules))
-    if _file_pattern_rules:
-        logger.info('[SCAN] %d file-pattern rules will be processed separately', len(_file_pattern_rules))
 
     # ── Sink-based scan (requires valid graph) ──
     if shape in ('connected', 'edgeless'):
@@ -4165,7 +4169,6 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         _persist_graph_results(a_sid, target_directory, language, find_vulnerabilities,
                                quiet_context, occurrence_vertices, source_files, sources)
 
-    graph_required = any(lang_rules.values())
     graph_issue = graph_build_issue(graph)
     attrs = graph.attributes() if graph is not None else ()
     analysis_limited = bool(analysis_warnings or budget_tripped)

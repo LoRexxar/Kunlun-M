@@ -452,6 +452,7 @@ def build_ast_graph(
     scan_id: int | str | None = None,
     input_digest: str | None = None,
     parse_context: ParseContext | None = None,
+    *, coverage_only=False,
 ):
     """从 Pretreatment 的 ``pre_result`` 构建 AST 图。
 
@@ -487,11 +488,11 @@ def build_ast_graph(
     target = target_directory or getattr(pretreatment, 'target_directory', None)
     with nullcontext(context) if context is not None else ParseContext(target) as current:
         return _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
-                                db_path, scan_id, input_digest, current)
+                                db_path, scan_id, input_digest, current, coverage_only)
 
 
 def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
-                     db_path, scan_id, input_digest, parse_context):
+                     db_path, scan_id, input_digest, parse_context, coverage_only=False):
     try:
         import igraph as ig
     except ImportError:
@@ -502,6 +503,15 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
     # 未指定 db_path 但有 scan_id → 使用 workspace 共享 DB
     managed = getattr(parse_context, 'publication', None)
+    if coverage_only:
+        from web.index.models import current_execution_attempt, TaskInputManifest
+        from web.write_batches import BatchConflict
+        if (not managed or parse_context.closed or managed[0] != int(scan_id)
+                or managed[1] != current_execution_attempt(scan_id)
+                or managed[2] != parse_context.manifest_id
+                or not TaskInputManifest.objects.filter(task_id=scan_id, execution_attempt=managed[1],
+                    manifest_id=managed[2], receipt__isnull=True).exists()):
+            raise BatchConflict('覆盖执行已失效')
     if scan_id and not managed:
         from django.apps import apps
         if apps.ready:
@@ -972,6 +982,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                           else scan_input_digest(scan_target, inputs, parse_context))
                 if not actual or (input_digest is not None and actual != input_digest):
                     logger.warning('[GraphPipeline] 输入摘要与快照不一致，拒绝发布，需重新构建')
+                    if managed:
+                        from web.write_batches import BatchConflict
+                        raise BatchConflict('输入摘要与快照不一致')
                     return graph
                 input_digest = actual
             elif input_digest is None and files:
@@ -980,7 +993,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 if input_digest is None:
                     input_digest = scan_input_digest(scan_target, files, parse_context, include_empty=True)
                 from web.graph_publication import stage
-                stage(parse_context, scan_id, _language_scope(scan_languages), graph, input_digest)
+                if not coverage_only:
+                    stage(parse_context, scan_id, _language_scope(scan_languages), graph, input_digest)
             else:
                 save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
         except Exception as e:
