@@ -66,7 +66,6 @@ def read_task(request, pk=None):
 def _read_task(request, pk=None):
     """固定本次读取的发布，旧单条路由也能从显式版本取得任务归属。"""
     from web.index.models import ScanTask, TaskPublication
-    from web.graph_publication import snapshot
     key = request.GET.get('publication_id')
     version = None
     if key is not None:
@@ -129,10 +128,15 @@ def task_chains(task, ids):
 
 
 def task_rows(task):
+    if not hasattr(task, '_publication') and not getattr(task, 'current_publication_id', None):
+        # 普通旧任务将归档存在性探测并入说明查询，空说明也能识别归档。
+        evidence = _task_evidence(task, probe_archive=not getattr(task, '_legacy_read', False))
+        if evidence is not None:
+            return _rows(task, None, evidence)
     return _rows(task, _resolve(task))
 
 
-def _rows(task, frozen):
+def _rows(task, frozen, legacy=None):
     if frozen:
         from web.index.models import ScanResultTask
         version, data = frozen
@@ -150,7 +154,7 @@ def _rows(task, frozen):
                        reviewed_after_publication=at > version.created_at if at and version else None)
         return details
     rows = list(task_queryset(task).values())
-    evidence, pending = _task_evidence(task)
+    evidence, pending = legacy or _task_evidence(task)
     ai_records = _task_ai_records(task, rows)
     return [_decorate_row(row, task, evidence, pending, ai_records.get(row['id']))
             for row in rows]
@@ -170,7 +174,7 @@ def task_row(task, result_id):
 
 
 def task_result_counts(task_ids, tasks=None, project_ids=None):
-    """批量计算任务列表计数，口径与 task_rows 证据归属、项目范围和活跃筛选一致。"""
+    """统计发布成员与当前复核。仅旧任务使用活跃归属，损坏项返回两个空值。"""
     ids = [int(x) for x in task_ids]
     if not ids:
         return {}
@@ -278,11 +282,20 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
     return result
 
 
-def _task_evidence(task):
+def _task_evidence(task, probe_archive=False):
     evidence = defaultdict(set)
     pending = set()
-    for rid, text, flag in ResultAnalysis.objects.filter(task_id=task.pk).values_list(
-            'result_id', 'analysis', 'is_unconfirm'):
+    rows = ResultAnalysis.objects.filter(task_id=task.pk).order_by().values_list(
+        'result_id', 'analysis', 'is_unconfirm')
+    if probe_archive:
+        from django.db.models import Value, IntegerField, TextField, BooleanField
+        from web.index.models import ArchivedPublication
+        marker = ArchivedPublication.objects.filter(task_id=task.pk).values_list(
+            Value(None, IntegerField()), Value(None, TextField()), Value(None, BooleanField()))
+        rows = rows.union(marker, all=True)
+    for rid, text, flag in rows:
+        if probe_archive and rid is None:
+            return None
         evidence[rid].add(text)
         if flag:
             pending.add(rid)
