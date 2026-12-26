@@ -568,7 +568,7 @@ class Normalizer:
             return self._walk_for(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
-        if isinstance(ast_node, ast.Try):
+        if isinstance(ast_node, (ast.Try, getattr(ast, "TryStar", ast.Try))):
             return self._walk_try(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
@@ -1595,7 +1595,7 @@ class Normalizer:
             "attrs": {
                 "type": BranchType.TRY.value,
                 "condition": "",
-                "raw_type": "Try",
+                "raw_type": type(node).__name__,
             },
         })
 
@@ -1606,25 +1606,29 @@ class Normalizer:
         for idx, child in enumerate(node.body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
 
-        # handlers → CATCH nodes
+        # 仅对无条件抛出及纯常量赋值序列判断正常出口，其他情况保留两路。
+        raises = isinstance(node.body[-1], ast.Raise)
+        normal = all(isinstance(stmt, ast.Pass) or (
+            isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
+            and all(isinstance(t, ast.Name) for t in stmt.targets)) for stmt in node.body)
         for h_idx, handler in enumerate(node.handlers):
-            catch_pos = self._walk_excepthandler(
-                handler, add_node, add_edge, ctx_stack, file_path, h_idx,
+            self._walk_excepthandler(
+                handler, add_node, add_edge, ctx_stack, file_path, len(node.body) + h_idx,
+                reachable="never" if normal else "possible",
             )
-            # own edge from try
-            add_edge({
-                "label": EdgeLabel.OWN.value,
-                "source": pos,
-                "target": catch_pos,
-                "attrs": {"index": len(node.body) + h_idx},
-            })
 
-        # orelse
         if node.orelse:
+            other = add_node({
+                "label": NodeLabel.BRANCH.value, "name": "<else>",
+                "lineno": node.orelse[0].lineno, "language": self.language,
+                "attrs": {"type": BranchType.ELSE.value, "raw_type": "TryElse",
+                          "reachable": "never" if raises else "always" if normal else "possible"},
+            })
+            self._own_edge(add_edge, ctx_stack, other, len(node.body) + len(node.handlers))
+            ctx_stack.append((other, NodeLabel.BRANCH.value))
             for idx, child in enumerate(node.orelse):
-                self._walk_node(
-                    child, add_node, add_edge, ctx_stack, file_path, idx,
-                )
+                self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+            ctx_stack.pop()
 
         # finalbody
         if node.finalbody:
@@ -1643,7 +1647,7 @@ class Normalizer:
                 "label": EdgeLabel.OWN.value,
                 "source": pos,
                 "target": finally_pos,
-                "attrs": {"index": len(node.body) + len(node.handlers)},
+                "attrs": {"index": len(node.body) + len(node.handlers) + bool(node.orelse)},
             })
             ctx_stack.append((finally_pos, NodeLabel.BRANCH.value))
             for idx, child in enumerate(node.finalbody):
@@ -1656,7 +1660,7 @@ class Normalizer:
         return pos
 
     def _walk_excepthandler(self, node: ast.ExceptHandler, add_node, add_edge,
-                            ctx_stack, file_path, depth) -> int:
+                            ctx_stack, file_path, depth, reachable="possible") -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
 
         exc_name = ""
@@ -1673,7 +1677,7 @@ class Normalizer:
                 "type": BranchType.CATCH.value,
                 "condition": exc_type,
                 "exception_name": exc_name,
-                "raw_type": "ExceptHandler",
+                "raw_type": "ExceptHandler", "reachable": reachable,
             },
         })
 
