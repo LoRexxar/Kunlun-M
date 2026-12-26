@@ -601,3 +601,21 @@ def test_expand_p1(tmp_path, catch, body, expected):
     _check_exit_lines(tmp_path, f'def pages(work,obj):\n    a=8\n    try:\n        {body}\n'
                       f'    {catch} (KeyError,ValueError): a=3\n    {catch} TypeError: a=4\n'
                       '    else: a=5\n    return a', expected)
+
+
+# 嵌套异常、条件与中途终止的直接来源
+@pytest.mark.parametrize('body,expected', [
+    ('try:\n        work()\n        a=2\n    except ValueError: a=3; raise', [5]),
+    ('try:\n        work()\n        a=2\n    except ValueError: a=3; return a', [5]),
+    ('try:\n        work()\n    except ValueError:\n        if flag: a=3\n        else: a=4\n    else: a=5', [6, 7, 8]),
+    ('try:\n        try:\n            work()\n            a=2\n        except ValueError: a=3\n'
+     '    except TypeError: pass', [2, 6, 7]),
+])
+def test_expand_p2(tmp_path, body, expected):
+    source = 'def pages(work,flag):\n    a=8\n    ' + body + '\n    return a'
+    _check_exit_lines(tmp_path, source, expected)
+    if 'return a' in body:
+        g = build(tmp_path, 'python', 'py', source)
+        early = child(g, g.vs.select(label_eq='return')[0], 'value')
+        assert [g.vs[e.source]['lineno'] for e in g.es.select(_target=early.index)
+                if e['label'] == 'dfg'] == [6]
