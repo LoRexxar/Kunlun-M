@@ -256,3 +256,18 @@ def test_kotlin_suffix(tmp_path, expr):
     assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'cg'
             and g.vs[e.source]['name'] == 'pages'] == ['pick']
     assert not any(v['name'] == '-' and v['label'] == 'function' for v in g.vs)
+
+
+def test_java_suffix_receiver(tmp_path):
+    code = ('class Book {static Book source(){return null;} int[] pick(int a){return null;}'
+            'int pages(int a){return -source().pick(a)[a];}}')
+    g = build(tmp_path, 'java', 'java', code)
+    ret = [v for v in g.vs if v['label'] == 'return'][-1]
+    sign = child(g, ret, 'value')
+    assert sign['name'] == '-' and sum(v['type'] == 'unary_op' for v in g.vs) == 1
+    access = child(g, sign, 'operand')
+    assert child(g, access, 'index')['name'] == 'a'
+    call = child(g, access, 'base')
+    assert call['name'] == 'source().pick'
+    assert [g.vs[e.target]['name'] for e in g.es.select(_source=call.index)
+            if e['label'] == 'ast' and e['role'] == 'callee'] == ['.source', 'pick']
