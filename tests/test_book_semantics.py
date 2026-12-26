@@ -163,3 +163,37 @@ def test_b8_slice(build, expr, slots):
     edge = g.es.select(label_eq='ast', role_eq='index')[0]
     edge['role'] = 'container'
     assert p.graph_build_issue(g) == 'structure_invalid'
+
+
+@pytest.mark.parametrize('literal', ['0', '0.0', "''", 'false', 'null', '7'])
+def test_php_runtime_slots(build, literal):
+    import json
+    import shutil
+    import subprocess
+    if not shutil.which('php'):
+        pytest.skip('缺少 PHP 对照解释器')
+    source = f'function pages($n={literal}){{return {literal};}}'
+    runtime = source + ' echo json_encode([get_debug_type(pages()),pages()],JSON_PRESERVE_ZERO_FRACTION);'
+    kind, actual = json.loads(subprocess.check_output(['php', '-n', '-r', runtime]))
+    g = build(php=source + f'if ({literal}) $a={literal} === {literal}; $b=$k ? {literal} : {literal};')
+    values = [v for v in g.vs if v['label'] == 'const' and v['name'] == literal]
+    assert len(values) == 6
+    for v in values + [g.vs.find(label='parameter')]:
+        assert v['php_kind'] == kind
+        field = semantic_view.semantic_attribute(v, 'php_value')
+        assert field.exact and field.present and type(field.value) is type(actual) and field.value == actual
+    g.es.select(label_eq='ast', role_eq='value')[0]['role'] = 'right'
+    assert p.graph_build_issue(g) == 'structure_invalid'
+
+
+def test_php_ambiguous_namespace(build):
+    g = build(php='namespace A {function readBook(){return 1;}} '
+                  'namespace B {function readBook(){return 2;}} namespace C {readBook();}')
+    assert all(b['is_external'] for a, b in pairs(g, 'use'))
+
+
+def test_format_bad_child(build):
+    g = build(py='out=f"{price:{width}}"')
+    parts = g.es.select(label_eq='ast', role_eq='segment')
+    g.vs[parts[0].target]['raw_type'] = 'Unknown'
+    assert p.graph_build_issue(g) == 'structure_invalid'
