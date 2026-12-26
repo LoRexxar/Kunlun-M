@@ -3049,7 +3049,7 @@ class _ExceptionFlow:
                     attrs[target] = {"try_definition": str(len(attrs))}
             attrs[read] = {"try_sources": ",".join(sorted(attrs[t]["try_definition"] for t in writes))}
 
-    def block(self, statements, state, active=None):
+    def block(self, statements, state, active=RuntimeError):
         exits = {"normal": state}
         for stmt in statements:
             # 先读取右值，再考虑语句的写入或中断。终结块可能被不同出口多次访问。
@@ -3086,7 +3086,7 @@ class _ExceptionFlow:
             return result
         if isinstance(stmt, ast.Raise):
             kind = active if stmt.exc is None else self.frontend._raised_type(stmt.exc)
-            if stmt.cause or (kind and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
+            if stmt.cause or (isinstance(kind, type) and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
                 kind = None
             if not stmt.cause and stmt.exc is not None:
                 kind = self.frontend._static_group(stmt.exc) or kind
@@ -3100,26 +3100,43 @@ class _ExceptionFlow:
         result["normal"] = state
         return result
 
+    @staticmethod
+    def _pending_group(first, second):
+        if first == "normal":
+            return second
+        if second == "normal":
+            return first
+        if first is None or second is None:
+            return None
+        def members(kind):
+            return kind if isinstance(kind, frozenset) else frozenset([kind])
+        return members(first) | members(second)
+
     def group_handlers(self, node, remaining, state):
-        # 已消费的成员不会交给后面的处理器。未消费部分携带更新后的状态。
-        result = {}
+        # 待外抛的异常不参加后续匹配，但写入仍传给下一处理器。
+        pending = {"normal": state}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
             if caught is None:
-                return self.handlers(node, None, state)
-            matched = {cls for cls in remaining if issubclass(cls, caught)}
+                result = {}
+                for prior, values in pending.items():
+                    for end, written in self.handlers(node, None, values).items():
+                        self.merge(result, self._pending_group(prior, end), written)
+                return result
+            matched = frozenset(cls for cls in remaining if issubclass(cls, caught))
             if not matched:
                 continue
             remaining = remaining - matched
-            paths = self.block(handler.body, state, frozenset(matched))
-            state = paths.pop("normal", None)
-            for end, values in paths.items():
-                self.merge(result, end, values)
-            if state is None:
-                return result
+            updated = {}
+            for prior, values in pending.items():
+                for end, written in self.block(handler.body, values, matched).items():
+                    self.merge(updated, self._pending_group(prior, end), written)
+            pending = updated
             if not remaining:
                 break
-        self.merge(result, remaining or "normal", state)
+        result = {}
+        for prior, values in pending.items():
+            self.merge(result, self._pending_group(prior, remaining or "normal"), values)
         return result
 
     def handlers(self, node, kind, state):
@@ -3153,6 +3170,6 @@ class _ExceptionFlow:
             return exits
         final = {}
         for kind, values in exits.items():
-            for end, written in self.block(node.finalbody, values, kind).items():
+            for end, written in self.block(node.finalbody, values, active if kind in ("normal", "return") else kind).items():
                 self.merge(final, kind if end == "normal" else end, written)
         return final
