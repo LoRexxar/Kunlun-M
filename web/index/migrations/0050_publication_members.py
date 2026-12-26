@@ -20,12 +20,4 @@ class Migration(migrations.Migration):
                 ('checksum', models.CharField(max_length=64)),
             ],
         ),
-        migrations.AlterModelOptions(
-            name='discussiondoc',
-            options={'ordering': ('-created_at',)},
-        ),
-        migrations.AlterModelOptions(
-            name='verdictevent',
-            options={'ordering': ('-created_at',)},
-        ),
     ]
