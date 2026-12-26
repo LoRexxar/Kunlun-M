@@ -445,3 +445,26 @@ def test_offset_group_native(build, tmp_path, key, expected):
     assert type(grouped.expr) is type(plain.expr) and repr(grouped.expr) == repr(plain.expr)
     for item in offsets(g):
         assert {k: v for k, v in item.items() if k not in ('container', 'depth')} == expected
+
+
+@pytest.mark.parametrize('source,values', [
+    ("echo ($shelf)['art'];", ['art']),
+    ("$x=$ok ? ($shelf)['art'] : ($shelf)['history'];", ['art', 'history']),
+    ("$x=$heading . (catalog())['history'];", ['history']),
+    ("$x=$shelf['art']; $y=$heading . ($shelf)['history'];", ['art', 'history']),
+])
+def test_offset_group_context(build, source, values):
+    assert [i['value'] for i in offsets(build(php=source))] == values
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_offset_group_occurrences(build, reverse):
+    entries = [("$x=$shelf['art'];", 'art'), ("$y=$heading . (($shelf))[ident('history')];", 'history'),
+               ("echo (($shelf))['poetry'];", 'poetry'), ("$z=$shelf['art'];", 'art')]
+    if reverse:
+        entries.reverse()
+    graph = build(php="if($ok) [$first]=['hello'];" + ''.join(s for s, _ in entries))
+    items = offsets(graph)
+    assert len({i['container'] for i in items}) == 4
+    assert [i['args'][0]['value'] if i['kind'] == 'call' else i['value']
+            for i in items] == [v for _, v in entries]
