@@ -1399,6 +1399,51 @@ class PublicationTests(TestCase):
         check(new, publication_id=new.pk)
         self.assertIsNone(read_task(self.request(publication_id='不存在'), self.pk))
 
+    def test_mixed_cells(self):
+        import csv
+        import html
+        import io
+        import json
+        import re
+        from tests.test_input_delivery import DeliveryTests
+        from web.backend.views import exportresult
+        from web.task_results import read_task, task_rows
+
+        delivery = DeliveryTests()
+        delivery.setUp()
+        self.addCleanup(delivery.doCleanups)
+        delivery.produce('书价', 'duplicate', graph_protocol=True)
+        task = ScanTask.objects.get(project_id=delivery.project.pk)
+        key = task.current_publication_id
+        rows = task_rows(read_task(self.request(publication_id=key), task.pk))
+        self.assertEqual(sorted(len(r.get('analyses', [])) for r in rows), [0, 2])
+        rows[0]['current_is_active'] = False
+        rows[1]['current_is_active'] = None
+
+        def render(fmt):
+            res = exportresult(self.request(publication_id=key, format=fmt), task.pk)
+            self.assertEqual(res['X-Publication-Id'], key)
+            return res.content.decode()
+
+        for sample in (rows, rows[::-1], []):
+            with patch('web.backend.views.task_rows', return_value=sample):
+                data = json.loads(render('json'))['message']
+                table = list(csv.reader(io.StringIO(render('csv'))))
+                heads = table[0]
+                self.assertIn('publication_id', heads)
+                expected = [heads]
+                for row in data:
+                    if 'analyses' in row:
+                        row['analyses'] = json.dumps(row['analyses'], ensure_ascii=False)
+                    expected.append(['' if row.get(k) is None else str(row[k]) for k in heads])
+                cells = [[html.unescape(v) for v in re.findall(r'<t[hd]>(.*?)</t[hd]>', s, re.S)]
+                         for s in re.findall(r'<tr>(.*?)</tr>', render('html'), re.S)]
+                md = [s[2:-2].split(' | ') for s in render('md').splitlines() if s.startswith('| ')]
+                for fmt, grid in [('csv', table), ('html', cells), ('md', md[:1] + md[2:])]:
+                    with self.subTest(fmt=fmt, count=len(sample)):
+                        self.assertEqual(grid, expected)
+        self.assertEqual(sorted(len(r.get('analyses', [])) for r in rows), [0, 2])
+
     def test_missing(self):
         self.part('php')
         self.finish()
