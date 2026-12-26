@@ -677,3 +677,20 @@ def test_repair_R2_group(tmp_path, action, caught):
 def test_repair_R2_finally(tmp_path, body, caught):
     _check_exit_lines(tmp_path, 'def pages():\n    a=8\n    try:\n        try: ' + body +
                       '\n        finally: raise\n    except ' + caught + ': a=3\n    return a', [6])
+
+
+@pytest.mark.parametrize('actual,first,second,want', [
+    ('int', 'long', 'Integer', 'long'), ('float', 'Float', 'double', 'double'),
+    ('int', 'int...', 'long', 'long'), ('int', 'int...', 'Integer', 'Integer'),
+    ('Integer', 'Object', 'Number', 'Number'), ('Integer', 'long', 'int', 'int'),
+    ('char', 'short', 'int', 'int'), ('short', 'byte', 'char', None),
+    ('byte', 'short', 'int', 'short'), ('long', 'float', 'double', 'float'),
+])
+def test_repair_R3(tmp_path, actual, first, second, want):
+    g, call, selected = _expanded_pick(tmp_path, 'class Book {'
+        f'int pick({first} a){{return 3;}} int pick({second} b){{return 8;}}'
+        f'int pages({actual} x){{return pick(x);}}}}')
+    name = 'a' if want == first else 'b'
+    assert selected == ([f'int pick({want} {name})'] if want else [])
+    assert [v['name'] for v in targets(g, child(g, call, 'arg'), 'dfg')
+            if v['label'] == 'parameter'] == ([name] if want else [])
