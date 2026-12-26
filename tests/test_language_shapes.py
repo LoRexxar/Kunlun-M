@@ -719,3 +719,26 @@ def test_repair_R5(tmp_path):
         helper.build(graph.copy(), language='java', phase=1)
         assert helper._get_cg_target(call.index) == expected
         assert helper._get_cg_targets(call.index) == ([] if expected is None else [expected])
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('prefix,arg', [('', ''), ('int id, ', '7')])
+@pytest.mark.parametrize('left,right,want', [
+    ('int', 'long', 'int'), ('Object', 'String', 'String'), ('Integer', 'String', None),
+])
+def test_java_empty_tail(tmp_path, reverse, prefix, arg, left, right, want):
+    types = (right, left) if reverse else (left, right)
+    methods = ''.join(f'int pick({prefix}{kind}... x){{return 3;}}' for kind in types)
+    g, call, selected = _expanded_pick(tmp_path, 'class Book {' + methods +
+                                       'int pages(){return pick(' + arg + ');}}')
+    expected = [f'int pick({prefix}{want}... x)'] if want else []
+    assert selected == expected
+    pages, = g.vs.select(name_eq='pages')
+    assert [v['signature'] for v in targets(g, pages, 'cg')] == expected
+    args = [g.vs[e.target] for e in g.es.select(_source=call.index)
+            if e['label'] == 'ast' and e['role'] == 'arg']
+    assert [v['name'] for v in args] == ([arg] if arg else [])
+    linked = [v for a in args for v in targets(g, a, 'dfg') if v['label'] == 'parameter']
+    assert [v['name'] for v in linked] == (['id'] if arg and want else [])
+    if linked:
+        method, = targets(g, call, 'use')
+        assert linked[0] in targets(g, method, 'own')
