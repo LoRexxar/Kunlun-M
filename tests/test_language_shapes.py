@@ -582,3 +582,22 @@ def test_expand_j4(tmp_path, args):
     actual = [[v['name'] for v in targets(g, g.vs[e.target], 'dfg') if v['label'] == 'parameter']
               for e in g.es.select(_source=call.index) if e['label'] == 'ast' and e['role'] == 'arg']
     assert actual == {'3,4': [['many'], ['many']], 'unknown()': [[]], '3': [['one']]}[args]
+
+
+# 内建异常消息、元组与局部注解
+def _check_exit_lines(tmp_path, source, expected):
+    g = build(tmp_path, 'python', 'py', source)
+    ret = child(g, g.vs.select(label_eq='return')[-1], 'value')
+    assert sorted(int(g.vs[e.source]['lineno']) for e in g.es.select(_target=ret.index)
+                  if e['label'] == 'dfg') == expected
+
+
+@pytest.mark.parametrize('catch', ['except', 'except*'])
+@pytest.mark.parametrize('body,expected', [
+    ('raise ValueError("book")', [5]), ('a:int=2', [7]), ('a:int', [7]),
+    ('raise ValueError(work())', [5, 6]), ('obj.x=3', [5, 6, 7]),
+])
+def test_expand_p1(tmp_path, catch, body, expected):
+    _check_exit_lines(tmp_path, f'def pages(work,obj):\n    a=8\n    try:\n        {body}\n'
+                      f'    {catch} (KeyError,ValueError): a=3\n    {catch} TypeError: a=4\n'
+                      '    else: a=5\n    return a', expected)
