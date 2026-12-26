@@ -6,6 +6,8 @@ intermediate representation used by the AST graph engine.
 
 from __future__ import annotations
 
+import json
+
 import hashlib
 import os
 from typing import Any
@@ -461,6 +463,10 @@ class Normalizer:
     # Class
     # ===================================================================
 
+    def _type_bounds(self, node):
+        return {p.name: [self._type_text(b) for b in p.extends or ()]
+                for p in getattr(node, "type_parameters", None) or ()}
+
     def _walk_class(self, node, add_node, add_edge,
                      ctx_stack, file_path, depth) -> int:
         lineno, _ = self._loc(node)
@@ -483,6 +489,11 @@ class Normalizer:
             "attrs": {
                 "fullname": name,
                 "type": cls_type,
+                "java_bounds": json.dumps(self._type_bounds(node)),
+                "java_parent_args": json.dumps([
+                    self._type_text(a.type) for a in getattr(
+                        getattr(node, "extends", None), "arguments", None) or ()
+                ]),
                 "raw_type": node_type,
             },
         })
@@ -589,6 +600,8 @@ class Normalizer:
             pname = getattr(p, "name", "?")
             ptype = getattr(p, "type", None)
             type_text = self._type_text(ptype) if ptype else "?"
+            if getattr(p, "varargs", False):
+                type_text += "..."
             param_strs.append(f"{type_text} {pname}")
 
         signature = f"{name}({', '.join(param_strs)})"
@@ -620,6 +633,8 @@ class Normalizer:
             "attrs": {
                 "fullname": fullname,
                 "type": func_type,
+                "java_bounds": json.dumps(self._type_bounds(node)),
+                "java_varargs": bool(params and getattr(params[-1], "varargs", False)),
                 "signature": signature,
                 "return_type": rt_text if return_type else "",
                 "file_path": file_path,
@@ -719,6 +734,8 @@ class Normalizer:
             return None
         ptype = getattr(param_node, "type", None)
         type_text = self._type_text(ptype) if ptype else ""
+        if getattr(param_node, "varargs", False):
+            type_text += "[]"
 
         # Collect parameter-level annotations (e.g. @RequestParam)
         param_annotations = getattr(param_node, "annotations", []) or []

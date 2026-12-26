@@ -18,6 +18,8 @@ enables:
 
 from __future__ import annotations
 
+import json
+
 import logging
 import os
 import re
@@ -114,6 +116,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vis_external: list[bool] = [False] * n
         self._vfullname: list[str] = [""] * n
         self._java_classes = {}
+        self._java_bounds = {}
+        self._java_parent_args = {}
+        self._java_varargs = set()
         self._vjava_type: list[str] = [""] * n
         self._vdtype: list[str] = [""] * n
         self._vtype_hint: list[str] = [""] * n
@@ -139,6 +144,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
             if self._vlabel[i] == "class" and not self._vis_external[i] and _vattr(v, "language", "") == "java":
                 self._java_classes[self._vname[i]] = i
+                self._java_parent_args[self._vname[i]] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
+            if self._vlabel[i] in ("class", "function"):
+                if _vattr(v, "java_varargs", "") == "True":
+                    self._java_varargs.add(i)
+                bounds = _vattr(v, "java_bounds", None)
+                if bounds and bounds != "{}":
+                    self._java_bounds[i] = json.loads(bounds)
 
         for e in graph.es:
             elabel = _vattr(e, "label", "")
@@ -411,7 +423,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     overloads = self._java_candidates(_enc, callee_name, _arity)
                     if not overloads and len(self._func_fullname_multi.get(f"{_enc}.{callee_name}", ())) > 1:
                         continue
-                    if len(overloads) > 1:
+                    if len(overloads) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in overloads):
                         _iv = self._java_exact_overload(graph, vid, overloads)
                         if _iv is None:
                             # 不能回落到按名称取首项的通用路径。
@@ -675,7 +687,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if owner and method == callee_name:
                     arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
                     matches = self._java_candidates(owner, method, arity)
-                    if len(matches) > 1:
+                    if len(matches) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in matches):
                         target_vid = self._java_exact_overload(graph, vid, matches)
                     elif matches:
                         target_vid = matches[0]
@@ -1945,7 +1957,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             local = set()
             for fn in self._func_fullname_multi.get(f"{owner}.{name}", ()):
                 params = self._fn_params.get(fn, ())
-                if not self._vfile_path[fn] or len(params) != arity:
+                if not self._vfile_path[fn]:
+                    continue
+                if len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
                 signature = tuple(self._vjava_type[p] for p in params)
                 if signature not in hidden:
@@ -1988,9 +2002,55 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
 
         args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
-        matches = [f for f in candidates if all(not a or self._java_type_key(a) == self._java_type_key(self._vjava_type[p])
-                                               for a, p in zip(args, parameters(f)))]
-        return matches[0] if len(matches) == 1 else None
+        if not all(args):
+            return None
+        caller = self._enclosing_class_name_ast(graph, call)
+        boxed = {"int": "Integer", "long": "Long", "float": "Float", "double": "Double",
+                 "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
+        numbers = {"java.lang." + boxed[k] for k in ("int", "long", "float", "double", "byte", "short")}
+
+        def score(fn, expand):
+            params = [self._vjava_type[p] for p in parameters(fn)]
+            if expand:
+                if fn not in self._java_varargs:
+                    return None
+                tail = params.pop()[:-2]
+                params.extend([tail] * (len(args) - len(params)))
+            if len(args) != len(params):
+                return None
+            owner = self._vfullname[fn].rpartition(".")[0]
+            bounds = self._java_bounds.get(fn, {})
+            substitutions = {}
+            if self._cls_extends.get(caller) == owner:
+                names = self._java_bounds.get(self._java_classes.get(owner), {})
+                substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
+            rank = 0
+            inferred = {}
+            for arg, formal in zip(args, params):
+                actual = self._java_type_key(arg)
+                if arg in boxed and formal != arg:
+                    actual = "java.lang." + boxed[arg]
+                    rank = max(rank, 2)
+                if formal in bounds:
+                    if inferred.setdefault(formal, actual) != actual:
+                        return None
+                    for constraint in bounds[formal]:
+                        limit = self._java_type_key(constraint)
+                        if limit not in (actual, "java.lang.Object") and not (
+                                limit == "java.lang.Number" and actual in numbers):
+                            return None
+                    rank = max(rank, 1)
+                elif actual != self._java_type_key(substitutions.get(formal, formal)):
+                    return None
+            return rank
+
+        for expand in (False, True):
+            ranked = [(r, fn) for fn in candidates if (r := score(fn, expand)) is not None]
+            if ranked:
+                best = min(r for r, _ in ranked)
+                winners = [fn for r, fn in ranked if r == best]
+                return winners[0] if len(winners) == 1 else None
+        return None
 
     def _java_lookup_method(self, graph: "ig.Graph", cls: str,
                             name: str, arity: int | None = None) -> int | None:
