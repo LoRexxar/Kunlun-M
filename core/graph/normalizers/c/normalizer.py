@@ -588,44 +588,10 @@ class Normalizer:
                 params = self._find_children_by_type(param_list,
                                                       "parameter_declaration")
 
-        param_strs = []
-        for p in params:
-            pname_node = self._find_child_by_type(p, "identifier")
-            # Might be wrapped in pointer_declarator or array_declarator
-            if not pname_node:
-                ptr = self._find_child_by_type(p, "pointer_declarator",
-                                                 "array_declarator")
-                if ptr:
-                    pname_node = self._find_child_by_type(ptr, "identifier")
-            # Function pointer params: int (*op)(const char *)
-            if not pname_node:
-                func_decl = self._find_child_by_type(p, "function_declarator")
-                if func_decl:
-                    pname_node = self._find_child_by_type(func_decl, "identifier")
-                    if not pname_node:
-                        paren = self._find_child_by_type(
-                            func_decl, "parenthesized_declarator")
-                        if paren:
-                            pname_node = self._find_child_by_type(
-                                paren, "identifier")
-                            if not pname_node:
-                                ptr2 = self._find_child_by_type(
-                                    paren, "pointer_declarator")
-                                if ptr2:
-                                    pname_node = self._find_child_by_type(
-                                        ptr2, "identifier")
-            pname = self._text(pname_node) if pname_node else "?"
+        from ..c_declarator import parameter_shape
 
-            ptype_node = self._find_child_by_type(p, "primitive_type",
-                                                    "type_identifier")
-            ptype = self._text(ptype_node) if ptype_node else ""
-
-            # Check for pointer/array type
-            if not ptype:
-                ptr = self._find_child_by_type(p, "pointer_declarator")
-                if ptr:
-                    ptype = self._text(ptr).split("*")[0].strip() + "*"
-            param_strs.append(f"{ptype} {pname}" if ptype else pname)
+        params = [parameter_shape(p, self._text) for p in params]
+        param_strs = [f"{kind} {name or '?'}".strip() for _, name, kind in params]
 
         signature = (f"{ret_type} {name}({', '.join(param_strs)})"
                      if ret_type else f"{name}({', '.join(param_strs)})")
@@ -1703,38 +1669,10 @@ class Normalizer:
     # ===================================================================
 
     def _walk_parameter(self, param_node, add_node, file_path) -> int | None:
-        if param_node is None:
-            return None
-        name_node = self._find_child_by_type(param_node, "identifier")
-        if not name_node:
-            ptr = self._find_child_by_type(param_node, "pointer_declarator",
-                                             "array_declarator")
-            if ptr:
-                name_node = self._find_child_by_type(ptr, "identifier")
-        # Function pointer params: int (*op)(const char *)
-        # identifier nested under function_declarator → parenthesized_declarator → pointer_declarator
-        if not name_node:
-            func_decl = self._find_child_by_type(param_node, "function_declarator")
-            if func_decl:
-                name_node = self._find_child_by_type(func_decl, "identifier")
-                if not name_node:
-                    paren = self._find_child_by_type(func_decl,
-                                                     "parenthesized_declarator")
-                    if paren:
-                        name_node = self._find_child_by_type(paren, "identifier")
-                        if not name_node:
-                            ptr2 = self._find_child_by_type(
-                                paren, "pointer_declarator")
-                            if ptr2:
-                                name_node = self._find_child_by_type(
-                                    ptr2, "identifier")
-        name = self._text(name_node) if name_node else ""
+        declaration, name, c_type = param_node
         if not name:
             return None
-
-        lineno = self._lineno(param_node)
-        type_node = self._find_child_by_type(param_node, "primitive_type",
-                                                "type_identifier")
+        lineno = self._lineno(declaration)
 
         pos = add_node({
             "label": NodeLabel.PARAMETER.value,
@@ -1743,7 +1681,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": IdentifierType.VARIABLE.value,
-                "c_type": self._text(type_node) if type_node else "",
+                "c_type": c_type,
                 "file_path": file_path,
             },
         })
