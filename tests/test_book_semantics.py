@@ -129,3 +129,19 @@ def test_b6_partition(build, name):
         g = build(**order)
         assert len(pairs(g, 'cg')) == 4
         assert facts(g) == facts(reference)
+
+
+@pytest.mark.parametrize('conversion', ['!s', '!r', '!a', ''])
+def test_b7_format(build, conversion):
+    g = build(py='out=f"{{USD}} {price' + conversion + ':{width()}.{digits}f} {price}"')
+    assert [a['name'] for a, b in pairs(g, 'use')] == ['width']
+    root = g.vs.find(raw_type='JoinedStr')
+    parts = semantic_view.python_format(g, root.index)
+    assert [g.vs[v]['name'] for v, _, _ in parts] == ["'{USD} '", 'price', "' '", 'price']
+    assert parts[1][1] == conversion.lstrip('!')
+    spec = semantic_view.python_format(g, parts[1][2])
+    assert [g.vs[v]['name'] for v, _, _ in spec] == ['width', "'.'", 'digits', "'f'"]
+    assert not any(a['name'] == 'width' and b.index == root.index for a, b in pairs(g, 'dfg'))
+    edge = g.es.select(label_eq='ast', role_eq='format_spec')[0]
+    edge['role'] = 'value'
+    assert p.graph_build_issue(g)
