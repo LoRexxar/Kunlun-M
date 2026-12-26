@@ -451,3 +451,27 @@ def test_inherited_overload(tmp_path, receiver, parent, arg, expected):
     for v, label in [(call, 'use'), (pages, 'cg')]:
         found = [f['fullname'] for f in targets(g, v, label) if f['name'] == 'pick']
         assert found == ([expected + '.pick'] if expected else [])
+
+
+@pytest.mark.parametrize('sign', ['', '-'])
+@pytest.mark.parametrize('item,index', [('3', '1'), ('-3', '-i')])
+def test_java_creator_prefix(tmp_path, sign, item, index):
+    g = build(tmp_path, 'java', 'java', 'class Book { int pages(int i) {return '
+              + sign + 'new int[]{' + item + ',8}[' + index + '];}}')
+    value = child(g, g.vs.select(label_eq='return')[0], 'value')
+    if sign:
+        assert value['name'] == sign
+        value = child(g, value, 'operand')
+    assert value['name'] == '[]'
+    creator = child(g, value, 'base')
+    assert creator['raw_type'] == 'ArrayCreator'
+    init = child(g, creator, 'initializer')
+    first, second = [g.vs[e.target] for e in g.es.select(_source=init.index) if e['label'] == 'ast']
+    assert second['name'] == '8'
+    for node, expr in [(first, item), (child(g, value, 'index'), index)]:
+        if expr.startswith('-'):
+            assert node['name'] == '-'
+            node = child(g, node, 'operand')
+        assert node['name'] == expr.lstrip('-')
+    assert len(g.vs.select(name_eq='-')) == (sign + item + index).count('-')
+    assert len(g.vs.select(raw_type_eq='ArrayInitializer')) == 1
