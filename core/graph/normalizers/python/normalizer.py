@@ -644,6 +644,16 @@ class Normalizer:
             return self._walk_unaryop(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
+        if isinstance(ast_node, ast.Delete):
+            pos = add_node({"label": NodeLabel.OPERATOR.value, "name": "del",
+                            "lineno": ast_node.lineno, "language": self.language,
+                            "attrs": {"type": "delete", "raw_type": "Delete"}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            for index, target in enumerate(ast_node.targets):
+                item = self._walk_node(target, add_node, add_edge, ctx_stack, file_path, index)
+                if item is not None:
+                    self._ast_edge(add_edge, pos, item, "target", {"index": index})
+            return pos
         if isinstance(ast_node, (ast.Assign, ast.AnnAssign)):
             return self._walk_assign(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
