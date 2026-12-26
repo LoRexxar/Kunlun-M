@@ -694,3 +694,14 @@ def test_repair_R3(tmp_path, actual, first, second, want):
     assert selected == ([f'int pick({want} {name})'] if want else [])
     assert [v['name'] for v in targets(g, child(g, call, 'arg'), 'dfg')
             if v['label'] == 'parameter'] == ([name] if want else [])
+
+
+@pytest.mark.parametrize('condition,lines', [('True', [4]), ('False', [5]), ('flag', [4, 5])])
+def test_repair_R4(tmp_path, condition, lines):
+    g = build(tmp_path, 'python', 'py', 'def pages(flag):\n    a=8\n    try:\n'
+              f'        if {condition}: a=3\n        else: a=5\n        b=a\n'
+              '    except ValueError: pass\n    return a')
+    for line in (6, 8):
+        read, = [v for v in g.vs if v['lineno'] == line and v['name'] == 'a']
+        assert sorted(g.vs[e.source]['lineno'] for e in g.es.select(_target=read.index)
+                      if e['label'] == 'dfg') == lines
