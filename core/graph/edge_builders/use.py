@@ -2064,6 +2064,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         if not loose or not strict(converted, target):
                             return None
                 types.append(target)
+            # 仅具体性比较需要多看一个尾部位置，不向实际参数列表补值。
+            if expand:
+                element = inferred.get(tail) if tail in bounds else substitutions.get(tail, tail)
+                types.append(self._java_type_key(element))
             return types, bool(inferred)
 
         def prefers(left, right):
