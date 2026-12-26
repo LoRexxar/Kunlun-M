@@ -619,3 +619,21 @@ def test_expand_p2(tmp_path, body, expected):
         early = child(g, g.vs.select(label_eq='return')[0], 'value')
         assert [g.vs[e.source]['lineno'] for e in g.es.select(_target=early.index)
                 if e['label'] == 'dfg'] == [6]
+
+
+# 已知异常组按处理顺序消费并传递未处理成员
+@pytest.mark.parametrize('first,second,expected', [
+    ('TypeError', 'ValueError: a=4', [6]), ('Exception', 'ValueError: a=4', [5]),
+    ('TypeError', 'ValueError: pass', [5]),
+])
+def test_expand_p3(tmp_path, first, second, expected):
+    _check_exit_lines(tmp_path, 'def pages():\n    a=8\n    try:\n'
+                      '        raise ExceptionGroup("book",[TypeError(),ValueError()])\n'
+                      f'    except* {first}: a=3\n    except* {second}\n    return a', expected)
+
+
+def test_expand_p3_outer(tmp_path):
+    _check_exit_lines(tmp_path, 'def pages():\n    a=8\n    try:\n        try:\n'
+                      '            raise ExceptionGroup("book",[TypeError(),ValueError()])\n'
+                      '        except* TypeError: a=3\n        a=4\n'
+                      '    except ExceptionGroup: pass\n    return a', [6])
