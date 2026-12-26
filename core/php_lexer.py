@@ -51,3 +51,18 @@ def preserve_short_ternary(parser):
             local = copy(rule)
             local.callable = reduce_short
             parser.productions[i] = local
+
+
+def bind_array_offsets(parser):
+    """仅在当前解析器修正括号容器的下标槽，原归约仍负责容器和行号。"""
+    from copy import copy
+
+    parser.productions = list(parser.productions)
+    for i, rule in enumerate(parser.productions):
+        if rule.str == 'variable -> LPAREN expr RPAREN LBRACKET dim_offset RBRACKET':
+            def reduce_group(parts, reduce=rule.callable):
+                reduce(parts)
+                parts[0].expr = parts[5]
+            local = copy(rule)
+            local.callable = reduce_group
+            parser.productions[i] = local
