@@ -677,6 +677,34 @@ def _array_heads(roots, source):
     return matched
 
 
+def _import_kinds(source):
+    """解析器丢弃导入类别，按词法顺序排除闭包捕获及类内混入。"""
+    from core.php_lexer import new_php_lexer
+    lexer = new_php_lexer()
+    lexer.input(source)
+    tokens = iter(lexer.token, None)
+    depth = 0
+    namespace = False
+    level = 0
+    for token in tokens:
+        if token.type == "NAMESPACE":
+            namespace = True
+        elif token.type == "SEMI":
+            namespace = False
+        elif token.type == "LBRACE":
+            depth += 1
+            if namespace:
+                level = depth
+                namespace = False
+        elif token.type == "RBRACE":
+            depth -= 1
+            level = min(depth, level)
+        elif token.type == "USE" and depth == level:
+            kind = getattr(next(tokens, None), 'type', None)
+            if kind != "LPAREN":
+                yield kind
+
+
 def _quoted_key(token):
     """从单个原始引号词法单元恢复 PHP 字节串。非 UTF-8 键不猜测。"""
     quote = token[0]
@@ -770,6 +798,9 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         # File node
+        self._namespace = ""
+        self._function_aliases = {}
+        self._imports = iter(_import_kinds(source_content or "") if "use" in (source_content or "").lower() else ())
         self._array_heads = _array_heads(ast_nodes, source_content)
         self._array_operands = {}
         self._array_occurrence = 0
@@ -981,6 +1012,8 @@ class Normalizer:
 
         # 构造 fullname: ClassName.methodName（如果函数在类中）
         fn_fullname = name
+        if node_type_name == "Function" and self._namespace:
+            fn_fullname = self._namespace + chr(92) + name
         if self._class_stack:
             fn_fullname = f"{self._class_stack[-1]}.{name}"
 
@@ -992,6 +1025,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "fullname": fn_fullname,
+                "namespace": self._namespace,
                 "type": func_type.value,
                 "signature": signature,
                 "modifiers": modifiers,
@@ -1090,6 +1124,9 @@ class Normalizer:
 
         # UseDeclarations is a wrapper — walk its inner UseDeclaration nodes
         if node_type_name == "UseDeclarations":
+            if next(self._imports, None) == 'FUNCTION':
+                for item in node.nodes:
+                    self._function_aliases[(item.alias or item.name.split(chr(92))[-1]).lower()] = item.name.lstrip(chr(92))
             inner_nodes = getattr(node, "nodes", []) or []
             for idx, child in enumerate(inner_nodes):
                 self._walk_node(child, add_node, add_edge, ctx_stack, file_path, depth + idx)
@@ -1475,6 +1512,17 @@ class Normalizer:
                 slot_attrs['fixed_output_slots'] = 'fixed'
             elif slots:
                 slot_attrs['string_output_slots'] = ','.join(map(str, slots))
+        if node_type_name == "FunctionCall" and isinstance(node.name, str):
+            raw = node.name
+            alias = self._function_aliases.get(raw.lower())
+            form = ("absolute" if raw.startswith("\\") else "alias" if alias else
+                    "relative" if raw.lower().startswith("namespace\\") else
+                    "qualified" if "\\" in raw else "bare")
+            local = raw.partition("\\")[2] if form == "relative" else raw
+            qualified = alias or (raw[1:] if form == "absolute" else
+                                  "\\".join(filter(None, (self._namespace, local))))
+            slot_attrs.update(namespace=self._namespace, php_name_form=form,
+                              php_function_key=qualified.lower())
         # Determine operator type based on call kind
         if node_type_name == "FunctionCall":
             op_type = OperatorType.CALL
@@ -2307,6 +2355,8 @@ class Normalizer:
         if node_type_name == "Return":
             return self._walk_return(ast_node, add_node, add_edge, ctx_stack, file_path, depth)
         if node_type_name == "Namespace":
+            self._namespace = ast_node.name or ""
+            self._function_aliases = {}
             child_nodes = getattr(ast_node, "nodes", [])
             if child_nodes:
                 for child in child_nodes:

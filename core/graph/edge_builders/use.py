@@ -209,8 +209,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             is_ext = self._vis_external[i]
             if fp and not is_ext:
                 self._func_name_file_idx[name][fp] = i
-                if language == "php" and fn == name:
-                    self._php_func_lower_idx[name.lower()] = i
+                if language == "php" and fn and "." not in fn:
+                    key = fn.lower()
+                    self._php_func_lower_idx[key] = None if key in self._php_func_lower_idx else i
             if is_ext:
                 self._func_name_ext_idx[name].append(i)
         self._func_name_ext_idx = dict(self._func_name_ext_idx)
@@ -641,11 +642,22 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         count += 1
                     continue
 
-            target_vid = self._find_or_create_function(
-                graph, func_name, fullname, lineno,
-                caller_file=caller_file, enclosing_class=enc_cls or "",
-                language=language
-            )
+            key = _vattr(v, "php_function_key", "") if language == "php" else ""
+            if key:
+                if key not in self._php_func_lower_idx and v["php_name_form"] == "bare":
+                    key = callee_name.lower()
+                if key in self._php_func_lower_idx:
+                    target_vid = self._php_func_lower_idx[key]
+                else:
+                    target_vid = self._func_fullname_idx.get(key)
+                    if target_vid is None:
+                        target_vid = self._create_external_function(graph, func_name, key)
+            else:
+                target_vid = self._find_or_create_function(
+                    graph, func_name, fullname, lineno,
+                    caller_file=caller_file, enclosing_class=enc_cls or "",
+                    language=language
+                )
 
             if target_vid is not None:
                 if (vid, target_vid) not in self._use_pairs:
