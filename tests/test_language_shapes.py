@@ -325,7 +325,7 @@ def test_python_return_root(tmp_path, expr, kind, count):
     for node_type, role in [('Assign', 'rhs'), ('Call', 'arg'), (None, 'value')]:
         owner, = [v for v in g.vs if (v['raw_type'] == node_type if node_type else v['label'] == 'return')]
         root = child(g, owner, role)
-        assert (root['container_kind'], root['item_count']) == (kind, count)
+        assert (root['container_kind'], int(root['item_count'])) == (kind, count)
         items = [e for e in g.es.select(_source=root.index) if e['label'] == 'ast']
         assert [int(e['index']) for e in items] == list(range(count))
         if '*' in expr:
