@@ -271,3 +271,21 @@ def test_java_suffix_receiver(tmp_path):
     assert call['name'] == 'source().pick'
     assert [g.vs[e.target]['name'] for e in g.es.select(_source=call.index)
             if e['label'] == 'ast' and e['role'] == 'callee'] == ['.source', 'pick']
+
+
+def targets(g, v, label):
+    return [g.vs[e.target] for e in g.es.select(_source=v.index) if e['label'] == label]
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+@pytest.mark.parametrize('receiver', ['', 'this.'])
+@pytest.mark.parametrize('arg,kind', [('1', 'int'), ('"1"', 'String'), ('x', 'String'), ('unknown()', None)])
+def test_java_overload(tmp_path, reverse, receiver, arg, kind):
+    methods = ['int pick(int a){return 8;}', 'int pick(String a){return 3;}']
+    g = build(tmp_path, 'java', 'java', 'class Book {' + ''.join(methods[::-1] if reverse else methods)
+              + 'int pages(String x){return ' + receiver + 'pick(' + arg + ');}}')
+    call, = [v for v in g.vs if v['name'].endswith('.pick')]
+    pages, = [v for v in g.vs if v['name'] == 'pages']
+    for node, label in [(call, 'use'), (pages, 'cg')]:
+        assert [x['signature'] for x in targets(g, node, label) if x['name'] == 'pick'] == (
+            [f'int pick({kind} a)'] if kind else [])
