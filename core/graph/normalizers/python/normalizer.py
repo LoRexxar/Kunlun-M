@@ -11,6 +11,7 @@ representation used by the AST graph engine.  Each Python file produces:
 from __future__ import annotations
 
 import ast
+import builtins
 import hashlib
 import json
 import os
@@ -401,6 +402,7 @@ class Normalizer:
             - nodes list (non-file node dicts)
             - edges list (label, source, target, attrs)
         """
+        self._exception_bindings = None
         self._comparison_source = source_content or ""
         self._comparison_lines = None
 
@@ -458,6 +460,8 @@ class Normalizer:
         self._methods = {}
         self._receiver_kinds = receiver_kinds(ast_nodes, self._methods) if isinstance(ast_nodes, ast.Module) else {}
         if isinstance(ast_nodes, ast.Module):
+            if any(isinstance(n, ast.Raise) for n in ast.walk(ast_nodes)):
+                self._exception_bindings = {name for n in ast.walk(ast_nodes) for name in _python_bindings(n)}
             self._bound_text_calls = _bound_text_calls(ast_nodes)
             self._key_types = _direct_imports(ast_nodes, {'opaque_keys.edx.keys.CourseKey'}, 'from_string')
             self._module_imports = _direct_imports(ast_nodes, {'importlib.import_module'}, None)
@@ -1581,11 +1585,54 @@ class Normalizer:
     # Branch: Try
     # ===================================================================
 
+    def _builtin_exception(self, expr):
+        """只认未被绑定遮蔽的内建异常类，不执行源程序。"""
+        if not isinstance(expr, ast.Name) or self._exception_bindings is None:
+            return None
+        if expr.id in self._exception_bindings or "*" in self._exception_bindings:
+            return None
+        cls = vars(builtins).get(expr.id)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            return cls
+        return None
+
+    def _handler_paths(self, node):
+        def constant_write(stmt):
+            return isinstance(stmt, ast.Pass) or (
+                isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
+                and all(isinstance(t, ast.Name) for t in stmt.targets))
+
+        if all(map(constant_write, node.body)):
+            return "always", ["never"] * len(node.handlers)
+        possible = ["possible"] * len(node.handlers)
+        last = node.body[-1]
+        if not isinstance(last, ast.Raise):
+            return "possible", possible
+        if not all(map(constant_write, node.body[:-1])) or last.cause is not None:
+            return "never", possible
+        exc = last.exc
+        if isinstance(exc, ast.Call) and not exc.args and not exc.keywords:
+            exc = exc.func
+        raised = self._builtin_exception(exc)
+        if raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
+            return "never", possible
+        # 单个普通异常在 except* 中也只会被第一个匹配的处理器消费。
+        paths = ["never"] * len(node.handlers)
+        for i, handler in enumerate(node.handlers):
+            caught = BaseException if handler.type is None else self._builtin_exception(handler.type)
+            if caught is None:
+                return "never", possible
+            if issubclass(raised, caught):
+                paths[i] = "always"
+                break
+        return "never", paths
+
     def _walk_try(self, node: ast.Try, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
+        normal, handlers = self._handler_paths(node)
         pos = add_node({
             "label": NodeLabel.BRANCH.value,
             "name": "<try>",
@@ -1594,6 +1641,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": BranchType.TRY.value,
+                "normal_exit": normal,
                 "condition": "",
                 "raw_type": type(node).__name__,
             },
@@ -1606,15 +1654,10 @@ class Normalizer:
         for idx, child in enumerate(node.body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
 
-        # 仅对无条件抛出及纯常量赋值序列判断正常出口，其他情况保留两路。
-        raises = isinstance(node.body[-1], ast.Raise)
-        normal = all(isinstance(stmt, ast.Pass) or (
-            isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
-            and all(isinstance(t, ast.Name) for t in stmt.targets)) for stmt in node.body)
         for h_idx, handler in enumerate(node.handlers):
             self._walk_excepthandler(
                 handler, add_node, add_edge, ctx_stack, file_path, len(node.body) + h_idx,
-                reachable="never" if normal else "possible",
+                reachable=handlers[h_idx],
             )
 
         if node.orelse:
@@ -1622,7 +1665,7 @@ class Normalizer:
                 "label": NodeLabel.BRANCH.value, "name": "<else>",
                 "lineno": node.orelse[0].lineno, "language": self.language,
                 "attrs": {"type": BranchType.ELSE.value, "raw_type": "TryElse",
-                          "reachable": "never" if raises else "always" if normal else "possible"},
+                          "reachable": normal},
             })
             self._own_edge(add_edge, ctx_stack, other, len(node.body) + len(node.handlers))
             ctx_stack.append((other, NodeLabel.BRANCH.value))

@@ -3962,6 +3962,44 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         continue
                     self._add_dfg_edge(receiver_vid, pv, DfgType.SAME.value)
 
+    def _python_try_exits(self, ordered, definitions, owners):
+        """在同一作用域的同名写入中，为简单 try 的末次写入计算出口集合。"""
+        exits = {}
+        blocks = {}
+        prior = set()
+        for lhs in ordered:
+            if lhs not in definitions:
+                continue
+            owner = owners.get(lhs, lhs)
+            parents = self._edges_to(owner, "own")
+            arm = parents[0] if parents else None
+            if arm is None or self._vraw_type[arm] not in ("ExceptHandler", "TryElse", "Finally"):
+                prior = {lhs}
+                continue
+            parents = self._edges_to(arm, "own")
+            if not parents or self._vraw_type[parents[0]] not in ("Try", "TryStar"):
+                prior = {lhs}
+                continue
+            block = parents[0]
+            if block not in blocks:
+                # 未写入的路径沿用进入分支前的定义，包括没有 else 的正常出口。
+                normal = self.graph.vs[block]["normal_exit"]
+                arms = {a: prior for a in self._edges_from(block, "own")
+                        if self._vraw_type[a] in ("ExceptHandler", "TryElse")
+                        and _vattr(self.graph.vs[a], "reachable", "") != "never"}
+                if normal != "never" and not any(self._vraw_type[a] == "TryElse" for a in arms):
+                    arms[block] = prior
+                blocks[block] = arms
+            arms = blocks[block]
+            if self._vraw_type[arm] == "Finally":
+                arms.clear()
+                arms[arm] = {lhs}
+            elif arm in arms:
+                arms[arm] = {lhs}
+            prior = set().union(*arms.values())
+            exits[lhs] = (block, prior)
+        return exits
+
     def _analyze_same_variables(self) -> None:
         """#4: 同名变量链接 — 在同一作用域内链接同名变量的「使用→定义」。
 
@@ -4002,19 +4040,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             assign_lhs_vids.add(rhv)
                             lhs_owner[rhv] = v.index
 
-        # Python 异常出口的同名定义。只在有明确语法记录时应用。
-        unavailable = set()
-        alternatives = {}
-        if self._language == "python" and "reachable" in self.graph.vs.attributes():
-            for lhs, owner in lhs_owner.items():
-                for branch in self._branch_ancestors_80(owner):
-                    state = self.graph.vs[branch]["reachable"]
-                    if state == "never":
-                        unavailable.add(lhs)
-                    elif state == "possible":
-                        parents = self._edges_to(branch, "own")
-                        if parents:
-                            alternatives[lhs] = (parents[0], branch)
+        python_exits = self._language == "python" and "normal_exit" in self.graph.vs.attributes()
 
         # Fix 103 (CVE-2026-126483): AUG_ASSIGN (`.=`/`+=`…) 的 LHS 是
         # 「读+写」节点 — `$query .= "AND x = '$tainted' "` 的新值 = 旧值
@@ -4207,6 +4233,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     ),
                 )
 
+                exits = self._python_try_exits(vids_sorted, assign_lhs_vids, lhs_owner) if python_exits else {}
                 # 从每个非 LHS 的 identifier，向前找最近的同名 LHS
                 for i, vid in enumerate(vids_sorted):
                     if vid in assign_lhs_vids and vid not in aug_lhs_vids:
@@ -4259,7 +4286,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     elem_write_seen = False
                     for j in range(i - 1, -1, -1):
                         cand = vids_sorted[j]
-                        if cand not in assign_lhs_vids or cand in unavailable:
+                        if cand not in assign_lhs_vids:
                             continue
                         if vid_assign_op is not None and lhs_owner.get(cand) == vid_assign_op:
                             continue  # same statement's LHS — skip
@@ -4291,11 +4318,20 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             if use_offset is None:
                                 self._add_dfg_edge(cand, vid, DfgType.SAME.value)
                             continue
+                        if cand in exits:
+                            block, sources = exits[cand]
+                            if block not in self._branch_ancestors_80(vid):
+                                for source in sorted(sources):
+                                    self._add_dfg_edge(source, vid, DfgType.SAME.value)
+                                found = True
+                                break
                         self._add_dfg_edge(cand, vid, DfgType.SAME.value)
                         _found_cand = cand
                         _found_cand_j = j
                         found = True
                         break
+                    if found and _found_cand == -1:
+                        continue  # 已按每条可达出口合并，不再按源码顺序重复合并。
                     if found:
                         # Fix 80 (CVE-2026-32613): conditional re-assignment
                         # is a WEAK update.  When the LHS this use links to is
@@ -4340,13 +4376,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                             self._add_dfg_edge(
                                                 _c80, _found_cand, DfgType.SAME.value)
                                         break
-                                    if _c80 not in assign_lhs_vids or _c80 in unavailable:
+                                    if _c80 not in assign_lhs_vids:
                                         continue
-                                    if _found_cand in alternatives and _c80 in alternatives:
-                                        parent, arm = alternatives[_found_cand]
-                                        prior_parent, prior_arm = alternatives[_c80]
-                                        if parent == prior_parent and arm != prior_arm and parent not in _use_br80:
-                                            self._add_dfg_edge(_c80, vid, DfgType.SAME.value)
                                     if self._array_offset_key(_c80) is not None:
                                         continue
                                     _cbr80 = self._branch_ancestors_80(
