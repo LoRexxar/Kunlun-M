@@ -186,6 +186,31 @@ class Normalizer:
                 operand = pos
             return operand
 
+        if node_type in ("ArrayCreator", "ArrayInitializer"):
+            creator = node_type == "ArrayCreator"
+            entries = ast_node.dimensions if creator else ast_node.initializers
+            attrs = {"raw_type": node_type, "type": ConstType.CONSTANT.value}
+            if creator:
+                attrs.update(rank=len(entries), java_type=self._type_text(ast_node.type))
+            else:
+                attrs.update(item_count=len(entries))
+            array = add_node({"label": NodeLabel.CONST.value, "name": node_type,
+                              "lineno": self._loc(ast_node)[0], "language": self.language,
+                              "attrs": attrs})
+            for index, entry in enumerate(entries):
+                if entry is not None:
+                    value = self._walk_node(entry, add_node, add_edge, ctx_stack, file_path, index)
+                    if value is not None:
+                        self._ast_edge(add_edge, array, value, "dimension" if creator else "value",
+                                       {"index": index})
+            if creator and ast_node.initializer is not None:
+                init = self._walk_node(ast_node.initializer, add_node, add_edge, ctx_stack, file_path, 0)
+                self._ast_edge(add_edge, array, init, "initializer")
+            if creator and ast_node.selectors:
+                return self._selectors(array, ast_node.selectors, self._loc(ast_node)[0],
+                                       add_node, add_edge, ctx_stack, file_path, depth)
+            return array
+
         # ---- Class ----------------------------------------------------
         if node_type in _CLASS_TYPES:
             return self._walk_class(ast_node, add_node, add_edge, ctx_stack,
