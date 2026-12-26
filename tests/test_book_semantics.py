@@ -295,3 +295,62 @@ def test_r3_distinct_occurrences(build, expr):
     for root in g.vs.select(raw_type='JoinedStr'):
         ids = [v for v, _, _ in semantic_view.python_format(g, root.index)]
         assert len(set(ids)) == len(ids)
+
+
+def offsets(g):
+    return [semantic_view.php_offset(g, m.index) for _, m in pairs(g, 'member')]
+
+
+def test_offset_container_control(build):
+    g = build(php="$out=$books['a']['b'];")
+    assert [(a['name'], b['name']) for a, b in pairs(g, 'member')] == [
+        ('$books', 'a'), ('$books', 'b')]
+    assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'ast' and e['role'] == 'rhs'] == ['$books']
+
+
+@pytest.mark.parametrize('key,expected', [
+    ('$title', ('variable', '$title')), ("'$title'", ('string', '$title')),
+    ('$code', ('variable', '$code')), ("''", ('string', '')),
+    ('0', ('int', 0)), ("'0'", ('string', '0')),
+    (r'("\x42" /* 注 */)', ('string', 'B')), (r'"\xff"', ('unknown', None)),
+])
+def test_offset_key(build, key, expected):
+    g = build(php=f'$out=$books[{key}];')
+    item, = offsets(g)
+    assert (item['kind'], item.get('value')) == expected
+    assert g.vs[item['container']]['name'] == '$books'
+
+
+def test_offset_chain_and_append(build):
+    g = build(php="$out=$books['a']['b']; $books[]=0; $x=$books[$i]; $y=$books[$i];")
+    assert [(i['depth'], i['kind'], i.get('value')) for i in offsets(g)] == [
+        (0, 'string', 'a'), (1, 'string', 'b'), (0, 'missing', None),
+        (0, 'variable', '$i'), (0, 'variable', '$i')]
+
+
+@pytest.mark.parametrize('text,value', [("'title'", 'title'), ("'$title'", '$title')])
+def test_offset_calls(build, text, value):
+    g = build(php=f'$a=$books[pick({text})]; $b=$books[pick(pick({text}),0)]; '
+                  f'$c=$books[pick(0,pick({text}))];')
+    simple, left, right = offsets(g)
+    assert simple['kind'] == 'call' and simple['name'] == 'pick'
+    assert simple['args'] == [{'kind': 'string', 'value': value}]
+    assert left['args'] == right['args'][::-1]
+    assert left['args'][0]['args'] == simple['args']
+    assert left['args'][1] == {'kind': 'int', 'value': 0}
+    assert not pairs(g, 'cg')
+
+
+@pytest.mark.parametrize('damage', ['swap', 'missing', 'args'])
+def test_offset_invalid_owner(build, damage):
+    g = build(php="$a=$books[pick('a')]; $b=$other[pick('b')];")
+    (_, first), (_, second) = pairs(g, 'member')
+    if damage == 'swap':
+        first['offset_data'] = second['offset_data']
+    elif damage == 'missing':
+        first['offset_data'] = ''
+    else:
+        first['offset_data'] = first['offset_data'].replace('"args"', '"lost"')
+    with pytest.raises(ValueError):
+        semantic_view.php_offset(g, first.index)
+    assert p.graph_build_issue(g)
