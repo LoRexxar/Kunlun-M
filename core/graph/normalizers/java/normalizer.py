@@ -1422,9 +1422,33 @@ class Normalizer:
                 self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
                                extra={"arg_index": idx})
 
-        # selectors (chain)
+        # 逐层接续调用结果。遇到未知选择器时不可跨过它连接后面的下标。
+        indexed = any(type(sel).__name__ == "ArraySelector" for sel in selectors)
         for sel in selectors:
-            self._walk_node(sel, add_node, add_edge, ctx_stack, file_path, 0)
+            kind = type(sel).__name__
+            if kind != "ArraySelector":
+                selected = self._walk_node(sel, add_node, add_edge, ctx_stack, file_path, 0)
+                if indexed:
+                    if kind not in ("MethodInvocation", "MemberReference"):
+                        selected = None
+                    if selected is not None and pos is not None:
+                        self._ast_edge(add_edge, selected, pos, "base")
+                    pos = selected
+                continue
+            index = self._walk_node(sel.index, add_node, add_edge, ctx_stack, file_path, 0)
+            if pos is None or index is None:
+                pos = None
+                continue
+            access = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "[]",
+                "lineno": self._loc(sel)[0] or lineno, "language": self.language,
+                "attrs": {"type": OperatorType.BINARY_OP.value, "operator": "[]",
+                          "raw_type": kind},
+            })
+            self._own_edge(add_edge, ctx_stack, access, depth)
+            self._ast_edge(add_edge, access, pos, "base")
+            self._ast_edge(add_edge, access, index, "index")
+            pos = access
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
         # It runs after DFG builder, enabling receiver type resolution.
