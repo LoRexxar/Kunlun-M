@@ -643,6 +643,23 @@ def _offset_ranges(roots, source):
             if i in ends and tokens[i].lineno == node.lineno}
 
 
+def _offset_base(tokens, key):
+    """从本层右括号回溯，核对原生下标位置后保留容器的全部词法证据。"""
+    while tokens and tokens[0].type == 'LPAREN' and tokens[-1].type == 'RPAREN':
+        tokens = tokens[1:-1]
+    if not tokens or tokens[-1].type != 'RBRACKET':
+        return []
+    depth = 0
+    for i in range(len(tokens) - 1, -1, -1):
+        if tokens[i].type == 'RBRACKET':
+            depth += 1
+        elif tokens[i].type == 'LBRACKET':
+            depth -= 1
+            if depth == 0:
+                return tokens[:i] if tokens[i + 1:-1] == key else []
+    return []
+
+
 def _argument_ranges(tokens):
     """只在本层参数分隔符处分割，字符串中的逗号属于词法单元。"""
     while tokens and tokens[0].type == 'LPAREN' and tokens[-1].type == 'RPAREN':
@@ -682,8 +699,10 @@ def _offset_expr(expr, tokens, source, ranges):
                 for param, part in zip(expr.params, spans)]
         return dict(kind='call', name=expr.name, args=args)
     if isinstance(expr, phpast.ArrayOffset):
-        return dict(kind='offset', base=_offset_expr(expr.node, [], source, ranges),
-                    index=_offset_expr(expr.expr, ranges.get(id(expr), []), source, ranges))
+        key = ranges.get(id(expr), [])
+        base = _offset_base(tokens, key)
+        return dict(kind='offset', base=_offset_expr(expr.node, base, source, ranges),
+                    index=_offset_expr(expr.expr, key, source, ranges))
     if type(expr) is int:
         return dict(kind='int', value=expr)
     if isinstance(expr, str):
