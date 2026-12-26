@@ -1,5 +1,6 @@
 """Python 与 PHP 已声明结构的局部约束。组图和缓存读取使用相同的基数与序号检查。"""
 import ast
+import hashlib
 from collections import defaultdict
 from functools import lru_cache
 import json
@@ -499,6 +500,44 @@ def validate_expression(graph, root):
         _validate(node.get('file_path'), index, node, links, json.loads, 0, graph.vs.__getitem__, claimed)
 
 
+def _valid_offset_expr(expr):
+    if not isinstance(expr, dict):
+        return False
+    kind = expr.get('kind')
+    if kind in ('missing', 'unknown'):
+        return set(expr) == {'kind'}
+    return (kind in ('variable', 'string', 'int') and set(expr) == {'kind', 'value'}
+            and type(expr['value']) is (int if kind == 'int' else str))
+
+
+def read_offset(graph, member):
+    """仅对已绑定的数组成员解码，旧图缺少类型证据时拒绝精确读取。"""
+    vertex = graph.vs[member]
+    node = vertex.attributes()
+    links = [e for e in vertex.in_edges() if e['label'] == 'member']
+    if len(links) != 1 or node.get('language') != 'php' or node.get('type') != 'property':
+        raise ValueError('下标缺少唯一的数组成员关系')
+    edge = links[0]
+    attrs = edge.attributes()
+    owner = graph.vs[edge.source].attributes()
+    field = decode_field(node, 'offset_data')
+    data = field.value if field.exact else None
+    if (owner.get('language') != 'php' or owner.get('file_path') != node.get('file_path')
+            or attrs.get('access_type') != 'array_offset' or not isinstance(data, str)
+            or attrs.get('offset_digest') != hashlib.sha256(data.encode()).hexdigest()):
+        raise ValueError('数组下标证据不完整')
+    for endpoint, key in ((node, 'offset_slot'), (owner, 'offset_owner')):
+        identity = decode_field(endpoint, key)
+        if type(identity.value) is not int or identity != decode_field(attrs, key):
+            raise ValueError('数组下标归属不符')
+    record = json.loads(data)
+    if (not isinstance(record, dict) or set(record) != {'depth', 'index'}
+            or type(record['depth']) is not int or record['depth'] < 0
+            or not _valid_offset_expr(record['index'])):
+        raise ValueError('数组下标表达式不完整')
+    return dict(record['index'], depth=record['depth'], container=edge.source)
+
+
 def stored_errors(graph):
     """重新检查图上实际关系。历史查看不改写任何属性或凭据。"""
     from core.graph.graph_builder import GraphStructureError
@@ -516,6 +555,8 @@ def stored_errors(graph):
     def cached_field(tags, key, raw):
         return decode_field({TYPES: tags, key: raw}, key, decode_types=decode_types)
 
+    versions = graph['build_versions'] if 'build_versions' in graph.attributes() else {}
+    check_offsets = isinstance(versions, dict) and isinstance(versions.get('php'), int) and versions['php'] >= 32
     vertices = graph.vs
     labels = vertices['label']
     paths = vertices['file_path'] if 'file_path' in vertices.attributes() else None
@@ -534,6 +575,15 @@ def stored_errors(graph):
                        for e in vertex.in_edges()):
                 errors.append(GraphStructureError(path, None, dict(target=vertex.index),
                                                   'expression_owner', 'missing_owner').detail)
+        if lang == 'php' and (node.get('offset_data') or node.get('offset_slot') or (
+                check_offsets and node['label'] == 'identifier'
+                and any(e['label'] == 'member' and e.attributes().get('access_type') == 'array_offset'
+                        for e in vertex.in_edges()))):
+            try:
+                read_offset(graph, vertex.index)
+            except ValueError:
+                errors.append(GraphStructureError(path, None, dict(target=vertex.index),
+                                                  'offset_data', 'invalid_offset').detail)
         if lang == 'php' and node['label'] == 'array_item':
             # 某个根若提前校验失败，后续位置尚未登记。用实际入边确认孤立项。
             if vertex.index not in claimed and not any(

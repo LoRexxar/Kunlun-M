@@ -525,3 +525,9 @@ def python_slice(graph, root):
             raise ValueError('切片槽位错位')
         result.append(links[0].target if links else None)
     return tuple(result)
+
+
+def php_offset(graph, member: int) -> dict:
+    """从成员目标读取容器编号、从零开始的层次与下标语法，不推断运行值。"""
+    from core.graph.semantic_contract import read_offset
+    return read_offset(graph, member)

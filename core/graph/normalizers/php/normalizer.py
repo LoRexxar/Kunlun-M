@@ -602,6 +602,64 @@ def _quoted_span(tokens, start, end, source):
     return first.lexpos, source[first.lexpos:stop]
 
 
+def _offset_ranges(roots, source):
+    """按左括号出现顺序配对，先访问容器，再登记本层，最后访问下标。"""
+    from core.php_lexer import new_php_lexer
+
+    offsets = []
+
+    def collect(node):
+        if isinstance(node, list):
+            for child in node:
+                collect(child)
+        elif isinstance(node, phpast.ArrayOffset):
+            collect(node.node)
+            offsets.append(node)
+            collect(node.expr)
+        elif isinstance(node, phpast.Node):
+            fields = ('params', 'nodes') if isinstance(node, phpast.AnonymousClass) else node.fields
+            for field in fields:
+                collect(getattr(node, field))
+
+    if not source or '[' not in source:
+        return {}
+    collect(roots)
+    if not offsets:
+        return {}
+    lexer = new_php_lexer()
+    lexer.input(source)
+    tokens = list(iter(lexer.token, None))
+    starts, stack, ends = [], [], {}
+    for i, tok in enumerate(tokens):
+        if tok.type == 'LBRACKET':
+            stack.append(i)
+            if i and tokens[i - 1].type in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING'):
+                starts.append(i)
+        elif tok.type == 'RBRACKET' and stack:
+            ends[stack.pop()] = i
+    if len(starts) != len(offsets):
+        return {}
+    return {id(node): tokens[i + 1:ends[i]] for node, i in zip(offsets, starts)
+            if i in ends and tokens[i].lineno == node.lineno}
+
+
+def _offset_expr(expr, tokens, source):
+    if expr is None:
+        return dict(kind='missing')
+    if isinstance(expr, phpast.Variable) and isinstance(expr.name, str):
+        return dict(kind='variable', value=expr.name)
+    if type(expr) is int:
+        return dict(kind='int', value=expr)
+    if isinstance(expr, str):
+        span = _quoted_span(tokens, 0, len(tokens), source)
+        if span:
+            try:
+                return dict(kind='string', value=_quoted_literal(span[1]))
+            except ValueError:
+                pass
+    return dict(kind='unknown')
+
+
 def _array_heads(roots, source):
     """先按完整语法树路径对位，再由原生节点身份读取。默认值也占用自己的区间。"""
     from core.php_lexer import new_php_lexer
@@ -838,6 +896,8 @@ class Normalizer:
         self._namespace = ""
         self._function_aliases = {}
         self._imports = iter(_import_kinds(source_content or "") if "use" in (source_content or "").lower() else ())
+        self._offset_ranges = _offset_ranges(ast_nodes, source_content)
+        self._offset_source = source_content
         self._array_heads = _array_heads(ast_nodes, source_content)
         self._array_operands = {}
         self._array_occurrence = 0
@@ -878,6 +938,15 @@ class Normalizer:
             return pos
 
         def _add_edge(edge_dict: dict[str, Any]) -> None:
+            attrs = edge_dict.get('attrs', {})
+            if 'offset_data' in attrs:
+                # 文件内序号不依赖合图后的顶点编号。边同时固定容器、出现位置与下标内容。
+                owner, slot = edge_dict['source'], edge_dict['target']
+                data = attrs.pop('offset_data')
+                nodes[owner]['attrs']['offset_owner'] = owner
+                nodes[slot]['attrs'].update(offset_slot=slot, offset_data=data)
+                attrs.update(offset_owner=owner, offset_slot=slot,
+                             offset_digest=hashlib.sha256(data.encode()).hexdigest())
             edges.append(edge_dict)
 
         # file_node 作为位置 0 加入 nodes 列表（用于 ctx_stack 的 own 边锚点）
@@ -2195,8 +2264,15 @@ class Normalizer:
                         id_type=IdentifierType.PROPERTY, file_path=file_path,
                     )
                     if arr_pos is not None:
+                        base, level = arr, 0
+                        while isinstance(base, phpast.ArrayOffset):
+                            base, level = base.node, level + 1
+                        expr = _offset_expr(idx_expr, self._offset_ranges.get(id(ast_node), []),
+                                            self._offset_source)
+                        data = json.dumps(dict(depth=level, index=expr), separators=(',', ':'))
                         add_edge({"label": EdgeLabel.MEMBER.value, "source": arr_pos, "target": member_pos,
-                                   "attrs": {"access_type": MemberAccessType.ARRAY_OFFSET.value}})
+                                   "attrs": {"access_type": MemberAccessType.ARRAY_OFFSET.value,
+                                             "offset_data": data}})
 
                     # Decide what to return as the expression's value.
                     # For superglobals like $_GET['x'], $_POST['y'] we keep the
