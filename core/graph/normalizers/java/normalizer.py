@@ -153,28 +153,36 @@ class Normalizer:
 
         # 括号外前缀也可能挂在 BinaryOperation 上，且不出现在其打印字段中。
         prefix = getattr(ast_node, "prefix_operators", None)
-        if prefix and node_type in ("MemberReference", "BinaryOperation", "Literal", "MethodInvocation"):
+        postfix = getattr(ast_node, "postfix_operators", None)
+        if (prefix or postfix) and node_type in ("MemberReference", "BinaryOperation", "Literal", "MethodInvocation"):
             from copy import copy
 
             bare = copy(ast_node)
             bare.prefix_operators = []
+            bare.postfix_operators = []
             # 链式调用的接收者可能共享同一份前缀列表，只在最外层消费一次。
             receiver = bare
-            while getattr(getattr(receiver, "qualifier", None), "prefix_operators", None) is prefix:
+            while prefix and getattr(getattr(receiver, "qualifier", None), "prefix_operators", None) is prefix:
                 receiver.qualifier = copy(receiver.qualifier)
                 receiver = receiver.qualifier
                 receiver.prefix_operators = []
             operand = self._walk_node(bare, add_node, add_edge, ctx_stack, file_path, depth)
-            for op in reversed(prefix):
+            operations = [(op, "old") for op in postfix or ()]
+            operations.extend((op, "new") for op in reversed(prefix or ()))
+            for op, version in operations:
+                update = op in ("++", "--")
                 pos = add_node({
                     "label": NodeLabel.OPERATOR.value, "name": op,
                     "lineno": self._loc(ast_node)[0], "language": self.language,
-                    "attrs": {"type": OperatorType.UNARY_OP.value, "operator": op,
-                              "raw_type": node_type},
+                    "attrs": {"type": (OperatorType.AUG_ASSIGN if update else OperatorType.UNARY_OP).value,
+                              "operator": op, "raw_type": node_type,
+                              **({"result_version": version} if update else {})},
                 })
                 self._own_edge(add_edge, ctx_stack, pos, depth)
                 if operand is not None:
                     self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
+                    if update:
+                        self._ast_edge(add_edge, pos, operand, AstRole.LHS.value)
                 operand = pos
             return operand
 
