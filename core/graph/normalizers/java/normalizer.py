@@ -153,7 +153,7 @@ class Normalizer:
 
         # 括号外前缀也可能挂在 BinaryOperation 上，且不出现在其打印字段中。
         prefix = getattr(ast_node, "prefix_operators", None)
-        if prefix and node_type in ("MemberReference", "BinaryOperation", "Literal"):
+        if prefix and node_type in ("MemberReference", "BinaryOperation", "Literal", "MethodInvocation"):
             from copy import copy
 
             bare = copy(ast_node)
