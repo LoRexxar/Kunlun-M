@@ -2049,8 +2049,6 @@ class Normalizer:
             self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
 
         # value → RHS
-        if node.value is None:
-            return pos
         val_pos = self._walk_node(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
@@ -2100,8 +2098,6 @@ class Normalizer:
             self._ast_edge(add_edge, pos, target_pos, AstRole.LHS.value)
 
         # value → RHS
-        if node.value is None:
-            return pos
         val_pos = self._walk_node(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
@@ -2365,24 +2361,10 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        if node.value:
-            # Fix 96c (CVE-2026-29080): tuple returns
-            # (`return filters_translated, []`) hit the generic fallback
-            # which returns None — the return node got NO ast[value]
-            # edge and the caller could never trace the returned
-            # container.  Flatten: every element of a tuple/list return
-            # becomes an ast[value] child (over-approximation: the
-            # caller sees the union of element taints, which is exactly
-            # the container's taint).
-            _vals = [node.value]
-            if isinstance(node.value, (ast.Tuple, ast.List)):
-                _vals = list(node.value.elts) or [node.value]
-            for _v in _vals:
-                val_pos = self._walk_node(
-                    _v, add_node, add_edge, ctx_stack, file_path, 0,
-                )
-                if val_pos is not None:
-                    self._ast_edge(add_edge, pos, val_pos, AstRole.VALUE.value)
+        if node.value is not None:
+            value = self._walk_node(node.value, add_node, add_edge, ctx_stack, file_path, 0)
+            if value is not None:
+                self._ast_edge(add_edge, pos, value, AstRole.VALUE.value)
 
         return pos
 
