@@ -941,6 +941,41 @@ class PublicationTests(TestCase):
         self.assertIsNone(pipeline.graph_build_issue(self.part('python')))
         self.assertIsNone(AstGraphIO(workspace.get_scan_dir(self.pk)).load())
 
+    def scan_book(self, lang, mode='', **options):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from core import scanner
+        rule = SimpleNamespace(status=True, language=lang, svid=1, match_mode=mode)
+        rules = {'Book': SimpleNamespace(Book=lambda: rule)}
+        with patch('rules.tamper._loader.detect_frameworks', return_value=[]), \
+                patch.object(scanner, 'Rule', return_value=Mock(rules=lambda *a, **k: rules)), \
+                patch.object(scanner, '_get_rule_sink_names', return_value=['book']), \
+                patch('core.graph.graph_analyzer.GraphAnalyzer') as analyzer, \
+                patch.object(scanner, 'Running') as capture:
+            analyzer.return_value.find_sinks.return_value = []
+            ok = scanner.scan(self.target, a_sid=self.pk, s_sid='books', files=self.files,
+                              file_count=3, language=[lang], input_digest=self.digest,
+                              parse_context=self.ctx, **options)
+            receipt = capture.return_value.data.call_args.args[0]
+            self.parts.append((lang, receipt, None))
+            return ok, receipt
+
+    def test_registration_failure(self):
+        from web import graph_publication as pub
+        from web.index.models import TaskWriteBatch
+        prior = self.issue('书目')
+        self.restart()
+        with patch.object(pub, 'stage', side_effect=OSError('临时故障')):
+            ok, receipt = self.scan_book('php', auto_yes=True)
+        self.assertFalse(ok)
+        self.assertEqual(receipt['code'], 1002)
+        self.assertFalse(receipt['result']['coverage']['complete'])
+        self.assertEqual(TaskWriteBatch.objects.get(task_id=self.pk, execution_attempt=self.attempt,
+                         producer='scan', batch_key=graph_batch_key('php')).state, 'FAILED')
+        with patch.object(pub, 'stage', side_effect=BatchConflict('变更')), self.assertRaises(BatchConflict):
+            self.scan_book('python', auto_yes=True)
+        self.assertEqual(pub.current(self.pk), prior)
+
     def test_missing(self):
         self.part('php')
         self.finish()
