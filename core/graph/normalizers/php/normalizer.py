@@ -794,7 +794,11 @@ def _array_heads(roots, source):
             continue
         if long and locate(start, 'ARRAY') != begin - 1:
             continue
-        commas = [locate(pos, 'COMMA') for pos in node.array_commas]
+        # 空元组是已核实的无分隔符记录，缺失记录则不能确认本数组的项边界。
+        separators = getattr(node, 'array_commas', None)
+        if not isinstance(separators, tuple):
+            continue
+        commas = [locate(pos, 'COMMA') if type(pos) is int else None for pos in separators]
         # 末尾逗号可能由 possible_comma 单独归约。
         if tokens[stop - 1].type == 'COMMA' and (not commas or commas[-1] != stop - 1):
             stop -= 1
