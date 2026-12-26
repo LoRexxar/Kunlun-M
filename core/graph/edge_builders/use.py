@@ -101,7 +101,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         # next to the function-index section, which is after the loop, and
         # the AttributeError silently skipped the whole builder).
         self._func_fullname_multi: dict[str, list[int]] = {}
-        self._fn_param_count: dict[int, int] = {}
+        self._fn_params: dict[int, list[int]] = defaultdict(list)
 
         # ── 预缓存节点属性 — 避免 15s+ 的 _vattr/graph.vs 开销 ──
         n = graph.vcount()
@@ -166,8 +166,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 # Fix 203e: declared parameter count per function node
                 if (self._vlabel[e.source] == NodeLabel.FUNCTION.value
                         and self._vlabel[e.target] == NodeLabel.PARAMETER.value):
-                    self._fn_param_count[e.source] = \
-                        self._fn_param_count.get(e.source, 0) + 1
+                    self._fn_params[e.source].append(e.target)
             elif elabel == "dfg":
                 self._dfg_to[e.target].append(e.source)
             elif elabel == "use":
@@ -668,13 +667,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 )
 
             if language == "java" and target_vid is not None and op_type != OperatorType.NEW.value:
-                declared = self._func_fullname_multi.get(self._vfullname[target_vid], ())
-                if len(declared) > 1:
+                owner, _, method = self._vfullname[target_vid].rpartition(".")
+                if owner and method == callee_name:
                     arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
-                    matches = [f for f in declared if self._vfile_path[f]
-                               and self._fn_param_count.get(f, 0) == arity]
-                    target_vid = (matches[0] if len(matches) == 1 else
-                                  self._java_exact_overload(graph, vid, matches))
+                    matches = self._java_candidates(owner, method, arity)
+                    if len(matches) > 1:
+                        target_vid = self._java_exact_overload(graph, vid, matches)
+                    elif matches:
+                        target_vid = matches[0]
+                    elif len(self._func_fullname_multi.get(self._vfullname[target_vid], ())) > 1:
+                        target_vid = None
 
             if target_vid is not None:
                 if (vid, target_vid) not in self._use_pairs:
@@ -1932,18 +1934,27 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         return out
 
     def _java_candidates(self, cls, name, arity):
+        # 只有相同的形参类型序列才会被近端声明覆盖，参数名称不参与。
+        visible = []
+        hidden = set()
         for owner in [cls] + self._java_superclass_chain(cls):
-            matches = [f for f in self._func_fullname_multi.get(f"{owner}.{name}", ())
-                       if self._vfile_path[f] and self._fn_param_count.get(f, 0) == arity]
-            if matches:
-                return matches
-        return []
+            local = set()
+            for fn in self._func_fullname_multi.get(f"{owner}.{name}", ()):
+                params = self._fn_params.get(fn, ())
+                if not self._vfile_path[fn] or len(params) != arity:
+                    continue
+                signature = tuple(self._vjava_type[p] for p in params)
+                if signature not in hidden:
+                    visible.append(fn)
+                if all(signature):
+                    local.add(signature)
+            hidden.update(local)
+        return visible
 
     def _java_exact_overload(self, graph, call, candidates):
         """仅用明确的字面量及声明类型消歧，不推测转换或动态类型。"""
         def parameters(fn):
-            return [e.target for e in graph.es.select(_source=fn)
-                    if e['label'] == 'own' and self._vlabel[e.target] == 'parameter']
+            return self._fn_params.get(fn, ())
 
         def argument_type(v):
             name = self._vname[v]
