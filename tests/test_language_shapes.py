@@ -301,3 +301,17 @@ def test_java_field(tmp_path, expr):
     if '(' not in expr:
         assert child(g, value, 'base')['name'] == expr.split('.')[0]
         assert child(g, value, 'right')['name'] == 'price'
+
+
+@pytest.mark.parametrize('name', ['a', 'book.price', 'counts[0]'])
+@pytest.mark.parametrize('value', ['', ' = 3'])
+def test_python_annotation(tmp_path, name, value):
+    g = build(tmp_path, 'python', 'py', f'def pages():\n    {name} = 8\n    {name}: int{value}\n    return {name}')
+    writes = [v for v in g.vs if v['type'] == 'assign']
+    assert len(writes) == 1 + bool(value)
+    assert child(g, writes[-1], 'rhs')['name'] == ('3' if value else '8')
+    read = child(g, g.vs.select(label_eq='return')[0], 'value')
+    target = child(g, writes[-1], 'lhs')
+    assert target['name'] == read['name']
+    if name != 'counts[0]':
+        assert read in targets(g, target, 'dfg')
