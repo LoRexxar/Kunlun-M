@@ -158,6 +158,12 @@ class Normalizer:
 
             bare = copy(ast_node)
             bare.prefix_operators = []
+            # 链式调用的接收者可能共享同一份前缀列表，只在最外层消费一次。
+            receiver = bare
+            while getattr(getattr(receiver, "qualifier", None), "prefix_operators", None) is prefix:
+                receiver.qualifier = copy(receiver.qualifier)
+                receiver = receiver.qualifier
+                receiver.prefix_operators = []
             operand = self._walk_node(bare, add_node, add_edge, ctx_stack, file_path, depth)
             for op in reversed(prefix):
                 pos = add_node({
