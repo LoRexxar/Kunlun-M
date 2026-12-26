@@ -5325,7 +5325,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 return e.target
         if self._language == "java" and self._vraw_type[vid] == "MethodInvocation":
             # 未确定方法时不能把调用名当成声明重新按名字解析。
-            return []
+            return None
         # JS 等语言用 ast[role=callee] 而非 use 边
         callee_vids = self._ast_role_from.get((vid, "callee"), [])
         if callee_vids:
