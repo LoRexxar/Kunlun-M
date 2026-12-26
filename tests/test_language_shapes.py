@@ -475,3 +475,26 @@ def test_java_creator_prefix(tmp_path, sign, item, index):
         assert node['name'] == expr.lstrip('-')
     assert len(g.vs.select(name_eq='-')) == (sign + item + index).count('-')
     assert len(g.vs.select(raw_type_eq='ArrayInitializer')) == 1
+
+
+@pytest.mark.parametrize('catch', ['except', 'except*'])
+@pytest.mark.parametrize('body,handler,tail,want', [
+    ('work()', 'a=3', 'else: pass', {'8', '3'}),
+    ('work()', 'pass', 'else: a=5', {'8', '5'}),
+    ('work()', 'a=6; a=3', 'else: a=5', {'3', '5'}),
+    ('raise ValueError()', 'a=3', 'CATCH TypeError: a=5', {'3'}),
+    ('raise TypeError()', 'a=5', 'CATCH TypeError: a=3', {'3'}),
+    ('work()', 'a=3', '', {'3', '8'}),
+    ('work()', 'a=3', 'finally: a=6; a=5', {'5'}),
+    ('raise other()', 'a=3', 'CATCH TypeError: a=5', {'3', '5'}),
+    ('raise ValueError()', 'a=3', 'CATCH TypeError: a=5 # shadow', {'3', '5'}),
+])
+def test_python_exit_definitions(tmp_path, catch, body, handler, tail, want):
+    params = 'work, ValueError' if 'shadow' in tail else 'work'
+    source = (f'def pages({params}):\n    a=8\n    try: {body}\n    {catch} ValueError: {handler}\n'
+              f'    {tail.replace("CATCH", catch)}\n    return a')
+    g = build(tmp_path, 'python', 'py', source)
+    ret = child(g, g.vs.select(label_eq='return')[0], 'value')
+    actual = [child(g, v, 'rhs')['name'] for v in g.vs if v['type'] == 'assign'
+              and ret in targets(g, child(g, v, 'lhs'), 'dfg')]
+    assert sorted(actual) == sorted(want)
