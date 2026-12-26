@@ -1998,6 +1998,7 @@ class PublicationTests(TestCase):
         self.assertEqual(register_graph_input(self.pk, self.task.project_id, self.ctx, self.files)[1], digest)
 
     def test_manifest_text_selection(self):
+        import json
         from web import graph_publication as pub
         from web.index.models import TaskInputManifest
 
