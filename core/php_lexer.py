@@ -30,7 +30,10 @@ def quoted_literal(token):
     quote = token[0]
     if quote not in ("'", '"') or len(token) < 2 or token[-1] != quote:
         raise ValueError
-    text = token[1:-1]
+    return _text_bytes(token[1:-1], quote).decode('utf8')
+
+
+def _text_bytes(text, quote):
     result = bytearray()
     escapes = {'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', 'e': '\x1b', 'f': '\f', '$': '$'}
     i = 0
@@ -68,15 +71,30 @@ def quoted_literal(token):
             i += len(digits[0])
         else:
             result.extend(('\\' + ch).encode())
-    return result.decode('utf8')
+    return bytes(result)
 
 
-def _double_quoted(raw):
+def _double_text(parts, reduce):
+    """只接管双引号内的原始文本，保留插值表达式的拼接顺序和位置。"""
+    from phply.phpast import BinaryOp
+
+    if not getattr(parts.slice[2], 'double_text', False):
+        return reduce(parts)
     try:
-        return quoted_literal(raw)
-    except UnicodeDecodeError as exc:
-        # PHP 允许任意字节。保留字节本身，图上不据此推断 Unicode 字符。
-        return exc.object
+        raw = _text_bytes(parts[2], '"')
+    except (ValueError, OverflowError):
+        # 无效码位不能落入第三方的宽松转义归约。
+        parts.lexer.invalid_escape_line = parts.lineno(2)
+        parts[0] = ''
+        return
+    try:
+        value = raw.decode('utf8')
+    except UnicodeDecodeError:
+        value = raw
+    if len(parts) == 4 or parts[1] == '':
+        parts[0] = value
+    else:
+        parts[0] = BinaryOp('.', parts[1], value, lineno=parts.lineno(2))
 
 
 def binary_prefix(prefix, quote):
@@ -109,17 +127,10 @@ def bind_literals(parser, stream, source):
             local.callable = reduce_parentheses
             parser.productions[i] = local
             continue
-        if rule.str == 'scalar -> QUOTE encaps_list QUOTE':
-            def reduce_string(parts, reduce=rule.callable):
-                span = stream.literal_spans.get(parts.lexpos(1))
-                if span and isinstance(parts[2], str):
-                    # 从引号原文解码，不能再次解释第三方归约后的转义值。
-                    parts[0] = _double_quoted(source[slice(*span)])
-                    return
-                reduce(parts)
-
+        if rule.str in ('encaps_list -> encaps_list ENCAPSED_AND_WHITESPACE',
+                         'static_scalar -> QUOTE ENCAPSED_AND_WHITESPACE QUOTE'):
             local = copy(rule)
-            local.callable = reduce_string
+            local.callable = lambda parts, reduce=rule.callable: _double_text(parts, reduce)
             parser.productions[i] = local
             continue
         assignment = rule.str == 'expr -> variable EQUALS expr'
@@ -167,6 +178,14 @@ def group_literal_offsets(stream):
                 depth = len(stream.lexer.lexstatestack)
                 token = read()
                 while token is not None:
+                    if token.type == 'ENCAPSED_AND_WHITESPACE' and stream.current_state() == 'quoted':
+                        # 同一连续文本需先合并原始字节，不能分段解码多字节字符。
+                        last = literal[-1]
+                        if getattr(last, 'double_text', False) and last.lexpos + len(last.value) == token.lexpos:
+                            last.value += token.value
+                            token = read()
+                            continue
+                        token.double_text = True
                     literal.append(token)
                     if token.type == 'QUOTE' and len(stream.lexer.lexstatestack) < depth:
                         break

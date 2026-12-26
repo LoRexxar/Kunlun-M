@@ -505,6 +505,10 @@ class ParseContext:
                     from core.php_lexer import bind_nullsafe
                     bind_nullsafe(parser)
                 parsed = parser.parse(text, debug=False, lexer=stream, tracking=True)
+                if hasattr(stream, 'invalid_escape_line'):
+                    error = SyntaxError('双引号字符串含无效转义')
+                    error.lineno = stream.invalid_escape_line
+                    raise error
                 if hasattr(stream, 'invalid_literal_line'):
                     error = SyntaxError('字符串字面量前缺少运算符')
                     error.lineno = stream.invalid_literal_line
