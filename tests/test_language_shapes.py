@@ -223,3 +223,36 @@ def test_java_suffix(tmp_path, expr):
             if e['label'] == 'ast' and e['role'] == 'arg'] == ['a', 'b']
     assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'cg'
             and g.vs[e.source]['name'] == 'pages'] == ['pick']
+
+
+@pytest.mark.parametrize('expr', ['Book.pick(a,b)', '-Book.pick(a,b)', 'Book.pick(-a,b)',
+                                  '-Book.pick(a,b)[0]', 'Book.pick(a,b)[-a]', '-(Book.pick(a,b)[1])'])
+def test_kotlin_suffix(tmp_path, expr):
+    indexed = '[' in expr
+    kind, body = ('IntArray', 'intArrayOf(x,y)') if indexed else ('Int', 'x')
+    code = (f'object Book {{fun pick(x:Int,y:Int):{kind} {{return {body}}};}}\n'
+            f'fun pages(a:Int,b:Int):Int {{return {expr}}}')
+    g = build(tmp_path, 'kotlin', 'kt', code)
+    ret = [v for v in g.vs if v['label'] == 'return'][-1]
+    value = child(g, ret, 'value')
+    assert sum(v['type'] == 'unary_op' for v in g.vs) == expr.count('-')
+    if expr.startswith('-'):
+        assert value['name'] == '-'
+        value = child(g, value, 'operand')
+    if indexed:
+        ix = child(g, value, 'index')
+        if '[-a]' in expr:
+            assert ix['name'] == '-' and child(g, ix, 'operand')['name'] == 'a'
+        else:
+            assert ix['name'] == expr.split('[')[1][0]
+        value = child(g, value, 'base')
+    assert value['name'] == 'Book.pick' and child(g, value, 'callee')['name'] == 'pick'
+    a, b = [g.vs[e.target] for e in g.es.select(_source=value.index)
+            if e['label'] == 'ast' and e['role'] == 'arg']
+    if '(-a' in expr:
+        assert a['name'] == '-'
+        a = child(g, a, 'operand')
+    assert (a['name'], b['name']) == ('a', 'b')
+    assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'cg'
+            and g.vs[e.source]['name'] == 'pages'] == ['pick']
+    assert not any(v['name'] == '-' and v['label'] == 'function' for v in g.vs)
