@@ -584,6 +584,24 @@ def _formatted_display(expr):
             return note
 
 
+def _quoted_span(tokens, start, end, source):
+    """只接受一个引号字面量及包围它的成对括号。词法器已跳过外部注释。"""
+    while end - start >= 2 and tokens[start].type == 'LPAREN' and tokens[end - 1].type == 'RPAREN':
+        start += 1
+        end -= 1
+    if start >= end:
+        return None
+    first, last = tokens[start], tokens[end - 1]
+    if end == start + 1 and first.type == 'CONSTANT_ENCAPSED_STRING':
+        stop = first.lexpos + len(first.value)
+    elif (end - start >= 2 and first.type == last.type == 'QUOTE'
+          and all(tokens[i].type == 'ENCAPSED_AND_WHITESPACE' for i in range(start + 1, end - 1))):
+        stop = last.lexpos + 1
+    else:
+        return None
+    return first.lexpos, source[first.lexpos:stop]
+
+
 def _array_heads(roots, source):
     """先按完整语法树路径对位，再由原生节点身份读取。默认值也占用自己的区间。"""
     from core.php_lexer import new_php_lexer
@@ -626,23 +644,27 @@ def _array_heads(roots, source):
     occurrences = defaultdict(int)
     previous = None
     previous_line = None
+    tokens = []
     for token in iter(stream.token, None):
         kind = token.type
+        current = len(tokens)
+        tokens.append(token)
         if frames and frames[-1] is not None:
             heads = lexical[frames[-1]][1]
-            if kind in ('COMMA', 'RBRACKET', 'RPAREN'):
-                if heads[-1] and heads[-1][4] is not None:
-                    heads[-1][5] = source[heads[-1][4]:token.lexpos].rstrip()
+            head = heads[-1]
+            if kind in ('COMMA', 'RBRACKET', 'RPAREN', 'DOUBLE_ARROW'):
+                if head:
+                    span = _quoted_span(tokens, head[4], current, source)
+                    if kind == 'DOUBLE_ARROW':
+                        if span:
+                            head[2:4] = span
+                        head[4] = current + 1
+                    else:
+                        head[4:6] = span or (None, None)
                 if kind == 'COMMA':
                     heads.append(None)
-            elif heads[-1] is None:
-                heads[-1] = [token.lineno, kind, token.lexpos, None, token.lexpos, None]
-            elif kind == 'DOUBLE_ARROW':
-                if heads[-1][1] in ('QUOTE', 'CONSTANT_ENCAPSED_STRING'):
-                    heads[-1][3] = source[heads[-1][2]:token.lexpos].rstrip()
-                heads[-1][4] = None
-            elif heads[-1][4] is None:
-                heads[-1][4] = token.lexpos
+            elif head is None:
+                heads[-1] = [token.lineno, kind, token.lexpos, None, current, None]
         if kind in ('LBRACKET', 'LPAREN', 'LBRACE'):
             if (kind == 'LPAREN' and previous == 'ARRAY') or (
                     kind == 'LBRACKET' and previous not in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING')):
