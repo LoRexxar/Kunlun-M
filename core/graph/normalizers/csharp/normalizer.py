@@ -714,14 +714,12 @@ class Normalizer:
                        ctx_stack, file_path, depth, func_type) -> int:
         lineno = self._lineno(node)
 
-        # Extract function name
-        name_node = self._find_child_by_type(node, "identifier")
+        name_node = node.child_by_field_name("name") or self._find_child_by_type(node, "identifier")
         name = self._text(name_node) if name_node else "<function>"
-
-        # For constructor, name comes from identifier
-        if func_type == FunctionType.CONSTRUCTOR:
-            name_node = self._find_child_by_type(node, "identifier")
-            name = self._text(name_node) if name_node else "<constructor>"
+        param_list = self._find_child_by_type(node, "parameter_list")
+        params = self._parameters(param_list)
+        returns = self._text(node.child_by_field_name("returns"))
+        args = ", ".join(f"{kind} {arg}".strip() for _, arg, kind in params)
 
         pos = add_node({
             "label": NodeLabel.FUNCTION.value,
@@ -730,21 +728,18 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": func_type.value,
+                "signature": f"{returns} {name}({args})".strip(),
                 "raw_type": node.type,
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk parameters
-        param_list = self._find_child_by_type(node, "parameter_list")
-        if param_list:
-            self._walk_parameter_list(param_list, add_node, add_edge, ctx_stack,
-                                       file_path, 0)
+        ctx_stack.append((pos, NodeLabel.FUNCTION.value))
+        self._emit_parameters(params, add_node, add_edge, ctx_stack)
 
         # Walk body
         body = self._find_child_by_type(node, "block", "arrow_expression_clause")
         if body:
-            ctx_stack.append((pos, NodeLabel.FUNCTION.value))
             if body.type == "block":
                 self._walk_block(body, add_node, add_edge, ctx_stack, file_path, 0)
             else:
@@ -756,7 +751,7 @@ class Normalizer:
                                                   ctx_stack, file_path, 0)
                     if child_pos is not None:
                         self._ast_edge(add_edge, pos, child_pos, AstRole.VALUE.value)
-            ctx_stack.pop()
+        ctx_stack.pop()
 
         return pos
 
@@ -766,25 +761,25 @@ class Normalizer:
 
     def _walk_parameter_list(self, node, add_node, add_edge,
                               ctx_stack, file_path, depth) -> int | None:
+        return self._emit_parameters(self._parameters(node), add_node, add_edge, ctx_stack)
+
+    def _parameters(self, node):
+        return [(child, self._text(child.child_by_field_name("name")) or "<param>",
+                 self._text(child.child_by_field_name("type")))
+                for child in node.children if child.type == "parameter"] if node else []
+
+    def _emit_parameters(self, params, add_node, add_edge, ctx_stack):
         last_pos = None
-        for idx, child in enumerate(node.children):
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type == "parameter":
-                p_name = self._find_child_by_type(child, "identifier")
-                name = self._text(p_name) if p_name else "<param>"
-                p_pos = add_node({
-                    "label": NodeLabel.PARAMETER.value,
-                    "name": name,
-                    "lineno": self._lineno(child),
-                    "language": self.language,
-                    "attrs": {
-                        "type": IdentifierType.VARIABLE.value,
-                        "raw_type": "parameter",
-                    },
-                })
-                self._own_edge(add_edge, ctx_stack, p_pos, idx)
-                last_pos = p_pos
+        for idx, (child, name, kind) in enumerate(params):
+            last_pos = add_node({
+                "label": NodeLabel.PARAMETER.value,
+                "name": name,
+                "lineno": self._lineno(child),
+                "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value,
+                          "raw_type": "parameter", "csharp_type": kind},
+            })
+            self._own_edge(add_edge, ctx_stack, last_pos, idx)
         return last_pos
 
     # ===================================================================
