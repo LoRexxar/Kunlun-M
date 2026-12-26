@@ -419,3 +419,13 @@ def test_python_exits(tmp_path, catch, body, exit_kind, expected):
     branch, = [v for v in g.vs if v['type'] == 'try']
     assert branch['raw_type'] == ('TryStar' if '*' in catch else 'Try')
     assert sorted(v['type'] for v in targets(g, branch, 'own') if v['label'] == 'branch') == ['catch', exit_kind]
+
+
+@pytest.mark.parametrize('call', ['b.pick("1")', 'Book.pick("1")', 'pick(-1)', 'pick(1, 2)'])
+def test_java_typed_overload(tmp_path, call):
+    g = build(tmp_path, 'java', 'java', 'class Book {static int pick(int a){return 8;}'
+              'static int pick(String a){return 3;} int pages(Book b){return ' + call + ';}}')
+    ret = g.vs.select(label_eq='return')[-1]
+    actual = targets(g, child(g, ret, 'value'), 'use')
+    expected = [] if ',' in call else ['int pick(String a)' if '"' in call else 'int pick(int a)']
+    assert [v['signature'] for v in actual] == expected
