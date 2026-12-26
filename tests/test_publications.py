@@ -1997,6 +1997,79 @@ class PublicationTests(TestCase):
             register_graph_input(self.pk, self.task.project_id, context, self.files)
         self.assertEqual(register_graph_input(self.pk, self.task.project_id, self.ctx, self.files)[1], digest)
 
+    def test_stream_history(self):
+        from django.db import connection
+        from django.db.backends.utils import CursorWrapper
+        from django.test.utils import CaptureQueriesContext
+        from web import graph_publication as pub
+
+        first = latest = self.issue()
+        for _ in range(9):
+            self.restart()
+            for lang in ('php', 'python'):
+                self.assertTrue(self.scan_book(lang, auto_yes=True)[0])
+            self.finish()
+            self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            latest = pub.current(self.pk)
+
+        batches = []
+        live = peak = 0
+
+        class Document:
+            def __init__(self, value):
+                nonlocal live, peak
+                live += 1
+                peak = max(peak, live)
+
+            def __del__(self):
+                nonlocal live
+                live -= 1
+
+        class Text(Document, str):
+            pass
+
+        class Binary(Document, bytes):
+            pass
+
+        def fetch(cursor, size):
+            rows = cursor.cursor.fetchmany(size)
+            batches.append(len(rows))
+            return [tuple((Text if isinstance(v, str) else Binary)(v)
+                          if isinstance(v, (str, bytes)) and len(v) > 1024 else v
+                          for v in row) for row in rows]
+
+        with patch.object(CursorWrapper, 'fetchmany', fetch, create=True), CaptureQueriesContext(connection) as sql:
+            graph, info = pub.cached(self.ctx, 'php', self.digest)
+        self.assertEqual(len(sql), 1)
+        self.assertEqual(info['publication'], latest.pk)
+        self.assertEqual(info['ref']['source_manifest'], first.manifest_id)
+        self.assertTrue(peak and batches)
+        self.assertLessEqual(max(batches), 3)
+        self.assertLessEqual(peak, 7)
+
+    def test_intermediate_fallback(self):
+        from web import graph_publication as pub
+        from web.index.models import TaskPublication
+        original = self.issue()
+        self.restart()
+        middle = self.issue()
+        self.restart()
+        # 用实际发布构造时间交错的历史，最新版本引用最早的原件。
+        TaskPublication.objects.filter(pk=middle.pk).update(created_at=original.created_at)
+        TaskPublication.objects.filter(pk=original.pk).update(created_at=middle.created_at)
+        for lang in ('php', 'python'):
+            self.assertTrue(self.scan_book(lang, auto_yes=True)[0])
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        latest = pub.current(self.pk)
+        for item in (middle, original):
+            TaskPublication.objects.filter(pk=item.pk).update(created_at=item.created_at)
+        ref = pub.index(latest)['parts']['php']
+        self.assertEqual(ref['parent'], original.pk)
+        Path(AstGraphIO(ref['path']).meta_path).write_text('[]')
+        self.assertEqual(pub.cached(self.ctx, 'php', self.digest)[1]['publication'], middle.pk)
+        self.assertEqual(pub.cached(self.ctx, 'python', self.digest)[1]['publication'], latest.pk)
+
     def test_history_query(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
