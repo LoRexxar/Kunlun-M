@@ -36,3 +36,17 @@ def bind_nullsafe(parser):
             rule = parser.productions[-action]
             if rule.name == 'expr' and rule.str.endswith(' EQUALS expr'):
                 parser.action[state] = {**row, token: shift, 'OBJECT_OPERATOR': ordinary}
+
+
+def preserve_short_ternary(parser):
+    """解析器会将条件复制到省略的真分支，按产生式还原缺席。"""
+    from copy import copy
+    parser.productions = list(parser.productions)
+    for i, rule in enumerate(parser.productions):
+        if " QUESTION COLON " in rule.str:
+            def reduce_short(parts, reduce=rule.callable):
+                reduce(parts)
+                parts[0].iftrue = None
+            local = copy(rule)
+            local.callable = reduce_short
+            parser.productions[i] = local

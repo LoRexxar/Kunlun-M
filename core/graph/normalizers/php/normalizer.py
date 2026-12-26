@@ -1060,7 +1060,7 @@ class Normalizer:
         # ArrowFunction: expr instead of nodes
         if node_type_name == "ArrowFunction":
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
 
         ctx_stack.pop()
@@ -1099,7 +1099,8 @@ class Normalizer:
 
         attrs: dict[str, Any] = {
             "type_hint": str(type_hint) if type_hint else "",
-            "default_value": repr(default)[:80] if default else "",
+            "default_value": repr(default)[:80] if default is not None else "",
+            "default_kind": _literal(default)[0] if default is not None else "missing",
         }
         if is_ref:
             attrs["is_reference"] = True
@@ -1145,7 +1146,7 @@ class Normalizer:
 
             # Extract name from expr
             name = ""
-            if expr:
+            if expr is not None:
                 if isinstance(expr, phpast.Constant):
                     name = expr.name
                 elif isinstance(expr, phpast.Variable):
@@ -1247,28 +1248,28 @@ class Normalizer:
         condition = ""
         if node_type_name == "If":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "ElseIf":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "TernaryOp":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "While":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "Switch":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "Case":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "Match":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
         elif node_type_name == "Foreach":
             expr = getattr(node, "expr", None)
-            condition = self._expr_text(expr) if expr else ""
+            condition = self._expr_text(expr) if expr is not None else ""
 
         # Get current function name from context
         func_name = ""
@@ -1306,7 +1307,7 @@ class Normalizer:
         }
         if node_type_name in _COND_EXPR_NODES:
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 cond_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if cond_pos is not None:
                     add_edge({
@@ -1425,7 +1426,7 @@ class Normalizer:
         if node_type_name == "TernaryOp":
             for branch_attr, role_name in [("iftrue", "iftrue"), ("iffalse", "iffalse")]:
                 branch_val = getattr(node, branch_attr, None)
-                if branch_val:
+                if branch_val is not None:
                     # 先创建节点（获取 pos），再加 ast 边到 branch
                     if isinstance(branch_val, (str, int, float)):
                         val_pos = add_node({
@@ -1726,7 +1727,7 @@ class Normalizer:
         elif node_type_name == "AssignOp":
             left = getattr(node, "left", None)
             right = getattr(node, "right", None)
-            if left:
+            if left is not None:
                 l_pos = self._walk_node(left, add_node, add_edge, ctx_stack, file_path, 0)
                 if l_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": l_pos,
@@ -1749,7 +1750,7 @@ class Normalizer:
             is_concat = getattr(node, "op", "") == "."
             l_pos = None
             r_pos = None
-            if left:
+            if left is not None:
                 l_pos = self._walk_node(left, add_node, add_edge, ctx_stack, file_path, 0)
                 if l_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": l_pos,
@@ -1765,7 +1766,7 @@ class Normalizer:
                     })
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": l_pos,
                                "attrs": {"role": AstRole.LEFT.value}})
-            if right:
+            if right is not None:
                 r_pos = self._walk_node(right, add_node, add_edge, ctx_stack, file_path, 0)
                 if r_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": r_pos,
@@ -1794,7 +1795,7 @@ class Normalizer:
 
         elif node_type_name in ("UnaryOp",):
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1802,7 +1803,7 @@ class Normalizer:
 
         elif node_type_name in ("PostIncDecOp", "PreIncDecOp"):
             expr = getattr(node, "node", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1823,7 +1824,7 @@ class Normalizer:
 
         elif node_type_name == "Cast":
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1831,7 +1832,7 @@ class Normalizer:
 
         elif node_type_name in ("Throw",):
             expr = getattr(node, "node", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1839,7 +1840,7 @@ class Normalizer:
 
         elif node_type_name == "Silence":
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1884,7 +1885,7 @@ class Normalizer:
         elif node_type_name == "Empty":
             # Empty.expr is a single variable (not a list)
             expr = getattr(node, "expr", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1898,7 +1899,7 @@ class Normalizer:
                 if l_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": l_pos,
                                "attrs": {"role": AstRole.LHS.value, "arg_index": idx}})
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -1906,7 +1907,7 @@ class Normalizer:
 
         elif node_type_name == "Yield":
             expr = getattr(node, "node", None)
-            if expr:
+            if expr is not None:
                 e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
@@ -2032,7 +2033,7 @@ class Normalizer:
                        "attrs": {"index": depth}})
 
         expr = getattr(node, "node", None)
-        if expr:
+        if expr is not None:
             e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
             if e_pos is not None:
                 add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,

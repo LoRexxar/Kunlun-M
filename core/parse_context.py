@@ -488,6 +488,9 @@ class ParseContext:
                 tree = ast.parse(source.raw, filename=path, feature_version=config.feature_version)
             else:
                 parser = pre.make_parser()
+                if '?' in text:
+                    from core.php_lexer import preserve_short_ternary
+                    preserve_short_ternary(parser)
                 if '?->' in text:
                     from core.php_lexer import bind_nullsafe
                     bind_nullsafe(parser)
