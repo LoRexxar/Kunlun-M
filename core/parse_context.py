@@ -488,16 +488,18 @@ class ParseContext:
                 tree = ast.parse(source.raw, filename=path, feature_version=config.feature_version)
             else:
                 parser = pre.make_parser()
+                stream = pre.new_php_lexer()
                 if '[' in text:
-                    from core.php_lexer import bind_array_offsets
+                    from core.php_lexer import bind_array_offsets, group_literal_offsets
                     bind_array_offsets(parser)
+                    group_literal_offsets(stream)
                 if '?' in text:
                     from core.php_lexer import preserve_short_ternary
                     preserve_short_ternary(parser)
                 if '?->' in text:
                     from core.php_lexer import bind_nullsafe
                     bind_nullsafe(parser)
-                tree = parser.parse(text, debug=False, lexer=pre.new_php_lexer(), tracking=True)
+                tree = parser.parse(text, debug=False, lexer=stream, tracking=True)
         except Exception as exc:
             if retry:
                 status = 'assertion_error' if isinstance(exc, AssertionError) else 'syntax_error_after_repair'

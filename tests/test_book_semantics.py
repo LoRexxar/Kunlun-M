@@ -495,7 +495,7 @@ def test_literal_offset_positions(build, tmp_path, literal, value):
     graph = build(php=source)
     path = tmp_path / 'php.php'
     raw = path.read_bytes()
-    text = '<?php ' + source
+    text = raw.decode('utf8')
     direct = p._parse_source(str(path), 'php')
     offset = direct[0].expr
     assert offset.node == value and offset.expr == 0

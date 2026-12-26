@@ -21,6 +21,50 @@ def new_php_lexer():
     return stream
 
 
+def group_literal_offsets(stream):
+    """只给静态引号串的直接下标补语法分组，不改原文或原词法单元。"""
+    from copy import copy
+
+    read = stream.token
+
+    def tokens():
+        token = read()
+        while token is not None:
+            if token.type == 'CONSTANT_ENCAPSED_STRING':
+                literal = [token]
+                token = read()
+            elif token.type == 'QUOTE' and stream.current_state() == 'quoted':
+                literal = [token]
+                token = read()
+                while token is not None and token.type == 'ENCAPSED_AND_WHITESPACE':
+                    literal.append(token)
+                    token = read()
+                if token is None or token.type != 'QUOTE':
+                    # 插值或缺少结束引号，仍交给原语法处理。
+                    yield from literal
+                    continue
+                literal.append(token)
+                token = read()
+            else:
+                yield token
+                token = read()
+                continue
+
+            if token is None or token.type != 'LBRACKET':
+                yield from literal
+                continue
+            left, right = copy(literal[0]), copy(literal[-1])
+            left.type, left.value = 'LPAREN', '('
+            right.type, right.value = 'RPAREN', ')'
+            right.lexpos += len(literal[-1].value)
+            yield left
+            yield from literal
+            yield right
+
+    grouped = tokens()
+    stream.token = lambda: next(grouped, None)
+
+
 def bind_nullsafe(parser):
     """赋值和拼接右端优先读成员，右括号仍按原语法归约。"""
     token = 'NULLSAFE_OBJECT_OPERATOR'

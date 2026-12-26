@@ -627,6 +627,29 @@ def _offset_tokens(node, ranges):
     return tokens[bounds[0]:bounds[1]] if bounds else []
 
 
+def _literal_container(node, ranges, source):
+    """从下标左括号向前核对同一原文中可选分组包裹的单个引号串。"""
+    tokens, spans = ranges
+    bounds = spans.get(getattr(node, 'offset_span', None))
+    if not bounds:
+        return None
+    end = bounds[0] - 1
+    while end and tokens[end - 1].type == 'RPAREN':
+        end -= 1
+    if not end:
+        return None
+    start = end - 1
+    if tokens[start].type == 'QUOTE':
+        start -= 1
+        while start >= 0 and tokens[start].type == 'ENCAPSED_AND_WHITESPACE':
+            start -= 1
+    if start < 0:
+        return None
+    span = _quoted_span(tokens, start, end, source)
+    if span:
+        return tokens[start].lineno, span[0], span[1]
+
+
 def _offset_base(tokens, key):
     """从本层右括号回溯，核对原生下标位置后保留容器的全部词法证据。"""
     while tokens and tokens[0].type == 'LPAREN' and tokens[-1].type == 'RPAREN':
@@ -687,6 +710,8 @@ def _offset_expr(expr, tokens, source, ranges):
         base = _offset_base(tokens, key)
         return dict(kind='offset', base=_offset_expr(expr.node, base, source, ranges),
                     index=_offset_expr(expr.expr, key, source, ranges))
+    if isinstance(expr, phpast.UnaryOp) and expr.op == '-' and type(expr.expr) is int:
+        return dict(kind='int', value=-expr.expr)
     if type(expr) is int:
         return dict(kind='int', value=expr)
     if isinstance(expr, str):
@@ -2294,7 +2319,23 @@ class Normalizer:
                 arr = getattr(ast_node, "node", None)
                 idx_expr = getattr(ast_node, "expr", None)
                 if arr:
-                    arr_pos = self._walk_node(arr, add_node, add_edge, ctx_stack, file_path, 0)
+                    literal = (_literal_container(ast_node, self._offset_ranges, self._offset_source)
+                               if isinstance(arr, str) else None)
+                    if literal:
+                        line, start, raw = literal
+                        try:
+                            value = _quoted_literal(raw)
+                            attrs = _php_value(value)
+                        except ValueError:
+                            value = arr
+                            attrs = {'php_kind': 'unknown'}
+                        arr_pos = add_node({
+                            'label': NodeLabel.CONST.value, 'name': repr(value), 'lineno': line,
+                            'language': self.language,
+                            'attrs': dict(attrs, type=ConstType.STRING.value, literal_start=start, literal_raw=raw),
+                        })
+                    else:
+                        arr_pos = self._walk_node(arr, add_node, add_edge, ctx_stack, file_path, 0)
                     # The index expression becomes the member
                     idx_name = (str(idx_expr) if type(idx_expr) is int else
                                 self._expr_text(idx_expr) if idx_expr is not None else "?")
