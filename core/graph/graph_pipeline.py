@@ -44,7 +44,7 @@ _GRAPH_BUILD_VERSIONS = {
     "python": 33,  # 下标和格式片段的槽位归属
     "go": 2,
     "c": 2,
-    "cpp": 1,
+    "cpp": 2,
     "ruby": 1,
     "rust": 1,
     "csharp": 2,
