@@ -289,3 +289,15 @@ def test_java_overload(tmp_path, reverse, receiver, arg, kind):
     for node, label in [(call, 'use'), (pages, 'cg')]:
         assert [x['signature'] for x in targets(g, node, label) if x['name'] == 'pick'] == (
             [f'int pick({kind} a)'] if kind else [])
+
+
+@pytest.mark.parametrize('expr', ['this.price', 'b.price', 'this.price()', 'b.price()'])
+def test_java_field(tmp_path, expr):
+    g = build(tmp_path, 'java', 'java', 'class Book {int price=8;int price(){return 3;}'
+              'int pages(){Book b=this;return ' + expr + ';}}')
+    ret = [v for v in g.vs if v['label'] == 'return'][-1]
+    value = child(g, ret, 'value')
+    assert [x['name'] for x in targets(g, value, 'use')] == (['price'] if '(' in expr else [])
+    if '(' not in expr:
+        assert child(g, value, 'base')['name'] == expr.split('.')[0]
+        assert child(g, value, 'right')['name'] == 'price'
