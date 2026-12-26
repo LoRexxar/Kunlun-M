@@ -120,3 +120,25 @@ def test_ruby_sign(tmp_path, expr, prefix):
         assert value['raw_type'] == 'element_reference' and value['name'] == 'shelf[1]'
     else:
         assert value['name'] == expr
+
+
+@pytest.mark.parametrize('expr', ['a', '3', '(a + b)', 'shelf[1]'])
+@pytest.mark.parametrize('prefix', ['', '-'])
+def test_kotlin_sign(tmp_path, expr, prefix):
+    code = f'fun pages(a:Int,b:Int,shelf:IntArray):Int {{return {prefix}{expr}}}'
+    g = build(tmp_path, 'kotlin', 'kt', code)
+    ret, = [v for v in g.vs if v['label'] == 'return']
+    value = child(g, ret, 'value')
+    assert sum(v['type'] == 'unary_op' for v in g.vs) == bool(prefix)
+    if prefix:
+        assert value['type'] == 'unary_op' and value['operator'] == '-'
+        value = child(g, value, 'operand')
+    if expr.startswith('('):
+        assert value['type'] == 'binary_op'
+        assert [g.vs[e.target]['name'] for e in g.es.select(_source=value.index)
+                if e['label'] == 'ast'] == ['a', 'b']
+    elif expr == 'shelf[1]':
+        assert child(g, value, 'base')['name'] == 'shelf'
+        assert child(g, value, 'index')['name'] == '1'
+    else:
+        assert value['name'] == expr
