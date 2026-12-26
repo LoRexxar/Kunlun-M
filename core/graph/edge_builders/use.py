@@ -2009,7 +2009,26 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                  "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
         numbers = {"java.lang." + boxed[k] for k in ("int", "long", "float", "double", "byte", "short")}
 
-        def score(fn, expand):
+        wrappers = {k: "java.lang." + v for k, v in boxed.items()}
+        unbox = {v: k for k, v in wrappers.items()}
+        numeric = ("byte", "short", "int", "long", "float", "double")
+
+        def strict(src, dst):
+            if not src or not dst:
+                return False
+            if src == dst:
+                return True
+            if src == "char":
+                return dst in numeric[2:]
+            if src in numeric:
+                return dst in numeric[numeric.index(src) + 1:]
+            if src in boxed or dst in boxed:
+                return False
+            if dst == "java.lang.Object" or (dst == "java.lang.Number" and src in numbers):
+                return True
+            return dst in self._java_superclass_chain(src)
+
+        def applicable(fn, loose, expand):
             params = [self._vjava_type[p] for p in parameters(fn)]
             if expand:
                 if fn not in self._java_varargs:
@@ -2024,31 +2043,43 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if self._cls_extends.get(caller) == owner:
                 names = self._java_bounds.get(self._java_classes.get(owner), {})
                 substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
-            rank = 0
             inferred = {}
+            types = []
             for arg, formal in zip(args, params):
                 actual = self._java_type_key(arg)
-                if arg in boxed and formal != arg:
-                    actual = "java.lang." + boxed[arg]
-                    rank = max(rank, 2)
                 if formal in bounds:
+                    if actual in wrappers:
+                        if not loose:
+                            return None
+                        actual = wrappers[actual]
                     if inferred.setdefault(formal, actual) != actual:
                         return None
-                    for constraint in bounds[formal]:
-                        limit = self._java_type_key(constraint)
-                        if limit not in (actual, "java.lang.Object") and not (
-                                limit == "java.lang.Number" and actual in numbers):
+                    if not all(strict(actual, self._java_type_key(limit)) for limit in bounds[formal]):
+                        return None
+                    target = actual
+                else:
+                    target = self._java_type_key(substitutions.get(formal, formal))
+                    if not strict(actual, target):
+                        converted = wrappers.get(actual) or unbox.get(actual)
+                        if not loose or not strict(converted, target):
                             return None
-                    rank = max(rank, 1)
-                elif actual != self._java_type_key(substitutions.get(formal, formal)):
-                    return None
-            return rank
+                types.append(target)
+            return types, bool(inferred)
 
-        for expand in (False, True):
-            ranked = [(r, fn) for fn in candidates if (r := score(fn, expand)) is not None]
-            if ranked:
-                best = min(r for r, _ in ranked)
-                winners = [fn for r, fn in ranked if r == best]
+        def prefers(left, right):
+            a, generic_a = left
+            b, generic_b = right
+            if a == b:
+                return generic_b and not generic_a
+            return all(strict(x, y) for x, y in zip(a, b))
+
+        # 严格固定、宽松固定、展开尾参。只在第一个可行阶段内比较具体性。
+        for loose, expand in ((False, False), (True, False), (True, True)):
+            choices = {fn: shape for fn in candidates
+                       if (shape := applicable(fn, loose, expand)) is not None}
+            if choices:
+                winners = [fn for fn, shape in choices.items()
+                           if all(fn == other or prefers(shape, alt) for other, alt in choices.items())]
                 return winners[0] if len(winners) == 1 else None
         return None
 
