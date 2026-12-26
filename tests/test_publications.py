@@ -976,6 +976,26 @@ class PublicationTests(TestCase):
             self.scan_book('python', auto_yes=True)
         self.assertEqual(pub.current(self.pk), prior)
 
+    def test_seal_once(self):
+        from web import graph_publication as pub
+        self.part('python')
+        self.part('php')
+        record_receipt(self.doc, aggregate_receipts(self.parts, 3, 3, self.target), self.target)
+        root = self.root/'store'/'sealed'
+        with patch.object(AstGraphIO, 'save', autospec=True, side_effect=AstGraphIO.save) as save:
+            for _ in range(2):
+                self.assertEqual(settle_success(self.pk, self.attempt).outcome, 'batch_pending')
+            self.assertFalse(root.exists())
+            commit_batch(self.master, [])
+            for _ in range(2):
+                with patch.object(pub, 'commit', side_effect=RuntimeError), self.assertRaises(RuntimeError):
+                    settle_success(self.pk, self.attempt)
+            self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            self.assertFalse(settle_success(self.pk, self.attempt).ok)
+            self.assertEqual(save.call_count, 1)
+            self.assertEqual(len(list(root.rglob('graph.pkz'))), 1)
+            self.assertIsNotNone(pub.verified_graph(pub.current(self.pk)))
+
     def test_missing(self):
         self.part('php')
         self.finish()
