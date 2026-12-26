@@ -362,3 +362,25 @@ def test_java_update(tmp_path, expr):
     assert target in targets(g, child(g, initial, 'lhs'), 'dfg')
     ret = child(g, g.vs.select(label_eq='return')[0], 'value')
     assert child(g, ret, 'right') in targets(g, target, 'dfg')
+
+
+@pytest.mark.parametrize('expr', ['{x,x,3}', 'new int[]{x,x,3}', 'new int[x]', 'new int[]{}'])
+def test_java_array_create(tmp_path, expr):
+    g = build(tmp_path, 'java', 'java', 'class Book {int x=8;int[] counts=' + expr +
+              '; int pages(){int[] a=' + expr + ';return a.length;}}')
+    field, local = [v for v in g.vs if v['name'] in ('counts', 'a') and
+                    v.attributes().get('raw_type') in ('FieldDeclaration', 'VariableDeclarator')]
+    for owner in [field, local]:
+        root = child(g, owner, 'value')
+        if expr.startswith('new'):
+            assert root['raw_type'] == 'ArrayCreator'
+            assert int(root['rank']) == 1
+            if expr == 'new int[x]':
+                assert child(g, root, 'dimension')['name'] == 'x'
+                continue
+            root = child(g, root, 'initializer')
+        assert root['raw_type'] == 'ArrayInitializer'
+        edges = [e for e in g.es.select(_source=root.index) if e['label'] == 'ast']
+        assert [(int(e['index']), g.vs[e.target]['name']) for e in edges] == (
+            [] if '{}' in expr else [(0, 'x'), (1, 'x'), (2, '3')])
+        assert len({e.target for e in edges}) == len(edges)
