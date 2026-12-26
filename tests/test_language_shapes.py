@@ -142,3 +142,33 @@ def test_kotlin_sign(tmp_path, expr, prefix):
         assert child(g, value, 'index')['name'] == '1'
     else:
         assert value['name'] == expr
+
+
+def check_pick(g, negative, negative_arg, indexed=False):
+    ret = [v for v in g.vs if v['label'] == 'return'][-1]
+    call = child(g, ret, 'value')
+    if negative:
+        assert call['type'] == 'unary_op' and call['name'] == '-'
+        call = child(g, call, 'operand')
+    if indexed:
+        assert child(g, call, 'index')['name'] == '0'
+        call = child(g, call, 'base')
+    assert call['name'].split('.')[-1] == 'pick'
+    a, b = [g.vs[e.target] for e in g.es.select(_source=call.index)
+            if e['label'] == 'ast' and e['role'] == 'arg']
+    if negative_arg:
+        assert a['name'] == '-'
+        a = child(g, a, 'operand')
+    assert (a['name'], b['name']) == ('a', 'b')
+    assert sum(v['type'] == 'unary_op' for v in g.vs) == negative + negative_arg
+    assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'cg'
+            and g.vs[e.source]['name'] == 'pages'] == ['pick']
+    assert not any(v['name'] == '-' and v['label'] == 'function' for v in g.vs)
+    return call
+
+
+@pytest.mark.parametrize('expr', ['pick(a,b)', '-pick(a,b)', 'pick(-a,b)', '-Book.pick(a,b)'])
+def test_java_scope(tmp_path, expr):
+    code = ('class Book {static int pick(int x,int y){return x;}'
+            f'static int pages(int a,int b){{return {expr};}}}}')
+    check_pick(build(tmp_path, 'java', 'java', code), expr.startswith('-'), '(-a' in expr)
