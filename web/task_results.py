@@ -21,7 +21,7 @@ from web.index.models import (MULTIPLE_ANALYSES, ResultAiTriage, ResultAnalysis,
                               get_scantask_project_id_readonly)
 
 
-SCOPE_NOTE = ('仅列出有本任务归属证据的活跃结果；说明为任务当时快照，人工判定为项目当前状态，'
+SCOPE_NOTE = ('有发布快照时按发布时成员和说明列出，is_active 为发布时状态。旧任务仅列有归属的当前活跃结果，发布时状态未知。当前状态和人工判定取自本项目，'
               '与项目当前活跃存量口径不同。早期记录可能不完整，空列表不能证明当时没有结果。')
 
 
@@ -137,13 +137,15 @@ def _rows(task, frozen):
         from web.index.models import ScanResultTask
         version, data = frozen
         details = [dict(row) for row in data['details']]
-        reviews = {pk: (status, at, actor, notes)
-                   for pk, status, at, actor, notes in ScanResultTask.objects.filter(
+        reviews = {pk: (status, at, actor, notes, active)
+                   for pk, status, at, actor, notes, active in ScanResultTask.objects.filter(
                        pk__in=[r['id'] for r in details], scan_project_id=task.project_id
-                   ).values_list('id', 'verification_status', 'verified_at', 'verified_by', 'verification_notes')
-                   if status}
+                   ).values_list('id', 'verification_status', 'verified_at', 'verified_by', 'verification_notes', 'is_active')}
         for row in details:
-            status, at, actor, notes = reviews.get(row['id'], ('', None, '', ''))
+            status, at, actor, notes, active = reviews.get(row['id'], ('', None, '', '', None))
+            if not status:
+                status, at, actor, notes = '', None, '', ''
+            row.update(active_at_publication=row.get('is_active'), current_is_active=active)
             row.update(verification_status=status, verified_at=at, verified_by=actor, verification_notes=notes,
                        reviewed_after_publication=at > version.created_at if at and version else None)
         return details
@@ -298,6 +300,8 @@ def _task_ai_records(task, rows):
 
 def _decorate_row(row, task, evidence, pending, ai_record=None):
     rid = row['id']
+    row.update(active_at_publication=None, current_is_active=row.get('is_active')
+               if row['scan_project_id'] == task.project_id else None)
     if row['scan_task_id'] != task.pk:
         # 链路仅证明归属。不能复制另一任务的说明或自动分诊。
         row['scan_task_id'] = task.pk

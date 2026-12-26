@@ -132,7 +132,7 @@ class TaskResultDetailApiView(View):
             if row is None:
                 return JsonResponse({"code": 403, "status": False,
                                      "message": "TaskResult {} not exist.".format(result_id)})
-            return JsonResponse({"code": 200, "status": True, "message": [row], "publication_id": task.display_publication_id})
+            return JsonResponse({"code": 200, "status": True, "message": [row], "scope_note": SCOPE_NOTE, "publication_id": task.display_publication_id})
 
         srt = ScanResultTask.objects.filter(id=result_id, is_active=1).values().first()
 

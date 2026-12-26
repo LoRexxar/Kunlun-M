@@ -105,12 +105,15 @@ def exportresult(req, task_id):
         for r in rows:
             r['analyses'] = json.dumps(r['analyses'], ensure_ascii=False) if 'analyses' in r else ''
 
+    columns = list(rows[0]) if rows else [f.attname for f in ScanResultTask._meta.fields] + (
+        ['publication_id', 'active_at_publication', 'current_is_active', 'reviewed_after_publication']
+        if task.display_publication_id else ['active_at_publication', 'current_is_active'])
     if fmt == "csv":
         resp = HttpResponse(headers=download_headers, content_type="text/csv; charset=utf-8")
         resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.csv".format(task_id)
         resp['X-Result-Scope'] = 'attributed-only'
         resp['X-Verification-Scope'] = 'current-project'
-        fieldnames = list(rows[0]) if rows else [f.name for f in ScanResultTask._meta.fields]
+        fieldnames = columns
         w = csv.DictWriter(resp, fieldnames=fieldnames)
         w.writeheader()
         for r in rows:
@@ -130,9 +133,8 @@ def exportresult(req, task_id):
             "</div>",
             "<table><thead><tr>",
         ]
-        if rows:
-            for k in rows[0].keys():
-                html_parts.append("<th>{}</th>".format(k))
+        for k in columns:
+            html_parts.append("<th>{}</th>".format(k))
         html_parts.append("</tr></thead><tbody>")
         for r in rows:
             html_parts.append("<tr>")
@@ -157,8 +159,8 @@ def exportresult(req, task_id):
             "- 可核对记录 {}".format(len(rows)),
             "",
         ]
-        if rows:
-            headers = list(rows[0].keys())
+        if columns:
+            headers = columns
             md_parts.append("| " + " | ".join(headers) + " |")
             md_parts.append("| " + " | ".join(["---"] * len(headers)) + " |")
             for r in rows:
@@ -171,7 +173,7 @@ def exportresult(req, task_id):
         resp['X-Verification-Scope'] = 'current-project'
         return resp
 
-    resp = JsonResponse(headers=download_headers, data={"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE,
+    resp = JsonResponse(headers=download_headers, data={"code": 200, "status": True, "message": rows, "scope_note": SCOPE_NOTE, "publication_id": task.display_publication_id,
                          "summary_scope": "任务当时证据与说明（历史任务保留当时的说明）",
                          "verification_scope": "项目当前人工判定（同一结果跨任务共享）"})
     resp["Content-Disposition"] = "attachment; filename=ScanTask_{}_result.json".format(task_id)

@@ -124,7 +124,9 @@
             {% if item.chain_nodes %}<details><summary>关联步骤</summary><ol>
               {% for node in item.chain_nodes %}<li>{{ node.content }} {{ node.path }} {{ node.lineno }}</li>{% endfor %}
             </ol></details>{% endif %}{% for text in item.analyses %}<div>{{ text|default:"（空说明）" }}</div>{% endfor %}</td>
-          <td>{{ item.verification_status|default:"未确认" }}
+          <td>发布时状态 {{ item.active_at_publication|yesno:"活跃,已停用,未知" }}，
+            当前状态 {{ item.current_is_active|yesno:"活跃,已停用,未知" }}
+            <div>当前复核</div>{{ item.verification_status|default:"未确认" }}
             {% if item.verification_status %}
               <div>{{ item.verified_by }} {{ item.verification_notes }}</div>
               {% if item.verified_at %}
