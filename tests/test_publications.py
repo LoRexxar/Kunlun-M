@@ -996,6 +996,28 @@ class PublicationTests(TestCase):
             self.assertEqual(len(list(root.rglob('graph.pkz'))), 1)
             self.assertIsNotNone(pub.verified_graph(pub.current(self.pk)))
 
+    def test_bad_candidates(self):
+        import json
+        from web import graph_publication as pub
+        old = self.issue()
+        self.restart()
+        new = self.issue()
+        self.restart()
+        path = Path(pub.index(new)['parts']['php']['path'])/'meta.json'
+        valid = json.loads(path.read_bytes())
+        for bad in ('{', '{}', '[]', '"书"', '1', 'null', json.dumps(dict(valid, node_count=True))):
+            with self.subTest(bad=bad):
+                path.write_text(bad, encoding='utf8')
+                graph, info = pub.cached(self.ctx, 'php', self.digest)
+                self.assertEqual(info['publication'], old.pk)
+                self.assertGreater(graph.vcount(), 0)
+        with self.assertRaisesRegex(ValueError, '确认异常'):
+            pub.cached(self.ctx, 'php', self.digest, approve=lambda _: self.fail_prompt())
+        self.assertNotIn('php', self.ctx.verified_parts)
+
+    def fail_prompt(self):
+        raise ValueError('确认异常')
+
     def test_missing(self):
         self.part('php')
         self.finish()
