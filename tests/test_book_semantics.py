@@ -218,3 +218,31 @@ def test_r1_concat(build, tmp_path, access, receiver):
 def test_r1_grouped_receiver(build):
     g = build(php='$out=("prefix".$b)?->label;')
     assert pairs(g, 'member')[0][0]['name'] == '.'
+
+
+@pytest.mark.parametrize('key,value', [
+    ('"k"', '"a"'), ('("k")', '("a")'), ("'k' /*文*/", "'a' //尾\n"),
+    ('(( /*前*/ "k" /*后*/ ))', r'(/*前*/ ("\u{61}" /*后*/))'),
+    ('"k"', r'"\x61" /*注*/'),
+])
+def test_r2_literal(build, key, value):
+    body = f'$a=[{key}=>{value},"k"=>"B"];'
+    g = build(php=body)
+    view = semantic_view.php_array(g, g.vs.find(raw_type='Array').index)
+    assert view.exact and view.reason is None
+    first, last = view.items
+    assert first.key == 'k' and first.value_kind == 'str' and first.value == 'a'
+    assert g.vs[first.value_id]['name'] == "'a'"
+    assert view.final == {'k': last.value_id}
+    attrs = g.vs[first.node_id]
+    for start, field in [('source_offset', 'key_token'), ('value_offset', 'value_token')]:
+        assert ('<?php ' + body)[int(attrs[start]):].startswith(attrs[field])
+
+
+def test_r2_inside_quotes(build):
+    g = build(php=r'''$a=["/*,*/"=>("//,=>/*a*/\""), "b"=>"$text", "c"=>"\xff"];''')
+    view = semantic_view.php_array(g, g.vs.find(raw_type='Array').index)
+    assert not view.exact
+    a, b, c = view.items
+    assert (a.key, a.value) == ('/*,*/', '//,=>/*a*/"')
+    assert b.value_kind == 'dynamic' and c.value_kind == 'unresolved'
