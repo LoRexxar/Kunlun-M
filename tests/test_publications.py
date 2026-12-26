@@ -1305,14 +1305,36 @@ class PublicationTests(TestCase):
         ScanTask.objects.filter(pk=self.pk).update(project_id=project.pk)
         self.task.refresh_from_db()
         self.restart()
+        before = self.private_state()
         self.assertIsNone(pub.cached(self.ctx, 'php', self.digest)[0])
-        self.doc.refresh_from_db()
-        self.assertEqual(self.private_state()[1], {})
+        self.assertEqual(self.private_state(), before)
         self.assertEqual(pub.snapshot(old)['manifest']['project'], original)
         with patch.object(PublicationMembers.objects, 'create'):
             valid = self.issue('乙')
         self.restart()
         self.assertEqual(pub.cached(self.ctx, 'php', self.digest)[1]['publication'], valid.pk)
+
+    def test_owner_before_commit(self):
+        from web import graph_publication as pub
+        first = self.issue('甲')
+        self.task = ScanTask.objects.create(project_id=self.task.project_id, task_name='另一书',
+            target_path=self.target, parameter_config='[]', is_finished=3)
+        self.pk = self.task.pk
+        self.addCleanup(clear_execution_attempt, self.pk)
+        self.start()
+        self.assertTrue(self.scan_book('php', auto_yes=True)[0])
+        self.part('python')
+        self.finish()
+        prepare = pub.prepare
+
+        def moved(*args):
+            result = prepare(*args)
+            ScanTask.objects.filter(pk=first.task_id).update(project_id=999)
+            return result
+
+        with patch.object(pub, 'prepare', moved), self.assertRaises(BatchConflict):
+            settle_success(self.pk, self.attempt)
+        self.assertIsNone(pub.current(self.pk))
 
     def test_owner_during_selection(self):
         from web import graph_publication as pub
