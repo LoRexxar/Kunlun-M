@@ -73,7 +73,7 @@ def bind_literals(parser, stream, source):
 
 
 def group_literal_offsets(stream):
-    """只给静态引号串的直接下标补语法分组，不改原文或原词法单元。"""
+    """只给完整引号串的直接下标补语法分组，不改原文或原词法单元。"""
     from copy import copy
 
     read = stream.token
@@ -92,17 +92,17 @@ def group_literal_offsets(stream):
                 token = read()
             elif token.type == 'QUOTE' and stream.current_state() == 'quoted':
                 literal = [token]
+                # 引号内的变量与花括号可进入更深的词法状态，内层引号不能结束外层串。
+                depth = len(stream.lexer.lexstatestack)
                 token = read()
-                while token is not None and token.type == 'ENCAPSED_AND_WHITESPACE':
+                while token is not None:
                     literal.append(token)
+                    if token.type == 'QUOTE' and len(stream.lexer.lexstatestack) < depth:
+                        break
                     token = read()
-                if token is None or token.type != 'QUOTE':
-                    # 插值或缺少结束引号，仍交给原语法处理。
-                    if prefix is not None:
-                        yield prefix
+                if token is None:
                     yield from literal
-                    continue
-                literal.append(token)
+                    return
                 token = read()
             else:
                 yield token
