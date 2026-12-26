@@ -332,3 +332,18 @@ def test_python_return_root(tmp_path, expr, kind, count):
             assert [e['arg_kind'] for e in items] == ['star', 'value']
         if '[[' in expr:
             assert g.vs[items[0].target]['container_kind'] == 'list'
+
+
+@pytest.mark.parametrize('base', ['this.counts', 'b.counts', 'counts'])
+def test_java_array_field(tmp_path, base):
+    g = build(tmp_path, 'java', 'java', 'class Book {int[][] counts;'
+              'int pages(int i){Book b=this; return -' + base + '[i][0];}}')
+    root = child(g, g.vs.select(label_eq='return')[0], 'value')
+    assert root['name'] == '-'
+    value = child(g, root, 'operand')
+    for expected in ('0', 'i'):
+        assert value['name'] == '[]'
+        assert child(g, value, 'index')['name'] == expected
+        value = child(g, value, 'base')
+    assert value['name'] == base
+    assert not targets(g, value, 'use')
