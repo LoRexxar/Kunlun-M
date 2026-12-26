@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 1,
     "javascript": 1,
     "typescript": 1,
-    "python": 30,  # 独立下标操作
+    "python": 31,  # 格式字符串片段
     "go": 1,
     "c": 1,
     "cpp": 1,

@@ -486,3 +486,24 @@ def semantic_attribute(record, name):
     """读取归一化扩展属性。历史图缺少类型证据时仅提供兼容值。"""
     from core.graph.semantic_fields import decode_field
     return decode_field(record.attributes(), name)
+
+
+def python_format(graph, root):
+    """按出现次序返回文本或表达式节点、转换符和可选格式子串编号。"""
+    parent = graph.vs[root]
+    links = _ordered(_edges(graph, root, 'segment'), 'index')
+    if parent['raw_type'] != 'JoinedStr' or len(links) != _index(parent, 'item_count'):
+        raise ValueError('格式片段缺失')
+    parts = []
+    for edge in links:
+        part = graph.vs[edge.target]
+        if part['label'] == 'const':
+            parts.append((part.index, None, None))
+        else:
+            values = _edges(graph, part.index, 'value')
+            specs = _edges(graph, part.index, 'format_spec')
+            if (part['raw_type'] != 'FormattedValue' or len(values) != 1
+                    or len(specs) != semantic_attribute(part, 'has_spec').value):
+                raise ValueError('格式参数不完整')
+            parts.append((values[0].target, part['conversion'], specs[0].target if specs else None))
+    return tuple(parts)

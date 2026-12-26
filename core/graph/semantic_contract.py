@@ -240,6 +240,20 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 fail('default_state', 'missing_evidence')
             require('default', int(state != 'missing'))
             check_target('default', state)
+        elif raw == 'JoinedStr':
+            count = number(node, 'item_count')
+            require('segment', count)
+            ordered(roles['segment'], 'index', count)
+        elif raw == 'FormattedValue':
+            if value(node, 'conversion') not in ('', 's', 'r', 'a'):
+                fail('conversion', 'invalid_conversion')
+            require('value', 1)
+            require('format_spec', int(value(node, 'has_spec')))
+            for link in roles['format_spec']:
+                spec = target_node(link[1]['target'])
+                attrs = spec.attributes() if decode_types else spec['attrs']
+                if attrs.get('raw_type') != 'JoinedStr':
+                    fail('format_spec', 'invalid_target', link)
         elif is_sequence(node):
             if raw not in ('List', 'Tuple') or value(node, 'container_kind') != raw.lower():
                 fail('container_kind', 'invalid_container')

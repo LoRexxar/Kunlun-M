@@ -2571,32 +2571,28 @@ class Normalizer:
 
     def _walk_joinedstr(self, node: ast.JoinedStr, add_node, add_edge,
                         ctx_stack, file_path, depth) -> int:
-        """Handle f-strings: emit CONST then track interpolation DFG edges.
-
-        stdlib ast: JoinedStr children are Constant (static text) and
-        FormattedValue (dynamic expression).  FormattedValue has .value
-        pointing to the actual expression (Name, Call, Attribute, etc.).
-        """
-        lineno = node.lineno if hasattr(node, "lineno") else 0
-        str_pos = self._emit_const(add_node, name='f"..."', lineno=lineno,
-                                   const_type=ConstType.STRING)
-
-        for child in node.values:
+        """保留各片段位置。格式说明是独立子串，控制表达式不作为外层显示值。"""
+        str_pos = add_node({
+            "label": "const", "name": 'f"..."', "language": self.language, "lineno": node.lineno,
+            "attrs": {"type": ConstType.STRING.value, "raw_type": "JoinedStr", "item_count": len(node.values)},
+        })
+        for index, child in enumerate(node.values):
             if isinstance(child, ast.FormattedValue):
-                # Walk the interpolated expression
-                expr_pos = self._walk_node(
-                    child.value, add_node, add_edge,
-                    ctx_stack, file_path, depth,
-                )
-                if expr_pos is not None:
-                    add_edge({
-                        "label": "dfg",
-                        "source": expr_pos,
-                        "target": str_pos,
-                    })
-                    if ctx_stack:
-                        self._own_edge(add_edge, ctx_stack, expr_pos, depth)
-
+                part = add_node({
+                    "label": "operator", "name": "{}", "language": self.language, "lineno": child.lineno,
+                    "attrs": {"type": "format", "raw_type": "FormattedValue",
+                              "conversion": chr(child.conversion) if child.conversion != -1 else "",
+                              "has_spec": child.format_spec is not None},
+                })
+                value = self._expression_root(child.value, add_node, add_edge, ctx_stack, file_path, depth)
+                self._ast_edge(add_edge, part, value, "value")
+                add_edge({"label": "dfg", "source": value, "target": str_pos})
+                if child.format_spec is not None:
+                    spec = self._walk_joinedstr(child.format_spec, add_node, add_edge, ctx_stack, file_path, depth)
+                    self._ast_edge(add_edge, part, spec, "format_spec")
+            else:
+                part = self._walk_constant(child, add_node, add_edge, ctx_stack, file_path, depth)
+            self._ast_edge(add_edge, str_pos, part, "segment", {"index": index})
         return str_pos
 
     # ===================================================================
