@@ -435,6 +435,24 @@ def scope_members(doc, files):
     return declared
 
 
+def _file_stamp(name, *, optional=False):
+    try:
+        stat = Path(name).stat()
+    except FileNotFoundError as exc:
+        if optional:
+            return None
+        raise BatchConflict('封存文件缺失') from exc
+    except OSError as exc:
+        raise BatchConflict('封存文件不可核实') from exc
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _check_stamps(stamps):
+    for name, expected in stamps.items():
+        if _file_stamp(name, optional=expected is None) != expected:
+            raise BatchConflict('封存文件发生变化')
+
+
 def prepare(pk, attempt):
     row = TaskInputManifest.objects.filter(task_id=pk, execution_attempt=attempt, graph_plan__isnull=False).first()
     if not row or not ScanTask.objects.filter(pk=pk, execution_attempt=attempt, is_finished=2).exists():
@@ -448,6 +466,7 @@ def prepare(pk, attempt):
     if sorted(names) != doc['plan'] or not top['execution_complete'] or doc['rejected']:
         raise BatchConflict('分片计划不完整')
     graphs = {}
+    stamps = {}
     unsigned = dict(doc)
     unsigned.pop('manifest_id')
     if (fingerprint('manifest',unsigned) != row.manifest_id or doc['attempt'] != attempt
@@ -471,7 +490,13 @@ def prepare(pk, attempt):
         catalog = {name: plan['catalog'][name] for name in plan['paths']}
         if ref['dependency'] != InputDigest(plan['digest'], catalog).dependency(lang):
             raise BatchConflict('封存依赖变化')
+        io = AstGraphIO(ref['path'])
+        original = {io.graph_path: _file_stamp(io.graph_path),
+                    io.meta_path: _file_stamp(io.meta_path), io.index_path: None}
+        _check_stamps(original)
         graph = graphs[lang] = read_part(ref, lang)
+        _check_stamps(original)
+        stamps.update(original)
         graph['input_catalog'] = plan['catalog']
         ref.update(statistics={k:v for k,v in graph['scope_evidence'].items() if k!='files'},
                    versions=graph['build_versions'] if 'build_versions' in graph.attributes() else {},
@@ -549,7 +574,8 @@ def prepare(pk, attempt):
         if (file.read_bytes() != expected.encode('utf8')
                 or done.read_text('ascii') != fingerprint('sealed', [signature, checksum(file)])):
             raise BatchConflict('封存完成凭据不符')
-    stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in (*path.iterdir(), claim, done)}
+    stamps.update({str(p): _file_stamp(p) for p in (*path.iterdir(), claim, done)})
+    stamps[io.index_path] = None
     return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection)
 
 
@@ -563,10 +589,6 @@ def commit(task, attempt, prepared):
             raise BatchConflict('发布未封存')
         return
     row, plan, path, digest, stamps, groups, projection = prepared
-    for name, stamp in stamps.items():
-        stat = Path(name).stat()
-        if (stat.st_size, stat.st_mtime_ns, stat.st_ino) != stamp:
-            raise BatchConflict('封存文件发生变化')
     marker = TaskWriteBatch.objects.get(task_id=task.pk, execution_attempt=attempt, producer='start', batch_key='all')
     if (not TaskInputManifest.objects.select_for_update().filter(
             pk=row.pk, execution_attempt=attempt, graph_plan=row.graph_plan, receipt=row.receipt,
@@ -627,6 +649,8 @@ def commit(task, attempt, prepared):
             raise BatchConflict('导出不属于当前执行')
         PublicationDelivery.objects.create(publication=version, target_key=task.export_target_key,
             path=task.export_path, digest=task.export_digest, status='pending')
+    # 事务外已核实原件及封存件，此处只比较属性与应缺失的索引。
+    _check_stamps(stamps)
     if not ScanTask.objects.filter(pk=task.pk, current_publication_id=plan['previous'],
                                    settled_execution_attempt=attempt).update(current_publication_id=version.pk):
         raise BatchConflict('当前版本已变更')
