@@ -6,6 +6,7 @@ import pickle
 import json
 from pathlib import Path
 import uuid
+import zlib
 from typing import NamedTuple
 
 from django.core.files import locks
@@ -196,24 +197,100 @@ def _parents(project, lang, ref):
         raise BatchConflict('来源分片无法核实') from exc
 
 
+class _Candidate(NamedTuple):
+    pk: str
+    task_id: int
+    manifest_id: str
+    execution_attempt: str
+    plan_digest: str
+    directory: str
+    index_digest: str
+    created_at: object
+    source_doc: object
+
+
+def _candidate_rows(project):
+    from django.db import connection
+    rows = _sources(project).order_by('-created_at')
+    if connection.vendor != 'sqlite':
+        yield from rows.values_list(*_Candidate._fields, named=True).iterator(chunk_size=2)
+        return
+
+    # SQLite 先对窄列排序，再按唯一清单号读取正文。OFFSET 0 阻止子查询
+    # 展平，否则排序器会同时复制所有历史正文。所有查询参数仍交给驱动绑定。
+    narrow = rows.values_list('publication_id', *_Candidate._fields[1:-1])
+    sql, params = narrow.query.sql_with_params()
+    table = connection.ops.quote_name(TaskInputManifest._meta.db_table)
+    statement = f"""SELECT p.*, (SELECT CAST(m.document AS BLOB) FROM {table} m
+        WHERE m.manifest_id=p.manifest_id AND m.task_id=p.task_id
+        AND m.execution_attempt=p.execution_attempt AND m.plan_digest=p.plan_digest)
+        FROM ({sql} LIMIT -1 OFFSET 0) p"""
+    with connection.cursor() as cursor:
+        cursor.execute(statement, params)
+        while batch := cursor.fetchmany(2):
+            for row in batch:
+                created = connection.ops.convert_datetimefield_value(row[-2], None, connection)
+                yield _Candidate(*row[:-2], created, row[-1])
+
+
+def _candidate_stream(project):
+    """共用一条有序游标，向前查原件时仍保留中途经过的候选。"""
+    cursor = _candidate_rows(project)
+    history = []
+    by_owner = {}
+    # 仅以第一份清单为共享字典，避免为不同内容积累无界的块索引。
+    blocks = {}
+
+    def pack(raw):
+        chunks = tuple(raw[i:i+4096] for i in range(0, len(raw), 4096))
+        if not blocks:
+            blocks.update((b, b) for b in chunks)
+            return chunks
+        shared = tuple(blocks.get(b, b) for b in chunks)
+        if sum(len(b) for b in chunks if b in blocks) < len(raw) // 2:
+            return zlib.compress(raw, 1)
+        return shared
+
+    def advance():
+        row = next(cursor, None)
+        if row is None:
+            return None
+        raw = row.source_doc
+        if raw is not None:
+            # 未轮到的候选仍须能完整验签。共享完全相同的块，差异较大时改用无损压缩。
+            if isinstance(raw, str):
+                raw = raw.encode('utf8')
+            row = row._replace(source_doc=pack(raw))
+            by_owner[row.task_id, row.manifest_id] = row
+        history.append(row)
+        return row
+
+    def restore(row):
+        doc = row.source_doc
+        if doc is None:
+            return row
+        raw = zlib.decompress(doc) if isinstance(doc, bytes) else b''.join(doc)
+        return row._replace(source_doc=raw)
+
+    def lookup(key):
+        while key not in by_owner:
+            if advance() is None:
+                return None
+        return restore(by_owner[key])
+
+    def ordered():
+        pos = 0
+        while pos < len(history) or advance() is not None:
+            yield restore(history[pos])
+            pos += 1
+
+    return ordered(), lookup
+
+
 def cached(context, language, digest, *, approve=None):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
-    from itertools import tee
-    # 同一游标按需前移。清单号唯一，且发布按任务和执行唯一。
-    candidates, originals = tee(_sources(project).order_by('-created_at').iterator())
-    seen = {}
-
-    def lookup(key):
-        if key not in seen:
-            for item in originals:
-                if item.source_doc is not None:
-                    identity = item.task_id, item.manifest_id
-                    seen[identity] = item
-                    if identity == key:
-                        break
-        return seen.get(key)
-
+    candidates, lookup = _candidate_stream(project)
     context.verified_parts.pop(lang, None)
     dependency = None
     for version in candidates:
