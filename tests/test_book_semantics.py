@@ -468,3 +468,15 @@ def test_offset_group_occurrences(build, reverse):
     assert len({i['container'] for i in items}) == 4
     assert [i['args'][0]['value'] if i['kind'] == 'call' else i['value']
             for i in items] == [v for _, v in entries]
+
+
+def test_offset_group_local_evidence(build, tmp_path):
+    from core.graph.normalizers.php.normalizer import _offset_ranges, _offset_tokens
+    source = "$a=$shelf['a']; $b=(($shelf))['b']; $c=$shelf['c'];"
+    build(php=source)
+    path = str(tmp_path / 'php.php')
+    tree = p._parse_source(path, 'php')
+    ranges = _offset_ranges('<?php ' + source)
+    tree[1].expr.offset_span = None
+    assert [[t.value for t in _offset_tokens(stmt.expr, ranges)] for stmt in tree] == [
+        ["'a'"], [], ["'c'"]]

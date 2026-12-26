@@ -602,121 +602,29 @@ def _quoted_span(tokens, start, end, source):
     return first.lexpos, source[first.lexpos:stop]
 
 
-def _offset_ranges(roots, source):
-    """按左括号出现顺序配对，先访问容器，再登记本层，最后访问下标。"""
+def _offset_ranges(source):
+    """按解析器归约时记录的括号位置取词，不依赖语句前驱、行号或遍历次序。"""
     from core.php_lexer import new_php_lexer
 
-    offsets = []
-
-    def collect(node):
-        if isinstance(node, list):
-            for child in node:
-                collect(child)
-        elif isinstance(node, phpast.ArrayOffset):
-            collect(node.node)
-            offsets.append(node)
-            collect(node.expr)
-        elif isinstance(node, phpast.Node):
-            fields = ('params', 'nodes') if isinstance(node, phpast.AnonymousClass) else node.fields
-            for field in fields:
-                collect(getattr(node, field))
-
     if not source or '[' not in source:
-        return {}
-    collect(roots)
-    if not offsets:
-        return {}
+        return [], {}
     lexer = new_php_lexer()
     lexer.input(source)
     tokens = list(iter(lexer.token, None))
-    # 先配对分隔符。右括号前可能是调用、控制条件或数组声明，
-    # 不能把它们和真正的连续访问放进同一个位置队列。
-    closing = {'RPAREN': 'LPAREN', 'RBRACKET': 'LBRACKET', 'RBRACE': 'LBRACE'}
-    stack, pairs = [], {}
-    for i, tok in enumerate(tokens):
-        if tok.type in closing.values():
+    stack, spans = [], {}
+    for i, token in enumerate(tokens):
+        if token.type == 'LBRACKET':
             stack.append(i)
-        elif tok.type in closing and stack and tokens[stack[-1]].type == closing[tok.type]:
+        elif token.type == 'RBRACKET' and stack:
             start = stack.pop()
-            pairs[start] = i
-            pairs[i] = start
+            spans[tokens[start].lexpos, token.lexpos] = (start + 1, i)
+    return tokens, spans
 
-    def lexical_base(end):
-        if end < 0:
-            return None
-        token = tokens[end]
-        if token.type == 'VARIABLE':
-            return 'variable', token.value
-        if token.type == 'STRING':
-            if end and tokens[end - 1].type in ('OBJECT_OPERATOR', 'NULLSAFE_OBJECT_OPERATOR'):
-                return 'property', ''
-            return 'constant', token.value
-        if end not in pairs or not pairs[end]:
-            return None
-        before = tokens[pairs[end] - 1]
-        if token.type == 'RBRACE' and before.type in ('OBJECT_OPERATOR', 'NULLSAFE_OBJECT_OPERATOR'):
-            return 'property', ''
-        if token.type == 'RPAREN':
-            if before.type == 'ARRAY':
-                return 'array', ''
-            if before.type in ('STRING', 'VARIABLE'):
-                return 'call', before.value
-        return None
 
-    def native_base(base):
-        if isinstance(base, phpast.Variable) and isinstance(base.name, str):
-            return 'variable', base.name
-        if isinstance(base, phpast.Constant) and isinstance(base.name, str):
-            return 'constant', base.name.rsplit('\\', 1)[-1]
-        if isinstance(base, phpast.StaticProperty) and isinstance(base.name, str):
-            return 'variable', base.name
-        if isinstance(base, phpast.Array):
-            return 'array', ''
-        if type(base).__name__ in ('ObjectProperty', 'NullsafeProperty'):
-            return 'property', ''
-        if type(base).__name__ in ('FunctionCall', 'MethodCall', 'StaticMethodCall', 'NullsafeMethodCall'):
-            name = base.name
-            if isinstance(name, phpast.Variable):
-                name = name.name
-            if isinstance(name, str):
-                return 'call', name.rsplit('\\', 1)[-1]
-        return None
-
-    # 左括号行、容器形态和连续取键层次共同限定局部位置。
-    # 同一容器的重复出现按原生遍历次序消费，局部歧义不波及其他组。
-    lexical, native, chains = defaultdict(list), defaultdict(list), {}
-    for i, tok in enumerate(tokens):
-        if tok.type != 'LBRACKET' or i not in pairs:
-            continue
-        end = i - 1
-        # 仅跳过表达式分组，保留调用和控制条件本身的右括号。
-        while end in pairs and tokens[end].type == 'RPAREN':
-            opening = pairs[end]
-            if opening and tokens[opening - 1].type not in (
-                    'LBRACKET', 'LPAREN', 'EQUALS', 'COMMA', 'RETURN', 'SEMI'):
-                break
-            end -= 1
-        if end >= 0 and tokens[end].type == 'RBRACKET':
-            base, level = chains.get(end, (('array', ''), -1))
-            level += 1
-        else:
-            base, level = lexical_base(end), 0
-        if base is not None:
-            chains[pairs[i]] = base, level
-            lexical[tok.lineno, base, level].append(tokens[i + 1:pairs[i]])
-    for node in offsets:
-        root, level = node.node, 0
-        while isinstance(root, phpast.ArrayOffset):
-            root, level = root.node, level + 1
-        base = native_base(root)
-        if base is not None:
-            native[node.lineno, base, level].append(node)
-    result = {}
-    for key, nodes in native.items():
-        spans = lexical.get(key, ())
-        if len(nodes) == len(spans):
-            result.update((id(node), span) for node, span in zip(nodes, spans))
-    return result
+def _offset_tokens(node, ranges):
+    tokens, spans = ranges
+    bounds = spans.get(getattr(node, 'offset_span', None))
+    return tokens[bounds[0]:bounds[1]] if bounds else []
 
 
 def _offset_base(tokens, key):
@@ -775,7 +683,7 @@ def _offset_expr(expr, tokens, source, ranges):
                 for param, part in zip(expr.params, spans)]
         return dict(kind='call', name=expr.name, args=args)
     if isinstance(expr, phpast.ArrayOffset):
-        key = ranges.get(id(expr), [])
+        key = _offset_tokens(expr, ranges)
         base = _offset_base(tokens, key)
         return dict(kind='offset', base=_offset_expr(expr.node, base, source, ranges),
                     index=_offset_expr(expr.expr, key, source, ranges))
@@ -1027,7 +935,7 @@ class Normalizer:
         self._namespace = ""
         self._function_aliases = {}
         self._imports = iter(_import_kinds(source_content or "") if "use" in (source_content or "").lower() else ())
-        self._offset_ranges = _offset_ranges(ast_nodes, source_content)
+        self._offset_ranges = _offset_ranges(source_content)
         self._offset_source = source_content
         self._array_heads = _array_heads(ast_nodes, source_content)
         self._array_operands = {}
@@ -2398,7 +2306,7 @@ class Normalizer:
                         base, level = arr, 0
                         while isinstance(base, phpast.ArrayOffset):
                             base, level = base.node, level + 1
-                        expr = _offset_expr(idx_expr, self._offset_ranges.get(id(ast_node), []),
+                        expr = _offset_expr(idx_expr, _offset_tokens(ast_node, self._offset_ranges),
                                             self._offset_source, self._offset_ranges)
                         data = json.dumps(dict(depth=level, index=expr), separators=(',', ':'))
                         add_edge({"label": EdgeLabel.MEMBER.value, "source": arr_pos, "target": member_pos,

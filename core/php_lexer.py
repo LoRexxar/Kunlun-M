@@ -53,16 +53,58 @@ def preserve_short_ternary(parser):
             parser.productions[i] = local
 
 
-def bind_array_offsets(parser):
-    """仅在当前解析器修正括号容器的下标槽，原归约仍负责容器和行号。"""
-    from copy import copy
+class _MemberDimension(tuple):
+    """属性链先归约成维度元组，稍后才创建 ArrayOffset。"""
 
+
+def _bind_member_spans(node, properties):
+    # 最后一个属性是树的最外层，各层维度同样逆序展开。
+    for _, dims in reversed(properties):
+        for dim in reversed(dims):
+            if isinstance(dim, _MemberDimension):
+                node.offset_span = dim.span
+            node = node.node
+        node = node.node
+
+
+def bind_array_offsets(parser):
+    """只包装当前解析器的取键归约，记录左右括号在原文中的位置。"""
+    from copy import copy
+    from phply.phpast import ArrayOffset
+
+    grouped = 'variable -> LPAREN expr RPAREN LBRACKET dim_offset RBRACKET'
     parser.productions = list(parser.productions)
     for i, rule in enumerate(parser.productions):
-        if rule.str == 'variable -> LPAREN expr RPAREN LBRACKET dim_offset RBRACKET':
-            def reduce_group(parts, reduce=rule.callable):
-                reduce(parts)
-                parts[0].expr = parts[5]
-            local = copy(rule)
-            local.callable = reduce_group
-            parser.productions[i] = local
+        symbols = rule.str.split()[2:]
+        direct = 'LBRACKET' in symbols and (
+            'dim_offset' in symbols or rule.name == 'encaps_var')
+        member = rule.name in ('expr', 'member_chain', 'call_member_chain') and 'object_property' in symbols
+        if not direct and not member:
+            continue
+        bracket = symbols.index('LBRACKET') + 1 if direct else None
+
+        def reduce_offset(parts, reduce=rule.callable, slot=bracket, production=rule.str,
+                          has_member=member, chain='variable_properties' in symbols):
+            reduce(parts)
+            node = parts[0]
+            if slot:
+                span = (parts.lexpos(slot), parts.lexpos(slot + 2))
+                if production.startswith('object_dim_list ->'):
+                    dim = _MemberDimension(node[-1])
+                    dim.span = span
+                    node[-1] = dim
+                    return
+                if isinstance(node, ArrayOffset):
+                    if production == grouped:
+                        node.expr = parts[5]
+                    node.offset_span = span
+                    node = node.node
+            if has_member:
+                properties = [parts[3]]
+                if chain:
+                    properties.extend(prop for prop, _ in parts[5])
+                _bind_member_spans(node, properties)
+
+        local = copy(rule)
+        local.callable = reduce_offset
+        parser.productions[i] = local
