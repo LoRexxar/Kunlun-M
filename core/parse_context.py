@@ -487,7 +487,11 @@ class ParseContext:
             if config.language == 'python':
                 tree = ast.parse(source.raw, filename=path, feature_version=config.feature_version)
             else:
-                tree = pre.make_parser().parse(text, debug=False, lexer=pre.new_php_lexer(), tracking=True)
+                parser = pre.make_parser()
+                if '?->' in text:
+                    from core.php_lexer import bind_nullsafe
+                    bind_nullsafe(parser)
+                tree = parser.parse(text, debug=False, lexer=pre.new_php_lexer(), tracking=True)
         except Exception as exc:
             if retry:
                 status = 'assertion_error' if isinstance(exc, AssertionError) else 'syntax_error_after_repair'

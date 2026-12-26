@@ -1575,7 +1575,7 @@ class Normalizer:
                         id_type=IdentifierType.PROPERTY, file_path=file_path,
                     )
                     add_edge({"label": EdgeLabel.MEMBER.value, "source": obj_pos, "target": member_pos,
-                               "attrs": {"access_type": MemberAccessType.PROPERTY.value}})
+                               "attrs": {"access_type": MemberAccessType.PROPERTY.value, "nullsafe": node_type_name == "NullsafeMethodCall"}})
                     self._ast_edge(add_edge, pos, member_pos, AstRole.CALLEE.value)
 
         # ast[callee] edge for StaticMethodCall (ClassName::method)
@@ -2134,7 +2134,7 @@ class Normalizer:
                     )
                     if obj_pos is not None:
                         add_edge({"label": EdgeLabel.MEMBER.value, "source": obj_pos, "target": member_pos,
-                                   "attrs": {"access_type": MemberAccessType.PROPERTY.value}})
+                                   "attrs": {"access_type": MemberAccessType.PROPERTY.value, "nullsafe": True}})
                     return member_pos
 
             # -- ArrayOffset → member edge ----------------------------------------

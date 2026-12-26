@@ -19,3 +19,20 @@ def new_php_lexer():
     stream = lexer.clone()
     stream.lexer.lexstatestack = _StateStack()
     return stream
+
+
+def bind_nullsafe(parser):
+    """只在赋值右端尚未归约且前瞻为 ?-> 时继续读成员，右括号仍按原语法归约。"""
+    token = 'NULLSAFE_OBJECT_OPERATOR'
+    shifts = {(row[token], row['OBJECT_OPERATOR']) for row in parser.action.values()
+              if (row.get(token) or 0) > 0}
+    if len(shifts) != 1:
+        raise ValueError('无法确定空安全成员的移进状态')
+    shift, ordinary = shifts.pop()
+    parser.action = parser.action.copy()
+    for state, row in parser.action.items():
+        action = row.get(token)
+        if action and action < 0:
+            rule = parser.productions[-action]
+            if rule.name == 'expr' and rule.str.endswith(' EQUALS expr'):
+                parser.action[state] = {**row, token: shift, 'OBJECT_OPERATOR': ordinary}
