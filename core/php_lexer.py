@@ -22,7 +22,7 @@ def new_php_lexer():
 
 
 def bind_nullsafe(parser):
-    """只在赋值右端尚未归约且前瞻为 ?-> 时继续读成员，右括号仍按原语法归约。"""
+    """赋值和拼接右端优先读成员，右括号仍按原语法归约。"""
     token = 'NULLSAFE_OBJECT_OPERATOR'
     shifts = {(row[token], row['OBJECT_OPERATOR']) for row in parser.action.values()
               if (row.get(token) or 0) > 0}
@@ -34,7 +34,8 @@ def bind_nullsafe(parser):
         action = row.get(token)
         if action and action < 0:
             rule = parser.productions[-action]
-            if rule.name == 'expr' and rule.str.endswith(' EQUALS expr'):
+            if rule.name == 'expr' and (rule.str.endswith(' EQUALS expr')
+                                        or rule.str == 'expr -> expr CONCAT expr'):
                 parser.action[state] = {**row, token: shift, 'OBJECT_OPERATOR': ordinary}
 
 
