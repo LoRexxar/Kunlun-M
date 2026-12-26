@@ -498,3 +498,34 @@ def test_python_exit_definitions(tmp_path, catch, body, handler, tail, want):
     actual = [child(g, v, 'rhs')['name'] for v in g.vs if v['type'] == 'assign'
               and ret in targets(g, child(g, v, 'lhs'), 'dfg')]
     assert sorted(actual) == sorted(want)
+
+
+@pytest.mark.parametrize('catch', ['except', 'except*'])
+@pytest.mark.parametrize('body,tail,lines', [
+    ('first()\n        a=2', 'else: a=5', {2, 8}),
+    ('a=1\n        first()\n        a=2', 'else: a=5', {4, 9}),
+    ('first()\n        a=2', '', {2, 5}),
+    ('first()\n        a=1\n        second()\n        a=2', '', {2, 5, 7}),
+    ('first()\n        a=1\n        second()\n        a=2', 'else: a=5', {2, 5, 10}),
+    ('a=first()\n        a=1\n        second()\n        a=2', 'finally: a=5', {10}),
+])
+def test_python_throw_order(tmp_path, catch, body, tail, lines):
+    source = (f'def pages(first, second):\n    a=8\n    try:\n        {body}\n'
+              f'    {catch} ValueError:\n        pass\n    {tail}\n    return a')
+    g = build(tmp_path, 'python', 'py', source)
+    ret = child(g, g.vs.select(label_eq='return')[0], 'value')
+    incoming = [g.vs[e.source] for e in g.es.select(_target=ret.index) if e['label'] == 'dfg']
+    assert sorted(int(v['lineno']) for v in incoming) == sorted(lines)
+
+    def fail():
+        raise ValueError()
+
+    def ok():
+        return 9
+
+    import runpy
+    pages = runpy.run_path(str(tmp_path / 'Book.py'))['pages']
+    actual = {pages(fail, ok), pages(ok, fail), pages(ok, ok)}
+    defs = {int(child(g, v, 'rhs')['name']) for v in g.vs if v['type'] == 'assign'
+            and child(g, v, 'lhs') in incoming}
+    assert defs == actual
