@@ -1997,6 +1997,62 @@ class PublicationTests(TestCase):
             register_graph_input(self.pk, self.task.project_id, context, self.files)
         self.assertEqual(register_graph_input(self.pk, self.task.project_id, self.ctx, self.files)[1], digest)
 
+    def test_manifest_text_selection(self):
+        from web import graph_publication as pub
+        from web.index.models import TaskInputManifest
+
+        old = self.issue('初版')
+        self.restart()
+        new = self.issue('再版')
+        self.restart()
+        row = TaskInputManifest.objects.filter(manifest_id=new.manifest_id)
+        raw = row.get().document
+        for prefix, expected in [('', new), ('\t\n ', new), ('[', old), ('\ufeff', old)]:
+            row.update(document=prefix + raw)
+            with self.subTest(prefix=prefix):
+                _, info = pub.cached(self.ctx, 'php', self.digest)
+                self.assertEqual(info['publication'], expected.pk)
+        ok, receipt = self.scan_book('php', auto_yes=True)
+        self.assertTrue(ok)
+        self.assertEqual(receipt['code'], 1001)
+        self.doc.refresh_from_db()
+        self.assertEqual(json.loads(self.doc.graph_plan)['parts']['php']['parent'], old.pk)
+        self.assertEqual(pub.current(self.pk).pk, new.pk)
+
+    def test_manifest_text_origin(self):
+        from web import graph_publication as pub
+        from web.index.models import TaskInputManifest
+
+        first, original, middle = self.indirect_books()
+        rows = TaskInputManifest.objects
+        latest = rows.get(manifest_id=middle.manifest_id)
+        latest.document = ' ' * 16384 + latest.document
+        latest.save(update_fields=['document'])
+        source = rows.filter(manifest_id=original.manifest_id)
+        raw = source.get().document
+        # 空格段与最新清单共享整块，制表符段走压缩路径。
+        for pad in (' ', '\t'):
+            for marker in ('', '\ufeff'):
+                source.update(document=marker + pad * 16384 + raw)
+                with self.subTest(pad=pad, marker=marker):
+                    for lang in ('python', 'php'):
+                        _, info = pub.cached(self.ctx, lang, self.digest)
+                        expected = first if marker and lang == 'php' else middle
+                        self.assertEqual(info['publication'], expected.pk)
+        for lang in ('php', 'python'):
+            ok, receipt = self.scan_book(lang, auto_yes=True)
+            self.assertTrue(ok)
+            self.assertEqual(receipt['code'], 1001)
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        current = pub.current(self.pk)
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.current_publication_id, current.pk)
+        self.assertEqual(current.execution_attempt, self.attempt)
+        parts = pub.index(current)['parts']
+        self.assertEqual(parts['php']['parent'], first.pk)
+        self.assertEqual(parts['python']['parent'], middle.pk)
+
     def test_stream_history(self):
         from django.db import connection
         from django.db.backends.utils import CursorWrapper
