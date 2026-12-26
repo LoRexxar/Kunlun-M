@@ -128,15 +128,47 @@ class _VerifiedPart(NamedTuple):
     metadata: str
 
 
+def _sources(project):
+    """按发布所绑定的原清单取来源，兼容还没有成员投影的发布。"""
+    from django.db.models import OuterRef, Subquery
+    manifests = TaskInputManifest.objects.filter(
+        manifest_id=OuterRef('manifest_id'), task_id=OuterRef('task_id'),
+        execution_attempt=OuterRef('execution_attempt'), plan_digest=OuterRef('plan_digest'))
+    return TaskPublication.objects.filter(
+        task_id__in=ScanTask.objects.filter(project_id=project).values('id')
+    ).defer('evidence').annotate(source_doc=Subquery(manifests.values('document')[:1]))
+
+
+def _check_manifest(raw, project, owner):
+    try:
+        doc = json.loads(raw)
+        declared = doc.pop('manifest_id')
+        if (declared == owner.manifest_id == fingerprint('manifest', doc)
+                and doc['project'] == project and doc['task'] == owner.task_id
+                and doc['attempt'] == owner.execution_attempt and doc['plan_digest'] == owner.plan_digest):
+            return
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    raise BatchConflict('来源清单归属不符')
+
+
+def _origin(project, key):
+    version = _sources(project).filter(pk=key).first()
+    if not version:
+        raise BatchConflict('来源版本失效')
+    _check_manifest(version.source_doc, project, version)
+    return version
+
+
 def cached(context, language, digest, *, approve=None):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
-    candidates = TaskPublication.objects.filter(
-        task_id__in=ScanTask.objects.filter(project_id=project).values('id')).defer('evidence').order_by('-created_at')
+    candidates = _sources(project).order_by('-created_at')
     context.verified_parts.pop(lang, None)
     dependency = None
     for version in candidates.iterator():
         try:
+            _check_manifest(version.source_doc, project, version)
             plan = index(version)
             ref = plan['parts'].get(lang)
             if ref is None:
@@ -260,10 +292,8 @@ def _source_reference(context, source, lang, digest, dependency, payload, graph)
             or source.get('language') != lang or proof.digest != digest or proof.dependency != dependency):
         raise BatchConflict('来源或提交内容不符')
     project = proof.owner[3]
-    origin = TaskPublication.objects.defer('evidence').filter(
-        pk=proof.publication, task_id=source.get('scan_id'), index_digest=proof.index_digest,
-        task_id__in=ScanTask.objects.filter(project_id=project).values('id')).first()
-    if not origin:
+    origin = _origin(project, proof.publication)
+    if origin.task_id != source.get('scan_id') or origin.index_digest != proof.index_digest:
         raise BatchConflict('来源版本失效')
     try:
         original = index(origin)['parts'].get(lang)
@@ -315,12 +345,16 @@ def stage(context, pk, language, graph, digest, source=None):
         row = rows.filter(task_id=task, manifest_id=manifest, execution_attempt=attempt).first()
         if not row or not row.graph_plan:
             raise BatchConflict('清单不存在')
+        _check_manifest(row.document, project, row)
         plan, doc = json.loads(row.graph_plan), json.loads(row.document)
         if (plan.get('protocol') != 1 or lang not in map(language_key, doc['plan'])
                 or digest != plan['digest'] or list(digest.catalog) != plan['paths']
                 or encode(digest.catalog) != encode(plan['catalog'])):
             raise BatchConflict('分片不属于计划')
         prior = plan['parts'].get(lang)
+        for candidate in (prior, ref):
+            if candidate and candidate.get('parent'):
+                _origin(project, candidate['parent'])
         if prior:
             if prior['dependency'] != dependency:
                 raise BatchConflict('分片内容已变化')
@@ -387,6 +421,7 @@ class PreparedPublication(NamedTuple):
     stamps: dict
     groups: list
     projection: dict
+    sources: dict
 
 
 def project_chains(row, graphs, maps, doc):
@@ -467,6 +502,7 @@ def prepare(pk, attempt):
         raise BatchConflict('分片计划不完整')
     graphs = {}
     stamps = {}
+    sources = {}
     unsigned = dict(doc)
     unsigned.pop('manifest_id')
     if (fingerprint('manifest',unsigned) != row.manifest_id or doc['attempt'] != attempt
@@ -490,6 +526,14 @@ def prepare(pk, attempt):
         catalog = {name: plan['catalog'][name] for name in plan['paths']}
         if ref['dependency'] != InputDigest(plan['digest'], catalog).dependency(lang):
             raise BatchConflict('封存依赖变化')
+        if ref.get('parent'):
+            parent = _origin(doc['project'], ref['parent'])
+            base = index(parent)['parts'].get(lang)
+            if not base or dict(base, parent=parent.pk) != ref:
+                raise BatchConflict('封存来源分片变化')
+            sources[parent.pk] = parent
+        elif ref.get('source_task') != pk or ref.get('source_manifest') != row.manifest_id:
+            raise BatchConflict('私有来源归属不符')
         io = AstGraphIO(ref['path'])
         original = {io.graph_path: _file_stamp(io.graph_path),
                     io.meta_path: _file_stamp(io.meta_path), io.index_path: None}
@@ -576,7 +620,7 @@ def prepare(pk, attempt):
             raise BatchConflict('封存完成凭据不符')
     stamps.update({str(p): _file_stamp(p) for p in (*path.iterdir(), claim, done)})
     stamps[io.index_path] = None
-    return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection)
+    return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection, sources)
 
 
 def commit(task, attempt, prepared):
@@ -588,7 +632,7 @@ def commit(task, attempt, prepared):
                                                         graph_plan__isnull=False).exists():
             raise BatchConflict('发布未封存')
         return
-    row, plan, path, digest, stamps, groups, projection = prepared
+    row, plan, path, digest, stamps, groups, projection, sources = prepared
     marker = TaskWriteBatch.objects.get(task_id=task.pk, execution_attempt=attempt, producer='start', batch_key='all')
     if (not TaskInputManifest.objects.select_for_update().filter(
             pk=row.pk, execution_attempt=attempt, graph_plan=row.graph_plan, receipt=row.receipt,
@@ -650,6 +694,14 @@ def commit(task, attempt, prepared):
         PublicationDelivery.objects.create(publication=version, target_key=task.export_target_key,
             path=task.export_path, digest=task.export_digest, status='pending')
     # 事务外已核实原件及封存件，此处只比较属性与应缺失的索引。
+    if json.loads(row.document)['project'] != task.project_id:
+        raise BatchConflict('发布项目变化')
+    for source in sources.values():
+        if not _sources(task.project_id).filter(
+                pk=source.pk, task_id=source.task_id, execution_attempt=source.execution_attempt,
+                manifest_id=source.manifest_id, index_digest=source.index_digest,
+                source_doc=source.source_doc).exists():
+            raise BatchConflict('提交时来源归属改变')
     _check_stamps(stamps)
     if not ScanTask.objects.filter(pk=task.pk, current_publication_id=plan['previous'],
                                    settled_execution_attempt=attempt).update(current_publication_id=version.pk):
