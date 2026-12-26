@@ -1350,6 +1350,55 @@ class PublicationTests(TestCase):
             pub.stage(self.ctx, self.pk, 'php', graph, self.digest, info)
         self.assertEqual(pub.cached(self.ctx, 'php', self.digest)[1]['publication'], first.pk)
 
+    def test_archive_links(self):
+        import html
+        import re
+        from urllib.parse import parse_qsl, urlsplit
+        from core import import_export as ie
+        from web.backend.views import exportresult
+        from web.dashboard.controller.tasks import TaskDetailView
+        from web.task_results import read_task, task_chains, task_rows
+
+        source, old = self.book_archive(True)
+        report = ie.import_project(source)
+        self.assertTrue(report['complete'])
+        self.task = ScanTask.objects.get(project_id=report['new_project_id'])
+        self.pk = self.task.pk
+        self.addCleanup(clear_execution_attempt, self.pk)
+
+        def check(version, **query):
+            req = self.request(**query)
+            selected = read_task(req, self.pk)
+            self.assertEqual(selected.current_publication_id,
+                             ScanTask.objects.get(pk=self.pk).current_publication_id)
+            rows = task_rows(selected)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(task_chains(selected, [rows[0]['id']])), 2)
+            page = TaskDetailView.as_view()(req, task_id=self.pk)
+            body = page.content.decode()
+            self.assertEqual(body.count('<td>发布时状态'), 1)
+            links = re.findall(r'href="([^"]*format=[^"]*)"', body)
+            self.assertEqual(len(links), 4)
+            for link in links:
+                params = dict(parse_qsl(urlsplit(html.unescape(link)).query))
+                self.assertEqual(params.get('publication_id'), version.pk)
+                response = exportresult(self.request(**params), self.pk)
+                self.assertEqual(response['X-Publication-Id'], version.pk)
+                self.assertContains(response, version.pk)
+
+        with self.subTest('导入'):
+            check(old, publication_id=old.pk)
+        ScanTask.objects.filter(pk=self.pk).update(is_finished=3, started_at=None)
+        self.start()
+        with self.subTest('新执行'):
+            check(old, publication_id=old.pk)
+        new = self.issue('新书')
+        with self.subTest('再次发布'):
+            check(old, publication_id=old.pk)
+        check(new)
+        check(new, publication_id=new.pk)
+        self.assertIsNone(read_task(self.request(publication_id='不存在'), self.pk))
+
     def test_missing(self):
         self.part('php')
         self.finish()
