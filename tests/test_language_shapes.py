@@ -172,3 +172,15 @@ def test_java_scope(tmp_path, expr):
     code = ('class Book {static int pick(int x,int y){return x;}'
             f'static int pages(int a,int b){{return {expr};}}}}')
     check_pick(build(tmp_path, 'java', 'java', code), expr.startswith('-'), '(-a' in expr)
+
+
+@pytest.mark.parametrize('expr', ['pick(a,b)', '-pick(a,b)', 'pick(-a,b)', '-pick(a,b)[0]', '-(pick(a,b))'])
+def test_kotlin_scope(tmp_path, expr):
+    indexed = expr.endswith('[0]')
+    return_type, result = ('IntArray', 'intArrayOf(x,y)') if indexed else ('Int', 'x')
+    code = (f'fun pick(x:Int,y:Int):{return_type} {{return {result}}}\n'
+            f'fun pages(a:Int,b:Int):Int {{return {expr}}}')
+    g = build(tmp_path, 'kotlin', 'kt', code)
+    call = check_pick(g, expr.startswith('-'), '(-a' in expr, indexed)
+    assert child(g, call, 'callee')['name'] == 'pick'
+    assert all(g.vs[e.target]['name'] != '-' for e in g.es if e['label'] in ('use', 'cg'))
