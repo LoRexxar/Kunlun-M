@@ -719,3 +719,28 @@ def test_context_4_escape(build, tmp_path, suffix):
     assert (expr.node if suffix else expr) == "\\'"
     item, = [g.vs[e.target] for e in g.es if e.attributes().get('role') == 'rhs']
     assert item['php_value'] == "\\'" and item['literal_raw'] == raw
+
+
+@pytest.mark.parametrize('prefix', ['', 'B'])
+@pytest.mark.parametrize('text,expected', [
+    (r'\101z', 'Az'), (r'\q', r'\q'), (r"\'", r"\'"), (r'\u{4e66}', '书'),
+    (r'\xE4\xB9\xA6', '书'), (r'\\101', r'\101'), (r'\$', '$'), (r'\xff', None),
+])
+def test_bytes_7_static(build, tmp_path, prefix, text, expected):
+    raw = prefix + '"' + text + '"'
+    for suffix in ['', f'$head={raw}[0];']:
+        code = f'$title={raw};' + suffix
+        g = build(php=code)
+        tree = p._parse_source(str(tmp_path / 'php.php'), 'php')
+        rhs = [g.vs[e.target] for e in g.es if e.attributes().get('role') == 'rhs']
+        assert len(rhs) == len(tree) == (2 if suffix else 1)
+        for i, v in enumerate(rhs):
+            if expected is None:
+                assert v['php_kind'] == 'unknown'
+            else:
+                assert (tree[i].expr.node if i else tree[i].expr) == expected
+                assert v['php_value'] == expected
+            assert v['literal_raw'] == raw
+            assert int(v['literal_start']) == ('<?php ' + code).index(raw, 0 if not i else code.index(';') + 6)
+        if suffix:
+            assert offsets(g)[0]['value'] == 0 and offsets(g)[0]['container'] == rhs[1].index
