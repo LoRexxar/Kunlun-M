@@ -421,7 +421,8 @@ def test_python_exits(tmp_path, catch, body, exit_kind, expected):
     assert sorted(v['type'] for v in targets(g, branch, 'own') if v['label'] == 'branch') == ['catch', exit_kind]
 
 
-@pytest.mark.parametrize('call', ['b.pick("1")', 'Book.pick("1")', 'pick(-1)', 'pick(1, 2)'])
+@pytest.mark.parametrize('call', ['b.pick("1")', 'Book.pick("1")', 'b.pick(1)', 'Book.pick(1)',
+                                  'pick(-1)', 'pick(1, 2)'])
 def test_java_typed_overload(tmp_path, call):
     g = build(tmp_path, 'java', 'java', 'class Book {static int pick(int a){return 8;}'
               'static int pick(String a){return 3;} int pages(Book b){return ' + call + ';}}')
