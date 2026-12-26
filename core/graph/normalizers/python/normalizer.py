@@ -403,6 +403,7 @@ class Normalizer:
             - edges list (label, source, target, attrs)
         """
         self._exception_bindings = None
+        self._try_names = {}
         self._comparison_source = source_content or ""
         self._comparison_lines = None
 
@@ -771,7 +772,7 @@ class Normalizer:
     # ===================================================================
 
     def _emit_identifier(self, add_node, name: str, lineno: int,
-                         id_type: IdentifierType, file_path: str) -> int:
+                         id_type: IdentifierType, file_path: str, flow=None) -> int:
         pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
             "name": name,
@@ -779,6 +780,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": id_type.value,
+                **(flow or {}),
                 "file_path": file_path,
             },
         })
@@ -993,6 +995,10 @@ class Normalizer:
             })
             # Also walk the decorator expression for deeper analysis
             self._walk_node(dec, add_node, add_edge, ctx_stack, file_path, 0)
+
+        if any(isinstance(stmt, _TRY_TYPES) for stmt in node.body):
+            flow = _ExceptionFlow(self)
+            flow.annotate(node.body, self._try_names)
 
         # Push context, walk parameters then body
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
@@ -2632,7 +2638,7 @@ class Normalizer:
         lineno = node.lineno if hasattr(node, "lineno") else 0
 
         return self._emit_identifier(
-            add_node, name=node.id, lineno=lineno,
+            add_node, name=node.id, lineno=lineno, flow=self._try_names.get(node),
             id_type=IdentifierType.VARIABLE, file_path=file_path,
         )
 
@@ -2976,3 +2982,121 @@ class Normalizer:
         if isinstance(node, ast.GeneratorExp):
             return "(...)"
         return str(getattr(node, "name", "")) or type(node).__name__
+
+
+_TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
+
+
+class _ExceptionFlow:
+    """按出口类别合并局部名字的末次写入。未知语句沿用通用图构建。"""
+
+    def __init__(self, frontend):
+        self.frontend = frontend
+        self.reads = {}
+
+    @staticmethod
+    def merge(exits, kind, state):
+        if kind not in exits:
+            exits[kind] = state
+            return
+        prior = exits[kind]
+        exits[kind] = {k: prior.get(k, {None}) | state.get(k, {None})
+                       for k in prior.keys() | state.keys()}
+
+    def annotate(self, body, attrs):
+        # 不把闭包、循环及动态绑定纳入简单局部语句的确定性结论。
+        for stmt in body:
+            for n in ast.walk(stmt):
+                if isinstance(n, ast.stmt) and not isinstance(n, _TRY_TYPES + (
+                        ast.Assign, ast.AnnAssign, ast.Expr, ast.If, ast.Return, ast.Pass, ast.Raise)):
+                    return
+                if isinstance(n, (ast.NamedExpr, ast.Lambda, ast.comprehension)):
+                    return
+                if isinstance(n, ast.ExceptHandler) and n.name:
+                    return
+                if isinstance(n, ast.Assign) and any(not isinstance(t, ast.Name) for t in n.targets):
+                    return
+                if isinstance(n, ast.AnnAssign) and not isinstance(n.target, ast.Name):
+                    return
+        self.block(body, {})
+        # 文件内序号只关联同一作用域的写入和读取，不依赖源码行号。
+        for read, writes in self.reads.items():
+            if None in writes or not writes:
+                continue
+            for target in sorted(writes, key=lambda n: (n.lineno, n.col_offset)):
+                if target not in attrs:
+                    attrs[target] = {"try_definition": str(len(attrs))}
+            attrs[read] = {"try_sources": ",".join(sorted(attrs[t]["try_definition"] for t in writes))}
+
+    def block(self, statements, state, active=None):
+        exits = {"normal": state}
+        for stmt in statements:
+            if "normal" not in exits:
+                break
+            current = exits.pop("normal")
+            for kind, values in self.statement(stmt, current, active).items():
+                self.merge(exits, kind, values)
+        return exits
+
+    def statement(self, stmt, state, active):
+        if isinstance(stmt, _TRY_TYPES):
+            return self.attempt(stmt, state, active)
+        if isinstance(stmt, ast.If):
+            result = self.block(stmt.body, state, active)
+            for kind, values in self.block(stmt.orelse, state, active).items():
+                self.merge(result, kind, values)
+            if not isinstance(stmt.test, (ast.Name, ast.Constant)):
+                self.merge(result, None, state)
+            return result
+        if isinstance(stmt, ast.Return):
+            if isinstance(stmt.value, ast.Name):
+                self.reads.setdefault(stmt.value, set()).update(state.get(stmt.value.id, {None}))
+            result = {"return": state}
+            if stmt.value and not isinstance(stmt.value, (ast.Name, ast.Constant)):
+                result[None] = state
+            return result
+        if isinstance(stmt, ast.Raise):
+            kind = active if stmt.exc is None else self.frontend._raised_type(stmt.exc)
+            if stmt.cause or (kind and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
+                kind = None
+            return {kind: state}
+        result = {}
+        if not self.frontend._simple_write(stmt, local=True):
+            result[None] = state
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            state = {**state, **{t.id: {t} for t in targets}}
+        result["normal"] = state
+        return result
+
+    def handlers(self, node, kind, state):
+        result = {}
+        for handler in node.handlers:
+            caught = self.frontend._caught_types(handler.type)
+            if kind is not None and caught is not None and not issubclass(kind, caught):
+                continue
+            for exit_kind, values in self.block(handler.body, state, kind).items():
+                self.merge(result, exit_kind, values)
+            if caught and (kind is not None or BaseException in caught):
+                return result
+        self.merge(result, kind, state)
+        return result
+
+    def attempt(self, node, state, active):
+        exits = {}
+        for kind, values in self.block(node.body, state, active).items():
+            if kind == "normal":
+                paths = self.block(node.orelse, values, active)
+            elif kind == "return":
+                paths = {kind: values}
+            else:
+                paths = self.handlers(node, kind, values)
+            for end, written in paths.items():
+                self.merge(exits, end, written)
+        if not node.finalbody:
+            return exits
+        final = {}
+        for kind, values in exits.items():
+            for end, written in self.block(node.finalbody, values, kind).items():
+                self.merge(final, kind if end == "normal" else end, written)
+        return final

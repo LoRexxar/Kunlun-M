@@ -4261,10 +4261,22 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 )
 
                 exits = self._python_try_exits(vids_sorted, assign_lhs_vids, lhs_owner) if python_exits else {}
+                local_writes = {}
+                if python_exits:
+                    for source in vids_sorted:
+                        token = _vattr(self.graph.vs[source], "try_definition", "")
+                        if token and source in assign_lhs_vids:
+                            local_writes[token] = source
                 # 从每个非 LHS 的 identifier，向前找最近的同名 LHS
                 for i, vid in enumerate(vids_sorted):
                     if vid in assign_lhs_vids and vid not in aug_lhs_vids:
                         continue  # LHS 不向前链接（已有 dfg(RHS→LHS)）
+                    if local_writes:
+                        direct = _vattr(self.graph.vs[vid], "try_sources", "").split(",")
+                        if all(t in local_writes for t in direct):
+                            for token in direct:
+                                self._add_dfg_edge(local_writes[token], vid, DfgType.SAME.value)
+                            continue
                     # Fix 103: AUG_ASSIGN 的 LHS 例外 — 它同时是旧值的读，
                     # 需要链接到前方最近同名定义（SAME 边，名字流）。
                     # 同语句自身 LHS 已被 vid_assign_op/lhs_owner 排除。
