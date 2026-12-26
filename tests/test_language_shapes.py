@@ -705,3 +705,17 @@ def test_repair_R4(tmp_path, condition, lines):
         read, = [v for v in g.vs if v['lineno'] == line and v['name'] == 'a']
         assert sorted(g.vs[e.source]['lineno'] for e in g.es.select(_target=read.index)
                       if e['label'] == 'dfg') == lines
+
+
+def test_repair_R5(tmp_path):
+    from core.graph.edge_builders.dfg import DataFlowBuilder
+
+    g, call, _ = _expanded_pick(tmp_path, 'class Book {int pick(int n){return n;}'
+                                'int pages(){return pick(7);}}')
+    edge, = [e for e in g.es.select(_source=call.index) if e['label'] == 'use']
+    without = g.subgraph_edges([e.index for e in g.es if e.index != edge.index], delete_vertices=False)
+    for graph, expected in [(g, edge.target), (without, None)]:
+        helper = DataFlowBuilder()
+        helper.build(graph.copy(), language='java', phase=1)
+        assert helper._get_cg_target(call.index) == expected
+        assert helper._get_cg_targets(call.index) == ([] if expected is None else [expected])
