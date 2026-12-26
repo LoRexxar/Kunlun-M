@@ -387,3 +387,28 @@ def test_offset_call_two_keys(build):
     assert item['base']['index'] == {'kind': 'string', 'value': 'row'}
     assert item['base']['base'] == {'kind': 'call', 'name': 'pairOf', 'args': [
         {'kind': 'string', 'value': 'a,b'}, {'kind': 'string', 'value': r'\x42'}]}
+
+
+@pytest.mark.parametrize('neighbor', [
+    "$extra=$box->{'titles'}['edition'];", "$extra=$box->{$entry}['edition'];",
+    "if(true) [$first]=['hello'];",
+])
+@pytest.mark.parametrize('before', [True, False])
+def test_offset_neighbor(build, neighbor, before):
+    main = "$a=$shelf['art']; $b=$shelf[asKey('history')];"
+    g = build(php=neighbor + main if before else main + neighbor)
+    key, call = [semantic_view.php_offset(g, b.index) for a, b in pairs(g, 'member') if a['name'] == '$shelf']
+    assert key['value'] == 'art'
+    assert call['args'] == [{'kind': 'string', 'value': 'history'}]
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+def test_offset_balanced_interference(build, reverse):
+    left, right = "if(true) [$first]=['hello'];", "$z=$box->{'titles'}['edition'];"
+    if reverse:
+        left, right = right, left
+    g = build(php=left + "$a=$shelf['art']; $b=$shelf['poetry'];" + right + "$c=$shelf['end'];")
+    values = [(a['name'], semantic_view.php_offset(g, b.index)['value'])
+              for a, b in pairs(g, 'member') if b['name'] in ('edition', 'art', 'poetry', 'end')]
+    assert [v for name, v in values if name == '$shelf'] == ['art', 'poetry', 'end']
+    assert [v for name, v in values if name != '$shelf'] == ['edition']
