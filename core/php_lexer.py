@@ -182,3 +182,25 @@ def bind_array_offsets(parser):
         local = copy(rule)
         local.callable = reduce_offset
         parser.productions[i] = local
+
+
+def bind_call_arguments(parser):
+    """只约束本解析器的调用列表，空列表或已带尾逗号的列表不能再接逗号。"""
+    from copy import copy
+
+    recursive = 'function_call_parameter_list -> function_call_parameter_list COMMA'
+    parser.productions = list(parser.productions)
+    for i, rule in enumerate(parser.productions):
+        if rule.str not in (recursive, recursive + ' function_call_parameter'):
+            continue
+
+        def reduce_arguments(parts, reduce=rule.callable):
+            # PLY 会自行捕获归约中的 SyntaxError，交给入口在解析后报告。
+            if not parts[1] or getattr(parts.slice[1], 'trailing_comma', False):
+                parts.lexer.missing_argument_line = parts.lineno(2)
+            reduce(parts)
+            parts.slice[0].trailing_comma = len(parts) == 3
+
+        local = copy(rule)
+        local.callable = reduce_arguments
+        parser.productions[i] = local

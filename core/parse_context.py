@@ -489,6 +489,9 @@ class ParseContext:
             else:
                 parser = pre.make_parser()
                 stream = pre.new_php_lexer()
+                if ',' in text:
+                    from core.php_lexer import bind_call_arguments
+                    bind_call_arguments(parser)
                 if '[' in text:
                     from core.php_lexer import bind_array_offsets, group_literal_offsets
                     bind_array_offsets(parser)
@@ -499,7 +502,12 @@ class ParseContext:
                 if '?->' in text:
                     from core.php_lexer import bind_nullsafe
                     bind_nullsafe(parser)
-                tree = parser.parse(text, debug=False, lexer=stream, tracking=True)
+                parsed = parser.parse(text, debug=False, lexer=stream, tracking=True)
+                if hasattr(stream, 'missing_argument_line'):
+                    error = SyntaxError('函数调用缺少实参')
+                    error.lineno = stream.missing_argument_line
+                    raise error
+                tree = parsed
         except Exception as exc:
             if retry:
                 status = 'assertion_error' if isinstance(exc, AssertionError) else 'syntax_error_after_repair'
