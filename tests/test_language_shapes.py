@@ -200,3 +200,26 @@ def test_csharp_scope(tmp_path, args):
     assert params == [(0, 'rest', 'params Book[]')]
     assert other['signature'] == 'int other(params Book[] rest)'
     assert sum(v['label'] == 'parameter' for v in g.vs) == len(expected) + 1
+
+
+@pytest.mark.parametrize('expr', ['pick(a,b)[0]', '-pick(a,b)[1]', 'Book.pick(a,b)[a]', '-pick(a,b)[0][b]'])
+def test_java_suffix(tmp_path, expr):
+    dims = '[]' * expr.count('[')
+    code = (f'class Book {{static int{dims} pick(int x,int y){{return null;}}'
+            f'static int pages(int a,int b){{return {expr};}}}}')
+    g = build(tmp_path, 'java', 'java', code)
+    ret = [v for v in g.vs if v['label'] == 'return'][-1]
+    val = child(g, ret, 'value')
+    if expr.startswith('-'):
+        assert val['name'] == '-'
+        val = child(g, val, 'operand')
+    for ix in reversed(expr.split('[')[1:]):
+        assert val['name'] == '[]'
+        assert child(g, val, 'index')['name'] == ix[:-1]
+        val = child(g, val, 'base')
+    assert val['name'] == ('Book.pick' if expr.startswith('Book') else '.pick')
+    assert child(g, val, 'callee')['name'] == 'pick'
+    assert [g.vs[e.target]['name'] for e in g.es.select(_source=val.index)
+            if e['label'] == 'ast' and e['role'] == 'arg'] == ['a', 'b']
+    assert [g.vs[e.target]['name'] for e in g.es if e['label'] == 'cg'
+            and g.vs[e.source]['name'] == 'pages'] == ['pick']
