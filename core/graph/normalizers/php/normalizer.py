@@ -2318,7 +2318,7 @@ class Normalizer:
             if node_type_name == "ArrayOffset":
                 arr = getattr(ast_node, "node", None)
                 idx_expr = getattr(ast_node, "expr", None)
-                if arr:
+                if arr is not None:
                     literal = (_literal_container(ast_node, self._offset_ranges, self._offset_source)
                                if isinstance(arr, str) else None)
                     if literal:
