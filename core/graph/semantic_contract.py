@@ -240,6 +240,19 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 fail('default_state', 'missing_evidence')
             require('default', int(state != 'missing'))
             check_target('default', state)
+        elif raw == 'Subscript' and node.get('type') == 'subscript':
+            require('container', 1)
+            require('index', 1)
+        elif raw == 'Slice':
+            slots = ('lower', 'upper', 'step')
+            names = value(node, 'slice_slots')
+            if names != ','.join(key for key in slots if key in names):
+                fail('slice_slots', 'invalid_slots')
+            for n, key in enumerate(slots):
+                require(key, int(key in names))
+                for link in roles[key]:
+                    if number(link[1], 'index', link) != n:
+                        fail(key, 'invalid_index', link)
         elif raw == 'JoinedStr':
             count = number(node, 'item_count')
             require('segment', count)

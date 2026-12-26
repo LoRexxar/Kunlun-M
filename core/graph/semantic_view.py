@@ -507,3 +507,19 @@ def python_format(graph, root):
                 raise ValueError('格式参数不完整')
             parts.append((values[0].target, part['conversion'], specs[0].target if specs else None))
     return tuple(parts)
+
+
+def python_slice(graph, root):
+    """返回下界、上界、步长的节点编号。仅语法缺席返回空位。"""
+    node = graph.vs[root]
+    slots = ('lower', 'upper', 'step')
+    names = semantic_attribute(node, 'slice_slots').value
+    if node['raw_type'] != 'Slice' or not isinstance(names, str) or names != ','.join(k for k in slots if k in names):
+        raise ValueError('无效切片')
+    result = []
+    for i, key in enumerate(slots):
+        links = _edges(graph, root, key)
+        if len(links) != int(key in names) or (links and _index(links[0], 'index') != i):
+            raise ValueError('切片槽位错位')
+        result.append(links[0].target if links else None)
+    return tuple(result)

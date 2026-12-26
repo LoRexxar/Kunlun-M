@@ -496,6 +496,17 @@ class Normalizer:
             )
 
         # ---- Subscript → 容器下标 ----------------
+        if isinstance(ast_node, ast.Slice):
+            slots = ('lower', 'upper', 'step')
+            present = [key for key in slots if getattr(ast_node, key) is not None]
+            pos = add_node({"label": "operator", "name": ":", "language": self.language,
+                            "lineno": ast_node.lineno,
+                            "attrs": {"type": "slice", "raw_type": "Slice", "slice_slots": ",".join(present)}})
+            for key in present:
+                child = self._expression_root(getattr(ast_node, key), add_node, add_edge,
+                                              ctx_stack, file_path, depth)
+                self._ast_edge(add_edge, pos, child, key, {"index": slots.index(key)})
+            return pos
         if isinstance(ast_node, ast.Subscript):
             return self._walk_subscript(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -2287,7 +2298,7 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # Walk value (the object being subscripted)
-        val_pos = self._walk_node(
+        val_pos = self._expression_root(
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
         if val_pos is not None:
@@ -2306,7 +2317,7 @@ class Normalizer:
 
         # 下标不是调用实参
         if node.slice:
-            slice_pos = self._walk_node(
+            slice_pos = self._expression_root(
                 node.slice, add_node, add_edge, ctx_stack, file_path, 0,
             )
             if slice_pos is not None:
