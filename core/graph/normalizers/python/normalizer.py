@@ -495,7 +495,7 @@ class Normalizer:
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
 
-        # ---- Subscript → operator(CALL) for __getitem__ ----------------
+        # ---- Subscript → 容器下标 ----------------
         if isinstance(ast_node, ast.Subscript):
             return self._walk_subscript(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -2261,7 +2261,7 @@ class Normalizer:
         return member_pos
 
     # ===================================================================
-    # Subscript → operator(CALL) for __getitem__
+    # Subscript → 容器下标
     # ===================================================================
 
     def _walk_subscript(self, node: ast.Subscript, add_node, add_edge,
@@ -2279,8 +2279,7 @@ class Normalizer:
             "end_lineno": end_lineno,
             "language": self.language,
             "attrs": {
-                "type": OperatorType.CALL.value,
-                "callee": "__getitem__",
+                "type": "subscript",
                 "raw_type": "Subscript",
             },
         })
@@ -2292,7 +2291,7 @@ class Normalizer:
             node.value, add_node, add_edge, ctx_stack, file_path, 0,
         )
         if val_pos is not None:
-            self._ast_edge(add_edge, pos, val_pos, AstRole.CALLEE.value)
+            self._ast_edge(add_edge, pos, val_pos, "container")
             # Fix 117e (CVE-2026-110279): container → read-result flow.
             # ``val = tainted[key]`` — reading any element of a tainted
             # container yields tainted data (container-level over-
@@ -2305,15 +2304,14 @@ class Normalizer:
                 "target": pos,
             })
 
-        # Walk slice/index → ast[role=arg, arg_index=0]
+        # 下标不是调用实参
         if node.slice:
             slice_pos = self._walk_node(
                 node.slice, add_node, add_edge, ctx_stack, file_path, 0,
             )
             if slice_pos is not None:
                 self._ast_edge(
-                    add_edge, pos, slice_pos, AstRole.ARG.value,
-                    {"arg_index": 0},
+                    add_edge, pos, slice_pos, "index",
                 )
 
         return pos
