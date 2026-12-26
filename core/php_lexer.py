@@ -71,6 +71,14 @@ def quoted_literal(token):
     return result.decode('utf8')
 
 
+def _double_quoted(raw):
+    try:
+        return quoted_literal(raw)
+    except UnicodeDecodeError as exc:
+        # PHP 允许任意字节。保留字节本身，图上不据此推断 Unicode 字符。
+        return exc.object
+
+
 def binary_prefix(prefix, quote):
     """二进制前缀必须与引号在同一原文中紧邻。"""
     return (prefix is not None and prefix.type == 'STRING' and prefix.value in ('b', 'B')
@@ -82,7 +90,7 @@ def bind_literals(parser, stream, source):
     """连续前缀在分词时合并，剩余名字加引号不能走宽松的标量归约。"""
     from copy import copy
 
-    stream.binary_literals = {}
+    stream.literal_spans = {}
     group_literal_offsets(stream)
     parser.productions = list(parser.productions)
     for i, rule in enumerate(parser.productions):
@@ -103,14 +111,11 @@ def bind_literals(parser, stream, source):
             continue
         if rule.str == 'scalar -> QUOTE encaps_list QUOTE':
             def reduce_string(parts, reduce=rule.callable):
-                span = stream.binary_literals.get(parts.lexpos(1))
+                span = stream.literal_spans.get(parts.lexpos(1))
                 if span and isinstance(parts[2], str):
                     # 从引号原文解码，不能再次解释第三方归约后的转义值。
-                    try:
-                        parts[0] = quoted_literal(source[slice(*span)])
-                        return
-                    except ValueError:
-                        pass
+                    parts[0] = _double_quoted(source[slice(*span)])
+                    return
                 reduce(parts)
 
             local = copy(rule)
@@ -127,8 +132,8 @@ def bind_literals(parser, stream, source):
             reduce(parts)
             if not assign:
                 stream.invalid_literal_line = parts.lineno(1)
-            elif isinstance(parts[3], str):
-                span = stream.binary_literals.get(parts.lexpos(3))
+            elif isinstance(parts[3], (str, bytes)):
+                span = stream.literal_spans.get(parts.lexpos(3))
                 if span:
                     start, end = span
                     parts[0].literal_origin = parts.lineno(3), start, source[start:end]
@@ -175,9 +180,9 @@ def group_literal_offsets(stream):
                 token = read()
                 continue
 
-            if prefix is not None:
-                stream.binary_literals[literal[0].lexpos] = (
-                    prefix.lexpos, literal[-1].lexpos + len(literal[-1].value))
+            if prefix is not None or literal[0].type == 'QUOTE':
+                stream.literal_spans[literal[0].lexpos] = (
+                    (prefix or literal[0]).lexpos, literal[-1].lexpos + len(literal[-1].value))
             if token is None or token.type != 'LBRACKET':
                 yield from literal
                 continue

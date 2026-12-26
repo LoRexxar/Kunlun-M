@@ -864,6 +864,8 @@ def _import_kinds(source):
 
 
 def _literal(expr):
+    if isinstance(expr, bytes):
+        return 'unresolved', None
     if type(expr) in (str, int, float, bool):
         return type(expr).__name__, expr
     if isinstance(expr, phpast.Constant):
@@ -878,6 +880,8 @@ def _literal(expr):
 def _php_value(expr):
     """保留运行时类型。动态表达式没有字面值凭据。"""
     kind, value = _literal(expr)
+    if kind == 'unresolved':
+        return {"php_kind": "unknown"}
     if kind in ('dynamic', 'array'):
         return {"php_kind": kind}
     kind = {"str": "string", "true": "bool", "false": "bool"}.get(kind, kind)
@@ -2109,7 +2113,7 @@ class Normalizer:
                     form = "ambiguous_reference"
             key_type, key_value = _literal(key)
             key_kind = "implicit" if key is None else {
-                "str": "string", "int": "integer", "null": "null", "dynamic": "dynamic",
+                "str": "string", "int": "integer", "null": "null", "dynamic": "dynamic", "unresolved": "unresolved",
             }.get(key_type, "conversion")
             token = head[3] if head else None
             if key_type == "str":
@@ -2248,7 +2252,7 @@ class Normalizer:
             if isinstance(ast_node, (int, float)):
                 return self._emit_const(add_node, name=repr(ast_node),
                                         lineno=0, literal=ast_node, const_type=ConstType.NUMBER)
-            if isinstance(ast_node, str):
+            if isinstance(ast_node, (str, bytes)):
                 return self._emit_const(add_node, name=repr(ast_node),
                                         lineno=0, literal=ast_node, const_type=ConstType.STRING)
 
@@ -2293,7 +2297,7 @@ class Normalizer:
                 idx_expr = getattr(ast_node, "expr", None)
                 if arr is not None:
                     literal = (_literal_container(ast_node, self._offset_ranges, self._offset_source)
-                               if isinstance(arr, str) else None)
+                               if isinstance(arr, (str, bytes)) else None)
                     if literal:
                         line, start, raw = literal
                         try:
