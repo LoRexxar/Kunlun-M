@@ -4174,6 +4174,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
     analysis_limited = bool(analysis_warnings or budget_tripped)
     complete = shape != 'damaged' and (not graph_required or not (graph_issue or analysis_limited))
     scope = graph['scope_evidence'] if 'scope_evidence' in attrs else None
+    if coverage_only and (scope is None or scope.get('failed')):
+        complete = False
+        graph_issue = graph_issue or 'scope_incomplete'
     coverage = {
         'complete': complete,
         'graph_required': graph_required,
