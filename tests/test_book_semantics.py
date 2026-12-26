@@ -536,3 +536,17 @@ def test_literal_offset_invalid(tmp_path):
     path = tmp_path / 'broken.php'
     path.write_text("<?php $bad='author'[0; $other=$books['art'];", encoding='utf8')
     assert p._parse_source(str(path), 'php') is None
+
+
+@pytest.mark.parametrize('literal', ["''", '""', "('')", '((""))', "'a'"])
+def test_empty_string_offset(build, literal):
+    graph = build(php=f"$out={literal}[0]; $other=$books['art'];")
+    (base, key), (books, other) = pairs(graph, 'member')
+    value = 'a' if literal == "'a'" else ''
+    assert base['name'] == repr(value) and base['php_kind'] == 'string'
+    assert base['php_value'] == value and key['name'] == '0'
+    assert semantic_view.php_offset(graph, key.index) == {
+        'kind': 'int', 'value': 0, 'depth': 0, 'container': base.index}
+    assert semantic_view.php_offset(graph, other.index)['value'] == 'art'
+    assert [e.target for e in graph.es if e['label'] == 'ast' and e['role'] == 'rhs'] == [
+        base.index, books.index]
