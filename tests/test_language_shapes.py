@@ -72,3 +72,30 @@ def test_cpp_declarators(tmp_path, declaration, kind):
     fn, actual = parameters(g, 'pages', 'c_type')
     assert actual == [(0, 'price', kind)]
     assert fn['signature'] == f'int pages({kind} price)'
+
+
+def child(g, owner, role):
+    target, = [g.vs[e.target] for e in g.es.select(_source=owner.index)
+               if e['label'] == 'ast' and e.attributes().get('role') == role]
+    return target
+
+
+@pytest.mark.parametrize('expr', ['a', '3', '(a + b)', 'shelf[1]'])
+@pytest.mark.parametrize('prefix', ['', '-'])
+def test_java_sign(tmp_path, expr, prefix):
+    code = f'class Book {{static int pages(int a,int b,int[] shelf){{return {prefix}{expr};}}}}'
+    g = build(tmp_path, 'java', 'java', code)
+    ret, = [v for v in g.vs if v['label'] == 'return']
+    value = child(g, ret, 'value')
+    assert sum(v['type'] == 'unary_op' for v in g.vs) == bool(prefix)
+    if prefix:
+        assert value['type'] == 'unary_op' and value['operator'] == '-'
+        value = child(g, value, 'operand')
+    if expr.startswith('('):
+        assert value['type'] == 'binary_op'
+        assert [g.vs[e.target]['name'] for e in g.es.select(_source=value.index)
+                if e['label'] == 'ast'] == ['a', 'b']
+    elif expr == 'shelf[1]':
+        assert value['name'] == 'shelf' and child(g, value, 'operand')['name'] == '1'
+    else:
+        assert value['name'] == expr
