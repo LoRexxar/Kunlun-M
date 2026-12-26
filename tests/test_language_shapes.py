@@ -529,3 +529,12 @@ def test_python_throw_order(tmp_path, catch, body, tail, lines):
     defs = {int(child(g, v, 'rhs')['name']) for v in g.vs if v['type'] == 'assign'
             and child(g, v, 'lhs') in incoming}
     assert defs == actual
+
+
+# 各声明符独立保留维度
+@pytest.mark.parametrize('base', ['int', 'int[]'])
+def test_expand_j1(tmp_path, base):
+    g = build(tmp_path, 'java', 'java', 'class Book {int f[],h; int pages(){'
+              + base + ' x[],y; return 1;}}')
+    assert {v['name']: v['java_type'] for v in g.vs if v['name'] in ('x', 'y', 'f', 'h')} == {
+        'x': base + '[]', 'y': base, 'f': 'int[]', 'h': 'int'}
