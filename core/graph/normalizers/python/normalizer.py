@@ -1596,19 +1596,20 @@ class Normalizer:
             return cls
         return None
 
-    def _handler_paths(self, node):
-        def constant_write(stmt):
-            return isinstance(stmt, ast.Pass) or (
-                isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
-                and all(isinstance(t, ast.Name) for t in stmt.targets))
+    @staticmethod
+    def _simple_write(stmt):
+        return isinstance(stmt, ast.Pass) or (
+            isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
+            and all(isinstance(t, ast.Name) for t in stmt.targets))
 
-        if all(map(constant_write, node.body)):
+    def _handler_paths(self, node):
+        if all(map(self._simple_write, node.body)):
             return "always", ["never"] * len(node.handlers)
         possible = ["possible"] * len(node.handlers)
         last = node.body[-1]
         if not isinstance(last, ast.Raise):
             return "possible", possible
-        if not all(map(constant_write, node.body[:-1])) or last.cause is not None:
+        if not all(map(self._simple_write, node.body[:-1])) or last.cause is not None:
             return "never", possible
         exc = last.exc
         if isinstance(exc, ast.Call) and not exc.args and not exc.keywords:
@@ -1633,6 +1634,13 @@ class Normalizer:
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
         normal, handlers = self._handler_paths(node)
+        # 每个可能中断的语句划分一次正常延续。右值先求值，完成后才写入。
+        stages = []
+        points = 0
+        for stmt in node.body:
+            if not self._simple_write(stmt):
+                points += 1
+            stages.append(points)
         pos = add_node({
             "label": NodeLabel.BRANCH.value,
             "name": "<try>",
@@ -1641,7 +1649,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": BranchType.TRY.value,
-                "normal_exit": normal,
+                "normal_exit": normal, "throw_points": points,
                 "condition": "",
                 "raw_type": type(node).__name__,
             },
@@ -1652,7 +1660,11 @@ class Normalizer:
         # try body
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
         for idx, child in enumerate(node.body):
-            self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+            if isinstance(child, (ast.Assign, ast.AnnAssign)):
+                self._walk_assign(child, add_node, add_edge, ctx_stack, file_path, idx,
+                                  completed_stage=stages[idx])
+            else:
+                self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
 
         for h_idx, handler in enumerate(node.handlers):
             self._walk_excepthandler(
@@ -2011,7 +2023,7 @@ class Normalizer:
     # ===================================================================
 
     def _walk_assign(self, node: ast.Assign | ast.AnnAssign, add_node, add_edge,
-                     ctx_stack, file_path, depth) -> int:
+                     ctx_stack, file_path, depth, completed_stage=None) -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
@@ -2029,6 +2041,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.ASSIGN.value if node.value is not None else "declaration",
                 "raw_type": type(node).__name__,
+                **({"completed_stage": completed_stage} if completed_stage is not None else {}),
                 **({"annotation": self._expr_text(node.annotation)} if annotated else {}),
             },
         })

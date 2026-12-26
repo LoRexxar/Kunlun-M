@@ -3965,39 +3965,59 @@ class DataFlowBuilder(BaseEdgeBuilder):
     def _python_try_exits(self, ordered, definitions, owners):
         """在同一作用域的同名写入中，为简单 try 的末次写入计算出口集合。"""
         exits = {}
-        blocks = {}
         prior = set()
+        groups = {}
         for lhs in ordered:
             if lhs not in definitions:
                 continue
             owner = owners.get(lhs, lhs)
             parents = self._edges_to(owner, "own")
             arm = parents[0] if parents else None
-            if arm is None or self._vraw_type[arm] not in ("ExceptHandler", "TryElse", "Finally"):
-                prior = {lhs}
+            block = arm
+            if arm is not None and self._vraw_type[arm] in ("ExceptHandler", "TryElse", "Finally"):
+                parents = self._edges_to(arm, "own")
+                block = parents[0] if parents else None
+            if block is None or self._vraw_type[block] not in ("Try", "TryStar"):
+                groups[lhs] = None
+            else:
+                groups.setdefault(block, []).append((arm, owner, lhs))
+
+        for block, writes in groups.items():
+            if writes is None:
+                prior = {block}
                 continue
-            parents = self._edges_to(arm, "own")
-            if not parents or self._vraw_type[parents[0]] not in ("Try", "TryStar"):
-                prior = {lhs}
-                continue
-            block = parents[0]
-            if block not in blocks:
-                # 未写入的路径沿用进入分支前的定义，包括没有 else 的正常出口。
-                normal = self.graph.vs[block]["normal_exit"]
-                arms = {a: prior for a in self._edges_from(block, "own")
-                        if self._vraw_type[a] in ("ExceptHandler", "TryElse")
-                        and _vattr(self.graph.vs[a], "reachable", "") != "never"}
-                if normal != "never" and not any(self._vraw_type[a] == "TryElse" for a in arms):
-                    arms[block] = prior
-                blocks[block] = arms
-            arms = blocks[block]
-            if self._vraw_type[arm] == "Finally":
-                arms.clear()
-                arms[arm] = {lhs}
-            elif arm in arms:
-                arms[arm] = {lhs}
-            prior = set().union(*arms.values())
-            exits[lhs] = (block, prior)
+            # 同一变量在两个可能抛出点之间仅最后一次写入对处理器可见。
+            completed = prior
+            interrupted = set()
+            stage = 0
+            last = {}
+            for arm, owner, lhs in writes:
+                if arm != block:
+                    last[arm] = lhs
+                    continue
+                current = int(_vattr(self.graph.vs[owner], "completed_stage", 0) or 0)
+                if current > stage:
+                    interrupted.update(completed)
+                stage = current
+                completed = {lhs}
+            if stage < int(self.graph.vs[block]["throw_points"]):
+                interrupted.update(completed)
+
+            normal = completed if self.graph.vs[block]["normal_exit"] != "never" else set()
+            handled = set()
+            final = None
+            for arm in self._edges_from(block, "own"):
+                if _vattr(self.graph.vs[arm], "reachable", "") == "never":
+                    continue
+                kind = self._vraw_type[arm]
+                if kind == "ExceptHandler":
+                    handled.update({last[arm]} if arm in last else interrupted)
+                elif kind == "TryElse" and arm in last:
+                    normal = {last[arm]}
+                elif kind == "Finally":
+                    final = last.get(arm)
+            prior = {final} if final is not None else normal | handled
+            exits[writes[-1][2]] = (block, prior)
         return exits
 
     def _analyze_same_variables(self) -> None:
