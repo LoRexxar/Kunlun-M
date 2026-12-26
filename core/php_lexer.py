@@ -21,6 +21,13 @@ def new_php_lexer():
     return stream
 
 
+def binary_prefix(prefix, quote):
+    """二进制前缀必须与引号在同一原文中紧邻。"""
+    return (prefix is not None and prefix.type == 'STRING' and prefix.value in ('b', 'B')
+            and quote is not None and quote.type in ('CONSTANT_ENCAPSED_STRING', 'QUOTE')
+            and prefix.lexpos + 1 == quote.lexpos)
+
+
 def group_literal_offsets(stream):
     """只给静态引号串的直接下标补语法分组，不改原文或原词法单元。"""
     from copy import copy
@@ -30,6 +37,12 @@ def group_literal_offsets(stream):
     def tokens():
         token = read()
         while token is not None:
+            prefix = None
+            if token.type == 'STRING' and token.value in ('b', 'B'):
+                prefix, token = token, read()
+                if not binary_prefix(prefix, token):
+                    yield prefix
+                    continue
             if token.type == 'CONSTANT_ENCAPSED_STRING':
                 literal = [token]
                 token = read()
@@ -41,6 +54,8 @@ def group_literal_offsets(stream):
                     token = read()
                 if token is None or token.type != 'QUOTE':
                     # 插值或缺少结束引号，仍交给原语法处理。
+                    if prefix is not None:
+                        yield prefix
                     yield from literal
                     continue
                 literal.append(token)

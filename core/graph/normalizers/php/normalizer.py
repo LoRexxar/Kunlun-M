@@ -591,6 +591,10 @@ def _quoted_span(tokens, start, end, source):
         end -= 1
     if start >= end:
         return None
+    from core.php_lexer import binary_prefix
+    first_pos = tokens[start].lexpos
+    if start + 1 < end and binary_prefix(tokens[start], tokens[start + 1]):
+        start += 1
     first, last = tokens[start], tokens[end - 1]
     if end == start + 1 and first.type == 'CONSTANT_ENCAPSED_STRING':
         stop = first.lexpos + len(first.value)
@@ -599,7 +603,7 @@ def _quoted_span(tokens, start, end, source):
         stop = last.lexpos + 1
     else:
         return None
-    return first.lexpos, source[first.lexpos:stop]
+    return first_pos, source[first_pos:stop]
 
 
 def _offset_ranges(source):
@@ -645,6 +649,9 @@ def _literal_container(node, ranges, source):
             start -= 1
     if start < 0:
         return None
+    from core.php_lexer import binary_prefix
+    if start and binary_prefix(tokens[start - 1], tokens[start]):
+        start -= 1
     span = _quoted_span(tokens, start, end, source)
     if span:
         return tokens[start].lineno, span[0], span[1]
@@ -857,6 +864,8 @@ def _import_kinds(source):
 
 def _quoted_literal(token):
     """从单个原始引号词法单元恢复 PHP 字节串。非 UTF-8 键不猜测。"""
+    if token.startswith(('b', 'B')):
+        token = token[1:]
     quote = token[0]
     if quote not in ("'", '"') or len(token) < 2 or token[-1] != quote:
         raise ValueError
