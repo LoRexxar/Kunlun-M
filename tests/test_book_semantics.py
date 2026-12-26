@@ -95,3 +95,16 @@ def test_b4_missing(build):
     roles = [e['role'] for e in g.es.select(label_eq='ast')]
     assert 'value' not in roles and roles.count('iftrue') == 1
     assert g.vs.find(label='parameter')['default_value'] == ''
+
+
+@pytest.mark.parametrize('source,text', [(r'"\u{41}"', 'A'), (r'"\q"', '\\q'), (r"'\q'", '\\q'),
+                                         (r'"\\n"', '\\n'), (r'"\xff"', None), ('"$x"', None)])
+def test_b5_string(build, source, text):
+    g = build(php=f'$a=["code"=>1,"code"=>{source}];')
+    a = semantic_view.php_array(g, g.vs.find(raw_type='Array').index)
+    item = a.items[1]
+    if text is None:
+        assert item.value_kind != 'str' and a.reason
+    else:
+        assert a.exact and item.value == text and item.value_kind == 'str'
+        assert g.vs[item.value_id]['name'] == repr(text)
