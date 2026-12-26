@@ -1084,8 +1084,8 @@ class PublicationTests(TestCase):
         self.restart()
         self.issue('乙册')
         task.refresh_from_db()
-        self.assertEqual(task_chains(request_task, ids)[0].node_content, '甲册')
-        self.assertEqual(task_chains(task, [r['id'] for r in task_rows(task)])[0].node_content, '乙册')
+        self.assertEqual(task_chains(request_task, ids)[0].node_name, '甲册')
+        self.assertEqual(task_chains(task, [r['id'] for r in task_rows(task)])[0].node_name, '乙册')
 
     def test_missing(self):
         self.part('php')
