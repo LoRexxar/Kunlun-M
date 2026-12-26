@@ -319,7 +319,10 @@ class Normalizer:
                                      file_path, depth)
 
         # ---- Prefix expression ----------------------------------------
-        if ntype == "prefix_expression":
+        if ntype == "index_expression":
+            return self._walk_index(node, add_node, add_edge, ctx_stack, file_path, depth)
+
+        if ntype in ("prefix_expression", "unary_expression"):
             return self._walk_prefix(node, add_node, add_edge, ctx_stack,
                                      file_path, depth)
 
@@ -1401,41 +1404,57 @@ class Normalizer:
     # Prefix expression (unary)
     # ===================================================================
 
-    def _walk_prefix(self, node, add_node, add_edge,
-                     ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-
-        op_text = ""
-        for child in node.children:
-            if child.type in ("-", "!", "++", "--", "+", "~"):
-                op_text = self._text(child)
+    def _walk_index(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        # 当前语法树把 -a[i] 的前缀放在容器节点。后缀取值先结合，显式括号是边界。
+        indexes, prefixes = [], []
+        while node.type == "index_expression":
+            base, *args = [c for c in node.named_children if c.type not in _SKIP_TYPES]
+            indexes.append((node, args))
+            node = base
+        while node.type == "unary_expression":
+            arg = node.child_by_field_name("argument")
+            if arg is None or node.children[0] == arg:
                 break
+            prefixes.append(node)
+            node = arg
+        value = self._walk_node(node, add_node, add_edge, ctx_stack, file_path, depth)
+        for access, args in reversed(indexes):
+            pos = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "[]",
+                "lineno": self._lineno(access), "language": self.language,
+                "attrs": {"type": OperatorType.BINARY_OP.value, "operator": "[]",
+                          "raw_type": access.type},
+            })
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            if value is not None:
+                self._ast_edge(add_edge, pos, value, "base")
+            for i, arg in enumerate(args):
+                index = self._walk_node(arg, add_node, add_edge, ctx_stack, file_path, i)
+                if index is not None:
+                    self._ast_edge(add_edge, pos, index, "index", {"index": i})
+            value = pos
+        for prefix in reversed(prefixes):
+            value = self._emit_unary(prefix, value, add_node, add_edge, ctx_stack, depth)
+        return value
 
-        if not op_text:
-            op_text = "<unary>"
+    def _walk_prefix(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        arg = node.child_by_field_name("argument") or next(
+            (c for c in node.named_children if c.type not in _SKIP_TYPES), None)
+        operand = self._walk_node(arg, add_node, add_edge, ctx_stack, file_path, 0)
+        return self._emit_unary(node, operand, add_node, add_edge, ctx_stack, depth)
 
+    def _emit_unary(self, node, operand, add_node, add_edge, ctx_stack, depth):
+        op = next((self._text(c) for c in node.children
+                   if c.type in ("-", "!", "++", "--", "+", "~", "!!")), "<unary>")
         pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": op_text,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.UNARY_OP.value,
-                "raw_type": "prefix_expression",
-            },
+            "label": NodeLabel.OPERATOR.value, "name": op,
+            "lineno": self._lineno(node), "language": self.language,
+            "attrs": {"type": OperatorType.UNARY_OP.value, "operator": op,
+                      "raw_type": node.type},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk operand
-        for child in node.children:
-            if child.type in _SKIP_TYPES or self._text(child) == op_text:
-                continue
-            op_pos = self._walk_node(child, add_node, add_edge,
-                                      ctx_stack, file_path, 0)
-            if op_pos is not None:
-                self._ast_edge(add_edge, pos, op_pos, AstRole.OPERAND.value)
-            break
-
+        if operand is not None:
+            self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
         return pos
 
     # ===================================================================
