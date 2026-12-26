@@ -418,3 +418,30 @@ def test_offset_balanced_interference(build, reverse):
               for a, b in pairs(g, 'member') if b['name'] in ('edition', 'art', 'poetry', 'end')]
     assert [v for name, v in values if name == '$shelf'] == ['art', 'poetry', 'end']
     assert [v for name, v in values if name != '$shelf'] == ['edition']
+
+
+@pytest.mark.parametrize('key,expected', [
+    ('$key', {'kind': 'variable', 'value': '$key'}),
+    ('0', {'kind': 'int', 'value': 0}),
+    ("'['", {'kind': 'string', 'value': '['}),
+    ("''", {'kind': 'string', 'value': ''}),
+    ("ident('art')", {'kind': 'call', 'name': 'ident', 'args': [{'kind': 'string', 'value': 'art'}]}),
+])
+def test_offset_group_native(build, tmp_path, key, expected):
+    from core.parse_context import ParseContext
+    from unittest.mock import patch
+    from core import pretreatment
+
+    g = build(php=f'$a=$shelf[{key}]; $b=($shelf)\n[{key}];')
+    path = str(tmp_path / 'php.php')
+    direct = p._parse_source(path, 'php')
+    with ParseContext(str(tmp_path)) as ctx, patch.object(
+            pretreatment, 'make_parser', wraps=pretreatment.make_parser) as parser:
+        for _ in range(2):
+            assert repr(ctx.parse(path, 'php').tree()) == repr(direct)
+        assert parser.call_count == 1
+    plain, grouped = [stmt.expr for stmt in direct]
+    assert grouped.lineno == 2 and grouped.node.name == '$shelf'
+    assert type(grouped.expr) is type(plain.expr) and repr(grouped.expr) == repr(plain.expr)
+    for item in offsets(g):
+        assert {k: v for k, v in item.items() if k not in ('container', 'depth')} == expected
