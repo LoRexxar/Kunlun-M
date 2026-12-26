@@ -405,8 +405,14 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         _arity = sum(
                             1 for _tgt, _role in self._ast_src_from.get(vid, ())
                             if _role == "arg")
-                    _iv = self._java_lookup_method(
-                        graph, _enc, callee_name, arity=_arity)
+                    overloads = self._java_candidates(_enc, callee_name, _arity)
+                    if len(overloads) > 1:
+                        _iv = self._java_exact_overload(graph, vid, overloads)
+                        if _iv is None:
+                            # 不能回落到按名称取首项的通用路径。
+                            continue
+                    else:
+                        _iv = overloads[0] if overloads else None
                     if _iv is not None:
                         if (vid, _iv) not in self._use_pairs:
                             self._use_pairs.add((vid, _iv))
@@ -1913,6 +1919,46 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             out.append(parent)
             cur = parent
         return out
+
+    def _java_candidates(self, cls, name, arity):
+        for owner in [cls] + self._java_superclass_chain(cls):
+            matches = [f for f in self._func_fullname_multi.get(f"{owner}.{name}", ())
+                       if self._vfile_path[f] and self._fn_param_count.get(f, 0) == arity]
+            if matches:
+                return matches
+        return []
+
+    def _java_exact_overload(self, graph, call, candidates):
+        """仅用明确的字面量及声明类型消歧，不推测转换或动态类型。"""
+        def parameters(fn):
+            return [e.target for e in graph.es.select(_source=fn)
+                    if e['label'] == 'own' and self._vlabel[e.target] == 'parameter']
+
+        def argument_type(v):
+            name = self._vname[v]
+            if self._vlabel[v] == 'const':
+                if name.startswith('"'):
+                    return 'String'
+                if name.startswith("'"):
+                    return 'char'
+                if name.isdecimal():
+                    return 'int'
+                if name in ('true', 'false'):
+                    return 'boolean'
+            if self._vlabel[v] == 'identifier' and not self._ast_src_from.get(v):
+                types = {self._vjava_type[s] for s in self._dfg_to.get(v, ())
+                         if self._vjava_type[s]}
+                fn = self._enclosing_function(graph, call)
+                if fn is not None:
+                    types.update(self._vjava_type[p] for p in parameters(fn) if self._vname[p] == name)
+                if len(types) == 1:
+                    return types.pop()
+            return None
+
+        args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
+        matches = [f for f in candidates if all(not a or a == self._vjava_type[p]
+                                               for a, p in zip(args, parameters(f)))]
+        return matches[0] if len(matches) == 1 else None
 
     def _java_lookup_method(self, graph: "ig.Graph", cls: str,
                             name: str, arity: int | None = None) -> int | None:
