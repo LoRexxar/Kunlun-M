@@ -613,3 +613,23 @@ def test_literal_expression_contexts(build):
     g = build(php="""$a=tag('abc')[1]; $b=$s . 'abc'[0];
                      $c=$ok ? 'abc'[1] : "xyz"[2]; $d=tag(tag('abc'[1]));""")
     assert [x['value'] for x in offsets(g)] == [1, 0, 1, 2, 1]
+
+
+@pytest.mark.parametrize('expr', [
+    "tag(,'abc'[0])", 'tag(,$s)', "tag($s,,'abc'[1])",
+    "tag('abc'[1],,)", 'tag(,)', 'tag(tag(,$s),$s)',
+])
+def test_argument_gap(build, tmp_path, expr):
+    assert_php_incomplete(tmp_path, expr)
+
+
+def test_argument_gap_controls(build, tmp_path):
+    graph = build(php="$a=tag(); $b=tag($s,); $c=tag(',,a'[0], tag('abc'[1],),); [$x,,$z]=['a','b','c'];")
+    tree = p._parse_source(str(tmp_path / 'php.php'), 'php')
+    assert [len(n.expr.params) for n in tree[:3]] == [0, 1, 2]
+    assert tree[1].expr.params[0].node.name == '$s'
+    first, second = tree[2].expr.params
+    assert first.node.node == ',,a'
+    assert second.node.name == 'tag' and len(second.node.params) == 1
+    assert second.node.params[0].node.node == 'abc'
+    assert [x['value'] for x in offsets(graph)] == [0, 1]
