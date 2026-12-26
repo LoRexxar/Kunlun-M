@@ -1018,6 +1018,20 @@ class PublicationTests(TestCase):
     def fail_prompt(self):
         raise ValueError('确认异常')
 
+    def test_skip_private(self):
+        from web import graph_publication as pub
+        with patch.object(pub, 'cached') as lookup, patch.object(pub, 'stage') as stage:
+            for lang in ('php', 'python'):
+                ok, receipt = self.scan_book(lang, 'only-keyword', auto_yes=True)
+                self.assertTrue(ok)
+                self.assertFalse(receipt['result']['coverage']['graph_required'])
+            lookup.assert_not_called()
+            stage.assert_not_called()
+        self.finish()
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.assertEqual(pub.index(pub.current(self.pk))['parts'], {})
+        self.assertFalse(list(self.root.rglob('graph.pkz')))
+
     def test_missing(self):
         self.part('php')
         self.finish()
