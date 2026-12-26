@@ -1251,6 +1251,51 @@ class PublicationTests(TestCase):
         self.assertEqual(cov['scope']['failed'], 1)
         self.assertFalse(list(self.root.rglob('graph.pkz')))
 
+    def check_part_window(self, hot, leaf):
+        from web import graph_publication as pub
+        from web.index.models import ScanResultTask, TaskPublication
+        old = self.issue('原书')
+        ScanResultTask.objects.filter(scan_task_id=self.pk).update(verified_by='甲')
+        self.restart()
+        if hot:
+            self.assertTrue(self.scan_book('php', auto_yes=True)[0])
+        else:
+            self.part('php', result=True)
+        self.part('python')
+        self.finish()
+        prepare = pub.prepare
+        first = prepare(self.pk, self.attempt)
+        io = AstGraphIO(first.plan['parts']['php']['path'])
+        target = Path(getattr(io, leaf))
+        before = target.read_bytes() if target.exists() else None
+
+        def changed(*args):
+            sealed = prepare(*args)
+            self.assertEqual(sealed.path, first.path)
+            target.write_bytes(b'[]')
+            return sealed
+
+        with patch.object(pub, 'prepare', changed), self.assertRaises(BatchConflict):
+            settle_success(self.pk, self.attempt)
+        self.assertEqual(pub.current(self.pk), old)
+        pub.verified_graph(old)
+        self.assertEqual(TaskPublication.objects.filter(task_id=self.pk).count(), 1)
+        self.assertTrue(ScanResultTask.objects.filter(scan_task_id=self.pk, verified_by='甲').exists())
+        if before is not None:
+            target.write_bytes(before)
+            with patch.object(AstGraphIO, 'save', side_effect=AssertionError):
+                self.assertTrue(settle_success(self.pk, self.attempt).ok)
+                self.assertFalse(settle_success(self.pk, self.attempt).ok)
+
+    def test_source_window(self):
+        self.check_part_window(False, 'meta_path')
+
+    def test_cached_window(self):
+        self.check_part_window(True, 'graph_path')
+
+    def test_unexpected_index(self):
+        self.check_part_window(False, 'index_path')
+
     def test_missing(self):
         self.part('php')
         self.finish()
