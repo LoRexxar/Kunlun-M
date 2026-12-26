@@ -430,3 +430,24 @@ def test_java_typed_overload(tmp_path, call):
     actual = targets(g, child(g, ret, 'value'), 'use')
     expected = [] if ',' in call else ['int pick(String a)' if '"' in call else 'int pick(int a)']
     assert [v['signature'] for v in actual] == expected
+
+
+@pytest.mark.parametrize('receiver', ['', 'this.', 'b.'])
+@pytest.mark.parametrize('parent,arg,expected', [
+    ('String', '"1"', 'Shelf'), ('int', '1', 'Shelf'),
+    ('String', '1', 'Book'), ('int', '"1"', 'Book'),
+    ('String', 'unknown()', None), ('int', 'unknown()', None),
+    ('int', 'override', 'Book'),
+])
+def test_inherited_overload(tmp_path, receiver, parent, arg, expected):
+    own = 'int' if parent == 'String' or arg == 'override' else 'String'
+    expr = '1' if arg == 'override' else arg
+    g = build(tmp_path, 'java', 'java',
+              f'class Shelf {{int pick({parent} a){{return 3;}}}}'
+              f'class Book extends Shelf {{int pick({own} b){{return 8;}}'
+              f'int pages(){{Book b=this;return {receiver}pick({expr});}}}}')
+    call = child(g, g.vs.select(label_eq='return')[-1], 'value')
+    pages, = [v for v in g.vs if v['name'] == 'pages']
+    for v, label in [(call, 'use'), (pages, 'cg')]:
+        found = [f['fullname'] for f in targets(g, v, label) if f['name'] == 'pick']
+        assert found == ([expected + '.pick'] if expected else [])
