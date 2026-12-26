@@ -101,11 +101,11 @@ def exportresult(req, task_id):
     fmt = (req.GET.get("format", "json") or "json").lower()
     download_headers = {'X-Publication-Id': task.display_publication_id} if task.display_publication_id else {}
     rows = task_rows(task)
-    if fmt in ('csv', 'html', 'md') and any('analyses' in r for r in rows):
-        for r in rows:
-            r['analyses'] = json.dumps(r['analyses'], ensure_ascii=False) if 'analyses' in r else ''
+    if fmt in ('csv', 'html', 'md'):
+        rows = [dict(row, analyses=json.dumps(row['analyses'], ensure_ascii=False))
+                if 'analyses' in row else row for row in rows]
 
-    columns = list(rows[0]) if rows else [f.attname for f in ScanResultTask._meta.fields] + (
+    columns = list(dict.fromkeys(key for row in rows for key in row)) if rows else [f.attname for f in ScanResultTask._meta.fields] + (
         ['publication_id', 'active_at_publication', 'current_is_active', 'reviewed_after_publication']
         if task.display_publication_id else ['active_at_publication', 'current_is_active'])
     if fmt == "csv":
@@ -138,7 +138,8 @@ def exportresult(req, task_id):
         html_parts.append("</tr></thead><tbody>")
         for r in rows:
             html_parts.append("<tr>")
-            for v in r.values():
+            for key in columns:
+                v = r.get(key)
                 html_parts.append("<td>{}</td>".format(escape(str(v)) if v is not None else ''))
             html_parts.append("</tr>")
         html_parts.append("</tbody></table></body></html>")
@@ -164,7 +165,7 @@ def exportresult(req, task_id):
             md_parts.append("| " + " | ".join(headers) + " |")
             md_parts.append("| " + " | ".join(["---"] * len(headers)) + " |")
             for r in rows:
-                md_parts.append("| " + " | ".join(str(v) if v is not None else '' for v in r.values()) + " |")
+                md_parts.append("| " + " | ".join(str(r[k]) if r.get(k) is not None else '' for k in columns) + " |")
         md_parts.append("")
 
         resp = HttpResponse('\n'.join(md_parts), headers=download_headers, content_type="text/markdown; charset=utf-8")
