@@ -65,3 +65,15 @@ def test_b2_index(build, expr):
     assert children(g, op)['container']['name'] == 'books'
     if expr == 'books[0]':
         assert children(g, op)['index']['name'] == '0'
+
+
+@pytest.mark.parametrize('expr,rhs', [('$out=$b?->title', 'title'), ('$out=($b?->title)', 'title'),
+                                      ('(($out=$b))?->title', '$b'), ('$out=$b?->label()', 'label'),
+                                      ('$out=$b?->owner->title', 'title'), ('$out=$b->title', 'title')])
+def test_b3_access(build, expr, rhs):
+    g = build(php=expr + ';')
+    assign = g.vs.find(label='operator', name='$out')
+    assert children(g, assign)['rhs']['name'] == rhs
+    members = g.es.select(label_eq='member')
+    assert bool(members)
+    assert bool(members[0].attributes().get('nullsafe')) == ('?->' in expr)
