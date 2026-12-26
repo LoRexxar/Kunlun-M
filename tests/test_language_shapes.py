@@ -1,0 +1,38 @@
+"""普通书目函数的声明与运算关系。"""
+import os
+
+import django
+import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
+
+from core.graph import graph_pipeline
+
+
+def build(tmp_path, lang, ext, source):
+    path = tmp_path / ('Book.' + ext)
+    path.write_text(source + '\n', encoding='utf8')
+    graph = graph_pipeline.build_ast_graph(
+        files=[(path.suffix, {'list': [str(path)]})], language=[lang], target_directory=str(tmp_path))
+    assert graph_pipeline.graph_build_issue(graph) is None
+    return graph
+
+
+def parameters(g, owner, field):
+    fn, = [v for v in g.vs if v['label'] == 'function' and v['name'] == owner]
+    result = []
+    for e in g.es.select(_source=fn.index):
+        v = g.vs[e.target]
+        if v['label'] == 'parameter':
+            result.append((int(e['index']), v['name'], v[field]))
+    return fn, result
+
+
+@pytest.mark.parametrize('args', ['', 'a int', 'a,b int,shelf []int', 'a int,b int,shelf []int'])
+def test_go_groups(tmp_path, args):
+    g = build(tmp_path, 'go', 'go', f'package main\nfunc (r Book) pages({args}) int {{return 1}}')
+    fn, actual = parameters(g, 'pages', 'go_type')
+    expected = [(0, 'a', 'int'), (1, 'b', 'int'), (2, 'shelf', '[]int')][:args.count(',') + bool(args)]
+    assert actual == expected
+    assert fn['signature'] == 'int pages(' + ', '.join(t + ' ' + n for _, n, t in expected) + ')'
