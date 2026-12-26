@@ -47,7 +47,7 @@ def submit(db, root, owner, packed, lang, barrier, results):
     results.put((os.getpid(), status, writes))
 
 
-def settle(db, root, owner, barrier, results):
+def settle(db, root, owner, barrier, results, mode=None):
     setup(db)
     from core.graph import workspace
     from core.graph.graph_io import AstGraphIO
@@ -63,7 +63,23 @@ def settle(db, root, owner, barrier, results):
         writes.append(io.graph_path)
         return save(io, graph)
 
-    with patch.object(AstGraphIO, 'save', record):
+    from web import graph_publication as pub
+    from web.index.models import ScanTask
+    original = pub.prepare
+
+    def after_prepare(*args):
+        result = original(*args)
+        if mode == 'exit':
+            os._exit(74)
+        return result
+
+    if mode == 'stale':
+        def record(io, graph):
+            writes.append(io.graph_path)
+            ScanTask.objects.filter(pk=pk).update(execution_attempt='next')
+            return save(io, graph)
+
+    with patch.object(AstGraphIO, 'save', record), patch.object(pub, 'prepare', after_prepare):
         barrier.wait(timeout=40)
         status = settle_success(pk, attempt).outcome
     results.put((os.getpid(), status, writes))
@@ -140,6 +156,32 @@ def main():
     plan, after = case.private_state()
     case.assertEqual(files, after)
     pub.read_part(json.loads(plan)['parts']['python'], 'python')
+    case.part('php')
+    case.finish()
+    for mode, code in [('exit', 74), (None, 0), ('stale', 0)]:
+        if mode == 'stale':
+            case.restart()
+            case.part('python')
+            case.part('php')
+            case.finish()
+        before = pub.current(case.pk)
+        worker = mp.Process(target=settle, args=(db, workspace.WORKSPACE_ROOT,
+                            case.ctx.publication, mp.Barrier(1), results, mode))
+        worker.start()
+        worker.join(50)
+        case.assertEqual(worker.exitcode, code)
+        if code:
+            print('封存后退出', worker.pid, code, flush=True)
+            case.assertEqual(pub.current(case.pk), before)
+        else:
+            row = results.get(timeout=5)
+            print('失效' if mode else '封存恢复', row, flush=True)
+            if mode:
+                case.assertEqual(row[1], 'stale_execution')
+                case.assertEqual(pub.current(case.pk), before)
+            else:
+                case.assertEqual(row[1:], ('settled', []))
+        pub.verified_graph(pub.current(case.pk))
     case.doCleanups()
 
 

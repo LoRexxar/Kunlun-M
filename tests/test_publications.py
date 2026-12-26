@@ -1042,6 +1042,12 @@ class PublicationTests(TestCase):
         response.render()
         self.assertContains(response, '证据不可用')
         self.assertIsNone(response.context_data['tasks'][0].result_count)
+        import json
+        from web.api.views import TaskResultApiView
+        from web.index import controller
+        with patch.object(controller, 'API_TOKEN', 'books'):
+            data = TaskResultApiView.as_view()(request, task_id=self.pk)
+            self.assertNotEqual(json.loads(data.content)['code'], 200)
         self.assertNotEqual(TaskDetailView.as_view()(request, task_id=self.pk).status_code, 200)
         self.assertNotEqual(exportresult(request, self.pk).status_code, 200)
 
@@ -1114,6 +1120,122 @@ class PublicationTests(TestCase):
         ScanResultTask.objects.filter(pk=rid).update(scan_project_id=99999)
         self.assertIsNone(task_rows(task)[0]['current_is_active'])
         self.assertEqual(type(version).objects.get(pk=version.pk).evidence, version.evidence)
+
+    def test_cli_retry_registration(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from core import cli, scanner
+        from web import graph_publication as pub
+        from web.index.task_lifecycle import settle_failure
+        from web.index.models import TaskPublication
+        old = self.issue('旧书')
+        stage = pub.stage
+        receipts = {}
+
+        def running(sid):
+            obj = Mock()
+            obj.status.return_value = {}
+            obj.data.side_effect = lambda *a: receipts.setdefault(sid, a[0]) if a else receipts[sid]
+            return obj
+
+        def interrupted(ctx, pk, lang, *args):
+            if lang == 'php':
+                raise OSError('登记失败')
+            return stage(ctx, pk, lang, *args)
+
+        def launch():
+            attempt = start_task(self.pk).execution_attempt
+            set_execution_attempt(self.pk, attempt)
+            receipts.clear()
+            cli.start(self.target, 'json', None, None, a_sid=str(self.pk), language='all',
+                      auto_yes=True, skip_display=True)
+            return attempt
+
+        with ExitStack() as stack:
+            for name in ('load_kunlunmignore', 'Vendors', 'Directory', 'Detection', 'stage_task_export'):
+                stack.enter_context(patch.object(cli, name))
+            cli.Directory.return_value.collect_files.return_value = (self.files, 3, 0)
+            cli.Detection.return_value.framework = []
+            cli.Detection.return_value.language = ['python', 'php']
+            for module in (cli, scanner):
+                stack.enter_context(patch.object(module, 'Running', running))
+            rules = {}
+            for lang in ('python', 'php'):
+                rule = SimpleNamespace(status=True, language=lang, svid=1, match_mode='')
+                rules[lang] = SimpleNamespace(**{lang: lambda r=rule: r})
+            stack.enter_context(patch.object(scanner, 'Rule', return_value=Mock(rules=lambda *a, **k: rules)))
+            stack.enter_context(patch('rules.tamper._loader.detect_frameworks', return_value=[]))
+            stack.enter_context(patch.object(scanner, '_get_rule_sink_names', return_value=['book']))
+            stack.enter_context(patch('core.graph.graph_analyzer.GraphAnalyzer')).return_value.find_sinks.return_value = []
+            ScanTask.objects.filter(pk=self.pk).update(is_finished=3, started_at=None)
+            with patch.object(pub, 'stage', interrupted), self.assertRaises(RuntimeError):
+                launch()
+            self.assertEqual(pub.current(self.pk), old)
+            failed = ScanTask.objects.get(pk=self.pk).execution_attempt
+            self.assertTrue(settle_failure(self.pk, failed).ok)
+            ScanTask.objects.filter(pk=self.pk).update(is_finished=3, started_at=None)
+            new = launch()
+            self.assertFalse(settle_success(self.pk, failed).ok)
+            self.assertTrue(settle_success(self.pk, new).ok)
+            self.assertEqual(TaskPublication.objects.filter(task_id=self.pk).count(), 2)
+            self.assertEqual(set(pub.index(pub.current(self.pk))['parts']), {'php', 'python'})
+
+    def test_mixed_modes(self):
+        from web import graph_publication as pub
+        self.issue()
+        for lang, other, accept in [('python', 'php', 'Y'), ('php', 'python', 'n')]:
+            self.restart()
+            with patch('builtins.input', return_value=accept) as prompt:
+                self.assertTrue(self.scan_book(other, 'only-keyword')[0])
+                ok, receipt = self.scan_book(lang)
+                self.assertTrue(ok)
+                prompt.assert_called_once()
+            self.assertEqual(receipt['result']['coverage']['graph_source'], 'cache' if accept == 'Y' else 'build')
+            self.finish()
+            self.assertTrue(settle_success(self.pk, self.attempt).ok)
+            self.assertEqual(list(pub.verified_graph(pub.current(self.pk))['parts']), [lang])
+
+    def test_seal_tamper(self):
+        from web import graph_publication as pub
+        self.part('php')
+        self.part('python')
+        self.finish()
+        root = self.root/'store'
+        first = pub.prepare(self.pk, self.attempt)
+
+        def inventory():
+            return {str(p): (p.stat().st_mtime_ns, p.stat().st_size, pub.checksum(p))
+                    for p in root.rglob('*') if p.is_file()}
+
+        before = inventory()
+        second = pub.prepare(self.pk, self.attempt)
+        self.assertEqual(first.path, second.path)
+        self.assertEqual(before, inventory())
+        with (Path(first.path)/'graph.pkz').open('ab') as stream:
+            stream.write(b'book')
+        with self.assertRaises(BatchConflict):
+            settle_success(self.pk, self.attempt)
+        self.assertIsNone(pub.current(self.pk))
+
+    def test_cache_exhausted(self):
+        from web import graph_publication as pub
+        versions = []
+        for _ in range(3):
+            versions.append(self.issue())
+            self.restart()
+        for version in reversed(versions[1:]):
+            (Path(pub.index(version)['parts']['php']['path'])/'meta.json').write_text('[]')
+        graph, info = pub.cached(self.ctx, 'php', self.digest)
+        self.assertEqual(info['publication'], versions[0].pk)
+        pub.stage(self.ctx, self.pk, 'php', graph, self.digest, info)
+        from web.index.task_lifecycle import settle_failure
+        self.assertTrue(settle_failure(self.pk, self.attempt).ok)
+        self.restart()
+        (Path(info['ref']['path'])/'meta.json').write_text('null')
+        with patch.object(pipeline, 'build_ast_graph', wraps=pipeline.build_ast_graph) as build:
+            self.assertTrue(self.scan_book('php', auto_yes=True)[0])
+            self.assertEqual(build.call_count, 1)
 
     def test_missing(self):
         self.part('php')
