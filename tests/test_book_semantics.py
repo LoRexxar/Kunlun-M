@@ -680,3 +680,32 @@ def test_context_5_real(build, tmp_path, callee, indices):
     assert len([v for v in g.vs if v.attributes().get('raw_type') in ('FunctionCall', 'MethodCall')]) == 1
     assert [semantic_view.php_offset(g, e.target)['value'] for e in g.es
             if e['label'] == 'member' and e.attributes().get('access_type') == 'array_offset'] == indices
+
+
+@pytest.mark.parametrize('grouped', [False, True])
+@pytest.mark.parametrize('literal,index,items', [
+    ('"$abc"', 0, ['$abc']), ('"[$abc]"', 1, ["'['", '$abc', "']'"]),
+    ('"A$abc-$name!"', 1, ["'A'", '$abc', "'-'", '$name', "'!'"]),
+])
+def test_context_6_interpolation(build, tmp_path, grouped, literal, index, items):
+    expr = '(' + literal + ')' if grouped else literal
+    g = build(php=f"$title={expr}[{index}]; $other=$books['art'];")
+    tree = p._parse_source(str(tmp_path / 'php.php'), 'php')
+    assert tree[0].expr.expr == index and "Variable('$abc')" in repr(tree[0].expr.node)
+    assert [item['value'] for item in offsets(g)] == [index, 'art']
+    root = offsets(g)[0]['container']
+    assert any(e.target == root and e.attributes().get('role') == 'rhs'
+               and g.vs[e.source]['name'] == '$title' for e in g.es)
+
+    def leaves(i):
+        children = {e.attributes().get('role'): e.target for e in g.es if e.source == i and e['label'] == 'ast'}
+        if not children:
+            return [g.vs[i]['name']]
+        assert g.vs[i]['name'] == '.'
+        return leaves(children['left']) + leaves(children['right'])
+
+    assert leaves(root) == items
+
+
+def test_context_6_unclosed(build, tmp_path):
+    assert_php_incomplete(tmp_path, '"[$abc][1]')
