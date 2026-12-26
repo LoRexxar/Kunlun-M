@@ -580,3 +580,36 @@ def test_binary_name_real_call(build, tmp_path):
     node = p._parse_source(str(tmp_path / 'php.php'), 'php')[0].expr.node
     assert node.name == 'b' and node.params[0].node == 'abc'
     assert offsets(graph)[0]['value'] == 0
+
+
+def assert_php_incomplete(tmp_path, expression):
+    from core.graph.graph_io import AstGraphIO
+    from core.parse_context import ParseContext
+
+    source = tmp_path / 'invalid.php'
+    source.write_text('<?php $out=' + expression + ';', encoding='utf8')
+    with ParseContext(str(tmp_path)) as context:
+        record = context.parse(str(source), 'php')
+        assert record.status == 'syntax_error' and record.tree() is None
+        graph = p.build_ast_graph(files=[('.php', {'list': [str(source)]})], language=['php'],
+                                  target_directory=str(tmp_path), parse_context=context)
+    assert p.graph_build_issue(graph) == 'parse_incomplete'
+    io = AstGraphIO(str(tmp_path / 'stored'))
+    io.save(graph)
+    assert p.graph_build_issue(io.load()) == 'parse_incomplete'
+
+
+@pytest.mark.parametrize('expr', [
+    "label 'abc'[1]", 'label "abc"[1]', "$title /* 空白 */ 'abc'[0]",
+    "b 'abc'[0]", 'B/**/"abc"[0]', "word b'abc'[1]", "$title B\"abc\"[0]",
+    r"Books\b'abc'[0]", "$box->b'abc'[0]",
+])
+def test_missing_literal_operator(build, tmp_path, expr):
+    assert_php_incomplete(tmp_path, expr)
+    assert offsets(build(php="echo 'abc'[1];"))[0]['value'] == 1
+
+
+def test_literal_expression_contexts(build):
+    g = build(php="""$a=tag('abc')[1]; $b=$s . 'abc'[0];
+                     $c=$ok ? 'abc'[1] : "xyz"[2]; $d=tag(tag('abc'[1]));""")
+    assert [x['value'] for x in offsets(g)] == [1, 0, 1, 2, 1]
