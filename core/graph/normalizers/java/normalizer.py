@@ -151,6 +151,27 @@ class Normalizer:
 
         node_type = type(ast_node).__name__
 
+        # 括号外前缀也可能挂在 BinaryOperation 上，且不出现在其打印字段中。
+        prefix = getattr(ast_node, "prefix_operators", None)
+        if prefix and node_type in ("MemberReference", "BinaryOperation", "Literal"):
+            from copy import copy
+
+            bare = copy(ast_node)
+            bare.prefix_operators = []
+            operand = self._walk_node(bare, add_node, add_edge, ctx_stack, file_path, depth)
+            for op in reversed(prefix):
+                pos = add_node({
+                    "label": NodeLabel.OPERATOR.value, "name": op,
+                    "lineno": self._loc(ast_node)[0], "language": self.language,
+                    "attrs": {"type": OperatorType.UNARY_OP.value, "operator": op,
+                              "raw_type": node_type},
+                })
+                self._own_edge(add_edge, ctx_stack, pos, depth)
+                if operand is not None:
+                    self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
+                operand = pos
+            return operand
+
         # ---- Class ----------------------------------------------------
         if node_type in _CLASS_TYPES:
             return self._walk_class(ast_node, add_node, add_edge, ctx_stack,
