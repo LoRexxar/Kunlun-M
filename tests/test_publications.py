@@ -1296,6 +1296,38 @@ class PublicationTests(TestCase):
     def test_unexpected_index(self):
         self.check_part_window(False, 'index_path')
 
+    def test_publication_owner(self):
+        from web import graph_publication as pub
+        from web.index.models import PublicationMembers
+        original = self.task.project_id
+        old = self.issue('甲')
+        project = Project.objects.create(project_name='乙', project_hash='other-book')
+        ScanTask.objects.filter(pk=self.pk).update(project_id=project.pk)
+        self.task.refresh_from_db()
+        self.restart()
+        self.assertIsNone(pub.cached(self.ctx, 'php', self.digest)[0])
+        self.doc.refresh_from_db()
+        self.assertEqual(self.private_state()[1], {})
+        self.assertEqual(pub.snapshot(old)['manifest']['project'], original)
+        with patch.object(PublicationMembers.objects, 'create'):
+            valid = self.issue('乙')
+        self.restart()
+        self.assertEqual(pub.cached(self.ctx, 'php', self.digest)[1]['publication'], valid.pk)
+
+    def test_owner_during_selection(self):
+        from web import graph_publication as pub
+        from web.index.models import TaskInputManifest
+        first = self.issue('甲')
+        self.restart()
+        second = self.issue('乙')
+        self.restart()
+        rows = TaskInputManifest.objects.filter(manifest_id=second.manifest_id)
+        graph, info = pub.cached(self.ctx, 'php', self.digest)
+        rows.update(document='{}')
+        with self.assertRaises(BatchConflict):
+            pub.stage(self.ctx, self.pk, 'php', graph, self.digest, info)
+        self.assertEqual(pub.cached(self.ctx, 'php', self.digest)[1]['publication'], first.pk)
+
     def test_missing(self):
         self.part('php')
         self.finish()
