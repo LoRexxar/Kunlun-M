@@ -98,7 +98,12 @@ def _markdown_cell(value):
     text = str(value).replace('\r\n', '\n').replace('\r', '\n')
     lines = []
     for line in text.split('\n'):
-        safe = escape_text(line, quote=False).replace('\\', '&#92;').replace('|', '&#124;')
+        # 普通路径分隔符原样保留，仅保护可能转义后续标点或标签的反斜杠。
+        safe = escape_text(line, quote=False).replace('|', '&#124;')
+        if '\\' in safe:
+            from string import punctuation
+            safe = ''.join('&#92;' if ch == '\\' and safe[i+1:i+2] in punctuation else ch
+                           for i, ch in enumerate(safe))
         if safe.startswith(' '):
             safe = '&#32;' + safe[1:]
         if safe.endswith(' '):
