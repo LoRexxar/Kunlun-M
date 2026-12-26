@@ -790,3 +790,82 @@ def test_bytes_8_default(build, tmp_path):
     build(php=r'function title($name="\101z"){ return $name; }')
     fn, = p._parse_source(str(tmp_path / 'php.php'), 'php')
     assert fn.params[0].default == 'Az'
+
+
+def assert_book_array(g, source, target, key, value):
+    owner, = [e.target for e in g.es if e.attributes().get('role') == 'rhs'
+              and g.vs[e.source]['name'] == target]
+    assert g.vs[owner]['raw_type'] == 'Array'
+    array = semantic_view.php_array(g, owner)
+    item, = array.items
+    assert (array.exact, item.key, item.value) == (True, key, value)
+    assert array.final == {key: item.value_id}
+    attrs = g.vs[item.node_id]
+    for expr, token, offset, expected in (
+            (item.key_id, 'key_token', 'source_offset', key),
+            (item.value_id, 'value_token', 'value_offset', value)):
+        assert g.vs[expr]['php_value'] == expected
+        start = int(attrs[offset])
+        assert start == source.index(repr(expected), source.index(target + '='))
+        assert attrs[token] == source[start:start + len(repr(expected))] == repr(expected)
+
+
+@pytest.mark.parametrize('before,after', [
+    ('', ''), ("$ch='book'[0];", ''), ('', "$ch='book'[0];"),
+    ("function initial(){return 'book'[0];}", ''), ("if(true) ['title'=>'Atlas'];", ''),
+])
+def test_array_origin_loss(build, before, after):
+    code = before + "$shelf=['genre'=>'art'];" + after
+    assert_book_array(build(php=code), '<?php ' + code, '$shelf', 'genre', 'art')
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('same', [False, True])
+def test_array_origin_collision(build, reverse, same):
+    key, value = ('genre', 'art') if same else ('title', 'Atlas')
+    statements = ["$shelf=['genre'=>'art'];", f"$books=array('{key}'=>'{value}');"]
+    if reverse:
+        statements.reverse()
+    code = "if(true) ['author'=>'Me'];" + ''.join(statements) + "$ch='book'[0];"
+    g = build(php=code)
+    assert_book_array(g, '<?php ' + code, '$shelf', 'genre', 'art')
+    assert_book_array(g, '<?php ' + code, '$books', key, value)
+
+
+@pytest.mark.parametrize('code,expected', [
+    ("$a=array('genre'=>'art');", ["array('genre'=>'art')"]),
+    ("function f($a=['key'=>array('a')],$b=array('x'=>['b'])){}",
+     ["['key'=>array('a')]", "array('a')", "array('x'=>['b'])", "['b']"]),
+    ("function f(){return array('a'=>['b'=>pick(1,2),'c'=>'d',]);} $a=['q'=>'r'];",
+     ["array('a'=>['b'=>pick(1,2),'c'=>'d',])", "['b'=>pick(1,2),'c'=>'d',]", "['q'=>'r']"]),
+    ("$a=array('a'=>'b')['a'];$b=['c'=>'d']['c'];", ["array('a'=>'b')", "['c'=>'d']"]),
+])
+def test_array_origin_delivery(build, tmp_path, code, expected):
+    from core.parse_context import ParseContext
+    from core.graph.normalizers.php.normalizer import _array_heads
+    from phply import phpast
+
+    def arrays(root):
+        if isinstance(root, list):
+            for n in root:
+                yield from arrays(n)
+        elif isinstance(root, phpast.Node):
+            if isinstance(root, phpast.Array):
+                yield root
+            for field in root.fields:
+                yield from arrays(getattr(root, field))
+
+    src = '<?php ' + code
+    path = tmp_path / 'book.php'
+    path.write_text(src, encoding='utf8')
+    with ParseContext(str(tmp_path)) as ctx:
+        artifact = ctx.parse(str(path), 'php')
+        for _ in range(2):
+            tree = artifact.tree()
+            nodes = list(arrays(tree))
+            assert len(nodes) == len(expected)
+            heads = _array_heads(tree, src)
+            for node, text in zip(nodes, expected):
+                start, opening, end = node.array_span
+                assert src[start:end + 1] == text and src[opening] in '[('
+                assert heads[id(node)][0] is not None
