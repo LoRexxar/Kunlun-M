@@ -1288,9 +1288,10 @@ class Normalizer:
     # Call expression
     # ===================================================================
 
-    def _emit_call(self, node, callee, callee_pos, add_node, add_edge, ctx_stack, file_path, depth):
+    def _emit_call(self, node, callee, callee_pos, start, add_node, add_edge, ctx_stack, file_path, depth):
         lineno = self._lineno(node)
-        callee_name = self._text(callee) if callee else "<call>"
+        # 以原生接收者起点截取完整调用名，保留括号及内部表达式。
+        callee_name = callee.text[start - callee.start_byte:].decode("utf-8", errors="ignore")
 
         # Determine call type: method call when callee is a navigation/postfix
         # expression (obj.method()), otherwise direct call
@@ -1390,7 +1391,9 @@ class Normalizer:
     def _walk_suffixes(self, node, add_node, add_edge, ctx_stack, file_path, depth):
         # 解析器把前缀挂在调用名或下标容器上。只沿后缀的首项展开，括号和实参独立处理。
         suffixes, prefixes = [], []
-        while node.type in ("index_expression", "call_expression"):
+        while node.type in ("index_expression", "call_expression", "navigation_expression"):
+            if node.type == "navigation_expression" and self._text(node.children[0]) == "import":
+                break
             base, *args = [c for c in node.named_children if c.type not in _SKIP_TYPES
                            and not c.type.endswith("comment")]
             suffixes.append((node, args))
@@ -1401,11 +1404,19 @@ class Normalizer:
                 break
             prefixes.append(node)
             node = arg
+        start = node.start_byte
         value = self._walk_node(node, add_node, add_edge, ctx_stack, file_path, depth)
         for access, args in reversed(suffixes):
             callee, node = node, access
+            if access.type == "navigation_expression":
+                for member in args:
+                    selected = self._walk_node(member, add_node, add_edge, ctx_stack, file_path, depth)
+                    if selected is not None:
+                        value = selected
+                continue
             if access.type == "call_expression":
-                value = self._emit_call(access, callee, value, add_node, add_edge, ctx_stack, file_path, depth)
+                value = self._emit_call(access, callee, value, start, add_node, add_edge,
+                                        ctx_stack, file_path, depth)
                 continue
             pos = add_node({
                 "label": NodeLabel.OPERATOR.value, "name": "[]",
