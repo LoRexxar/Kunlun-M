@@ -1597,30 +1597,41 @@ class Normalizer:
         return None
 
     @staticmethod
-    def _simple_write(stmt):
+    def _simple_write(stmt, local=False):
+        if local and isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            return stmt.value is None or isinstance(stmt.value, ast.Constant)
         return isinstance(stmt, ast.Pass) or (
             isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Constant)
             and all(isinstance(t, ast.Name) for t in stmt.targets))
 
-    def _handler_paths(self, node):
-        if all(map(self._simple_write, node.body)):
+    def _caught_types(self, expr):
+        if expr is None:
+            return (BaseException,)
+        items = expr.elts if isinstance(expr, ast.Tuple) else [expr]
+        types = tuple(self._builtin_exception(item) for item in items)
+        return types if all(types) else None
+
+    def _raised_type(self, exc):
+        if isinstance(exc, ast.Call) and not exc.keywords and all(isinstance(a, ast.Constant) for a in exc.args):
+            exc = exc.func
+        return self._builtin_exception(exc)
+
+    def _handler_paths(self, node, local):
+        if all(self._simple_write(stmt, local) for stmt in node.body):
             return "always", ["never"] * len(node.handlers)
         possible = ["possible"] * len(node.handlers)
         last = node.body[-1]
         if not isinstance(last, ast.Raise):
             return "possible", possible
-        if not all(map(self._simple_write, node.body[:-1])) or last.cause is not None:
+        if not all(self._simple_write(stmt, local) for stmt in node.body[:-1]) or last.cause is not None:
             return "never", possible
-        exc = last.exc
-        if isinstance(exc, ast.Call) and not exc.args and not exc.keywords:
-            exc = exc.func
-        raised = self._builtin_exception(exc)
+        raised = self._raised_type(last.exc)
         if raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
             return "never", possible
         # 单个普通异常在 except* 中也只会被第一个匹配的处理器消费。
         paths = ["never"] * len(node.handlers)
         for i, handler in enumerate(node.handlers):
-            caught = BaseException if handler.type is None else self._builtin_exception(handler.type)
+            caught = self._caught_types(handler.type)
             if caught is None:
                 return "never", possible
             if issubclass(raised, caught):
@@ -1633,12 +1644,14 @@ class Normalizer:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
 
-        normal, handlers = self._handler_paths(node)
+        local = next((label == NodeLabel.FUNCTION.value for _, label, *_ in reversed(ctx_stack)
+                      if label in (NodeLabel.FUNCTION.value, NodeLabel.CLASS.value)), False)
+        normal, handlers = self._handler_paths(node, local)
         # 每个可能中断的语句划分一次正常延续。右值先求值，完成后才写入。
         stages = []
         points = 0
         for stmt in node.body:
-            if not self._simple_write(stmt):
+            if not self._simple_write(stmt, local):
                 points += 1
             stages.append(points)
         pos = add_node({

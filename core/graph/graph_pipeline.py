@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 7,
     "javascript": 1,
     "typescript": 1,
-    "python": 36,  # 异常分支的出口定义
+    "python": 37,  # 异常分支的出口定义
     "go": 2,
     "c": 2,
     "cpp": 2,
