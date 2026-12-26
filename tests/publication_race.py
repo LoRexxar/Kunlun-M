@@ -47,6 +47,28 @@ def submit(db, root, owner, packed, lang, barrier, results):
     results.put((os.getpid(), status, writes))
 
 
+def settle(db, root, owner, barrier, results):
+    setup(db)
+    from core.graph import workspace
+    from core.graph.graph_io import AstGraphIO
+    from web.index.task_lifecycle import settle_success
+    from web.index.models import set_execution_attempt
+    workspace.WORKSPACE_ROOT = root
+    pk, attempt = owner[:2]
+    set_execution_attempt(pk, attempt)
+    save = AstGraphIO.save
+    writes = []
+
+    def record(io, graph):
+        writes.append(io.graph_path)
+        return save(io, graph)
+
+    with patch.object(AstGraphIO, 'save', record):
+        barrier.wait(timeout=40)
+        status = settle_success(pk, attempt).outcome
+    results.put((os.getpid(), status, writes))
+
+
 def main():
     from multiprocessing import get_context
     db = str(Path(mkdtemp())/'books.sqlite3')
@@ -84,7 +106,19 @@ def main():
         pub.read_part(ref, lang)
     from web.index.task_lifecycle import settle_success
     case.finish()
-    case.assertTrue(settle_success(case.pk, case.attempt).ok)
+    barrier = mp.Barrier(2)
+    workers = [mp.Process(target=settle, args=(db, workspace.WORKSPACE_ROOT,
+               case.ctx.publication, barrier, results)) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(50)
+        case.assertEqual(worker.exitcode, 0)
+    rows = [results.get(timeout=5) for _ in workers]
+    print('双进程封存', rows, flush=True)
+    case.assertEqual(sum(len(r[2]) for r in rows), 1)
+    case.assertEqual(sum(r[1] == 'settled' for r in rows), 1)
+    pub.verified_graph(pub.current(case.pk))
     case.restart()
     with patch.object(pub, 'stage'):
         graph = case.part('python')

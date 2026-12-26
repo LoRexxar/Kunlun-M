@@ -246,6 +246,10 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
     from web.graph_publication import prepare, commit
     task_id = int(task_id)
     owner = execution_attempt if execution_attempt is not None else (current_execution_attempt(task_id) or object_attempt)
+    from web.write_batches import pending
+    if (owner and ScanTask.objects.filter(pk=task_id, execution_attempt=owner, is_finished=2).exists()
+            and pending(task_id, owner)):
+        return LifecycleResult(False, 'batch_pending', task_id)
     sealed = prepare(task_id, owner) if owner else None
     now = timezone.now()
     with transaction.atomic():
@@ -273,7 +277,6 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
             if _has_dispatch_claim(task):
                 return LifecycleResult(False, 'not_started', task_id)
             publish_attempt = ''
-        from web.write_batches import pending
         if pending(task_id, publish_attempt):
             return LifecycleResult(False, 'batch_pending', task_id)
         update_fields = dict(

@@ -477,7 +477,7 @@ def prepare(pk, attempt):
         plan['states'][lang] = cov['scope']['state']
     root = Path(workspace.WORKSPACE_ROOT)/'sealed'
     root.mkdir(parents=True, exist_ok=True)
-    path = Path(tempfile.mkdtemp(dir=root))
+    graph = None
     maps = {}
     if graphs:
         if len(graphs) == 1:
@@ -487,17 +487,49 @@ def prepare(pk, attempt):
             graph = AstGraphIO.merge(graphs, doc, maps)
         graph['input_catalog'] = plan['catalog']
         graph['directory_files'] = len(doc['files'])
-        io = AstGraphIO(str(path))
-        io.save(graph)
         plan['size'] = dict(node_count=graph.vcount(), edge_count=graph.ecount())
-        plan['graph'] = checksum(io.graph_path)
-        plan['meta'] = checksum(io.meta_path)
-        from core.graph.graph_pipeline import graph_build_issue
-        if graph_build_issue(io.load()):
-            raise BatchConflict('整图回读失败')
     projection = project_chains(row, graphs, maps, doc)
+    slot = fingerprint('seal', [pk, attempt, row.manifest_id, plan['publication']])
+    path = root/slot
     file = path/'publication.json'
-    file.write_text(encode(plan), encoding='utf8')
+    claim, done = root/(slot+'.claim'), root/(slot+'.done')
+    signature = fingerprint('seal-input', [row.document, row.graph_plan, row.receipt, plan])
+    with (root/(slot+'.lock')).open('ab') as stream:
+        if not locks.lock(stream, locks.LOCK_EX):
+            raise BatchConflict('封存认领失败')
+        if not ScanTask.objects.filter(pk=pk, execution_attempt=attempt, is_finished=2).exists():
+            return None
+        if (not ScanTask.objects.filter(pk=pk, current_publication_id=plan['previous']).exists()
+                or TaskPublication.objects.filter(pk=plan['publication']).exists()
+                or not TaskInputManifest.objects.filter(pk=row.pk, graph_plan=row.graph_plan,
+                    receipt=row.receipt, document=row.document, execution_attempt=attempt).exists()):
+            raise BatchConflict('封存计划已改变')
+        if not claim.exists() and not path.exists() and not done.exists():
+            claim.write_text(signature, encoding='ascii')
+        if not claim.exists() or claim.read_text('ascii') != signature:
+            raise BatchConflict('封存输入冲突')
+        path.mkdir(exist_ok=True)
+        io = AstGraphIO(str(path))
+        if Path(io.index_path).exists():
+            raise BatchConflict('封存目录冲突')
+        if graph is not None:
+            from core.graph.graph_pipeline import graph_build_issue
+            if not done.exists() and not Path(io.meta_path).exists():
+                io.save(graph)
+            if not done.exists():
+                stored = io.load()
+                if stored is None or graph_build_issue(stored):
+                    raise BatchConflict('整图回读失败')
+                _check_values(stored, graph)
+            plan['graph'] = checksum(io.graph_path)
+            plan['meta'] = checksum(io.meta_path)
+        expected = encode(plan)
+        if not done.exists():
+            file.write_text(expected, encoding='utf8')
+            done.write_text(fingerprint('sealed', [signature, checksum(file)]), encoding='ascii')
+        if (file.read_bytes() != expected.encode('utf8')
+                or done.read_text('ascii') != fingerprint('sealed', [signature, checksum(file)])):
+            raise BatchConflict('封存完成凭据不符')
     stamps = {str(p): (p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ino) for p in path.iterdir()}
     return PreparedPublication(row, plan, str(path), checksum(file), stamps, [], projection)
 
