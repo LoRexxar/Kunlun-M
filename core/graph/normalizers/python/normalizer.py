@@ -3073,6 +3073,8 @@ class _ExceptionFlow:
         if isinstance(stmt, _TRY_TYPES):
             return self.attempt(stmt, state, active)
         if isinstance(stmt, ast.If):
+            if isinstance(stmt.test, ast.Constant) and type(stmt.test.value) is bool:
+                return self.block(stmt.body if stmt.test.value else stmt.orelse, state, active)
             result = self.block(stmt.body, state, active)
             for kind, values in self.block(stmt.orelse, state, active).items():
                 self.merge(result, kind, values)
