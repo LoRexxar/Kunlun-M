@@ -142,6 +142,9 @@ def _sources(project):
 
 def _check_manifest(raw, project, owner):
     try:
+        # 紧凑存储还原为数据库文本，避免 JSON 字节入口自动剥离字节顺序标记。
+        if isinstance(raw, bytes):
+            raw = raw.decode('utf-8')
         doc = json.loads(raw)
         declared = doc.pop('manifest_id')
         if (declared == owner.manifest_id == fingerprint('manifest', doc)
