@@ -784,3 +784,9 @@ def test_bytes_8_segments(build, tmp_path, prefix, body, items):
     left, right = [e.target for e in g.es if e.attributes().get('role') == 'rhs']
     assert graph(left) == graph(right) == [None if isinstance(x, bytes) else x for x in items]
     assert offsets(g)[0]['container'] == right
+
+
+def test_bytes_8_default(build, tmp_path):
+    build(php=r'function title($name="\101z"){ return $name; }')
+    fn, = p._parse_source(str(tmp_path / 'php.php'), 'php')
+    assert fn.params[0].default == 'Az'
