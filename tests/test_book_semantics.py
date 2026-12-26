@@ -197,3 +197,24 @@ def test_format_bad_child(build):
     parts = g.es.select(label_eq='ast', role_eq='segment')
     g.vs[parts[0].target]['raw_type'] = 'Unknown'
     assert p.graph_build_issue(g) == 'structure_invalid'
+
+
+@pytest.mark.parametrize('access', ['?->title', '?->label()', '?->owner->title', '->title'])
+@pytest.mark.parametrize('receiver', ['null', 'new Book()'])
+def test_r1_concat(build, tmp_path, access, receiver):
+    from core.parse_context import ParseContext
+    source = f'$b={receiver}; $out="[".$b{access}."]";'
+    g = build(php=source)
+    assert pairs(g, 'member')[0][0]['name'] == '$b'
+    f = str(tmp_path / 'php.php')
+    direct = p._parse_source(f, 'php')
+    with ParseContext(str(tmp_path)) as ctx:
+        assert repr(ctx.parse(f, 'php').tree()) == repr(direct)
+    assert type(direct[1].expr.left).__name__ == 'BinaryOp'
+    build(php=f'$b={receiver}; $out="[".($b{access})."]";')
+    assert repr(p._parse_source(f, 'php')) == repr(direct)
+
+
+def test_r1_grouped_receiver(build):
+    g = build(php='$out=("prefix".$b)?->label;')
+    assert pairs(g, 'member')[0][0]['name'] == '.'
