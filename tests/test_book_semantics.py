@@ -365,3 +365,25 @@ def test_offset_repeated_and_nested_keys(build):
     assert first['container'] != second['container']
     assert nested['base'] == {'kind': 'variable', 'value': '$columns'}
     assert nested['index'] == {'kind': 'string', 'value': 'B'}
+
+
+@pytest.mark.parametrize('key', ['art', 'history'])
+@pytest.mark.parametrize('wrap', [False, True])
+def test_offset_call_result(build, key, wrap):
+    expr = f"rowOf('{key}')['name']"
+    if wrap:
+        expr = f"ident(({expr}))"
+    item, = offsets(build(php=f'$out=$shelf[{expr}];'))
+    if wrap:
+        assert item['name'] == 'ident'
+        item, = item['args']
+    assert item['base'] == {'kind': 'call', 'name': 'rowOf', 'args': [{'kind': 'string', 'value': key}]}
+    assert item['index'] == {'kind': 'string', 'value': 'name'}
+
+
+def test_offset_call_two_keys(build):
+    item, = offsets(build(php=r"""$out=$shelf[(pairOf("a,b", ('\x42'))['row']['name'])];"""))
+    assert item['index'] == {'kind': 'string', 'value': 'name'}
+    assert item['base']['index'] == {'kind': 'string', 'value': 'row'}
+    assert item['base']['base'] == {'kind': 'call', 'name': 'pairOf', 'args': [
+        {'kind': 'string', 'value': 'a,b'}, {'kind': 'string', 'value': r'\x42'}]}
