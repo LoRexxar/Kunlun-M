@@ -709,3 +709,13 @@ def test_context_6_interpolation(build, tmp_path, grouped, literal, index, items
 
 def test_context_6_unclosed(build, tmp_path):
     assert_php_incomplete(tmp_path, '"[$abc][1]')
+
+
+@pytest.mark.parametrize('suffix', ['', '[0]'])
+def test_context_4_escape(build, tmp_path, suffix):
+    raw = "B\"\\'\""
+    g = build(php='$title=' + raw + suffix + ';')
+    expr = p._parse_source(str(tmp_path / 'php.php'), 'php')[0].expr
+    assert (expr.node if suffix else expr) == "\\'"
+    item, = [g.vs[e.target] for e in g.es if e.attributes().get('role') == 'rhs']
+    assert item['php_value'] == "\\'" and item['literal_raw'] == raw
