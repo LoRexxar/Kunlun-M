@@ -629,18 +629,94 @@ def _offset_ranges(roots, source):
     lexer = new_php_lexer()
     lexer.input(source)
     tokens = list(iter(lexer.token, None))
-    starts, stack, ends = [], [], {}
+    # 先配对分隔符。右括号前可能是调用、控制条件或数组声明，
+    # 不能把它们和真正的连续访问放进同一个位置队列。
+    closing = {'RPAREN': 'LPAREN', 'RBRACKET': 'LBRACKET', 'RBRACE': 'LBRACE'}
+    stack, pairs = [], {}
     for i, tok in enumerate(tokens):
-        if tok.type == 'LBRACKET':
+        if tok.type in closing.values():
             stack.append(i)
-            if i and tokens[i - 1].type in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING'):
-                starts.append(i)
-        elif tok.type == 'RBRACKET' and stack:
-            ends[stack.pop()] = i
-    if len(starts) != len(offsets):
-        return {}
-    return {id(node): tokens[i + 1:ends[i]] for node, i in zip(offsets, starts)
-            if i in ends and tokens[i].lineno == node.lineno}
+        elif tok.type in closing and stack and tokens[stack[-1]].type == closing[tok.type]:
+            start = stack.pop()
+            pairs[start] = i
+            pairs[i] = start
+
+    def lexical_base(end):
+        if end < 0:
+            return None
+        token = tokens[end]
+        if token.type == 'VARIABLE':
+            return 'variable', token.value
+        if token.type == 'STRING':
+            if end and tokens[end - 1].type in ('OBJECT_OPERATOR', 'NULLSAFE_OBJECT_OPERATOR'):
+                return 'property', ''
+            return 'constant', token.value
+        if end not in pairs or not pairs[end]:
+            return None
+        before = tokens[pairs[end] - 1]
+        if token.type == 'RBRACE' and before.type in ('OBJECT_OPERATOR', 'NULLSAFE_OBJECT_OPERATOR'):
+            return 'property', ''
+        if token.type == 'RPAREN':
+            if before.type == 'ARRAY':
+                return 'array', ''
+            if before.type in ('STRING', 'VARIABLE'):
+                return 'call', before.value
+        return None
+
+    def native_base(base):
+        if isinstance(base, phpast.Variable) and isinstance(base.name, str):
+            return 'variable', base.name
+        if isinstance(base, phpast.Constant) and isinstance(base.name, str):
+            return 'constant', base.name.rsplit('\\', 1)[-1]
+        if isinstance(base, phpast.StaticProperty) and isinstance(base.name, str):
+            return 'variable', base.name
+        if isinstance(base, phpast.Array):
+            return 'array', ''
+        if type(base).__name__ in ('ObjectProperty', 'NullsafeProperty'):
+            return 'property', ''
+        if type(base).__name__ in ('FunctionCall', 'MethodCall', 'StaticMethodCall', 'NullsafeMethodCall'):
+            name = base.name
+            if isinstance(name, phpast.Variable):
+                name = name.name
+            if isinstance(name, str):
+                return 'call', name.rsplit('\\', 1)[-1]
+        return None
+
+    # 左括号行、容器形态和连续取键层次共同限定局部位置。
+    # 同一容器的重复出现按原生遍历次序消费，局部歧义不波及其他组。
+    lexical, native, chains = defaultdict(list), defaultdict(list), {}
+    for i, tok in enumerate(tokens):
+        if tok.type != 'LBRACKET' or i not in pairs:
+            continue
+        end = i - 1
+        # 仅跳过表达式分组，保留调用和控制条件本身的右括号。
+        while end in pairs and tokens[end].type == 'RPAREN':
+            opening = pairs[end]
+            if opening and tokens[opening - 1].type not in (
+                    'LBRACKET', 'LPAREN', 'EQUALS', 'COMMA', 'RETURN', 'SEMI'):
+                break
+            end -= 1
+        if end >= 0 and tokens[end].type == 'RBRACKET':
+            base, level = chains.get(end, (('array', ''), -1))
+            level += 1
+        else:
+            base, level = lexical_base(end), 0
+        if base is not None:
+            chains[pairs[i]] = base, level
+            lexical[tok.lineno, base, level].append(tokens[i + 1:pairs[i]])
+    for node in offsets:
+        root, level = node.node, 0
+        while isinstance(root, phpast.ArrayOffset):
+            root, level = root.node, level + 1
+        base = native_base(root)
+        if base is not None:
+            native[node.lineno, base, level].append(node)
+    result = {}
+    for key, nodes in native.items():
+        spans = lexical.get(key, ())
+        if len(nodes) == len(spans):
+            result.update((id(node), span) for node, span in zip(nodes, spans))
+    return result
 
 
 def _offset_base(tokens, key):
