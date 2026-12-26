@@ -744,3 +744,43 @@ def test_bytes_7_static(build, tmp_path, prefix, text, expected):
             assert int(v['literal_start']) == ('<?php ' + code).index(raw, 0 if not i else code.index(';') + 6)
         if suffix:
             assert offsets(g)[0]['value'] == 0 and offsets(g)[0]['container'] == rhs[1].index
+
+
+@pytest.mark.parametrize('prefix', ['', 'B'])
+@pytest.mark.parametrize('body,items', [
+    (r'\q$abc', [r'\q', '$abc']), ('q$abc', ['q', '$abc']),
+    (r'$abc-\101', ['$abc', '-A']), ('$abc-101', ['$abc', '-101']),
+    (r'\u{4e66}$abc\q', ['书', '$abc', r'\q']),
+    (r'$abc\xE4\xB9\xA6', ['$abc', '书']),
+    (r'\e$abc\X41', ['\x1b', '$abc', 'A']),
+    (r'\\101$abc\$', [r'\101', '$abc', '$']),
+    (r'\xff$abc', [b'\xff', '$abc']),
+])
+def test_bytes_8_segments(build, tmp_path, prefix, body, items):
+    raw = prefix + '"' + body + '"'
+    g = build(php=f'$title={raw}; $head={raw}[0];')
+
+    def native(node):
+        if isinstance(node, (str, bytes)):
+            return [node]
+        if type(node).__name__ == 'Variable':
+            return [node.name]
+        assert node.op == '.'
+        return native(node.left) + native(node.right)
+
+    def graph(i):
+        v = g.vs[i]
+        if v['label'] == 'identifier':
+            return [v['name']]
+        if v['label'] == 'const':
+            return [None if v['php_kind'] == 'unknown' else v['php_value']]
+        assert v['name'] == '.'
+        children = {e['role']: e.target for e in g.es if e.source == i and e['label'] == 'ast'}
+        return graph(children['left']) + graph(children['right'])
+
+    for _ in range(2):
+        a, b = p._parse_source(str(tmp_path / 'php.php'), 'php')
+        assert native(a.expr) == native(b.expr.node) == items
+    left, right = [e.target for e in g.es if e.attributes().get('role') == 'rhs']
+    assert graph(left) == graph(right) == [None if isinstance(x, bytes) else x for x in items]
+    assert offsets(g)[0]['container'] == right
