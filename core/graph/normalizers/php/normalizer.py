@@ -2108,7 +2108,7 @@ class Normalizer:
                           "syntax_slot": f"{origin}:{index}:{line}:{head[2] if head else ''}:{occurrence}", "source_offset": head[2] if head else "",
                           "value_offset": head[4] if raw_value else "",
                           "value_token": raw_value or "", "key_token": token or "",
-                          "key_quote": token[0] if token else "", "key_end": head[2] + len(token) if token else "",
+                          "key_quote": token[-1] if token else "", "key_end": head[2] + len(token) if token else "",
                           "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
             })
