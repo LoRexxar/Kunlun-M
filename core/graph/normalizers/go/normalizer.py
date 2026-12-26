@@ -644,32 +644,16 @@ class Normalizer:
         # Parameters
         all_param_lists = self._find_children_by_type(node, "parameter_list")
 
-        if is_method and len(all_param_lists) >= 2:
-            # method_declaration: [0]=receiver, [1]=params, [2]=result(if named returns)
-            param_list = all_param_lists[1] if len(all_param_lists) >= 2 else all_param_lists[0]
-            params = self._find_children_by_type(param_list,
-                                                  "parameter_declaration") if param_list else []
-        elif not is_method and len(all_param_lists) >= 2:
-            # function_declaration with named returns: [0]=params, [1]=result
-            param_list = all_param_lists[0]
-            params = self._find_children_by_type(param_list,
-                                                  "parameter_declaration") if param_list else []
-        else:
-            param_list = all_param_lists[0] if all_param_lists else None
-            params = self._find_children_by_type(param_list,
-                                                  "parameter_declaration") if param_list else []
-
-        param_strs = []
-        for p in params:
-            pname_node = self._find_child_by_type(p, "identifier")
-            pname = self._text(pname_node) if pname_node else "?"
-            ptype_node = self._find_child_by_type(p, "type_identifier")
-            ptype = self._text(ptype_node) if ptype_node else ""
-            if not ptype:
-                ptr = self._find_child_by_type(p, "pointer_type")
-                if ptr:
-                    ptype = self._text(ptr)
-            param_strs.append(f"{ptype} {pname}" if ptype else pname)
+        param_list = node.child_by_field_name("parameters")
+        params = []
+        for decl in self._find_children_by_type(param_list, "parameter_declaration",
+                                                "variadic_parameter_declaration"):
+            go_type = self._text(decl.child_by_field_name("type"))
+            if decl.type == "variadic_parameter_declaration":
+                go_type = "..." + go_type
+            names = decl.children_by_field_name("name")
+            params.extend((name, go_type) for name in names or [None])
+        param_strs = [f"{kind} {self._text(name) or '?'}".strip() for name, kind in params]
 
         # Return type
         ret_type = ""
@@ -767,21 +751,11 @@ class Normalizer:
         return pos
 
     def _walk_parameter(self, param_node, add_node, file_path) -> int | None:
-        if param_node is None:
+        name_node, go_type = param_node
+        if name_node is None:
             return None
-        name_node = self._find_child_by_type(param_node, "identifier")
-        name = self._text(name_node) if name_node else ""
-        if not name:
-            return None
-
-        lineno = self._lineno(param_node)
-        type_node = self._find_child_by_type(param_node, "type_identifier")
-        ptr_node = self._find_child_by_type(param_node, "pointer_type")
-        go_type = ""
-        if type_node:
-            go_type = self._text(type_node)
-        elif ptr_node:
-            go_type = self._text(ptr_node)
+        name = self._text(name_node)
+        lineno = self._lineno(name_node)
 
         return add_node({
             "label": NodeLabel.PARAMETER.value,
