@@ -351,10 +351,10 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                     or (key_kind == 'string' and type(key) is not str)
                     or (key_kind in ('implicit', 'dynamic', 'null', 'unresolved') and key is not None)
                     or (form in ('spread', 'hole', 'ambiguous_reference') and key_kind != 'implicit')
-                    or kind not in ('str', 'int', 'float', 'bool', 'true', 'false', 'dynamic', 'array', 'null')
+                    or kind not in ('str', 'int', 'float', 'bool', 'true', 'false', 'dynamic', 'array', 'null', 'unresolved')
                     or (kind in ('str', 'int', 'float', 'bool') and type(literal).__name__ != kind)
                     or (kind in ('true', 'false') and literal is not (kind == 'true'))
-                    or (kind in ('dynamic', 'array', 'null') and literal is not None)):
+                    or (kind in ('dynamic', 'array', 'null', 'unresolved') and literal is not None)):
                 fail('array_data', 'invalid_item')
             require('key', int(data[1] != 'implicit'))
             require('value', int(data[0] != 'hole'))

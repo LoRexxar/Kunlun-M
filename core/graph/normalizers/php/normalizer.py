@@ -630,13 +630,19 @@ def _array_heads(roots, source):
         kind = token.type
         if frames and frames[-1] is not None:
             heads = lexical[frames[-1]][1]
-            if kind == 'DOUBLE_ARROW' and heads[-1] and heads[-1][1] in ('QUOTE', 'CONSTANT_ENCAPSED_STRING'):
-                start = heads[-1][2]
-                heads[-1] = (*heads[-1][:3], source[start:token.lexpos].rstrip())
-            if kind == 'COMMA':
-                heads.append(None)
-            elif kind not in ('RBRACKET', 'RPAREN') and heads[-1] is None:
-                heads[-1] = (token.lineno, kind, token.lexpos)
+            if kind in ('COMMA', 'RBRACKET', 'RPAREN'):
+                if heads[-1] and heads[-1][4] is not None:
+                    heads[-1][5] = source[heads[-1][4]:token.lexpos].rstrip()
+                if kind == 'COMMA':
+                    heads.append(None)
+            elif heads[-1] is None:
+                heads[-1] = [token.lineno, kind, token.lexpos, None, token.lexpos, None]
+            elif kind == 'DOUBLE_ARROW':
+                if heads[-1][1] in ('QUOTE', 'CONSTANT_ENCAPSED_STRING'):
+                    heads[-1][3] = source[heads[-1][2]:token.lexpos].rstrip()
+                heads[-1][4] = None
+            elif heads[-1][4] is None:
+                heads[-1][4] = token.lexpos
         if kind in ('LBRACKET', 'LPAREN', 'LBRACE'):
             if (kind == 'LPAREN' and previous == 'ARRAY') or (
                     kind == 'LBRACKET' and previous not in ('VARIABLE', 'RBRACKET', 'RPAREN', 'STRING')):
@@ -705,7 +711,7 @@ def _import_kinds(source):
                 yield kind
 
 
-def _quoted_key(token):
+def _quoted_literal(token):
     """从单个原始引号词法单元恢复 PHP 字节串。非 UTF-8 键不猜测。"""
     quote = token[0]
     if quote not in ("'", '"') or len(token) < 2 or token[-1] != quote:
@@ -1979,15 +1985,23 @@ class Normalizer:
             key_kind = "implicit" if key is None else {
                 "str": "string", "int": "integer", "null": "null", "dynamic": "dynamic",
             }.get(key_type, "conversion")
-            token = head[3] if head and len(head) == 4 else None
+            token = head[3] if head else None
             if key_type == "str":
                 try:
                     if not token:
                         raise ValueError
-                    key = key_value = _quoted_key(token)
+                    key = key_value = _quoted_literal(token)
                 except (ValueError, OverflowError):
                     key_kind, key_value = "unresolved", None
             value_kind, literal = _literal(value)
+            raw_value = head[5] if head and value_kind == "str" else None
+            if value_kind == "str":
+                try:
+                    if not raw_value:
+                        raise ValueError
+                    literal = value = _quoted_literal(raw_value)
+                except (ValueError, OverflowError):
+                    value_kind, literal = "unresolved", None
             occurrence = self._array_occurrence
             self._array_occurrence += 1
             item = add_node({
@@ -1995,6 +2009,8 @@ class Normalizer:
                 "language": self.language,
                 "attrs": {"raw_type": "ArrayElement", "array_occurrence": occurrence,
                           "syntax_slot": f"{origin}:{index}:{line}:{head[2] if head else ''}:{occurrence}", "source_offset": head[2] if head else "",
+                          "value_offset": head[4] if raw_value else "",
+                          "value_token": raw_value or "", "key_token": token or "",
                           "key_quote": token[0] if token else "", "key_end": head[2] + len(token) if token else "",
                           "array_data": json.dumps(
                     [form, key_kind, key_value, value_kind, literal], ensure_ascii=False)},
@@ -2004,7 +2020,8 @@ class Normalizer:
             for role, expr in ((AstRole.KEY, key), (AstRole.VALUE, value)):
                 if expr is None:
                     continue
-                target = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+                unknown = (key_kind if role == AstRole.KEY else value_kind) == "unresolved"
+                target = None if unknown else self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if target is None:
                     target = add_node({"label": NodeLabel.UNKNOWN_EXPRESSION.value, "name": "",
                                        "lineno": line, "language": self.language,

@@ -253,6 +253,8 @@ def _array(graph, root: int) -> ArrayView:
         return ArrayView(tuple(items), False, None, 'legacy_operand_unknown')
     if any(item.key_kind == 'unresolved' for item in items):
         return ArrayView(tuple(items), False, None, 'key_encoding_unknown')
+    if any(item.value_kind == 'unresolved' for item in items):
+        return ArrayView(tuple(items), False, None, 'value_encoding_unknown')
     final, reason = _final(items)
     return ArrayView(tuple(items), reason not in ('hole', 'ambiguous_reference'), final, reason)
 
