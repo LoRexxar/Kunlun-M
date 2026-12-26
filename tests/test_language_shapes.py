@@ -184,3 +184,19 @@ def test_kotlin_scope(tmp_path, expr):
     call = check_pick(g, expr.startswith('-'), '(-a' in expr, indexed)
     assert child(g, call, 'callee')['name'] == 'pick'
     assert all(g.vs[e.target]['name'] != '-' for e in g.es if e['label'] in ('use', 'cg'))
+
+
+@pytest.mark.parametrize('args', ['int[] rest', 'params int[] rest', 'int a,int b,params /* tail */ int[] rest'])
+def test_csharp_scope(tmp_path, args):
+    code = (f'class Book {{static int pages({args}){{return 1;}}'
+            'static int other(params Book[] rest){return 2;}}')
+    g = build(tmp_path, 'csharp', 'cs', code)
+    expected = [(0, 'a', 'int'), (1, 'b', 'int')] if ',' in args else []
+    expected.append((len(expected), 'rest', 'params int[]' if 'params' in args else 'int[]'))
+    fn, actual = parameters(g, 'pages', 'csharp_type')
+    assert actual == expected
+    assert fn['signature'] == 'int pages(' + ', '.join(t + ' ' + n for _, n, t in expected) + ')'
+    other, params = parameters(g, 'other', 'csharp_type')
+    assert params == [(0, 'rest', 'params Book[]')]
+    assert other['signature'] == 'int other(params Book[] rest)'
+    assert sum(v['label'] == 'parameter' for v in g.vs) == len(expected) + 1
