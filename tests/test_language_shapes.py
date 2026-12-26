@@ -661,3 +661,19 @@ def test_repair_R1(tmp_path, arg, want):
     for v in g.vs.select(label_eq='parameter'):
         incoming = [g.vs[e.source]['name'] for e in g.es.select(_target=v.index) if e['label'] == 'dfg']
         assert incoming == want
+
+
+@pytest.mark.parametrize('action,caught', [('raise', 'ExceptionGroup'), ('raise KeyError()', 'KeyError')])
+def test_repair_R2_group(tmp_path, action, caught):
+    source = ('def pages():\n    a=8\n    try:\n        try:\n'
+              '            raise ExceptionGroup("book",[TypeError(),ValueError()])\n'
+              '        except* TypeError:\n            a=2\n            ' + action +
+              '\n        except* ValueError: a=3\n        except* KeyError: a=4\n'
+              '    except ' + caught + ': pass\n    return a')
+    _check_exit_lines(tmp_path, source, [9])
+
+
+@pytest.mark.parametrize('body,caught', [('pass', 'RuntimeError'), ('raise ValueError()', 'ValueError')])
+def test_repair_R2_finally(tmp_path, body, caught):
+    _check_exit_lines(tmp_path, 'def pages():\n    a=8\n    try:\n        try: ' + body +
+                      '\n        finally: raise\n    except ' + caught + ': a=3\n    return a', [6])
