@@ -1045,6 +1045,34 @@ class PublicationTests(TestCase):
         self.assertNotEqual(TaskDetailView.as_view()(request, task_id=self.pk).status_code, 200)
         self.assertNotEqual(exportresult(request, self.pk).status_code, 200)
 
+    def test_count_projection(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from web.task_results import task_result_counts, task_rows
+        version = self.issue('书目')
+        with CaptureQueriesContext(connection) as queries:
+            self.assertEqual(task_result_counts([self.pk])[self.pk], (1, 0))
+        self.assertFalse(any('"index_taskpublication"."evidence"' in q['sql'] for q in queries))
+        from web.index.models import PublicationMembers
+        task = ScanTask.objects.get(pk=self.pk)
+        type(version).objects.filter(pk=version.pk).update(evidence='{}')
+        self.assertEqual(task_result_counts([self.pk])[self.pk], (1, 0))
+        with self.assertRaises(BatchConflict):
+            task_rows(task)
+        PublicationMembers.objects.filter(pk=version.pk).update(members=[])
+        self.assertEqual(task_result_counts([self.pk])[self.pk], (None, None))
+
+    def test_count_rollback(self):
+        from web.index.models import PublicationMembers, TaskPublication
+        self.part('php')
+        self.part('python')
+        self.finish()
+        with patch.object(PublicationMembers.objects, 'create', side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            settle_success(self.pk, self.attempt)
+        self.assertFalse(TaskPublication.objects.filter(task_id=self.pk).exists())
+        self.assertTrue(settle_success(self.pk, self.attempt).ok)
+        self.assertEqual(PublicationMembers.objects.get(task_id=self.pk).members, [])
+
     def test_missing(self):
         self.part('php')
         self.finish()
