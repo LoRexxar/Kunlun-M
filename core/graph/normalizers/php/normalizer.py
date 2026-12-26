@@ -1888,7 +1888,13 @@ class Normalizer:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": t_pos,
                                "attrs": {"role": AstRole.LHS.value}})
             if expr is not None:
-                e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+                origin = getattr(node, 'literal_origin', None)
+                if origin:
+                    line, start, raw = origin
+                    e_pos = self._emit_const(add_node, repr(expr), line, ConstType.STRING, expr,
+                                             literal_start=start, literal_raw=raw)
+                else:
+                    e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if e_pos is not None:
                     add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
                                "attrs": {"role": AstRole.RHS.value}})
@@ -2247,7 +2253,7 @@ class Normalizer:
         })
         return pos
 
-    def _emit_const(self, add_node, name: str, lineno: int, const_type, literal=None) -> int:
+    def _emit_const(self, add_node, name: str, lineno: int, const_type, literal=None, **origin) -> int:
         pos = add_node({
             "label": NodeLabel.CONST.value,
             "name": name,
@@ -2255,6 +2261,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": const_type.value,
+                **origin,
                 **(_php_value(literal) if literal is not None else {}),
             },
         })

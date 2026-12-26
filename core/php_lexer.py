@@ -28,6 +28,35 @@ def binary_prefix(prefix, quote):
             and prefix.lexpos + 1 == quote.lexpos)
 
 
+def bind_literals(parser, stream, source):
+    """连续前缀在分词时合并，剩余名字加引号不能走宽松的标量归约。"""
+    from copy import copy
+
+    stream.binary_literals = {}
+    group_literal_offsets(stream)
+    parser.productions = list(parser.productions)
+    for i, rule in enumerate(parser.productions):
+        assignment = rule.str == 'expr -> variable EQUALS expr'
+        if not assignment and rule.str not in (
+                'scalar -> STRING QUOTE encaps_list QUOTE',
+                'common_scalar -> STRING CONSTANT_ENCAPSED_STRING'):
+            continue
+
+        def reduce_literal(parts, reduce=rule.callable, assign=assignment):
+            reduce(parts)
+            if not assign:
+                stream.invalid_literal_line = parts.lineno(1)
+            elif isinstance(parts[3], str):
+                span = stream.binary_literals.get(parts.lexpos(3))
+                if span:
+                    start, end = span
+                    parts[0].literal_origin = parts.lineno(3), start, source[start:end]
+
+        local = copy(rule)
+        local.callable = reduce_literal
+        parser.productions[i] = local
+
+
 def group_literal_offsets(stream):
     """只给静态引号串的直接下标补语法分组，不改原文或原词法单元。"""
     from copy import copy
@@ -66,6 +95,9 @@ def group_literal_offsets(stream):
                 token = read()
                 continue
 
+            if prefix is not None:
+                stream.binary_literals[literal[0].lexpos] = (
+                    prefix.lexpos, literal[-1].lexpos + len(literal[-1].value))
             # 不能让虚拟左括号成为前一个名字或变量的实参列表。
             # 前缀已按连续位置合并，此时 previous 位于整个字面量之前。
             if (prefix is not None or (token is not None and token.type == 'LBRACKET')) and (

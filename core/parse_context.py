@@ -493,9 +493,11 @@ class ParseContext:
                     from core.php_lexer import bind_call_arguments
                     bind_call_arguments(parser)
                 if '[' in text:
-                    from core.php_lexer import bind_array_offsets, group_literal_offsets
+                    from core.php_lexer import bind_array_offsets
                     bind_array_offsets(parser)
-                    group_literal_offsets(stream)
+                if "'" in text or '"' in text:
+                    from core.php_lexer import bind_literals
+                    bind_literals(parser, stream, text)
                 if '?' in text:
                     from core.php_lexer import preserve_short_ternary
                     preserve_short_ternary(parser)
@@ -503,6 +505,10 @@ class ParseContext:
                     from core.php_lexer import bind_nullsafe
                     bind_nullsafe(parser)
                 parsed = parser.parse(text, debug=False, lexer=stream, tracking=True)
+                if hasattr(stream, 'invalid_literal_line'):
+                    error = SyntaxError('字符串字面量前缺少运算符')
+                    error.lineno = stream.invalid_literal_line
+                    raise error
                 if hasattr(stream, 'missing_argument_line'):
                     error = SyntaxError('函数调用缺少实参')
                     error.lineno = stream.missing_argument_line
