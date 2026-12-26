@@ -1,5 +1,7 @@
 """为每次 PHP 解析或分词创建独立的词法状态栈。"""
 
+import re
+
 from phply.phplex import lexer
 
 
@@ -19,6 +21,54 @@ def new_php_lexer():
     stream = lexer.clone()
     stream.lexer.lexstatestack = _StateStack()
     return stream
+
+
+def quoted_literal(token):
+    """从单个原始引号词法单元恢复 PHP 字节串。非 UTF-8 键不猜测。"""
+    if token.startswith(('b', 'B')):
+        token = token[1:]
+    quote = token[0]
+    if quote not in ("'", '"') or len(token) < 2 or token[-1] != quote:
+        raise ValueError
+    text = token[1:-1]
+    result = bytearray()
+    escapes = {'n': '\n', 'r': '\r', 't': '\t', 'v': '\v', 'e': '\x1b', 'f': '\f', '$': '$'}
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        i += 1
+        if ch == quote:
+            raise ValueError
+        if ch != '\\':
+            result.extend(ch.encode())
+            continue
+        if i == len(text):
+            raise ValueError
+        ch = text[i]
+        i += 1
+        if ch in (quote, '\\'):
+            result.extend(ch.encode())
+        elif quote == "'":
+            result.extend(('\\' + ch).encode())
+        elif ch in escapes:
+            result.extend(escapes[ch].encode())
+        elif ch == 'u' and text.startswith('{', i):
+            end = text.index('}', i)
+            digits = text[i + 1:end]
+            if not re.fullmatch('[0-9a-fA-F]+', digits):
+                raise ValueError
+            result.extend(chr(int(digits, 16)).encode())
+            i = end + 1
+        elif ch in '01234567':
+            digits = re.match('[0-7]{1,3}', text[i - 1:i + 2])[0]
+            result.append(int(digits, 8) & 255)
+            i += len(digits) - 1
+        elif ch in 'xX' and (digits := re.match('[0-9a-fA-F]{1,2}', text[i:i + 2])):
+            result.append(int(digits[0], 16))
+            i += len(digits[0])
+        else:
+            result.extend(('\\' + ch).encode())
+    return result.decode('utf8')
 
 
 def binary_prefix(prefix, quote):
@@ -49,6 +99,22 @@ def bind_literals(parser, stream, source):
 
             local = copy(rule)
             local.callable = reduce_parentheses
+            parser.productions[i] = local
+            continue
+        if rule.str == 'scalar -> QUOTE encaps_list QUOTE':
+            def reduce_string(parts, reduce=rule.callable):
+                span = stream.binary_literals.get(parts.lexpos(1))
+                if span and isinstance(parts[2], str):
+                    # 从引号原文解码，不能再次解释第三方归约后的转义值。
+                    try:
+                        parts[0] = quoted_literal(source[slice(*span)])
+                        return
+                    except ValueError:
+                        pass
+                reduce(parts)
+
+            local = copy(rule)
+            local.callable = reduce_string
             parser.productions[i] = local
             continue
         assignment = rule.str == 'expr -> variable EQUALS expr'
