@@ -1073,6 +1073,20 @@ class PublicationTests(TestCase):
         self.assertTrue(settle_success(self.pk, self.attempt).ok)
         self.assertEqual(PublicationMembers.objects.get(task_id=self.pk).members, [])
 
+    def test_pinned_reader(self):
+        from web.task_results import task_rows, task_chains, read_task
+        first = self.issue('甲册')
+        task = ScanTask.objects.get(pk=self.pk)
+        request_task = read_task(self.request(publication_id=first.pk), self.pk)
+        ids = [r['id'] for r in task_rows(task)]
+        self.assertEqual(len(task_chains(task, ids)), 2)
+        self.assertEqual(task_chains(task, []), [])
+        self.restart()
+        self.issue('乙册')
+        task.refresh_from_db()
+        self.assertEqual(task_chains(request_task, ids)[0].node_content, '甲册')
+        self.assertEqual(task_chains(task, [r['id'] for r in task_rows(task)])[0].node_content, '乙册')
+
     def test_missing(self):
         self.part('php')
         self.finish()
