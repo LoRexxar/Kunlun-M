@@ -33,6 +33,7 @@ def group_literal_offsets(stream):
     from copy import copy
 
     read = stream.token
+    previous = None
 
     def tokens():
         token = read()
@@ -65,6 +66,15 @@ def group_literal_offsets(stream):
                 token = read()
                 continue
 
+            # 不能让虚拟左括号成为前一个名字或变量的实参列表。
+            # 前缀已按连续位置合并，此时 previous 位于整个字面量之前。
+            if (prefix is not None or (token is not None and token.type == 'LBRACKET')) and (
+                    previous is not None and previous.type in (
+                        'STRING', 'VARIABLE', 'NS_SEPARATOR', 'OBJECT_OPERATOR',
+                        'NULLSAFE_OBJECT_OPERATOR', 'DOUBLE_COLON')):
+                error = SyntaxError('字符串字面量前缺少运算符')
+                error.lineno = literal[0].lineno
+                raise error
             if token is None or token.type != 'LBRACKET':
                 yield from literal
                 continue
@@ -77,7 +87,12 @@ def group_literal_offsets(stream):
             yield right
 
     grouped = tokens()
-    stream.token = lambda: next(grouped, None)
+    def next_token():
+        nonlocal previous
+        previous = next(grouped, None)
+        return previous
+
+    stream.token = next_token
 
 
 def bind_nullsafe(parser):
