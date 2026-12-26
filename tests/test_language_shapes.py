@@ -637,3 +637,17 @@ def test_expand_p3_outer(tmp_path):
                       '            raise ExceptionGroup("book",[TypeError(),ValueError()])\n'
                       '        except* TypeError: a=3\n        a=4\n'
                       '    except ExceptionGroup: pass\n    return a', [6])
+
+
+# 未处理的组不产生正常读取，赋值右值同样读取出口
+def test_expand_p4_unhandled(tmp_path):
+    _check_exit_lines(tmp_path, 'def pages():\n    a=8\n    try:\n'
+                      '        raise ExceptionGroup("book",[TypeError(),ValueError()])\n'
+                      '    except* TypeError: a=3\n    return a', [])
+
+
+def test_expand_p4_read(tmp_path):
+    g = build(tmp_path, 'python', 'py', 'def pages(work):\n    a=8\n    try:\n        work()\n'
+              '        a=2\n    except ValueError:\n        a=3\n        raise\n    b=a\n    return b')
+    read, = [v for v in g.vs if v['name'] == 'a' and v['lineno'] == 9]
+    assert [g.vs[e.source]['lineno'] for e in g.es.select(_target=read.index) if e['label'] == 'dfg'] == [5]
