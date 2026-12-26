@@ -1087,6 +1087,34 @@ class PublicationTests(TestCase):
         self.assertEqual(task_chains(request_task, ids)[0].node_name, '甲册')
         self.assertEqual(task_chains(task, [r['id'] for r in task_rows(task)])[0].node_name, '乙册')
 
+    def test_activity_times(self):
+        import json
+        from web.task_results import read_task, task_rows, task_result_counts
+        from web.review_service import deactivate_result
+        from web.backend.views import exportresult
+        from web.dashboard.controller.tasks import TaskDetailView
+        from web.index.models import ScanResultTask
+        version = self.issue('甲册')
+        request = self.request(publication_id=version.pk)
+        task = read_task(request, self.pk)
+        rid = task_rows(task)[0]['id']
+        self.assertEqual(deactivate_result(rid, self.pk, self.task.project_id), 'ok')
+        row = task_rows(task)[0]
+        self.assertIs(row['active_at_publication'], True)
+        self.assertIs(row['current_is_active'], False)
+        self.assertIs(row['is_active'], True)
+        self.assertEqual(task_result_counts([self.pk])[self.pk][0], 1)
+        self.assertContains(TaskDetailView.as_view()(request, task_id=self.pk), '已停用')
+        for fmt in ('json', 'csv', 'html', 'md'):
+            response = exportresult(self.request(publication_id=version.pk, format=fmt), self.pk)
+            self.assertContains(response, 'active_at_publication')
+            self.assertContains(response, 'current_is_active')
+            if fmt == 'json':
+                self.assertIs(json.loads(response.content)['message'][0]['current_is_active'], False)
+        ScanResultTask.objects.filter(pk=rid).update(scan_project_id=99999)
+        self.assertIsNone(task_rows(task)[0]['current_is_active'])
+        self.assertEqual(type(version).objects.get(pk=version.pk).evidence, version.evidence)
+
     def test_missing(self):
         self.part('php')
         self.finish()
