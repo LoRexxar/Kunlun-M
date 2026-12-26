@@ -657,3 +657,26 @@ def test_context_4_invalid(build, tmp_path, expr):
 def test_context_4_real_call(build, tmp_path):
     build(php="$title=b('abc');")
     assert p._parse_source(str(tmp_path / 'php.php'), 'php')[0].expr.name == 'b'
+
+
+@pytest.mark.parametrize('expr', ["$list[0] 'abc'[1]", "($list) 'abc'[1]",
+                                  "$list->{$key} 'abc'[1]", "$list[0] b'abc'[1]"])
+def test_context_5_virtual_call(build, tmp_path, expr):
+    assert_php_incomplete(tmp_path, expr)
+
+
+@pytest.mark.parametrize('before', ['if ($flag)', 'if ($flag) {}'])
+def test_context_5_control(build, before):
+    g = build(php=before + " 'abc'[0];")
+    assert [x['value'] for x in offsets(g)] == [0]
+
+
+@pytest.mark.parametrize('callee,indices', [('$list[0]', [0, 1]), ('($call)', [1]), ('$box->read', [1])])
+def test_context_5_real(build, tmp_path, callee, indices):
+    g = build(php="$title=" + callee + "('abc')[1];")
+    tree = p._parse_source(str(tmp_path / 'php.php'), 'php')
+    call = tree[0].expr.node
+    assert [arg.node for arg in call.params] == ['abc']
+    assert len([v for v in g.vs if v.attributes().get('raw_type') in ('FunctionCall', 'MethodCall')]) == 1
+    assert [semantic_view.php_offset(g, e.target)['value'] for e in g.es
+            if e['label'] == 'member' and e.attributes().get('access_type') == 'array_offset'] == indices
