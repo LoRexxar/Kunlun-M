@@ -1310,7 +1310,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 # KNOWN arg/param type mismatch (never fires for a ctor the
                 # strict selection above already vetted, kept for symmetry).
                 param_jt = _vattr(self.graph.vs[param_vid], "java_type", "")
-                if param_jt and param_jt not in ("", "Object"):
+                if not selected_java and param_jt and param_jt not in ("", "Object"):
                     arg_jt = _vattr(self.graph.vs[arg_vid], "java_type", "")
                     if not arg_jt:
                         arg_jt = self._resolve_arg_java_type(arg_vid)
@@ -1328,7 +1328,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         完整绑定逻辑。
         """
         # 尝试解析到真正的函数定义（占位节点无 own 子节点）
-        resolved_vid = self._resolve_function(func_vid)
+        selected_java = (self._language == "java" and self._vraw_type[vid] == "MethodInvocation"
+                         and self._vraw_type[func_vid] == "MethodDeclaration")
+        resolved_vid = func_vid if selected_java else self._resolve_function(func_vid)
 
         # Fix 203d (CVE-2026-129841): java NEW ops select their ctor
         # overload strictly (known-type mismatches disqualify, ties bind
@@ -1340,7 +1342,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if ctor_vid is None:
                 return
             resolved_vid = ctor_vid
-        else:
+        elif not selected_java:
             # Java overload resolution: if the resolved function's parameter
             # types don't match the call site arg types, try other overloads
             # with the same name in the same file.
@@ -1415,6 +1417,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     # 守卫条件不命中，行为不变。
                     param_map = {k - 1: v for k, v in param_map.items() if k > 0}
 
+        # 普通方法沿用 use 选定的声明。展开实参共享最后一个数组形参。
+        if selected_java and param_map and _vattr(self.graph.vs[resolved_vid], "java_varargs", "") == "True":
+            tail = max(param_map)
+            param_map = {**param_map, **{i: param_map[tail] for i in arg_children if i > tail}}
+
         # 匹配 arg_index → parameter own index
         for arg_idx, arg_vid in arg_children.items():
             param_vid = param_map.get(arg_idx)
@@ -1422,7 +1429,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 # Overload resolution: skip if arg java_type doesn't
                 # match param java_type (e.g. String arg → File param).
                 param_jt = _vattr(self.graph.vs[param_vid], "java_type", "")
-                if param_jt and param_jt not in ("", "Object"):
+                if not selected_java and param_jt and param_jt not in ("", "Object"):
                     arg_jt = _vattr(self.graph.vs[arg_vid], "java_type", "")
                     if not arg_jt:
                         # Try resolving type from callee (method return type)
@@ -5302,6 +5309,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
             e = self.graph.es[eid]
             if self._elabel[e.index] == EdgeLabel.USE.value:
                 return e.target
+        if self._language == "java" and self._vraw_type[vid] == "MethodInvocation":
+            # 未确定方法时不能把调用名当成声明重新按名字解析。
+            return []
         # JS 等语言用 ast[role=callee] 而非 use 边
         callee_vids = self._ast_role_from.get((vid, "callee"), [])
         if callee_vids:
@@ -5350,6 +5360,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         seen.add(tgt2)
                         expanded.append(tgt2)
             return expanded
+        if self._language == "java" and self._vraw_type[vid] == "MethodInvocation":
+            # 未确定方法时不能把调用名当成声明重新按名字解析。
+            return []
         # JS 等语言用 ast[role=callee] 而非 use 边
         return list(self._ast_role_from.get((vid, "callee"), []))
 
