@@ -60,3 +60,15 @@ def test_c_declarators(tmp_path, declaration, kind):
     fn, actual = parameters(g, 'pages', 'c_type')
     assert actual == [(0, 'price', kind)]
     assert fn['signature'] == f'int pages({kind} price)'
+
+
+@pytest.mark.parametrize('declaration,kind', [
+    ('price', 'int'), ('*price', 'int*'), ('**price', 'int**'),
+    ('* * price', 'int**'), ('price[3]', 'int[3]'), ('(*price)(int)', 'int(*)(int)'),
+    ('&price', 'int&'), ('&&price', 'int&&'),
+])
+def test_cpp_declarators(tmp_path, declaration, kind):
+    g = build(tmp_path, 'cpp', 'cpp', f'int pages(int {declaration}){{return 1;}}')
+    fn, actual = parameters(g, 'pages', 'c_type')
+    assert actual == [(0, 'price', kind)]
+    assert fn['signature'] == f'int pages({kind} price)'
