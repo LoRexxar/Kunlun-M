@@ -80,7 +80,7 @@
                         {% endif %}
                       </td>
                       <td class="km-td-nowrap">
-                        {% if task.result_count %}{{ task.verified_count }}/{{ task.result_count }}{% else %}—{% endif %}
+                        {% if task.result_count == None %}证据不可用{% elif task.result_count %}{{ task.verified_count }}/{{ task.result_count }}{% else %}—{% endif %}
                       </td>
                       <td>
                         <div class="km-cell-config" title="{{ task.parameter_config|escape }}">{{ task.parameter_config }}</div>

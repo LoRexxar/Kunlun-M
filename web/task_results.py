@@ -1,5 +1,18 @@
 """任务只展示能由当前归属、原始回执或本任务链路证明的结果。"""
 from collections import defaultdict
+import logging
+
+from web.write_batches import BatchConflict
+from web.index.models import TaskPublication
+
+_BAD_EVIDENCE = (BatchConflict, TaskPublication.DoesNotExist, ValueError, KeyError, TypeError)
+
+
+def _unavailable(task_id, version, error):
+    logging.getLogger(__name__).warning('证据不可用 任务=%s 版本=%s 原因=%s',
+                                        task_id, version, type(error).__name__)
+    return None, None
+
 
 from django.db.models import F, Q
 
@@ -43,6 +56,14 @@ def task_queryset(task):
 
 
 def read_task(request, pk=None):
+    try:
+        return _read_task(request, pk)
+    except _BAD_EVIDENCE as error:
+        _unavailable(pk, request.GET.get('publication_id'), error)
+        return None
+
+
+def _read_task(request, pk=None):
     """固定本次读取的发布，旧单条路由也能从显式版本取得任务归属。"""
     from web.index.models import ScanTask, TaskPublication
     from web.graph_publication import snapshot
@@ -164,7 +185,11 @@ def task_result_counts(task_ids, tasks=None, project_ids=None):
             result[tid] = (0, 0)
             continue
         if getattr(task, 'current_publication_id', None):
-            frozen = task_rows(task)
+            try:
+                frozen = task_rows(task)
+            except _BAD_EVIDENCE as error:
+                result[tid] = _unavailable(tid, task.current_publication_id, error)
+                continue
             result[tid] = (len(frozen), sum(r['verification_status'] in ('tp','fp') for r in frozen))
             continue
         if project_ids is not None:
