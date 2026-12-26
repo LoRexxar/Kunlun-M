@@ -72,11 +72,11 @@
     <button id="btnLogLive" type="button" class="btn btn-warning"><i class="fa fa-terminal"></i> 实时日志</button>
     {% endif %}
     <a id="result" class="btn btn-primary" href="{% url 'backend:debuglog' task.id %}?token={{ visit_token|urlencode }}"><i class="fa fa-file-text-o"></i> 查看完整日志</a>
-    {% if task.is_finished == 1 or task.current_publication_id %}
-    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=csv{% if task.current_publication_id %}&amp;publication_id={{ task.current_publication_id }}{% endif %}"><i class="fa fa-download"></i> CSV</a>
-    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=json{% if task.current_publication_id %}&amp;publication_id={{ task.current_publication_id }}{% endif %}"><i class="fa fa-download"></i> JSON</a>
-    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=html{% if task.current_publication_id %}&amp;publication_id={{ task.current_publication_id }}{% endif %}"><i class="fa fa-file-code-o"></i> HTML</a>
-    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=md{% if task.current_publication_id %}&amp;publication_id={{ task.current_publication_id }}{% endif %}"><i class="fa fa-file-text-o"></i> Markdown</a>
+    {% if can_read %}
+    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=csv{% if task.display_publication_id %}&amp;publication_id={{ task.display_publication_id }}{% endif %}"><i class="fa fa-download"></i> CSV</a>
+    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=json{% if task.display_publication_id %}&amp;publication_id={{ task.display_publication_id }}{% endif %}"><i class="fa fa-download"></i> JSON</a>
+    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=html{% if task.display_publication_id %}&amp;publication_id={{ task.display_publication_id }}{% endif %}"><i class="fa fa-file-code-o"></i> HTML</a>
+    <a class="btn btn-default" href="{% url 'backend:exportresult' task.id %}?format=md{% if task.display_publication_id %}&amp;publication_id={{ task.display_publication_id }}{% endif %}"><i class="fa fa-file-text-o"></i> Markdown</a>
     {% endif %}
     {% if task.is_finished == 0 or task.is_finished == 1 %}
     <button id="btnRetry" type="button" class="btn btn-warning"><i class="fa fa-redo"></i> 重试</button>
@@ -103,7 +103,7 @@
 </div>
 {% endif %}
 
-{% if task.is_finished == 1 or task.current_publication_id %}
+{% if can_read %}
 
 <div class="card">
 <div class="box-header with-border">

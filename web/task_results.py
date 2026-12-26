@@ -85,8 +85,6 @@ def _read_task(request, pk=None):
     task = ScanTask.objects.filter(pk=pk).first()
     if not task:
         return None
-    if version:
-        task.current_publication_id = version.pk
     selected = _resolve(task, version, key)
     if selected:
         task._publication = selected

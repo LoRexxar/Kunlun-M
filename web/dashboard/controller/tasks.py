@@ -351,7 +351,8 @@ class TaskDetailView(View):
         project_id = get_scantask_project_id_readonly(task)
         project = Project.objects.filter(id=project_id).first()
 
-        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if task.is_finished == 1 or task.current_publication_id else []
+        can_read = task.is_finished == 1 or bool(task.display_publication_id)
+        taskresults = [SimpleNamespace(**row) for row in task_rows(task)] if can_read else []
         newevilfuncs = get_and_check_evil_func(task.id)
 
         # 加载漏洞链数据
@@ -450,6 +451,7 @@ class TaskDetailView(View):
             data = {
                 'task': task,
                 'taskresults': taskresults,
+                'can_read': can_read,
                 'scope_note': SCOPE_NOTE,
                 'newevilfuncs': newevilfuncs,
                 'visit_token': visit_token,
