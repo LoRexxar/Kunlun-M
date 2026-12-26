@@ -557,3 +557,18 @@ def test_expand_j2(tmp_path, arg, types, selected):
         f'int pick({s} x){{return 1;}}' for s in types.split()) + 'int pages(){return pick(' + arg + ');}}'
     _, _, actual = _expanded_pick(tmp_path, code)
     assert actual == ([f'int pick({selected} x)'] if selected else [])
+
+
+# 泛型约束与可变形参选择
+@pytest.mark.parametrize('methods,arg,expected', [
+    ('<T extends Number> int pick(T a){return 3;}', 'x', 'T a'),
+    ('<T extends Number> int pick(T a){return 3;}', '"x"', None),
+    ('<T extends Number> int pick(T a){return 3;}', 'other()', None),
+    ('int pick(int... a){return 3;}', '3,4', 'int... a'),
+    ('int pick(int... a){return 3;}', '3', 'int b'),
+])
+def test_expand_j3(tmp_path, methods, arg, expected):
+    alt = 'int' if '...' in methods else 'boolean'
+    _, _, actual = _expanded_pick(tmp_path, 'class Book {' + methods + ' int pick(' + alt +
+                                  ' b){return 5;} int pages(){Integer x=1;return pick(' + arg + ');}}')
+    assert actual == ([f'int pick({expected})'] if expected else [])
