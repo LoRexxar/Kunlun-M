@@ -315,3 +315,20 @@ def test_python_annotation(tmp_path, name, value):
     assert target['name'] == read['name']
     if name != 'counts[0]':
         assert read in targets(g, target, 'dfg')
+
+
+@pytest.mark.parametrize('expr,kind,count', [('[]', 'list', 0), ('()', 'tuple', 0),
+                                             ('[8]', 'list', 1), ('(8,)', 'tuple', 1),
+                                             ('[*a, 3]', 'list', 2), ('[[8]]', 'list', 1)])
+def test_python_return_root(tmp_path, expr, kind, count):
+    g = build(tmp_path, 'python', 'py', f'def pages(a):\n    x={expr}\n    pick({expr})\n    return {expr}')
+    for node_type, role in [('Assign', 'rhs'), ('Call', 'arg'), (None, 'value')]:
+        owner, = [v for v in g.vs if (v['raw_type'] == node_type if node_type else v['label'] == 'return')]
+        root = child(g, owner, role)
+        assert (root['container_kind'], root['item_count']) == (kind, count)
+        items = [e for e in g.es.select(_source=root.index) if e['label'] == 'ast']
+        assert [int(e['index']) for e in items] == list(range(count))
+        if '*' in expr:
+            assert [e['arg_kind'] for e in items] == ['star', 'value']
+        if '[[' in expr:
+            assert g.vs[items[0].target]['container_kind'] == 'list'
