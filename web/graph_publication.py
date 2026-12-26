@@ -160,13 +160,63 @@ def _origin(project, key):
     return version
 
 
+def _materialized(project, version, lang, ref, lookup=None):
+    """引用只追到首次物化的发布，最近一次采用者并不拥有原件。"""
+    key = ref['source_task'], ref['source_manifest']
+    if key == (version.task_id, version.manifest_id):
+        if 'parent' in ref:
+            raise BatchConflict('原件不能引用父版')
+        return version
+    if not ref.get('parent'):
+        raise BatchConflict('分片缺少来源')
+    if lookup is None:
+        original = _sources(project).filter(task_id=key[0], manifest_id=key[1],
+                                             source_doc__isnull=False).first()
+    else:
+        original = lookup(key)
+    if not original:
+        raise BatchConflict('原件发布失效')
+    _check_manifest(original.source_doc, project, original)
+    base = index(original)['parts'].get(lang)
+    if (not base or 'parent' in base or
+            any(base[k] != ref[k] for k in ('source_task', 'source_manifest', 'path',
+                                             'sha256', 'dependency', 'payload'))):
+        raise BatchConflict('原件与分片不符')
+    return original
+
+
+def _parents(project, lang, ref):
+    parent = _origin(project, ref['parent'])
+    try:
+        base = index(parent)['parts'].get(lang)
+        if not base or dict(base, parent=parent.pk) != ref:
+            raise BatchConflict('来源分片变化')
+        return parent, _materialized(project, parent, lang, base)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise BatchConflict('来源分片无法核实') from exc
+
+
 def cached(context, language, digest, *, approve=None):
     lang = language_key(language)
     pk, attempt, manifest, project = context.publication
-    candidates = _sources(project).order_by('-created_at')
+    from itertools import tee
+    # 同一游标按需前移。清单号唯一，且发布按任务和执行唯一。
+    candidates, originals = tee(_sources(project).order_by('-created_at').iterator())
+    seen = {}
+
+    def lookup(key):
+        if key not in seen:
+            for item in originals:
+                if item.source_doc is not None:
+                    identity = item.task_id, item.manifest_id
+                    seen[identity] = item
+                    if identity == key:
+                        break
+        return seen.get(key)
+
     context.verified_parts.pop(lang, None)
     dependency = None
-    for version in candidates.iterator():
+    for version in candidates:
         try:
             _check_manifest(version.source_doc, project, version)
             plan = index(version)
@@ -178,11 +228,12 @@ def cached(context, language, digest, *, approve=None):
             if dependency is None:
                 dependency = digest.dependency(lang)
             if ref['dependency'] == dependency:
+                _materialized(project, version, lang, ref, lookup)
                 graph = read_part(ref, lang)
                 metadata = checksum(AstGraphIO(ref['path']).meta_path)
             else:
                 continue
-        except (OSError, ValueError, BatchConflict, KeyError, EOFError, pickle.UnpicklingError) as exc:
+        except (OSError, ValueError, BatchConflict, KeyError, TypeError, EOFError, pickle.UnpicklingError) as exc:
             logging.getLogger(__name__).warning('跳过损坏候选 版本=%s 原因=%s', version.pk, type(exc).__name__)
             continue
         if approve is not None:
@@ -354,7 +405,7 @@ def stage(context, pk, language, graph, digest, source=None):
         prior = plan['parts'].get(lang)
         for candidate in (prior, ref):
             if candidate and candidate.get('parent'):
-                _origin(project, candidate['parent'])
+                _parents(project, lang, candidate)
         if prior:
             if prior['dependency'] != dependency:
                 raise BatchConflict('分片内容已变化')
@@ -527,11 +578,8 @@ def prepare(pk, attempt):
         if ref['dependency'] != InputDigest(plan['digest'], catalog).dependency(lang):
             raise BatchConflict('封存依赖变化')
         if ref.get('parent'):
-            parent = _origin(doc['project'], ref['parent'])
-            base = index(parent)['parts'].get(lang)
-            if not base or dict(base, parent=parent.pk) != ref:
-                raise BatchConflict('封存来源分片变化')
-            sources[parent.pk] = parent
+            for source in _parents(doc['project'], lang, ref):
+                sources[source.pk] = source
         elif ref.get('source_task') != pk or ref.get('source_manifest') != row.manifest_id:
             raise BatchConflict('私有来源归属不符')
         io = AstGraphIO(ref['path'])
