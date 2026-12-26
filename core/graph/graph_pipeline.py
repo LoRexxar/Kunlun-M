@@ -873,7 +873,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
         detected_languages = [lang for lang, cls in normalizer_cache.items() if cls is not None]
         total_added = 0
-        for lang in detected_languages:
+        if len(detected_languages) > 1:
+            graph = _derive_by_language(graph, detected_languages, file_nodes, run_all)
+            total_added = graph.ecount() - edge_count_before
+        for lang in detected_languages if len(detected_languages) == 1 else ():
             results = run_all(graph, language=lang)
             added = sum(results.values())
             total_added += added
@@ -1005,6 +1008,38 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             logger.warning("[GraphPipeline] Failed to save graph: %s", e)
 
     return graph
+
+
+def _derive_by_language(graph, languages, roots, run_all):
+    """以已归一化的文件为单位隔离构边，目录占位只保留一次。"""
+    from core.graph.graph_io import AstGraphIO
+
+    groups = {lang: [] for lang in languages}
+    owner = None
+    for v in graph.vs:
+        if v.index in roots:
+            owner = v['language'] or ''
+        groups.setdefault(owner or v['language'] or '', []).append(v.index)
+    parts = {}
+    for lang, indices in groups.items():
+        if not indices:
+            continue
+        part = graph.induced_subgraph(indices)
+        for key in part.attributes():
+            del part[key]
+        part['file_nodes'] = {i: roots[j] for i, j in enumerate(indices) if j in roots}
+        if lang:
+            run_all(part, language=lang)
+        parts[lang] = part
+    if not parts:
+        return graph
+    result = AstGraphIO.merge(parts)
+    # 此处只合并结构，覆盖统计仍来自原先的一次遍历。
+    del result['shard_attributes']
+    for key in graph.attributes():
+        if key != 'file_nodes':
+            result[key] = graph[key]
+    return result
 
 
 def get_source_registries() -> dict:
