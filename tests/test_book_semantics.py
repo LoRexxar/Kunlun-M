@@ -892,3 +892,25 @@ def test_array_origin_conflict_is_local(build, monkeypatch, damage):
     assert not a.exact and a.items[0].value is None
     assert (a.items[1].key, a.items[1].value) == ('title', 'Atlas')
     assert b.exact and b.items[0].value == 'book'
+
+
+@pytest.mark.parametrize('token,quote', [
+    (prefix + quote + 'genre' + quote, quote)
+    for prefix in ('', 'b', 'B') for quote in ("'", '"')
+] + [('$field', ''), ('0', '')])
+def test_array_key_quote_origin(build, token, quote):
+    code = f"$a=[({token})=>'art'];$b=array({token}=>'ink');"
+    g = build(php=code)
+    source = '<?php ' + code
+    for owner in ('$a', '$b'):
+        rhs, = [e.target for e in g.es if e.attributes().get('role') == 'rhs'
+                and g.vs[e.source]['name'] == owner]
+        item, = semantic_view.php_array(g, rhs).items
+        attrs = g.vs[item.node_id]
+        assert attrs['key_quote'] == quote
+        if quote:
+            pos = source.index(token, source.index(owner + '='))
+            assert (int(attrs['source_offset']), int(attrs['key_end'])) == (pos, pos + len(token))
+            assert attrs['key_token'] == token and item.key == 'genre'
+        else:
+            assert not attrs['key_token'] and not attrs['key_end']
