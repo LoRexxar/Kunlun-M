@@ -769,6 +769,15 @@ def _literal(expr):
     return 'dynamic', None
 
 
+def _php_value(expr):
+    """保留运行时类型。动态表达式没有字面值凭据。"""
+    kind, value = _literal(expr)
+    if kind in ('dynamic', 'array'):
+        return {"php_kind": kind}
+    kind = {"str": "string", "true": "bool", "false": "bool"}.get(kind, kind)
+    return {"php_kind": kind, "php_value": value}
+
+
 class Normalizer:
     """Converts phply AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -1106,7 +1115,7 @@ class Normalizer:
         attrs: dict[str, Any] = {
             "type_hint": str(type_hint) if type_hint else "",
             "default_value": repr(default)[:80] if default is not None else "",
-            "default_kind": _literal(default)[0] if default is not None else "missing",
+            **(_php_value(default) if default is not None else {"php_kind": "missing"}),
         }
         if is_ref:
             attrs["is_reference"] = True
@@ -1433,17 +1442,7 @@ class Normalizer:
             for branch_attr, role_name in [("iftrue", "iftrue"), ("iffalse", "iffalse")]:
                 branch_val = getattr(node, branch_attr, None)
                 if branch_val is not None:
-                    # 先创建节点（获取 pos），再加 ast 边到 branch
-                    if isinstance(branch_val, (str, int, float)):
-                        val_pos = add_node({
-                            "label": NodeLabel.CONST.value,
-                            "name": repr(branch_val),
-                            "lineno": getattr(node, "lineno", 0),
-                            "language": self.language,
-                            "attrs": {"type": "literal"},
-                        })
-                    else:
-                        val_pos = self._walk_node(branch_val, add_node, add_edge, ctx_stack, file_path, 0)
+                    val_pos = self._walk_node(branch_val, add_node, add_edge, ctx_stack, file_path, 0)
                     if val_pos is not None:
                         add_edge({
                             "label": EdgeLabel.AST.value, "source": pos, "target": val_pos,
@@ -2040,7 +2039,7 @@ class Normalizer:
             "name": "",
             "lineno": lineno,
             "language": self.language,
-            "attrs": {},
+            "attrs": {"has_value": node.node is not None},
         })
 
         # own edge from context
@@ -2052,6 +2051,10 @@ class Normalizer:
         expr = getattr(node, "node", None)
         if expr is not None:
             e_pos = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+            if e_pos is None:
+                e_pos = add_node({"label": NodeLabel.UNKNOWN_EXPRESSION.value, "name": "",
+                                  "language": self.language, "lineno": lineno,
+                                  "attrs": {"raw_type": type(expr).__name__}})
             if e_pos is not None:
                 add_edge({"label": EdgeLabel.AST.value, "source": pos, "target": e_pos,
                            "attrs": {"role": AstRole.VALUE.value}})
@@ -2080,7 +2083,7 @@ class Normalizer:
         })
         return pos
 
-    def _emit_const(self, add_node, name: str, lineno: int, const_type) -> int:
+    def _emit_const(self, add_node, name: str, lineno: int, const_type, literal=None) -> int:
         pos = add_node({
             "label": NodeLabel.CONST.value,
             "name": name,
@@ -2088,6 +2091,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": const_type.value,
+                **(_php_value(literal) if literal is not None else {}),
             },
         })
         return pos
@@ -2112,13 +2116,13 @@ class Normalizer:
             # Python primitive types from phply (string/int/float/bool literals)
             if isinstance(ast_node, bool):
                 return self._emit_const(add_node, name="true" if ast_node else "false",
-                                        lineno=0, const_type=ConstType.BOOLEAN)
+                                        lineno=0, literal=ast_node, const_type=ConstType.BOOLEAN)
             if isinstance(ast_node, (int, float)):
                 return self._emit_const(add_node, name=repr(ast_node),
-                                        lineno=0, const_type=ConstType.NUMBER)
+                                        lineno=0, literal=ast_node, const_type=ConstType.NUMBER)
             if isinstance(ast_node, str):
                 return self._emit_const(add_node, name=repr(ast_node),
-                                        lineno=0, const_type=ConstType.STRING)
+                                        lineno=0, literal=ast_node, const_type=ConstType.STRING)
 
             node_type_name = type(ast_node).__name__
             lineno = getattr(ast_node, "lineno", 0)
@@ -2369,7 +2373,7 @@ class Normalizer:
             else:
                 const_type = ConstType.CONSTANT
             return self._emit_const(add_node, name=name, lineno=lineno,
-                                    const_type=const_type)
+                                    const_type=const_type, literal=ast_node)
         if node_type_name == "Return":
             return self._walk_return(ast_node, add_node, add_edge, ctx_stack, file_path, depth)
         if node_type_name == "Namespace":

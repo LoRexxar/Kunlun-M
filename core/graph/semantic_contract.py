@@ -246,7 +246,7 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
         elif raw == 'Slice':
             slots = ('lower', 'upper', 'step')
             names = value(node, 'slice_slots')
-            if names != ','.join(key for key in slots if key in names):
+            if type(names) is not str or names != ','.join(key for key in slots if key in names):
                 fail('slice_slots', 'invalid_slots')
             for n, key in enumerate(slots):
                 require(key, int(key in names))
@@ -257,11 +257,20 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
             count = number(node, 'item_count')
             require('segment', count)
             ordered(roles['segment'], 'index', count)
+            for link in roles['segment']:
+                part = target_node(link[1]['target'])
+                attrs = part.attributes() if decode_types else part['attrs']
+                if not ((part['label'] == 'const' and attrs.get('type') == 'string')
+                        or attrs.get('raw_type') == 'FormattedValue'):
+                    fail('segment', 'invalid_target', link)
         elif raw == 'FormattedValue':
             if value(node, 'conversion') not in ('', 's', 'r', 'a'):
                 fail('conversion', 'invalid_conversion')
             require('value', 1)
-            require('format_spec', int(value(node, 'has_spec')))
+            has_spec = value(node, 'has_spec')
+            if type(has_spec) is not bool:
+                fail('has_spec', 'invalid_type')
+            require('format_spec', int(has_spec))
             for link in roles['format_spec']:
                 spec = target_node(link[1]['target'])
                 attrs = spec.attributes() if decode_types else spec['attrs']
@@ -341,6 +350,11 @@ def _validate(path, index, node, links, decode_types, owners, target_node, claim
                 if span and ((left and left[2:] > span[:2]) or (right and span[2:] > right[:2])):
                     fail('span', 'invalid_position')
     elif language == 'php':
+        if node['label'] == 'return' and node.get('has_value') not in (None, ''):
+            has_value = value(node, 'has_value')
+            if type(has_value) is not bool:
+                fail('has_value', 'invalid_type')
+            require('value', int(has_value))
         # PHP 未支持的实参可能留出空位，只验证已记录的序号不重复。
         seen_args = set()
         for link in roles.get('arg', ()):
