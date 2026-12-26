@@ -401,3 +401,21 @@ def test_python_delete(tmp_path, target):
             write, = [v for v in g.vs if v['type'] == 'assign']
             assert child(g, write, 'rhs')['name'] == '8'
             assert child(g, write, 'lhs') != sub
+
+
+@pytest.mark.parametrize('catch', ['except', 'except*'])
+@pytest.mark.parametrize('body,exit_kind,expected', [
+    ('raise ValueError()', 'else', {'3'}), ('raise ValueError()', 'finally', {'5'}),
+    ('a=1', 'else', {'5'}), ('work()', 'else', {'3', '5'}),
+])
+def test_python_exits(tmp_path, catch, body, exit_kind, expected):
+    g = build(tmp_path, 'python', 'py',
+              f'def pages():\n    a=8\n    try:\n        {body}\n    {catch} ValueError:\n'
+              f'        a=3\n    {exit_kind}:\n        a=5\n    return a')
+    ret = child(g, g.vs.select(label_eq='return')[0], 'value')
+    values = {child(g, v, 'rhs')['name'] for v in g.vs if v['type'] == 'assign'
+              and ret in targets(g, child(g, v, 'lhs'), 'dfg')}
+    assert values == expected
+    branch, = [v for v in g.vs if v['type'] == 'try']
+    assert branch['raw_type'] == ('TryStar' if '*' in catch else 'Try')
+    assert sorted(v['type'] for v in targets(g, branch, 'own') if v['label'] == 'branch') == ['catch', exit_kind]
