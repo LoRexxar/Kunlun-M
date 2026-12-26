@@ -1237,6 +1237,20 @@ class PublicationTests(TestCase):
             self.assertTrue(self.scan_book('php', auto_yes=True)[0])
             self.assertEqual(build.call_count, 1)
 
+    def test_coverage_failure(self):
+        (self.root/'book.py').write_text('def')
+        self.pk = ScanTask.objects.create(project_id=self.task.project_id, task_name='书目',
+            target_path=self.target, parameter_config='[]', is_finished=3).pk
+        self.addCleanup(clear_execution_attempt, self.pk)
+        self.start()
+        ok, receipt = self.scan_book('python', 'only-keyword')
+        self.assertFalse(ok)
+        self.assertEqual(receipt['code'], 1002)
+        cov = receipt['result']['coverage']
+        self.assertFalse(cov['complete'])
+        self.assertEqual(cov['scope']['failed'], 1)
+        self.assertFalse(list(self.root.rglob('graph.pkz')))
+
     def test_missing(self):
         self.part('php')
         self.finish()
