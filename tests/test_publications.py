@@ -1512,6 +1512,47 @@ class PublicationTests(TestCase):
             settle_success(self.pk, self.attempt)
         self.assertIsNone(pub.current(self.pk))
 
+    def test_markdown_cells(self):
+        import html
+        import json
+        from web.backend.views import exportresult
+        from web.review_service import review_results
+        from web.index.models import ScanResultTask
+        from web.task_results import task_rows, read_task
+
+        version = self.issue('书目')
+        req = self.request(publication_id=version.pk, format='md')
+        result = ScanResultTask.objects.filter(pk=task_rows(read_task(req, self.pk))[0]['id'])
+        note = '精装\\|平装 &amp; <br>\r\n再版\r附录\n尾'
+        review_results(result, 'tp', actor='编辑', mode='page', notes=note)
+        rows = task_rows(read_task(req, self.pk))
+        self.assertEqual(rows[0]['verification_notes'], note)
+
+        def check(expected):
+            response = exportresult(req, self.pk)
+            self.assertEqual(response['X-Publication-Id'], version.pk)
+            lines = [line for line in response.content.decode().splitlines() if line.startswith('| ')]
+            self.assertEqual(len(lines), len(expected) + 2)
+            keys = lines[0][2:-2].split(' | ')
+            for line, row in zip(lines[2:], expected):
+                self.assertEqual(line.count('|'), len(keys) + 1)
+                cells = [html.unescape(cell.replace('<br>', '\n')) for cell in line[2:-2].split(' | ')]
+                for key, cell in zip(keys, cells, strict=True):
+                    value = row.get(key)
+                    if key == 'analyses' and value is not None:
+                        value = json.dumps(value, ensure_ascii=False)
+                    text = '' if value is None else str(value)
+                    self.assertEqual(cell, text.replace('\r\n', '\n').replace('\r', '\n'), key)
+
+        with self.subTest('真实复核'):
+            check(rows)
+        mixed = [dict(rows[0], analyses=[note, '原文 | &#124;'], current_is_active=False),
+                 dict(rows[0], verification_notes=None, id=0)]
+        with patch('web.backend.views.task_rows', return_value=mixed):
+            check(mixed)
+        with patch('web.backend.views.task_rows', return_value=[]):
+            check([])
+
     def test_missing(self):
         self.part('php')
         self.finish()
