@@ -249,6 +249,15 @@ def settle_success(task_id, execution_attempt=None, *, updates=None,
     from web.write_batches import pending
     if (owner and ScanTask.objects.filter(pk=task_id, execution_attempt=owner, is_finished=2).exists()
             and pending(task_id, owner)):
+        from web.index.models import TaskInputManifest
+        import json
+        row = TaskInputManifest.objects.filter(task_id=task_id, execution_attempt=owner,
+                graph_plan__isnull=False, receipt__isnull=False).first()
+        if row:
+            shards = json.loads(row.receipt)['receipt']['result']['coverage']['shards']
+            if sorted(s['language'] for s in shards) != json.loads(row.document)['plan']:
+                from web.write_batches import BatchConflict
+                raise BatchConflict('分片计划不完整')
         return LifecycleResult(False, 'batch_pending', task_id)
     sealed = prepare(task_id, owner) if owner else None
     now = timezone.now()
