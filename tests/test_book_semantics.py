@@ -633,3 +633,27 @@ def test_argument_gap_controls(build, tmp_path):
     assert second.node.name == 'tag' and len(second.node.params) == 1
     assert second.node.params[0].node.node == 'abc'
     assert [x['value'] for x in offsets(graph)] == [0, 1]
+
+
+@pytest.mark.parametrize('raw,value', [('B"abc"', 'abc'), ("b''", ''), (r'B"\x41bc"', 'Abc'), ("B'\"'", '"')])
+def test_context_4_prefix(build, tmp_path, raw, value):
+    other = "$other=$books['art'];"
+    for before, after in [('', ''), ('', other), (other, ''), ('/* [ */', '')]:
+        src = before + '$title=' + raw + ';' + after
+        g = build(php=src)
+        native = p._parse_source(str(tmp_path / 'php.php'), 'php')
+        assert native[int(before == other)].expr == value
+        rhs, = [g.vs[e.target] for e in g.es if e.attributes().get('role') == 'rhs'
+                and g.vs[e.source]['name'] == '$title']
+        assert rhs['php_value'] == value and rhs['literal_raw'] == raw
+        assert int(rhs['literal_start']) == ('<?php ' + src).index(raw)
+
+
+@pytest.mark.parametrize('expr', ["title 'abc'", 'title "abc"', "b 'abc'", 'B  "abc"', "title b'abc'"])
+def test_context_4_invalid(build, tmp_path, expr):
+    assert_php_incomplete(tmp_path, expr)
+
+
+def test_context_4_real_call(build, tmp_path):
+    build(php="$title=b('abc');")
+    assert p._parse_source(str(tmp_path / 'php.php'), 'php')[0].expr.name == 'b'
