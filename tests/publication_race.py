@@ -165,8 +165,10 @@ def main():
             case.part('php')
             case.finish()
         before = pub.current(case.pk)
+        # spawn 启动后进程对象会释放参数，父进程须持有屏障直到回收子进程。
+        barrier = mp.Barrier(1)
         worker = mp.Process(target=settle, args=(db, workspace.WORKSPACE_ROOT,
-                            case.ctx.publication, mp.Barrier(1), results, mode))
+                            case.ctx.publication, barrier, results, mode))
         worker.start()
         worker.join(50)
         case.assertEqual(worker.exitcode, code)
