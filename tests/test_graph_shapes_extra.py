@@ -2485,3 +2485,17 @@ def test_R55Copy(tmp_path, kind, py, java, pred, want):
     b = '!alias' if pred == 'inverse' else pred
     assert _paired_condition(tmp_path, kind, f'ok == ((x:=37)>0 if {a} else d is True)',
                              f'ok == ({b} ? (x=37)>0 : true)', py, java) == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('same', [False, True])
+def test_R55Overwrite(tmp_path, kind, same):
+    if same:
+        py = '(d is True) == ((x:=37)>0 if ok else (x:=37)<0)'
+        java = 'd == (ok ? (x=37)>0 : (x=37)<0)'
+        want = [[37,37],[37,37]]
+    else:
+        py = 'ok == ((x:=37)>0 if ok else (d is True))'
+        java = 'ok == (ok ? (x=37)>0 : d)'
+        want = [[37,48],[48]]
+    assert _paired_condition(tmp_path, kind, py, java, 'x=48\n', 'x=48;') == want
