@@ -1656,3 +1656,36 @@ def test_R44P_call(tmp_path, before, body, after, want):
         expected = [sorted(p.index for p in targets(g,m,"own") if p["label"]=="parameter")[pos]
                     for m in methods]
         assert sorted(p.index for p in targets(g,arg,"dfg") if p["label"]=="parameter") == sorted(expected)
+
+
+@pytest.mark.parametrize("decl,arg,formal", [
+    ("var x=Shelf.title();","x","Page"),
+    ("var s=new Shelf();var x=s.fetch();","x","Page"),
+    ("","Shelf.title()","Page"),
+    ("","Shelf.title(2)","Shelf"),
+    ("","unknown()",None),
+    ("",'"book"',"Comparable<?>"),
+    ("Integer x=7;","x","Comparable<?>"),
+    ("","true","Comparable<?>"),
+    ("","1+2","int"),
+    ("","1+2L","long"),
+    ("","true?1:2","int"),
+    ("int[] x={1};","x[0]","int"),
+    ("long[] x={1};","x.length","int"),
+    ("int[][] x={{1}};","x[0][0]","int"),
+])
+def test_R44J_types(tmp_path, decl, arg, formal):
+    types = ("Shelf","Page") if formal in ("Page","Shelf",None) else (
+        ("Object","Comparable<?>") if formal.startswith("Comparable") else ("long","int"))
+    code = ("class Page {} class Shelf {static Page title(){return new Page();}"
+            "static Shelf title(int n){return new Shelf();} Page fetch(){return new Page();}}"
+            "class Book {" + "".join(f"int pick({x} p){{return 1;}}" for x in types)
+            + "int pages(){" + decl + "return pick(" + arg + ");}}")
+    g, call, _ = _expanded_pick(tmp_path, code)
+    methods = list(g.vs.select(raw_type_eq="MethodDeclaration",name_eq="pick"))
+    want = [] if formal is None else [methods[types.index(formal)]]
+    assert targets(g,call,"use") == want
+    assert [m for m in targets(g,g.vs.find(name="pages"),"cg") if m in methods] == want
+    params = [p for m in methods for p in targets(g,m,"own") if p["label"]=="parameter"]
+    assert [p for p in targets(g,child(g,call,"arg"),"dfg") if p in params] == (
+        [params[types.index(formal)]] if want else [])
