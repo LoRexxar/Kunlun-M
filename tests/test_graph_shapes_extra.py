@@ -112,3 +112,12 @@ def test_J5_type(tmp_path,expr,root,inner):
     value=child(g,g.vs.select(label_eq='return')[0],'value')
     assert value['java_type']==root
     assert child(g,value,'right' if value['type']=='type_cast' else 'operand')['java_type']==inner
+
+
+@pytest.mark.parametrize('decl,expected', [
+    ('interface Page {} interface Edition extends Page {} class Leaf implements Edition {}',['int pick(Page x)']),
+    ('interface Page {}',[]),
+])
+def test_J6_external(tmp_path,decl,expected):
+    _,_,actual=_expanded_pick(tmp_path,decl+' class Book {int pick(Page x){return 1;} int pick(Object x){return 2;} int pages(Leaf x){return pick(x);}}')
+    assert actual==expected
