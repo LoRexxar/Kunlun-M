@@ -40,3 +40,10 @@ def test_P1_structure(tmp_path):
     g=build(tmp_path,'python','py','def pages(x):\n    match x:\n        case {"k":[1|2,*tail],**rest} if tail: return rest')
     assert {'MatchMapping','MatchSequence','MatchOr','MatchStar'} <= set(g.vs['raw_type'])
     assert sorted(child(g,v,'lhs')['name'] for v in g.vs if v['type']=='assign') == ['rest','tail']
+
+
+@pytest.mark.parametrize('catch,op,line', [('except* ValueError','raise',7),
+    ('except* ExceptionGroup','pass',8), ('except ValueError','raise',9),
+    ('except* ValueError','raise TypeError()',8)])
+def test_P2(tmp_path,catch,op,line):
+    _check_exit_lines(tmp_path, f'def pages():\n    a=8\n    try:\n        try:\n            raise ValueError()\n        {catch}: {op}\n    except ExceptionGroup: a=3\n    except TypeError: a=5\n    except ValueError: a=4\n    return a',[line])
