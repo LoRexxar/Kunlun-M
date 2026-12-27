@@ -4077,14 +4077,47 @@ class DataFlowBuilder(BaseEdgeBuilder):
             else:
                 fields[self._get_scope_parent(i)].append(i)
 
+        class Flow(dict):
+            # 每个局部槽独立按结果分区，只保存相对当前定义集合的差异。
+            # 分区内不再嵌套分区，避免枚举多个条件的笛卡尔积。
+            def __init__(self, definitions=(), cases=None):
+                super().__init__(definitions)
+                self.cases = cases or {}
+
+            def copy(self):
+                return Flow(self, self.cases.copy())
+
+            def forget(self, key):
+                self.cases.pop(key, None)
+                for owner, cases in self.cases.items():
+                    if any(key in delta for delta in cases.values()):
+                        self.cases[owner] = {
+                            val: {k: v for k, v in delta.items() if k != key}
+                            for val, delta in cases.items()}
+
         def merge(*states):
             live = [s for s in states if s is not None]
             if not live:
                 return None
-            out = {}
+            if len(live) == 1:
+                return live[0].copy()
+            out = Flow()
             for state in live:
                 for key, sources in state.items():
                     out[key] = out.get(key, frozenset()) | sources
+            common = set.intersection(*(set(s.cases) for s in live))
+            if common:
+                changed = {k for k in out if any(s.get(k) != out[k] for s in live)}
+                for owner in common:
+                    cases = out.cases[owner] = {}
+                    for state in live:
+                        for val, delta in state.cases[owner].items():
+                            diff = {k: delta.get(k, state.get(k, frozenset()))
+                                    for k in changed | delta.keys()}
+                            if val in cases:
+                                prior = cases[val]
+                                diff = {k: diff[k] | prior[k] for k in diff.keys() & prior.keys()}
+                            cases[val] = {k: v for k, v in diff.items() if v != out[k]}
             return out
 
         receivers = defaultdict(list)
@@ -4131,7 +4164,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         slots[i] = ("local", self._java_slots[i])
             for call in receivers[scope]:
                 slots[call] = ("local", self._java_receivers[call])
-            initial = {}
+            initial = Flow()
             for i in fields[scope]:
                 slot = self._java_fields[i]
                 if slot in entries:
@@ -4171,7 +4204,41 @@ class DataFlowBuilder(BaseEdgeBuilder):
             def write(target, state):
                 key = slots.get(target)
                 if state is not None and key in active and target in definitions:
+                    state.forget(key)
                     state[key] = frozenset((target,))
+
+            def bind_result(target, outcomes):
+                key = slots.get(target)
+                if key not in active or key[0] != "local" or target not in definitions:
+                    return
+                if not any(kind in ("bool", "null", "reference") for kind, _ in outcomes):
+                    return
+                for val, env in outcomes.items():
+                    kind = val[0]
+                    if kind == "unknown":
+                        # 再读未知对象可能再次调用 __bool__，此前的真值不稳定。
+                        val = ("unknown", None)
+                    elif not python:
+                        declared = slot_types.get(key)
+                        if kind == "bool" and declared != "boolean":
+                            continue
+                        if kind not in ("bool", "reference", "null"):
+                            continue
+                    env.cases[key] = {val: {}}
+
+            def read_result(key, state):
+                out = {}
+                for val, delta in state.cases[key].items():
+                    path = state.copy()
+                    for slot, sources in delta.items():
+                        path[slot] &= sources
+                    path.cases[key] = {val: {}}
+                    if val[0] == "unknown":
+                        for possible, env in unknown(path).items():
+                            put(out, possible, env)
+                    else:
+                        put(out, val, path)
+                return out
 
             slot_types = {}
             if self._language == "java":
@@ -4232,6 +4299,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return relations[op](lv, rv)
                 return None
 
+            # 右侧求值使用占位入口，动态调用同样要使外层保存的关联失效。
+            calls_seen = 0
+
             def compare(left, steps, state):
                 current = values(left, state)
                 out = {}
@@ -4241,14 +4311,28 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     # 右侧只计算一次。用占位符区分沿用的入口和右侧新写入，
                     # 再按左值还原入口，避免不同左值的写入彼此串入。
                     entry = merge(*current.values())
-                    frames.append(entry)
-                    rhs = values(right, {k: frozenset((incoming,)) for k in entry})
-                    frames.pop()
+                    prior_calls = calls_seen
+                    direct = slots.get(right) in entry.cases and right not in definitions
+                    if direct:
+                        rhs = values(right, entry.copy())
+                    else:
+                        frames.append(entry)
+                        rhs = values(right, Flow((k, frozenset((incoming,))) for k in entry))
+                        frames.pop()
                     following = {}
                     for (lk, lv), before in current.items():
                         for (rk, rv), after in rhs.items():
-                            env = {k: (defs - {incoming}) | before.get(k, frozenset())
-                                   if incoming in defs else defs for k, defs in after.items()}
+                            env = before.copy()
+                            if prior_calls != calls_seen:
+                                env.cases.clear()
+                            for k, defs in after.items():
+                                if direct:
+                                    env[k] = before.get(k, frozenset()) & defs
+                                else:
+                                    if defs - {incoming}:
+                                        env.forget(k)
+                                    env[k] = ((defs - {incoming}) | before.get(k, frozenset())
+                                              if incoming in defs else defs)
                             result = comparison_result(op, lk, lv, rk, rv)
                             # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
                             kind = ("unknown" if python and result is None and op not in
@@ -4264,6 +4348,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 return out
 
             def values(node, state):
+                nonlocal calls_seen
                 if state is None:
                     return {}
                 raw = self._vraw_type[node]
@@ -4340,6 +4425,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             write(target, env)
                     if any(t in augmented for t in targets):
                         return unknown(merge(*out.values()))
+                    if len(targets) == 1 and len(role(node, "rhs")) == 1:
+                        bind_result(targets[0], out)
                     if raw == "Assignment":
                         declared = slot_types.get(slots.get(targets[0])) if len(targets) == 1 else None
                         if declared not in ("byte", "short", "char", "int", "long", "boolean"):
@@ -4361,6 +4448,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             return widened
                     return out
 
+                if raw == "VariableDeclarator" and len(role(node, "value")) == 1:
+                    out = values(role(node, "value")[0], state)
+                    for env in out.values():
+                        write(node, env)
+                    bind_result(node, out)
+                    return out
+
                 # 声明项的 value 和声明语句的 rhs 指向同一初始化表达式。
                 if raw == "LocalVariableDeclaration":
                     children_ids = role(node, "lhs")
@@ -4370,6 +4464,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     state = merge(*values(item, state).values())
                 observe(node, state)
                 write(node, state)
+                if self._vtype[node] in ("call", "method_call", "static_call", "new"):
+                    calls_seen += 1
+                    state.cases.clear()
+                elif node not in definitions and slots.get(node) in state.cases:
+                    return read_result(slots[node], state)
                 if self._vlabel[node] == NodeLabel.CONST.value:
                     if self._vtype[node] == "null":
                         return {("null", None): state}
@@ -4408,6 +4507,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     if raw in ("While", "WhileStatement", "For", "ForStatement"):
                         for item in (*role(stmt, "init"), *role(stmt, "rhs")):
                             state = merge(*expression(item, state))
+                        state.cases.clear()
                         head = state
                         while True:
                             enter, leave = condition(stmt, head.copy())
@@ -4423,6 +4523,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             joined = merge(state, back)
                             if joined == head:
                                 state = leave
+                                if state is not None:
+                                    state.cases.clear()
                                 break
                             head = joined
                         continue
@@ -4451,6 +4553,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 stop = {}
                         collect(stop)
                     elif stmt in opaque:
+                        state.cases.clear()
                         # 可能正常跳过，也可能进入并中断。被影响的名字沿用各自的专用分析。
                         possible, stop = sequence(children[stmt], state.copy())
                         state = merge(state, possible)
