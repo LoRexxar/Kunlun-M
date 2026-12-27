@@ -347,3 +347,20 @@ def test_R13_same_class(tmp_path):
         fn,=targets(g,call,'use')
         assert fn['file_path']==call['file_path']
         assert fn['signature']==('int pick(Serializable x)' if 'x/Book.java' in call['file_path'].replace('\\','/') else 'int pick(Object x)')
+
+
+@pytest.mark.parametrize('subject,pattern,expected',[
+    ('{-1:3}','{-1:a}',['3']), ('{-1:3}','{1:a}',['8']),
+    ('{-1:3,1:4}','{1:a}|{-1:a}',['4']), ('{-1:3,-1.0:7}','{-1:a}',['7']),
+    ('{0:3,-0:7}','{0:a}',['7']), ('{None:6}','{None:a}',['6']),
+    ('{n:3}','{-1:a}',['8','MatchAs']), ('{**n}','{-1:a}',['8','MatchAs'])])
+def test_R14(tmp_path,subject,pattern,expected):
+    g=build(tmp_path,'python','py',f'def pages(n):\n    a=8\n    match {subject}:\n        case {pattern}: pass\n    return a')
+    read=child(g,g.vs.select(label_eq='return')[0],'value')
+    assert [child(g,w,'rhs')['name'] for w in g.vs if w['type']=='assign'
+            and read in targets(g,child(g,w,'lhs'),'dfg')]==expected
+
+
+@pytest.mark.parametrize('subject,guard',[('{-2:7}','True'), ('7','{-2:7}')])
+def test_R14_eval(tmp_path,subject,guard):
+    _check_exit_lines(tmp_path,f'def pages():\n    try:\n        match {subject}:\n            case _ if {guard}: a=3\n    except ZeroDivisionError: a=5\n    return a',[4])
