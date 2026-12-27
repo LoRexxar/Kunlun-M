@@ -1965,3 +1965,12 @@ def test_R47Loop_receiver(tmp_path):
     assert call["java_receiver_slot"] == binding["java_local_slot"]
     assert call in targets(g, binding, "dfg")
     assert not [x for x in targets(g, call, "use") if x["raw_type"] == "MethodDeclaration"]
+
+
+@pytest.mark.parametrize("target", ["this.f", "f"])
+def test_R47Value_assignment(tmp_path, target):
+    g, expr = _r47_pick(tmp_path, "long f=1;", "return pick(" + target + "=2);", 1)
+    rhs, lhs = child(g, expr, "rhs"), child(g, expr, "lhs")
+    assert targets(g, rhs, "dfg").count(lhs) == 1
+    assert targets(g, rhs, "dfg").count(expr) == 1
+    assert [g.vs[e.source] for e in g.es.select(_target=expr.index, label_eq="dfg")] == [rhs]
