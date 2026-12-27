@@ -2248,7 +2248,7 @@ def test_R51Prefix_shape(tmp_path, prefix):
         node = g.vs[edge.target]
     assert node['type'] == 'assign' and child(g, node, 'lhs')['name'] == 'v'
     assert child(g, node, 'rhs')['name'] == val
-    assert len(g.vs.select(type_eq='assign')) == 1
+    assert list(g.vs.select(type_eq='assign', raw_type_eq='Assignment').indices) == [node.index]
 
 
 @pytest.mark.parametrize('kind', ['local','field','explicit'])
