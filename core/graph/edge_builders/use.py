@@ -871,6 +871,26 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             })
                             count += 1
 
+        # 限定符仅用于寻找目标。声明全部已知且静态性一致时再校准调用及其边。
+        if language == "java":
+            calls = defaultdict(list)
+            for (src, tgt), attrs in zip(use_edges, use_attrs):
+                if self._vraw_type[src] == "MethodInvocation":
+                    calls[src].append((tgt, attrs))
+            for src, targets in calls.items():
+                flags = {str(_vattr(graph.vs[tgt], "static", ""))
+                         if self._vraw_type[tgt] == "MethodDeclaration" else ""
+                         for tgt, _ in targets}
+                if flags == {"True"}:
+                    node_type, edge_type = OperatorType.STATIC_CALL.value, CgCallType.STATIC.value
+                elif flags == {"False"}:
+                    node_type, edge_type = OperatorType.METHOD_CALL.value, CgCallType.METHOD.value
+                else:
+                    continue
+                graph.vs[src]["type"] = self._vtype[src] = node_type
+                for _, attrs in targets:
+                    attrs["call_type"] = edge_type
+
         # ── 批量写入 use 边 ──
         if use_edges:
             graph.add_edges(use_edges)
