@@ -221,7 +221,7 @@ class Normalizer:
             operand = self._walk_node(bare, add_node, add_edge, ctx_stack, file_path, depth)
             inferred = self._types.get(operand, "")
             if node_type == "MemberReference" and not bare.qualifier and not bare.selectors:
-                inferred = self._types.get(self._locals.get(bare.member), "")
+                inferred = self._types.get(self._local_slot(bare.member), "")
             operations = [(op, "old") for op in postfix or ()]
             operations.extend((op, "new") for op in reversed(prefix or ()))
             for op, version in operations:
@@ -440,12 +440,21 @@ class Normalizer:
     # Leaf helpers
     # ===================================================================
 
+    def _local_slot(self, name):
+        # Lambda 的局部表独立，捕获的外层声明仍优先于同名字段。
+        if name in self._locals:
+            return self._locals[name]
+        if self._capture:
+            return self._capture[1].get(name)
+        return None
+
     def _emit_identifier(self, add_node, name: str, lineno: int,
                           id_type: IdentifierType) -> int:
         binding = {}
         if id_type == IdentifierType.VARIABLE:
-            if name in self._locals:
-                binding["java_local_slot"] = str(self._locals[name])
+            local = self._local_slot(name)
+            if local is not None:
+                binding["java_local_slot"] = str(local)
             elif name in self._field_slots:
                 binding["java_field_slot"] = self._field_slots[name]
         return add_node({
@@ -1632,14 +1641,15 @@ class Normalizer:
         lineno, _ = self._loc(node)
         qualifier = getattr(node, "qualifier", None)
         receiver, args = "", []
+        local = None
         field = ""
         parent_field = (type(qualifier).__name__ == "SuperMemberReference"
                         and not qualifier.qualifier and not qualifier.selectors)
         if parent_field:
             field = qualifier.member
         elif isinstance(qualifier, str):
-            if qualifier in self._locals:
-                local = self._locals[qualifier]
+            local = self._local_slot(qualifier)
+            if local is not None:
                 receiver, args = self._types.get(local, ""), self._type_arguments.get(local, [])
             else:
                 field = qualifier
@@ -1687,8 +1697,7 @@ class Normalizer:
                 "java_receiver_field": field,
                 **({"java_receiver_field_slot": self._field_slots[field]}
                    if not parent_field and field in self._field_slots else {}),
-                **({"java_receiver_slot": str(self._locals[qualifier])}
-                   if isinstance(qualifier, str) and qualifier in self._locals else {}),
+                **({"java_receiver_slot": str(local)} if local is not None else {}),
                 **({"java_super_field": True} if parent_field else {}),
                 "java_receiver_args": json.dumps(args),
                 "java_receiver_type": receiver,
