@@ -2373,6 +2373,19 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if depth > 64:
                 return None
             name = self._vname[v]
+            if self._vtype[v] == OperatorType.UNARY_OP.value:
+                if self._vjava_type[v]:
+                    return self._vjava_type[v]
+                if name not in ('+', '-', '~'):
+                    return None
+                operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
+                if len(operand) == 1:
+                    base = argument_type(operand[0], depth + 1)
+                    primitive = unbox.get(self._java_type_key(base, call), base)
+                    if primitive in ('byte', 'short', 'char'):
+                        return 'int'
+                    return primitive if primitive in ('int', 'long', 'float', 'double') else None
+                return None
             raw = self._vraw_type[v]
             children = self._ast_src_from.get(v, ())
 
@@ -2398,18 +2411,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     role == "right" and self._vname[i] == "length" for i, role in children):
                 base = part("base")
                 return "int" if base and base.endswith("[]") else None
-            if self._vtype[v] == OperatorType.UNARY_OP.value:
-                if self._vjava_type[v]:
-                    return self._vjava_type[v]
-                if name not in ('+', '-', '~'):
-                    return None
-                operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
-                if len(operand) == 1:
-                    base = argument_type(operand[0], depth + 1)
-                    primitive = unbox.get(self._java_type_key(base, call), base)
-                    if primitive in ('byte', 'short', 'char'):
-                        return 'int'
-                    return primitive if primitive in ('int', 'long', 'float', 'double') else None
             if self._vlabel[v] == 'const' and name == 'null':
                 return 'null'
             if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
