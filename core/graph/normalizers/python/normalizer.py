@@ -404,6 +404,7 @@ class Normalizer:
         """
         self._exception_bindings = None
         self._try_names = {}
+        self._subject_parts = None
         self._comparison_source = source_content or ""
         self._comparison_lines = None
 
@@ -1811,17 +1812,21 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # Walk subject
+        self._subject_parts = {}
         subj_pos = self._walk_node(
             node.subject, add_node, add_edge, ctx_stack, file_path, 0,
         )
         if subj_pos is not None:
             self._ast_edge(add_edge, pos, subj_pos, AstRole.CONDITION.value)
 
-        # Walk cases
+        parts, self._subject_parts = self._subject_parts, None
+        parts[node.subject] = subj_pos
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
         for case_idx, case in enumerate(node.cases):
+            matches = {}
+            _match_literal(case.pattern, node.subject, matches)
             self._walk_match_case(
-                case, add_node, add_edge, ctx_stack, file_path, case_idx, subj_pos,
+                case, add_node, add_edge, ctx_stack, file_path, case_idx, {pat: parts.get(expr) for pat, expr in matches.items()},
             )
         ctx_stack.pop()
 
@@ -1838,8 +1843,7 @@ class Normalizer:
                 continue
             for i, part in enumerate(values if isinstance(values, list) else [values]):
                 if isinstance(part, ast.pattern):
-                    value = subject if isinstance(node, (ast.MatchAs, ast.MatchOr)) else None
-                    target = self._pattern(part, value, add_node, add_edge, ctx, path)
+                    target = self._pattern(part, subject, add_node, add_edge, ctx, path)
                 elif isinstance(part, ast.expr):
                     target = self._walk_node(part, add_node, add_edge, ctx, path, i)
                 elif field in ("value", "kwd_attrs"):
@@ -1858,6 +1862,7 @@ class Normalizer:
                                         path, flow=self._try_names.get(node))
             self._ast_edge(add_edge, write, lhs, "lhs")
             # 子模式取匹配成功的局部值，不把整个容器当作该值。
+            subject = subject.get(node)
             if subject is None or isinstance(node, ast.MatchMapping):
                 subject = add_node({"label": NodeLabel.OPERATOR.value, "name": kind,
                                     "lineno": node.lineno, "language": self.language,
@@ -2807,6 +2812,8 @@ class Normalizer:
                         attrs["mapping_kind"] = kind
                         if kind == "entry":
                             attrs["mapping_key"] = json.dumps(name)
+            if self._subject_parts is not None:
+                self._subject_parts[elt] = elt_pos
             self._ast_edge(add_edge, pos, elt_pos, AstRole.VALUE.value, attrs)
             if ctx_stack:
                 self._own_edge(add_edge, ctx_stack, elt_pos, depth)
@@ -3023,6 +3030,40 @@ class Normalizer:
 _TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 
 
+def _match_literal(pat, subject, parts):
+    """仅对原生常量及无展开的容器证明匹配结果，并记下子项来源。"""
+    parts[pat] = subject
+    if isinstance(pat, ast.MatchAs):
+        return pat.pattern is None or _match_literal(pat.pattern, subject, parts)
+    if isinstance(pat, ast.MatchOr):
+        results = [_match_literal(item, subject, parts) for item in pat.patterns]
+        return True if True in results else None if None in results else False
+    if isinstance(subject, ast.Constant):
+        if isinstance(pat, ast.MatchValue) and isinstance(pat.value, ast.Constant):
+            return pat.value.value == subject.value
+        if isinstance(pat, ast.MatchSingleton):
+            return pat.value is subject.value
+    if isinstance(pat, ast.MatchSequence) and isinstance(subject, (ast.List, ast.Tuple)):
+        if any(isinstance(e, ast.Starred) for e in subject.elts):
+            return None
+        star = next((i for i, item in enumerate(pat.patterns) if isinstance(item, ast.MatchStar)), None)
+        delta = len(subject.elts) - len(pat.patterns)
+        if (star is None and delta) or delta < -1:
+            return False
+        results = [_match_literal(item, subject.elts[i + (delta if star is not None and i > star else 0)], parts)
+                   for i, item in enumerate(pat.patterns) if i != star]
+    elif isinstance(pat, ast.MatchMapping) and isinstance(subject, ast.Dict):
+        if not all(isinstance(k, ast.Constant) for k in subject.keys + pat.keys):
+            return None
+        mapping = {key.value: value for key, value in zip(subject.keys, subject.values)}
+        if any(k.value not in mapping for k in pat.keys):
+            return False
+        results = [_match_literal(item, mapping[k.value], parts) for k, item in zip(pat.keys, pat.patterns)]
+    else:
+        return None
+    return False if False in results else None if None in results else True
+
+
 class _ExceptionFlow:
     """按出口类别合并局部名字的末次写入。未知语句沿用通用图构建。"""
 
@@ -3092,15 +3133,9 @@ class _ExceptionFlow:
             result = {}
             for case in stmt.cases:
                 pat = case.pattern
-                check = pat
-                while isinstance(check, ast.MatchAs):
-                    check = check.pattern
-                certain = check is None
-                if (isinstance(stmt.subject, ast.Constant) and isinstance(check, ast.MatchValue)
-                        and isinstance(check.value, ast.Constant)):
-                    if stmt.subject.value != check.value.value:
-                        continue
-                    certain = True
+                certain = _match_literal(pat, stmt.subject, {})
+                if certain is False:
+                    continue
                 bound = dict(state)
                 captures = {}
                 for part in ast.walk(pat):
