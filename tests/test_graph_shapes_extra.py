@@ -331,3 +331,19 @@ def test_R13(tmp_path,reverse,typ,package,imp,want):
     assert targets(g,g.vs.select(name_eq='pages')[0],'cg')==[fn]
     assert [v for v in targets(g,child(g,call,'arg'),'dfg') if v['label']=='parameter']==[
         v for v in targets(g,fn,'own') if v['label']=='parameter']
+
+
+def test_R13_same_class(tmp_path):
+    from core.graph import graph_pipeline
+    files=[]
+    for folder,pkg,extra in [('x','library',''),('y','other','interface Serializable {}')]:
+        path=tmp_path/folder/'Book.java'
+        path.parent.mkdir()
+        path.write_text(f'package {pkg}; import java.io.*; {extra} class Book {{int pick(Serializable x){{return 3;}} int pick(Object x){{return 8;}} int pages(){{return pick("a");}}}}',encoding='utf8')
+        files.append(str(path))
+    g=graph_pipeline.build_ast_graph(files=[('.java',{'list':files})],language=['java'],target_directory=str(tmp_path))
+    assert len(g.vs.select(name_eq='pages'))==2
+    for call in g.vs.select(name_eq='.pick'):
+        fn,=targets(g,call,'use')
+        assert fn['file_path']==call['file_path']
+        assert fn['signature']==('int pick(Serializable x)' if 'x/Book.java' in call['file_path'].replace('\\','/') else 'int pick(Object x)')
