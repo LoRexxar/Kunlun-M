@@ -2232,3 +2232,30 @@ def test_R50Equal_operand(tmp_path,constant,want):
 ])
 def test_R50Value(tmp_path,kind,py,j,want):
     assert _comparison_marks(tmp_path,kind,py if kind=='python' else j) == want
+
+
+@pytest.mark.parametrize('prefix', ['', '+', '-', '~', '-~', '~-', '+~', '~+', '- -', '!', '!!', '!!!'])
+def test_R51Prefix_shape(tmp_path, prefix):
+    typ, val = ('boolean', 'true') if '!' in prefix else ('int', '37')
+    code = 'class Box {' + typ + ' test(){' + typ + ' v;return ' + prefix + '(v=' + val + ');}}'
+    g = build(tmp_path, 'java', 'java', code)
+    root, = g.vs.select(label_eq='return')
+    node = child(g, root, 'value')
+    for symbol in prefix.replace(' ', ''):
+        assert node['type'] == 'unary_op' and node['operator'] == symbol
+        edge, = g.es.select(_source=node.index, label_eq='ast')
+        assert edge['role'] == 'operand'
+        node = g.vs[edge.target]
+    assert node['type'] == 'assign' and child(g, node, 'lhs')['name'] == 'v'
+    assert child(g, node, 'rhs')['name'] == val
+    assert len(g.vs.select(type_eq='assign')) == 1
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('cond,want', [
+    ('!(d=c && (x=24)>0)', [[11],[24]]),
+    ('(!(d=c && (x=24)>0))==true', [[11],[24]]),
+    ('!!(d=c && (x=24)>0)', [[24],[11]]),
+])
+def test_R51Prefix_result(tmp_path, kind, cond, want):
+    assert _comparison_marks(tmp_path, kind, cond) == want
