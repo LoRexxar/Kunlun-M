@@ -461,7 +461,8 @@ class Normalizer:
         self._module_imports = {}
         self._methods = {}
         self._receiver_targets = {}
-        self._receiver_kinds = receiver_kinds(ast_nodes, self._methods, self._receiver_targets) if isinstance(ast_nodes, ast.Module) else {}
+        self._callable_bindings = {}
+        self._receiver_kinds = receiver_kinds(ast_nodes, self._methods, self._receiver_targets, self._callable_bindings) if isinstance(ast_nodes, ast.Module) else {}
         if isinstance(ast_nodes, ast.Module):
             if any(isinstance(n, ast.Raise) for n in ast.walk(ast_nodes)):
                 self._exception_bindings = {name for n in ast.walk(ast_nodes) for name in _python_bindings(n)}
@@ -2292,6 +2293,7 @@ class Normalizer:
         if isinstance(node.func, ast.Name):
             callee_name = node.func.id
             op_type = (OperatorType.METHOD_CALL.value if self._receiver_targets.get(node)
+                       and self._receiver_kinds.get(node) not in ("function", "unbound")
                        else OperatorType.CALL.value)
         elif isinstance(node.func, ast.Attribute):
             callee_name = node.func.attr
@@ -2337,6 +2339,8 @@ class Normalizer:
                 "receiver_kind": self._receiver_kinds.get(node, ""),
                 **({"receiver_targets": json.dumps(self._receiver_targets[node])}
                    if self._receiver_targets.get(node) else {}),
+                **({"callable_bindings": json.dumps(self._callable_bindings[node])}
+                   if node in self._callable_bindings else {}),
                 **({"incomplete_callable": True} if self._receiver_targets.get(node) == [] else {}),
                 "receiver_reason": "unproven_binding" if self._receiver_kinds.get(node) == "unknown" else "",
                 "argument_format": "roots",

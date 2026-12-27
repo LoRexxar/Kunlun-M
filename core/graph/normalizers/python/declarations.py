@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from collections import Counter, deque
 from dataclasses import dataclass
 
@@ -226,7 +227,7 @@ def _overlay_mapping(values, segment, spread, uncertain):
     values.update(segment)
 
 
-def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.Call, str]:
+def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
     descriptors = {'staticmethod', 'classmethod'}
@@ -244,6 +245,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     pending = deque()
     uncertain = set()
     static_methods = set()
+    class_methods = set()
     alias_calls = {}
     replay_calls = {}
 
@@ -254,8 +256,11 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
         values = callee if isinstance(callee, frozenset) else (callee,)
         known = records.setdefault(node, set())
         for value in values:
-            if isinstance(value, Function) and value.node in static_methods:
-                known.add((value.node, 'static'))
+            if isinstance(value, Function):
+                # 函数对象已经求值，声明与形参不能再从调用处的变量名猜测。
+                mode = ('static' if value.node in static_methods else
+                        'unbound' if value.node in class_methods else 'function')
+                known.add((value.node, mode))
                 continue
             if not (isinstance(value, tuple) and value[0] == 'bound'
                     and isinstance(value[1], Function)):
@@ -955,6 +960,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             defaults = self.defaults(node.args)
             if node not in effects:
                 effects[node] = _Writes(node.body)
+            if self.class_outer is not None:
+                class_methods.add(node)
             value = Function(node, defaults, self.owners)
             self.bind(node.name, self.apply_decorators(values, value))
             self.deferred.append(node)
@@ -1214,12 +1221,15 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             continue
         if not facts:
             continue
-        # 此处只有已绑定的实例/类方法和静态描述符，具体绑定规则由
-        # 目标声明的 method_kind 提供，不把某一分支的访问方式套给其余目标。
+        by_origin = {}
+        for fn, mode in facts:
+            by_origin.setdefault(f"{fn.lineno}:{fn.col_offset}", set()).add(mode)
         modes = {mode for _, mode in facts}
         result[call] = modes.pop() if len(modes) == 1 else 'bound'
         if targets is not None:
-            targets[call] = sorted({f"{fn.lineno}:{fn.col_offset}" for fn, _ in facts})
+            targets[call] = sorted(by_origin)
+        if bindings is not None and result[call] == 'bound':
+            bindings[call] = {key: sorted(by_origin[key]) for key in sorted(by_origin)}
     return result
 
 
@@ -1230,7 +1240,14 @@ def _implicit_receiver(graph, call, parameter_id):
     for edge in graph.vs[parameter_id].in_edges():
         if edge['label'] != 'own':
             continue
-        method = graph.vs[edge.source].attributes().get('method_kind')
+        declaration = graph.vs[edge.source].attributes()
+        modes = call.attributes().get('callable_bindings')
+        if modes:
+            choices = json.loads(modes).get(declaration.get('syntax_origin'), [])
+            if len(choices) != 1:
+                return None
+            return choices[0] in ('instance', 'class')
+        method = declaration.get('method_kind')
         if method == 'instance':
             kind = call.attributes().get('receiver_kind')
             return {'class': False, 'instance': True, 'bound': True}.get(kind)
