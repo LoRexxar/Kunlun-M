@@ -859,7 +859,10 @@ class Normalizer:
             "attrs": {
                 "type": IdentifierType.VARIABLE.value,
                 "java_type": type_text,
-                **({"java_constrained": True} if constrained else {}),
+                **({"java_constrained": True,
+                    "java_single_argument": self._explicit_arguments(ptype)[0] or ""}
+                   if constrained and len(type_args) == 1 else
+                   {"java_constrained": True} if constrained else {}),
                 "file_path": file_path,
             },
         })

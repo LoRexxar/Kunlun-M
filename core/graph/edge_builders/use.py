@@ -2554,9 +2554,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     target = actual
                 else:
                     target = resolve(formal)
-                    if target == "java.lang.Comparable" and _vattr(
-                            graph.vs[parameters(fn)[min(index, len(parameters(fn)) - 1)]], "java_constrained", False):
-                        target = None
+                    if target == "java.lang.Comparable":
+                        param = graph.vs[parameters(fn)[min(index, len(parameters(fn)) - 1)]]
+                        if _vattr(param, "java_constrained", False):
+                            # String 和包装类均实现 Comparable<自身>，按声明单元比较不变实参。
+                            text = _vattr(param, "java_single_argument", "")
+                            expected = resolve(text) if text and text not in bounds else None
+                            source = wrappers.get(actual, actual)
+                            if not expected or (source not in unbox and source != "java.lang.String"):
+                                target = None
+                            elif source != expected:
+                                return None
                     if target is None:
                         uncertain = True
                         types.append(None)
