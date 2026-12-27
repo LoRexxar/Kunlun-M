@@ -1079,11 +1079,11 @@ def test_R30_units(tmp_path, reverse, generic, access):
     units = [
         "package paper; public class Page {}",
         "package other; public class Page {}",
-        "package shelf; public class Shelf<T> {public int pick(T p){return 3;}}",
+        "package shelf; public class Shelf <T> {public int pick(T p){return 3;}}",
         "package desk; class Leaf extends shelf.Shelf<paper.Page> {public int pick(paper.Page p){return 8;}}",
         "package desk; class Other extends shelf.Shelf<other.Page> {public int pick(other.Page p){return 9;}}",
         "package storage; import paper.Page; import shelf.Shelf; public class Owner"
-        + ("<A>" if generic else "") + " {"+access+" Shelf<"+("A" if generic else "Page")+"> s;}",
+        + (" <A>" if generic else "") + " {"+access+" Shelf<"+("A" if generic else "Page")+"> s;}",
         "package desk; class Mid<K> extends storage.Owner"+("<K>" if generic else "")+" {}",
         """package desk; import other.Page; class Book extends Mid<paper.Page> {
 int pages(paper.Page x){return s.pick(x);}
