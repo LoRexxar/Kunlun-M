@@ -4207,6 +4207,31 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     sources = (sources - {incoming}) | entry[key]
                 return sources
 
+            def comparison_result(op, lk, lv, rk, rv):
+                kinds = (lk, rk)
+                if "null" in kinds:
+                    other, value = (rk, rv) if lk == "null" else (lk, lv)
+                    if python and op in ("Is", "IsNot"):
+                        # 真值为真可排除 None，假值对象却未必就是 None。
+                        if other == "unknown" and not value:
+                            return None
+                        return (other == "null") == (op == "Is")
+                    if op in ("Eq", "NotEq", "==", "!="):
+                        proven = ("null", "int", "bool") if python else ("null", "reference")
+                        if other in proven:
+                            return (other == "null") == (op in ("Eq", "=="))
+                    return None
+                if op in ("Is", "IsNot") and "bool" in kinds:
+                    if lk == rk == "bool":
+                        return (lv is rv) == (op == "Is")
+                    if "unknown" not in kinds or bool(lv) != bool(rv):
+                        return op == "IsNot"
+                # 非空只排除 null，不证明两个引用相同。未知对象可自定义判等。
+                if op in relations and not {"unknown", "reference"}.intersection(kinds):
+                    if python or lk == rk or {lk, rk} == {"int", "long"}:
+                        return relations[op](lv, rv)
+                return None
+
             def compare(left, steps, state):
                 current = values(left, state)
                 out = {}
@@ -4224,17 +4249,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         for (rk, rv), after in rhs.items():
                             env = {k: (defs - {incoming}) | before.get(k, frozenset())
                                    if incoming in defs else defs for k, defs in after.items()}
-                            result = None
-                            if op in ("Is", "IsNot") and "bool" in (lk, rk):
-                                # 短路保留的是原对象。与单例真值矛盾时能排除身份，
-                                # 真值相同却不能证明身份，也不触发对象的相等运算。
-                                if lk == rk == "bool":
-                                    result = (lv is rv) == (op == "Is")
-                                elif "unknown" not in (lk, rk) or bool(lv) != bool(rv):
-                                    result = op == "IsNot"
-                            elif op in relations and "unknown" not in (lk, rk):
-                                if python or lk == rk or {lk, rk} == {"int", "long"}:
-                                    result = relations[op](lv, rv)
+                            result = comparison_result(op, lk, lv, rk, rv)
                             # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
                             kind = ("unknown" if python and result is None and op not in
                                     ("Is", "IsNot", "In", "NotIn") else "bool")
@@ -4285,6 +4300,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return out
                     if op in ("+", "-", "~"):
                         for (kind, value), env in values(operand, state).items():
+                            if python and kind == "bool" and op in ("+", "-"):
+                                kind, value = "int", int(value)
                             if kind not in ("int", "long"):
                                 for key, possible in unknown(env).items():
                                     put(out, key, possible)
@@ -4326,7 +4343,17 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     if raw == "Assignment":
                         declared = slot_types.get(slots.get(targets[0])) if len(targets) == 1 else None
                         if declared not in ("byte", "short", "char", "int", "long", "boolean"):
-                            return unknown(merge(*out.values()))
+                            if not declared or declared in ("float", "double", "void", "var"):
+                                return unknown(merge(*out.values()))
+                            # 引用赋值只沿用已有空值证据，不推断装箱结果。
+                            refs = {}
+                            for key, env in out.items():
+                                if key[0] in ("null", "reference"):
+                                    put(refs, key, env)
+                                else:
+                                    for possible, path in unknown(env).items():
+                                        put(refs, possible, path)
+                            return refs
                         if declared == "long":
                             widened = {}
                             for (kind, value), env in out.items():
@@ -4344,6 +4371,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 observe(node, state)
                 write(node, state)
                 if self._vlabel[node] == NodeLabel.CONST.value:
+                    if self._vtype[node] == "null":
+                        return {("null", None): state}
+                    if not python and _vattr(self.graph.vs[node], "java_type", "") == "java.lang.String":
+                        return {("reference", True): state}
                     if self._vtype[node] == "boolean":
                         return {("bool", self._vname[node].lower() == "true"): state}
                     number = self._vname[node]
