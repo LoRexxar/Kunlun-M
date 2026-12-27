@@ -1718,3 +1718,14 @@ def test_R44Prefix(tmp_path, expr, first, second):
     assert targets(g,g.vs.find(name="pages"),"cg") == [method]
     param, = [p for p in targets(g,method,"own") if p["label"]=="parameter"]
     assert [p for p in targets(g,child(g,call,"arg"),"dfg") if p["label"]=="parameter"] == [param]
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("a=11;a,b=22,(a:=33);return a", "22"),
+    ("a=11;a,b=22,(a:=33);return b", "33"),
+    ("a,b=11,22;a,b=(a:=b),a;return a", "22"),
+    ("a,b=11,22;a,b=(a:=b),a;return b", "22"),
+    ("a=11;b,c=a,(a:=33);return b", "11"),
+])
+def test_R45P1_order(tmp_path, body, expected):
+    test_R44D_assignment(tmp_path, "python", body, expected, "")
