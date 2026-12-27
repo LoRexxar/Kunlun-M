@@ -2092,6 +2092,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             wanted = tuple(self._java_type_argument(t, call, {}) for t in args)
             if not env or None in wanted or tuple(env.values()) != wanted:
                 return None
+        return self._java_effective_override(selected, child)
+
+    def _java_effective_override(self, selected, child):
         key = (selected, child)
         if key not in self._java_implementations:
             self._java_implementations[key] = self._java_implementation(selected, child)
@@ -2247,7 +2250,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if arity is not None and len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
                 signature = tuple(self._java_type_key(self._vjava_type[p], fn) for p in params)
-                if signature not in hidden:
+                # 泛型祖先的源码形参可能与子类拼写不同。只在接收类型下
+                # 已证明合法覆写且该实现也可见时，才移除重复的祖先候选。
+                if signature not in hidden and not (
+                        depth and visible and self._java_effective_override(fn, root) in visible):
                     visible.append(fn)
                 if all(signature):
                     local.add(signature)
