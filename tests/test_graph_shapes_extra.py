@@ -1942,6 +1942,11 @@ def test_R47Loop_scope(tmp_path, field, body, want):
     decl, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
     key = "java_local_slot" if want else "java_field_slot"
     assert decl[key] and decl[key] == read[key]
+    if decl["raw_type"] != "VariableDeclarator" and want:
+        # 普通循环还有同槽的更新写入，沿旧值追溯到初始化声明。
+        assert decl in targets(g, g.vs.find(name="++"), "ast")
+        decl, = [g.vs[e.source] for e in g.es.select(_target=decl.index, label_eq="dfg")]
+        assert decl["raw_type"] == "VariableDeclarator" and decl[key] == read[key]
     assert decl["java_type"] == ("int", "long")[want]
 
 

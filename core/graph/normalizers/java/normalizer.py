@@ -1221,6 +1221,14 @@ class Normalizer:
                 node_dict["attrs"]["type"] = BranchType.FOREACH.value
                 node_dict["name"] = "<for-each>"
 
+                # 先在外层读取迭代源，再让循环变量在正文中生效。
+                if iterable is not None:
+                    iter_pos = self._walk_node(iterable, add_node, add_edge,
+                                                ctx_stack, file_path, 0)
+                    if iter_pos is not None:
+                        self._ast_edge(add_edge, pos, iter_pos,
+                                        AstRole.RHS.value)
+
                 if var is not None:
                     # Fix 79 (CVE-2026-32613): javalang/ljavalang types the
                     # enhanced-for loop variable as VariableDeclaration (NOT
@@ -1251,6 +1259,8 @@ class Normalizer:
                                 "language": self.language,
                                 "attrs": _id_attrs,
                             })
+                            self._locals[_decl_name] = _id_pos
+                            self._type_arguments[_id_pos] = self._explicit_arguments(var.type)
                             self._ast_edge(add_edge, pos, _id_pos,
                                            AstRole.LHS.value)
                     else:
@@ -1258,13 +1268,6 @@ class Normalizer:
                                                   ctx_stack, file_path, 0)
                         if var_pos is not None:
                             self._ast_edge(add_edge, pos, var_pos, AstRole.LHS.value)
-
-                if iterable is not None:
-                    iter_pos = self._walk_node(iterable, add_node, add_edge,
-                                                ctx_stack, file_path, 0)
-                    if iter_pos is not None:
-                        self._ast_edge(add_edge, pos, iter_pos,
-                                        AstRole.RHS.value)
 
         # Body
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
