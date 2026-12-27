@@ -2409,13 +2409,22 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return argument_type(nodes[0], depth + 1) if len(nodes) == 1 else None
 
             if raw == "MethodInvocation":
+                callee = [i for i, role in children if role == "callee"]
+                if (len(callee) == 2 and self._vlabel[callee[0]] == "const"
+                        and self._vjava_type[callee[0]] == "java.lang.String"
+                        and self._vname[callee[1]] == "length"
+                        and not any(role == "arg" for _, role in children)):
+                    return "int"
                 return self._vjava_type[v] or None
             if raw == "TernaryExpression":
                 left, right = part("iftrue"), part("iffalse")
                 return left if left and left == right else None
             if raw == "BinaryOperation" and name in ("+", "-", "*", "/", "%"):
                 left, right = part("left"), part("right")
-                pair = [unbox.get(self._java_type_key(x, call), x) for x in (left, right)]
+                keys = [self._java_type_key(x, call) for x in (left, right)]
+                if name == "+" and "java.lang.String" in keys:
+                    return "java.lang.String"
+                pair = [unbox.get(x, x) for x in keys]
                 if all(x in numeric or x == "char" for x in pair):
                     return next((x for x in ("double", "float", "long") if x in pair), "int")
                 return None
