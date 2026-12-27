@@ -2447,3 +2447,12 @@ def test_R54Nested_null(tmp_path):
 ])
 def test_R54Write(tmp_path, kind, py, java, want):
     assert _paired_condition(tmp_path, kind, py, java) == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_R54Pair(tmp_path, kind, reverse):
+    py = '(not flag) == ok' if reverse else 'ok == (not flag)'
+    java = '(!flag) == ok' if reverse else 'ok == (!flag)'
+    assert _paired_condition(tmp_path, kind, py, java, 'flag=(d is True) and (x:=37)>0\n',
+                             'boolean flag=d && (x=37)>0;') == [[24,37],[11,37]]
