@@ -341,7 +341,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 continue
             if self._vtype[vid] not in _CALL_TYPES:
                 continue
-            if vid in callee_targets and vid not in callee_with_args:
+            # 无参 Java 调用也可以是外层调用的接收表达式，须先解析其声明返回类型。
+            if (vid in callee_targets and vid not in callee_with_args
+                    and not (language == "java" and self._vraw_type[vid] == "MethodInvocation")):
                 continue
 
             lineno = self._vlineno[vid]
@@ -2416,11 +2418,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
             if raw == "MethodInvocation":
                 callee = [i for i, role in children if role == "callee"]
-                if (len(callee) == 2 and self._vlabel[callee[0]] == "const"
-                        and self._vjava_type[callee[0]] == "java.lang.String"
-                        and self._vname[callee[1]] == "length"
+                if (callee and self._vname[callee[-1]] == "length"
                         and not any(role == "arg" for _, role in children)):
-                    return "int"
+                    # 限定名由声明槽或字段提供类型，复合接收者按同一表达式规则求型。
+                    receiver = (_vattr(graph.vs[v], "java_receiver_type", "") if len(callee) == 1
+                                else argument_type(callee[0], depth + 1) if len(callee) == 2 else None)
+                    if self._java_type_key(receiver, v) == "java.lang.String":
+                        return "int"
                 return self._vjava_type[v] or None
             if raw == "Assignment":
                 # 赋值转换后的表达式类型取决于目标，右侧仅提供值来源。
