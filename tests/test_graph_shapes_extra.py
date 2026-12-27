@@ -270,3 +270,13 @@ def test_R9_units(tmp_path):
     assert not graph_pipeline.graph_build_issue(g)
     found={v['fullname']:[w['signature'] for w in targets(g,v,'cg')] for v in g.vs.select(name_eq='pages')}
     assert found=={'Book.pages':['int pick(Serializable[] x)'],'Shelf.pages':['int pick(Object x)']}
+
+
+@pytest.mark.parametrize('subject,guard,lines', [
+    ('{"n":3}', 'True', [5]), ('[3,1//0]', 'True', [7]),
+    ('(1//0,3)', 'True', [7]), ('{1//0:3}', 'True', [7]),
+    ('3','False and 1//0',[6]), ('3','True or 1//0',[5]),
+    ('3','True and 1//0',[7]), ('3','work() and 1//0',[6,7]),
+    ('3','work()',[5,6,7])])
+def test_R10(tmp_path, subject, guard, lines):
+    _check_exit_lines(tmp_path, f'def pages(work):\n    a=8\n    try:\n        match {subject}:\n            case _ if {guard}: a=3\n            case _: a=4\n    except ZeroDivisionError: a=5\n    return a', lines)
