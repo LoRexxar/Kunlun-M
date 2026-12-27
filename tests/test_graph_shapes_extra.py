@@ -1851,3 +1851,44 @@ def test_R46Write_missing_position(tmp_path, init):
     assert write["raw_type"] != "VariableDeclarator"
     assert [g.vs[e.source]["raw_type"] for e in g.es.select(
         _target=write.index, label_eq="dfg")] == ["ClassCreator"]
+
+
+def _r47_pick(tmp_path, field, body, want):
+    code = ("class Line {long length(){return 0L;}} class Other {int f=9; int get(){return f;}}"
+            "class Book {int pick(int a){return 1;} int pick(long b){return 2;}"
+            "int pages(){" + body + "}" + field + "}")
+    g, call, _ = _expanded_pick(tmp_path, code)
+    methods = list(g.vs.select(raw_type_eq="MethodDeclaration", name_eq="pick"))
+    assert targets(g, call, "use") == [methods[want]]
+    assert [x for x in targets(g, g.vs.find(name="pages"), "cg") if x in methods] == [methods[want]]
+    arg = child(g, call, "arg")
+    params = [p for m in methods for p in targets(g, m, "own") if p["label"] == "parameter"]
+    assert [x for x in targets(g, arg, "dfg") if x in params] == [params[want]]
+    return g, arg
+
+
+@pytest.mark.parametrize("expr", ["f", "this.f", "f=2", "this.f=2"])
+def test_R47Field_type(tmp_path, expr):
+    pre = "int f=1;" if expr.startswith("this") else "{int f=1;}"
+    g, arg = _r47_pick(tmp_path, "long f=7;", pre + "return pick(" + expr + ");", 1)
+    ref = child(g, arg, "lhs") if "=" in expr else arg
+    field, = g.vs.select(raw_type_eq="FieldDeclaration", java_owner_eq="Book")
+    assert ref["java_field_slot"] == field["java_field_slot"]
+    if "=" not in expr:
+        assert [g.vs[e.source] for e in g.es.select(_target=ref.index, label_eq="dfg")
+                if g.vs[e.source]["name"] == "f"] == [field]
+
+
+@pytest.mark.parametrize("receiver,want", [("this.s", 0), ("s", 1)])
+def test_R47Field_receiver(tmp_path, receiver, want):
+    g, arg = _r47_pick(tmp_path, 'String s="a";', "Line s=new Line();return pick(" + receiver + ".length());", want)
+    assert len([x for x in targets(g, arg, "use") if x["raw_type"] == "MethodDeclaration"]) == want
+
+
+@pytest.mark.parametrize("write,read", [("f", "this.f"), ("this.f", "f")])
+def test_R47Field_write(tmp_path, write, read):
+    g, arg = _r47_pick(tmp_path, "long f=1;", "f=3;" + write + "=2;return pick(" + read + ");", 1)
+    source, = [g.vs[e.source] for e in g.es.select(_target=arg.index, label_eq="dfg")
+               if g.vs[e.source]["name"] in ("f", "this.f")]
+    assert [g.vs[e.source]["name"] for e in g.es.select(_target=source.index, label_eq="dfg")
+            if g.vs[e.source]["label"] == "const"] == ["2"]
