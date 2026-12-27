@@ -74,3 +74,14 @@ def test_J2(tmp_path,init):
                       if e['label']=='ast' and e['role']==role)
     assert [(i,child(g,v,'lhs')['name'],child(g,v,'rhs')['name']) for i,v in parts('init')]==[(0,'i','1'),(1,'j','2')]
     assert [i for i,_ in parts('update')]==[0,1]
+
+
+@pytest.mark.parametrize('op',['+=','-=','<<=','>>=','='])
+def test_J3(tmp_path,op):
+    g=java(tmp_path,'int n=8;\nn '+op+' 1;\nreturn n;')
+    a,=g.vs.select(raw_type_eq='Assignment')
+    assert a['operator']==op
+    lhs=child(g,a,'lhs')
+    old=child(g,g.vs.select(raw_type_eq='LocalVariableDeclaration')[0],'lhs')
+    assert (lhs in targets(g,old,'dfg')) == (op!='=')
+    assert child(g,g.vs.select(label_eq='return')[0],'value') in targets(g,lhs,'dfg')
