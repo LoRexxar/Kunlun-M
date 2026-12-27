@@ -2278,3 +2278,17 @@ def test_R51Unary_result(tmp_path, kind, py, j, want):
 def test_R51Unary_width(tmp_path, typ, want):
     stmt = typ+' y;int mark;if(c && -~(y=2147483647)<0){x=24;mark=x;}else{mark=x;}'
     assert _r48_reads(tmp_path,'local','',stmt)[0] == want
+
+
+@pytest.mark.parametrize('reverse', [False,True])
+@pytest.mark.parametrize('op', ['is','is not'])
+@pytest.mark.parametrize('expr,singleton,want', [
+    ('c and (x:=24)>0', 'True', [[24],[11]]),
+    ('c or (x:=24)<0', 'False', [[24],[11]]),
+    ('c and (x:=24)<0', 'False', [[11,24],[11]]),
+    ('c or (x:=24)>0', 'True', [[11,24],[11]]),
+])
+def test_R51Identity(tmp_path, reverse, op, expr, singleton, want):
+    parts = ['('+expr+')', singleton]
+    cond = (' '+op+' ').join(parts[::-1] if reverse else parts)
+    assert _comparison_marks(tmp_path,'python',cond) == (want if op=='is' else want[::-1])
