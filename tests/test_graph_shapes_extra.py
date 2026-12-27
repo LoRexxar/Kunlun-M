@@ -2032,7 +2032,16 @@ def _r48_reads(tmp_path, kind, python, java_body, tail=True):
         assert len(edges) == len({e.source for e in edges})
         return sorted(int(g.vs[e.source]['name']) for e in edges if g.vs[e.source]['type']=='number')
     def read(v):
-        return sorted(n for e in g.es.select(_target=v.index, label_eq='dfg') for n in origins(e.source))
+        pending, seen, values = [v.index], set(), []
+        while pending:
+            i = pending.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            values.extend(origins(i))
+            pending.extend(e.source for e in g.es.select(_target=i, label_eq='dfg')
+                           if g.vs[e.source]['type'] != 'number')
+        return sorted(values)
     marks = [read(child(g,v,'rhs')) for v in g.vs if v['type']=='assign' and v['raw_type']!='LocalVariableDeclaration'
              and any(g.vs[e.target]['name']=='mark' for e in g.es.select(_source=v.index,label_eq='ast',role_eq='lhs'))]
     return marks, read(child(g,g.vs.select(label_eq='return')[-1],'value'))
@@ -2055,3 +2064,19 @@ def test_R48Branch_nested(tmp_path,kind):
     py = 'if c:\n    if d: x=22\n    else: x=33\n    mark=x\nelse:\n    mark=x'
     j = 'int mark;if(c){if(d)x=22;else x=33;mark=x;}else{int y=2;mark=x;}'
     assert _r48_reads(tmp_path,kind,py,j)[0] == [[22,33],[11]]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,values', [
+    ('if c: x=22\nelse: x=33', 'if(c)x=22;else x=33;', [22,33]),
+    ('if c: x=22\nif d: x=33', 'if(c)x=22;\nif(d)x=33;', [11,22,33]),
+    ('if c:\n    x=22\n    return x', 'if(c){x=22;return x;}', [11]),
+    ('while c:\n    x=22\n    c=False', 'while(c){x=22;c=false;}', [11,22]),
+    ('if c: x=22\nx=44', 'if(c)x=22;x=44;', [44]),
+])
+def test_R48Join(tmp_path,kind,py,j,values):
+    assert _r48_reads(tmp_path,kind,py,j)[1] == values
+
+
+def test_R48Join_shadow(tmp_path):
+    assert _r48_reads(tmp_path,'field','', 'if(c){int x=22;x=33;}else{x=44;}')[1] == [11,44]
