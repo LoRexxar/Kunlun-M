@@ -38,7 +38,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
-    "java": 35,
+    "java": 36,
     "javascript": 1,
     "typescript": 1,
     "python": 59,  # 赋值表达式与外层写入顺序

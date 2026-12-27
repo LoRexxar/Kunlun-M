@@ -4112,7 +4112,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         if item not in seen:
                             seen.add(item)
                             pending.extend(self._get_ast_children(item))
-                    ends[owner] = max(((self._vlineno[x], x) for x in seen),
+                    # Java 构造表达式可能缺少位置，不能将写入提前到声明之前。
+                    floor = self._vlineno[owner] if self._language == "java" else 0
+                    ends[owner] = max(((max(floor, self._vlineno[x]), x) for x in seen),
                                       default=(self._vlineno[owner], owner))
                 completion[lhs] = (*ends[owner], -owner)
 
