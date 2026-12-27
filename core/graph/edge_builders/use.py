@@ -118,6 +118,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_classes = {}
         self._java_methods = defaultdict(list)
         self._java_access = {}
+        self._java_owners = {}
+        self._java_final = set()
+        self._java_dispatch_signatures = {}
         self._java_incomplete_bases = set()
         self._java_bases = defaultdict(set)
         self._java_base_cache = {}
@@ -243,6 +246,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     key = self._java_type_key(owner, i)
                     if key:
                         self._java_methods[key, method].append(i)
+                        self._java_owners[i] = key
+                        if _vattr(v, "java_final", "") == "True":
+                            self._java_final.add(i)
                         self._java_access[i] = (_vattr(v, "java_access", ""), _vattr(v, "static", "") == "True")
             name = self._vname[i]
             if not name:
@@ -474,7 +480,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             _tcls = self._class_of_function(graph, _iv)
                             if _tcls:
                                 for _child in self._java_subtype_closure(_tcls):
-                                    _fv = self._java_single_method(_child, callee_name)
+                                    _fv = self._java_override(_iv, _child)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != _iv
@@ -758,7 +764,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     # (a) receiver's DECLARED type is a corpus class or
                     #     interface but the bound target sits elsewhere
                     #     (same-file mis-bind / base-class method): the
-                    #     runtime callee is any same-name method in the
+                    #     runtime callee is a matching override in the
                     #     receiver type's SUBTYPE CLOSURE — xmlrpc
                     #     `typeParser.getResult` (TypeParser interface,
                     #     real target SerializableParser.getResult two
@@ -777,7 +783,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             if (_rt in self._java_classes
                                     or _rt in self._iface_implementors):
                                 for _child in self._java_subtype_closure(_rt):
-                                    _fv = self._java_single_method(_child, callee_name)
+                                    _fv = self._java_override(target_vid, _child)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -790,7 +796,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             if _tcls:
                                 for _child in self._java_subtype_closure(
                                         _tcls):
-                                    _fv = self._java_single_method(_child, callee_name)
+                                    _fv = self._java_override(target_vid, _child)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -1960,9 +1966,55 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return choices[0]
         return self._java_exact_overload(graph, call, choices) if choices else None
 
-    def _java_single_method(self, owner, name):
-        methods = self._java_methods.get((owner, name), ())
-        return methods[0] if len(methods) == 1 else None
+    def _java_dispatch_signature(self, fn):
+        """比较声明单元中的形参类型。前端已将可变参数记为数组。"""
+        if fn in self._java_dispatch_signatures:
+            return self._java_dispatch_signatures[fn]
+        owner = self._java_owners[fn]
+        variables = self._java_bounds.get(self._java_classes.get(owner), {})
+        types = []
+        for param in self._fn_params.get(fn, ()):
+            text = self._vjava_type[param]
+            base = text.split("[", 1)[0] if text else ""
+            if not base or base in variables or base in self._java_bounds.get(fn, {}):
+                return None
+            key = self._java_type_key(text, fn)
+            if not key:
+                return None
+            root = key.split("[", 1)[0]
+            if ("." not in root and root not in self._java_classes and
+                    root not in {"int", "long", "char", "byte", "short", "float", "double", "boolean"}):
+                return None
+            types.append(key)
+        signature = tuple(types)
+        self._java_dispatch_signatures[fn] = signature
+        return signature
+
+    def _java_override(self, selected, child):
+        """只扩展已选中实例方法的重写，不在子类重新选择重载。"""
+        owner = self._java_owners.get(selected)
+        if not owner or selected in self._java_final or self._vraw_type[selected] != "MethodDeclaration":
+            return None
+        access, static = self._java_access[selected]
+        if static or access == "private" or owner not in self._java_supertypes(child)[0]:
+            return None
+        if access == "package" and owner.rpartition(".")[0] != child.rpartition(".")[0]:
+            return None
+        signature = self._java_dispatch_signature(selected)
+        if signature is None:
+            return None
+        matches = []
+        for fn in self._java_methods.get((child, self._vname[selected]), ()):
+            visibility, is_static = self._java_access[fn]
+            if is_static or visibility == "private" or self._vraw_type[fn] != "MethodDeclaration":
+                continue
+            if access == "public" and visibility != "public":
+                continue
+            if access == "protected" and visibility not in ("protected", "public"):
+                continue
+            if self._java_dispatch_signature(fn) == signature:
+                matches.append(fn)
+        return matches[0] if len(matches) == 1 else None
 
     def _java_supertypes(self, source):
         """适用性沿 extends 和 implements 上溯。保留已证实的边，缺证及截断不证明无关。"""
@@ -2435,10 +2487,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
     def _java_iface_dispatch_targets(self, graph: "ig.Graph",
                                      target_vid: int,
                                      callee_name: str) -> list[int]:
-        """Fix 137g: 接口方法 target → 实现类同名方法 vids。
+        """Fix 137g: 接口方法 target → 实现类重写方法 vids。
 
         target 的 enclosing class 是 corpus 内 InterfaceDeclaration 时，
-        通过 crg implements 索引把所有实现类的同名方法作为分发目标
+        通过 crg implements 索引把所有实现类的重写方法作为分发目标
         （java-only：以 target 节点文件后缀 .java 判定；上限 16 个
         实现类防边爆炸）。非接口方法/无实现/超限一律返回 []。
         """
@@ -2460,7 +2512,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return []
         out: list[int] = []
         for impl_cls in list(self._iface_implementors.get(impls, ()))[:16]:
-            iv = self._java_single_method(impl_cls, callee_name)
+            iv = self._java_override(target_vid, impl_cls)
             if iv is not None and iv != target_vid:
                 out.append(iv)
         return out
