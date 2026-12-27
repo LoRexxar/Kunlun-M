@@ -273,11 +273,11 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     # 在已知声明上写入属性后，类或实例可能已更换该方法。
     replaced = set()
 
-    def lookup(cls, name):
+    def member_value(cls, name):
         seen = set()
         found = None
         while cls is not None:
-            if cls in seen or cls not in parents or (cls, name) in replaced:
+            if cls in seen or len(seen) >= 64 or cls not in parents or (cls, name) in replaced:
                 return None
             seen.add(cls)
             attrs = members[cls]
@@ -289,9 +289,16 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                     value = value[1]
                 if not isinstance(value, Function) or value.node not in cls.body:
                     return None
-                found = value.node
+                found = attrs[name]
             cls = parents[cls]
         return found
+
+    def lookup(cls, name):
+        value = member_value(cls, name)
+        if isinstance(value, tuple):
+            value = value[1]
+        return value.node if isinstance(value, Function) else None
+
     active = set()
     summaries = {}
     cycles = 0
@@ -424,13 +431,17 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 if owner == 'builtins' and expr.attr in descriptors:
                     return expr.attr
                 if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
-                    member = members.get(owner[1], {}).get(expr.attr)
+                    member = member_value(owner[1], expr.attr)
+                    receiver = owner[2] if len(owner) == 3 else owner
                     if isinstance(member, tuple) and member[0] == 'staticmethod':
                         return member[1]
                     if isinstance(member, tuple) and member[0] == 'classmethod':
-                        return ('bound', member[1], ('class', owner[1]))
+                        classes = merge(('class', v[1]) for v in (
+                            receiver if isinstance(receiver, frozenset) else (receiver,))
+                            if isinstance(v, tuple) and v[0] in ('class', 'instance'))
+                        return ('bound', member[1], classes) if classes else 'unknown'
                     if isinstance(member, Function) and owner[0] == 'instance':
-                        return ('bound', member, owner[2] if len(owner) == 3 else owner)
+                        return ('bound', member, receiver)
                     return member
             return 'unknown'
 
