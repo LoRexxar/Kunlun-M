@@ -120,6 +120,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_access = {}
         self._java_owners = {}
         self._java_final = set()
+        self._java_abstract = set()
+        self._java_implementations = {}
         self._java_dispatch_signatures = {}
         self._java_incomplete_bases = set()
         self._java_bases = defaultdict(set)
@@ -249,6 +251,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         self._java_owners[i] = key
                         if _vattr(v, "java_final", "") == "True":
                             self._java_final.add(i)
+                        if _vattr(v, "java_abstract", "") == "True":
+                            self._java_abstract.add(i)
                         self._java_access[i] = (_vattr(v, "java_access", ""), _vattr(v, "static", "") == "True")
             name = self._vname[i]
             if not name:
@@ -1991,7 +1995,14 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         return signature
 
     def _java_override(self, selected, child):
-        """只扩展已选中实例方法的重写，不在子类重新选择重载。"""
+        """四个分派入口按已选声明和接收类型共享实现查找结果。"""
+        key = (selected, child)
+        if key not in self._java_implementations:
+            self._java_implementations[key] = self._java_implementation(selected, child)
+        return self._java_implementations[key]
+
+    def _java_implementation(self, selected, child):
+        """接收类型必须满足子类型关系，提供方法的祖先不必直接实现接口。"""
         owner = self._java_owners.get(selected)
         if not owner or selected in self._java_final or self._vraw_type[selected] != "MethodDeclaration":
             return None
@@ -2003,18 +2014,35 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         signature = self._java_dispatch_signature(selected)
         if signature is None:
             return None
-        matches = []
-        for fn in self._java_methods.get((child, self._vname[selected]), ()):
-            visibility, is_static = self._java_access[fn]
-            if is_static or visibility == "private" or self._vraw_type[fn] != "MethodDeclaration":
-                continue
-            if access == "public" and visibility != "public":
-                continue
-            if access == "protected" and visibility not in ("protected", "public"):
-                continue
-            if self._java_dispatch_signature(fn) == signature:
+        chain = [child] + self._java_superclass_chain(child)
+        for depth, provider in enumerate(chain):
+            if provider == owner or provider not in self._java_classes:
+                return None
+            matches = []
+            for fn in self._java_methods.get((provider, self._vname[selected]), ()):
+                visibility, is_static = self._java_access[fn]
+                if is_static or visibility == "private" or self._vraw_type[fn] != "MethodDeclaration":
+                    continue
+                if not self._java_accessible(fn, provider, chain[:depth], child, False):
+                    continue
+                if len(self._fn_params.get(fn, ())) != len(signature):
+                    continue
+                candidate = self._java_dispatch_signature(fn)
+                if candidate is None:
+                    return None
+                if candidate != signature:
+                    continue
+                # 同签名抽象重声明会截断祖先实现。final 只限制继续重写，不限制继承。
+                if fn in self._java_abstract:
+                    return None
+                if access == "public" and visibility != "public":
+                    return None
+                if access == "protected" and visibility not in ("protected", "public"):
+                    return None
                 matches.append(fn)
-        return matches[0] if len(matches) == 1 else None
+            if matches:
+                return matches[0] if len(matches) == 1 else None
+        return None
 
     def _java_supertypes(self, source):
         """适用性沿 extends 和 implements 上溯。保留已证实的边，缺证及截断不证明无关。"""

@@ -690,6 +690,8 @@ class Normalizer:
                 "java_owner": f"{self._package}.{enclosing_class}" if self._package else enclosing_class,
                 "java_package": self._package,
                 "java_final": "final" in modifiers,
+                "java_abstract": "abstract" in modifiers or (
+                    interface and getattr(node, "body", None) is None),
                 "java_access": next((m for m in ("private", "protected", "public") if m in modifiers),
                                     "public" if interface else "package"),
                 "java_bounds": json.dumps(self._type_bounds(node)),
