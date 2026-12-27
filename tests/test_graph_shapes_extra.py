@@ -2364,3 +2364,33 @@ def test_R53Stored(tmp_path, kind, py, java, test):
     elif py.startswith('if'):
         expected *= 2
     assert _stored_marks(tmp_path, kind, py, java, test) == expected
+
+
+@pytest.mark.parametrize('kind', ['python','local','explicit'])
+@pytest.mark.parametrize('py,java,test,want', [
+    ('if d: ok=False\n', 'if(d)ok=false;', 'ok', [[24],[11,24]]),
+    ('if d: x=33\n', 'if(d)x=33;', 'ok', [[24,33],[11,33]]),
+    ('x=33\n', 'x=33;', 'ok', [[33],[33]]),
+    ('alias=ok\nok=d\n', 'boolean alias=ok;ok=d;', 'alias', [[24],[11]]),
+    ('alias=ok\nalias=d\n', 'boolean alias=ok;alias=d;', 'alias', [[11,24],[11,24]]),
+])
+def test_R53Rewrite(tmp_path, kind, py, java, test, want):
+    assert _stored_marks(tmp_path, kind, py, java, test) == want
+
+
+def test_R53Rewrite_unknown(tmp_path):
+    class Changing:
+        calls = 0
+        def __bool__(self):
+            self.calls += 1
+            return self.calls > 1
+    obj = Changing()
+    result = obj and True
+    assert result and obj.calls == 2
+    body = 'ok=c and (x:=24)>0\nif ok:\n    mark=x\nelse:\n    mark=x'
+    assert _r48_reads(tmp_path, 'python', body, '')[0] == [[11,24],[11]]
+
+
+def test_R53Rewrite_scope(tmp_path):
+    code = 'int mark;{boolean ok=c && (x=24)>0;} {boolean ok=d;if(ok){mark=x;}else{mark=x;}}'
+    assert _r48_reads(tmp_path, 'local', '', code)[0] == [[11,24],[11,24]]
