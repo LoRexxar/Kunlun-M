@@ -1370,3 +1370,13 @@ def pages():
     call, = graph.vs.select(label_eq="operator",name_eq="f")
     inner = max(graph.vs.select(label_eq="function",name_eq="pick"),key=lambda m:m["lineno"])
     assert targets(graph,call,"use")==[inner]
+
+
+@pytest.mark.parametrize("callback", [True,False])
+@pytest.mark.parametrize("keyword", [True,False])
+@pytest.mark.parametrize("left,right,expected", [
+    ("one","Leaf().pick",["one","Leaf"]), ("Tab.pick","one",["Tab","one"]),
+    ("one","Tab.pick",["one","Tab"]), ("Cover.pick","two",["Cover","two"]),
+    ("one","factory()",[])])
+def test_R38_mixed_functions(tmp_path,left,right,expected,callback,keyword):
+    _check_callable_pair(tmp_path,left,right,callback,keyword,expected)
