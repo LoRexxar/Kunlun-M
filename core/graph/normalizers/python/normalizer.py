@@ -3061,6 +3061,15 @@ class Normalizer:
 _TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 
 
+def _pattern_constant(expr):
+    if isinstance(expr, ast.Constant):
+        return expr.value
+    if (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub)
+            and isinstance(expr.operand, ast.Constant) and type(expr.operand.value) in (int, float, complex)):
+        return -expr.operand.value
+    return NotImplemented
+
+
 def _match_literal(pat, subject, parts, discarded=None):
     """仅对原生常量及无展开的容器证明匹配结果，并记下子项来源。"""
     parts[pat] = subject
@@ -3080,11 +3089,18 @@ def _match_literal(pat, subject, parts, discarded=None):
             elif outcome is not True:
                 outcome = matched
         return outcome
-    if isinstance(subject, ast.Constant):
-        if isinstance(pat, ast.MatchValue) and isinstance(pat.value, ast.Constant):
-            return pat.value.value == subject.value
+    value = _pattern_constant(subject)
+    if value is not NotImplemented:
+        if isinstance(pat, ast.MatchValue):
+            expected = _pattern_constant(pat.value)
+            return None if expected is NotImplemented else expected == value
         if isinstance(pat, ast.MatchSingleton):
-            return pat.value is subject.value
+            return pat.value is value
+        if isinstance(pat, (ast.MatchSequence, ast.MatchMapping)):
+            return False
+    if (isinstance(pat, ast.MatchSequence) and isinstance(subject, ast.Dict)
+            or isinstance(pat, ast.MatchMapping) and isinstance(subject, (ast.List, ast.Tuple))):
+        return False
     if isinstance(pat, ast.MatchSequence) and isinstance(subject, (ast.List, ast.Tuple)):
         if any(isinstance(e, ast.Starred) for e in subject.elts):
             return None
@@ -3181,8 +3197,9 @@ class _ExceptionFlow:
 
     def _match_eval(self, expr, state, exits):
         """返回正常出口及其可证真值，异常按实际求值顺序另行合并。"""
-        if isinstance(expr, ast.Constant):
-            return True, bool(expr.value)
+        value = _pattern_constant(expr)
+        if value is not NotImplemented:
+            return True, bool(value)
         if isinstance(expr, ast.BoolOp):
             stop = isinstance(expr.op, ast.Or)
             optional = False
