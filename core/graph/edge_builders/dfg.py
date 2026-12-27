@@ -225,6 +225,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         self._vlocation = [''] * vc
         self._vraw_type = [''] * vc
         self._vsource = [''] * vc
+        self._java_slots = {}
+        self._java_fields = {}
+        self._java_receivers = {}
         from utils.igraph_compat import _vattr
         for v in self.graph.vs:
             vi = v.index
@@ -238,6 +241,14 @@ class DataFlowBuilder(BaseEdgeBuilder):
             self._vlocation[vi] = _vattr(v, 'location', '')
             self._vraw_type[vi] = _vattr(v, 'raw_type', '')
             self._vsource[vi] = _vattr(v, 'source', '')
+            if language == "java":
+                for key, index in (("java_local_slot", self._java_slots),
+                                   ("java_field_slot", self._java_fields),
+                                   ("java_receiver_field_slot", self._java_fields),
+                                   ("java_receiver_slot", self._java_receivers)):
+                    slot = _vattr(v, key, "")
+                    if slot:
+                        index[vi] = (self._vfile_path[vi], slot)
 
         # 预构建边索引：O(E) 一次遍历，替代后续所有 es.select() 的 O(E) 逐次查询
         self._edge_src_idx = defaultdict(list)
@@ -370,17 +381,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # Fix 137b (CVE-2026-83542): java Map-family put/putAll
             # argument → container write-back
             if language == "java":
+                self._analyze_java_field_flows()
                 self._analyze_java_map_writeback()
                 # Fix 154a (CVE-2026-120201): Lombok/@Data bodyless bean
                 # setter argument → receiver write-back
                 self._analyze_java_bean_setter_writeback()
-                # Fix 143g (CVE-2026-129448): implicit-this field
-                # write→read flow within a class family; runs BEFORE
-                # stream writeback — field flows also link field uses
-                # to same-named call receivers (baos.write /
-                # baos.toByteArray ops have no receiver identifier of
-                # their own), and the writeback pass consumes that.
-                self._analyze_java_field_flows()
                 # Fix 143e (CVE-2026-129448): ByteArrayOutputStream-family
                 # write argument → stream receiver taint
                 self._analyze_java_stream_writeback()
@@ -490,6 +495,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 continue
 
             vid = v.index
+            if vid in self._java_fields:
+                # this 和属性名只是寻址语法，真实值由同槽字段写入提供。
+                continue
             # 获取所有 ast 子节点（操作数）
             for child_vid in self._edges_from(vid, EdgeLabel.AST.value):
                 child_label = self._vlabel[child_vid]
@@ -664,6 +672,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 self._add_dfg_edge(receiver_vid, vid, DfgType.FORWARD_SLICE.value)
                 continue
 
+            if vid in self._java_fields:
+                continue  # 由字段声明和写入时序统一处理
             # 2. 回退到 name-based 搜索（PHP/Go 等无 member chain 的情况）
             name = self._vname[v.index] or ""
             dot_pos = name.find(".")
@@ -741,6 +751,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             if self._vname[lhs_v.index] == receiver_name:
                                 candidates.append(
                                     (lhs_vid, self._vlineno[lhs_vid] or 0))
+                if vid in self._java_receivers:
+                    candidates = [(i, line) for i, line in candidates
+                                  if self._java_slots.get(i) == self._java_receivers[vid] and i < vid]
                 if candidates:
                     break
 
@@ -1169,6 +1182,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                              ('method_call', 'member_call'))
                     if not _bare:
                         continue
+            if lhs_vid in self._java_fields:
+                self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
             for _role in ("right", "callee", "value"):
                 for _ch in self._ast_role_from.get((lhs_vid, _role), []):
                     if self._vlabel[_ch] != NodeLabel.IDENTIFIER.value:
@@ -2045,6 +2060,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         graph = self.graph
         if graph is None:
             return ""
+        if call_vid in self._java_receivers or call_vid in self._java_fields:
+            from utils.igraph_compat import _vattr
+            return str(_vattr(graph.vs[call_vid], "java_receiver_type", "") or "").split("<")[0].strip()
         memo = getattr(self, "_recv_jt_memo", None)
         if memo is None:
             memo = self._recv_jt_memo = {}
@@ -3363,107 +3381,34 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     self._add_dfg_edge(a, receiver_vid, DfgType.FORWARD_SLICE.value)
 
     def _analyze_java_field_flows(self) -> None:
-        """Fix 143g (CVE-2026-129448): implicit-this field write→read flow.
-
-        A java field accessed without a qualifier (``baos.write(...)`` /
-        ``baos.toByteArray()`` in different methods of the declaring
-        class, or captured from an anonymous inner class) has no member
-        edge — the normalizer emits bare identifiers, and same-variable
-        linking is scope-local, so state written through the field in one
-        method was invisible in another (xmlrpc: the anonymous
-        Base64.Decoder's writeBuffer writes ByteArrayParser.baos;
-        endElement reads it).  For each file, names declared as CLASS-LEVEL
-        fields (identifier with java_type owned by a class node) get their
-        non-LHS identifier uses mutually linked (field-state
-        equivalence), and every assign-LHS def → every use.  Field-name
-        + same-file scoping keeps distinct classes' same-named locals in
-        OTHER files unlinked.
-        """
-        # field declarations per file: name → list of decl vids
-        file_fields: dict[str, dict[str, int]] = {}
-        for v in self.graph.vs:
-            if self._vlabel[v.index] != NodeLabel.IDENTIFIER.value:
+        """同类字段按编译单元和声明槽连接。显式成员以整个成员表达式为读写点。"""
+        declarations = {}
+        writes = defaultdict(list)
+        reads = defaultdict(list)
+        for vid, slot in self._java_fields.items():
+            if self._vraw_type[vid] == "FieldDeclaration":
+                declarations[slot] = vid
+                for value in self._get_ast_children(vid, role="value"):
+                    self._add_dfg_edge(value, vid, DfgType.FORWARD_SLICE.value)
                 continue
-            jt = v["java_type"] or ""
-            if not jt:
-                continue
-            # own-parent must be a class node (field decl)
-            parents = self._edges_to(v.index, EdgeLabel.OWN.value)
-            if not parents or self._vlabel[parents[0]] != NodeLabel.CLASS.value:
-                continue
-            fp = self._vfile_path[v.index]
-            if not fp:
-                continue
-            file_fields.setdefault(fp, {})[self._vname[v.index]] = v.index
-
-        # Fix 179b (perf, CVE-2026-64618 Fineract 1.15.0: 2454 java / 1.4G RSS spent
-        # 27+ min in this function — py-spy leaf frame constant at the per-field
-        # scan): the two walks below used to rescan the WHOLE vertex sequence
-        # once per file (uses/defs) and once per FIELD (143g-b operators), i.e.
-        # O(sum(fields) x N).  One pass buckets the identifier / operator vids
-        # per file (vertex order preserved), so each walk only touches its own
-        # file's candidates.  Same vertices in the same order -> same edges in
-        # the same order (result-neutral; verified on the Fineract portfolio
-        # subtree by full graph.pkz edge-multiset comparison).
-        file_identifiers: dict[str, list[int]] = {}
-        file_operators: dict[str, list[int]] = {}
-        _ident_lbl = NodeLabel.IDENTIFIER.value
-        _oper_lbl = NodeLabel.OPERATOR.value
-        for v in self.graph.vs:
-            lbl = self._vlabel[v.index]
-            if lbl == _ident_lbl:
-                file_identifiers.setdefault(self._vfile_path[v.index], []).append(v.index)
-            elif lbl == _oper_lbl:
-                file_operators.setdefault(self._vfile_path[v.index], []).append(v.index)
-
-        for fp, fields in file_fields.items():
-            uses: dict[str, list[int]] = {f: [] for f in fields}
-            defs: dict[str, list[int]] = {f: [] for f in fields}
-            for vid in file_identifiers.get(fp, ()):
-                v = self.graph.vs[vid]
-                nm = self._vname[v.index]
-                if nm not in fields:
+            scope = self._get_scope_parent(vid)
+            if vid in self._java_field_writes:
+                writes[slot].append((scope, vid))
+                if not self._java_field_writes[vid][1]:
                     continue
-                # skip the declaration node itself
-                if v.index == fields[nm]:
-                    continue
-                is_lhs = any(
-                    e.attributes().get("role") == AstRole.LHS.value
-                    for e in self.graph.es.select(_target=v.index, label="ast"))
-                if is_lhs:
-                    defs[nm].append(v.index)
-                else:
-                    uses[nm].append(v.index)
-            for fname in fields:
-                dvids = defs[fname]
-                uvids = uses[fname]
-                # def → use
-                for d in dvids:
-                    for u in uvids:
-                        if d != u:
-                            self._add_dfg_edge(d, u, DfgType.FORWARD_SLICE.value)
-                # use ↔ use (field-state equivalence: mutation via one use
-                # is observable at the others)
-                for i, a in enumerate(uvids):
-                    for b in uvids[i + 1:]:
-                        self._add_dfg_edge(a, b, DfgType.FORWARD_SLICE.value)
-                        self._add_dfg_edge(b, a, DfgType.FORWARD_SLICE.value)
-                # Fix 143g-b: field-named call receivers.  `baos.write(..)`
-                # / `baos.toByteArray()` ops reference the field by name in
-                # the op name but carry no receiver identifier node — link
-                # the field's defs+uses to those ops so receiver taint
-                # flows (consumed by the stream writeback / passthrough
-                # receiver semantics downstream).
-                prefix = f"{fname}."
-                for vid2 in file_operators.get(fp, ()):
-                    v2 = self.graph.vs[vid2]
-                    nm2 = self._vname[v2.index] or ""
-                    if not nm2.startswith(prefix) or len(nm2) <= len(prefix):
-                        continue
-                    for d in dvids + uvids:
-                        if d != v2.index:
-                            self._add_dfg_edge(d, v2.index,
-                                               DfgType.FORWARD_SLICE.value)
+            reads[slot].append((scope, vid))
+
+        for slot, sites in reads.items():
+            if slot not in declarations:
+                continue
+            for scope, read in sites:
+                # 右值中的读取早于本次写入。不同方法之间没有可证明的执行次序。
+                local = [(order, vid) for owner, vid in writes[slot] if owner == scope
+                         and (order := self._java_field_writes[vid][0])[1] < read]
+                sources = [max(local)[1]] if local else [
+                    declarations[slot], *(vid for owner, vid in writes[slot] if owner != scope)]
+                for source in sources:
+                    self._add_dfg_edge(source, read, DfgType.FORWARD_SLICE.value)
 
     def _analyze_java_const_table_reads(self) -> None:
         """Fix 143l (CVE-2026-129448): const lookup-table indexed reads.
@@ -4080,7 +4025,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             lhs_nodes = self._get_ast_children(v.index, role=AstRole.LHS.value)
             for lhv in lhs_nodes:
                 lhs_label = self._vlabel[lhv]
-                if lhs_label in (NodeLabel.IDENTIFIER.value, NodeLabel.CONST.value):
+                if lhs_label in (NodeLabel.IDENTIFIER.value, NodeLabel.CONST.value) or lhv in self._java_fields:
                     assign_lhs_vids.add(lhv)
                     lhs_owner[lhv] = v.index
             # JS VariableDeclarator: rhs 子节点是 identifier，它有 value 子边
@@ -4118,6 +4063,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                       default=(self._vlineno[owner], owner))
                 completion[lhs] = (*ends[owner], -owner)
 
+        if self._language == "java":
+            self._java_field_writes = {
+                i: (order, self._vtype[lhs_owner[i]] == OperatorType.AUG_ASSIGN.value)
+                for i, order in completion.items() if i in self._java_fields
+            }
         python_exits = self._language == "python" and ("normal_exit" in self.graph.vs.attributes() or "try_sources" in self.graph.vs.attributes())
 
         # Fix 103 (CVE-2026-126483): AUG_ASSIGN (`.=`/`+=`…) 的 LHS 是
@@ -4180,6 +4130,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             ):
                 continue
             vname = self._vname[v.index]
+            if self._language == "java" and (v.index in self._java_fields or self._vtype[v.index] == "property"):
+                continue
             if not vname or v.index in method_selectors:
                 continue
             scope_vid = self._get_scope_parent(v.index)
@@ -4379,7 +4331,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     elem_write_seen = False
                     for j in range(i - 1, -1, -1):
                         cand = vids_sorted[j]
-                        if cand not in assign_lhs_vids:
+                        if cand not in assign_lhs_vids or not self._same_java_slot(cand, vid):
                             continue
                         if (vid_assign_op is not None and lhs_owner.get(cand) == vid_assign_op
                                 and not (self._language == "java" and self._vraw_type[cand] == "VariableDeclarator")):
@@ -4768,6 +4720,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     continue
                 for ident_vid in self._name_label_idx.get((pname, NodeLabel.IDENTIFIER.value), []):
                     # 跳过 parameter 自身
+                    if self._language == "java" and (self._vtype[ident_vid] == "property"
+                            or not self._same_java_slot(param_vids[0], ident_vid)):
+                        continue
                     if ident_vid in param_vids:
                         continue
                     # 跳过有 DFG 入边的（已有数据流来源）
@@ -5229,9 +5184,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
     # -- 辅助方法：边写入 -----------------------------------------------------
 
+    def _same_java_slot(self, src, tgt):
+        if self._language != "java":
+            return True
+        return self._java_slots.get(src) == self._java_slots.get(tgt) and (
+            self._java_fields.get(src) == self._java_fields.get(tgt))
+
     def _add_dfg_edge(self, src: int, tgt: int, dfg_type: str) -> None:
         """累积一条 dfg 边（set 自动去重）。"""
         if src == tgt:
+            return
+        if (self._language == "java" and dfg_type == DfgType.SAME.value
+                and self._vname[src] == self._vname[tgt] and not self._same_java_slot(src, tgt)):
             return
         edge = (src, tgt, dfg_type)
         if edge not in self._dfg_edges:

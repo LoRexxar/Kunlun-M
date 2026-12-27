@@ -126,6 +126,7 @@ class Normalizer:
         self._types = {}
         self._type_arguments = {}
         self._fields = {}
+        self._field_slots = {}
         self._interfaces = set()
         self._jump_scopes = []
         self._locals = {}
@@ -440,14 +441,18 @@ class Normalizer:
 
     def _emit_identifier(self, add_node, name: str, lineno: int,
                           id_type: IdentifierType) -> int:
+        binding = {}
+        if id_type == IdentifierType.VARIABLE:
+            if name in self._locals:
+                binding["java_local_slot"] = str(self._locals[name])
+            elif name in self._field_slots:
+                binding["java_field_slot"] = self._field_slots[name]
         return add_node({
             "label": NodeLabel.IDENTIFIER.value,
             "name": name,
             "lineno": lineno,
             "language": self.language,
-            "attrs": {"type": id_type.value,
-                      **({"java_local_slot": str(self._locals[name])}
-                         if id_type == IdentifierType.VARIABLE and name in self._locals else {})},
+            "attrs": {"type": id_type.value, **binding},
         })
 
     @staticmethod
@@ -627,14 +632,7 @@ class Normalizer:
         body = getattr(node, "body", []) or []
         ctx_stack.append((pos, NodeLabel.CLASS.value, name))
 
-        # 字段可在方法之后声明。以当前类为边界，和局部变量共用声明类型表示。
-        previous_fields = self._fields
-        self._fields = {
-            decl.name: (self._declared_type(self._type_text(field.type), decl),
-                        self._explicit_arguments(field.type))
-            for field in body if type(field).__name__ == "FieldDeclaration"
-            for decl in field.declarators
-        }
+        previous_fields, previous_slots = self._enter_fields(pos, body)
 
         # Annotations — must be after class push so annotation own edges
         # point to the class node (find_sinks a: prefix relies on this)
@@ -645,10 +643,24 @@ class Normalizer:
         for idx, child in enumerate(body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path,
                            idx)
-        self._fields = previous_fields
+        self._fields, self._field_slots = previous_fields, previous_slots
         ctx_stack.pop()
 
         return pos
+
+    def _enter_fields(self, pos, body):
+        # 字段可在方法之后声明。以当前类为边界，和局部变量共用声明类型表示。
+        previous_fields, previous_slots = self._fields, self._field_slots
+        self._fields = {
+            decl.name: (self._declared_type(self._type_text(field.type), decl),
+                        self._explicit_arguments(field.type))
+            for field in body if type(field).__name__ == "FieldDeclaration"
+            for decl in field.declarators
+        }
+
+        # 同一编译单元内用所属类节点与成员名标识字段，声明顺序不影响查找。
+        self._field_slots = {key: f"{pos}:{key}" for key in self._fields}
+        return previous_fields, previous_slots
 
     # ===================================================================
     # Function / Method / Constructor / Lambda
@@ -1649,6 +1661,8 @@ class Normalizer:
                 "type": call_type,
                 "raw_type": "MethodInvocation",
                 "java_receiver_field": field,
+                **({"java_receiver_field_slot": self._field_slots[field]}
+                   if not parent_field and field in self._field_slots else {}),
                 **({"java_receiver_slot": str(self._locals[qualifier])}
                    if isinstance(qualifier, str) and qualifier in self._locals else {}),
                 **({"java_super_field": True} if parent_field else {}),
@@ -1941,11 +1955,13 @@ class Normalizer:
                     "target": parent_pos,
                     "attrs": {"type": CrgType.EXTENDS.value},
                 })
+            previous = self._enter_fields(cls_pos, body)
             ctx_stack.append((cls_pos, NodeLabel.CLASS.value, anon_name))
             for idx, child in enumerate(body):
                 self._walk_node(child, add_node, add_edge, ctx_stack,
                                 file_path, idx)
             ctx_stack.pop()
+            self._fields, self._field_slots = previous
 
         return pos
 
@@ -2082,6 +2098,9 @@ class Normalizer:
                 "type": OperatorType.BINARY_OP.value,
                 "operator": ".",
                 "raw_type": "MemberReference",
+                **({"java_field_slot": self._field_slots[member]}
+                   if type(qualifier).__name__ == "This" and not qualifier.qualifier
+                   and member in self._field_slots else {}),
             },
         })
 
@@ -2419,6 +2438,7 @@ class Normalizer:
                 "java_owner": f"{self._package}.{owner}" if self._package else owner,
                 "java_package": self._package,
                 "java_access": access,
+                **({"java_field_slot": self._field_slots[decl_name]} if decl_name in self._field_slots else {}),
                 "java_field_args": json.dumps(self._explicit_arguments(node.type)),
                 "type": IdentifierType.FIELD.value,
                 "raw_type": "FieldDeclaration",

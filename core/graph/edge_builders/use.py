@@ -2019,8 +2019,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
         # 声明槽仅在本编译单元内唯一。赋值改变值来源，但不改变声明类型。
         self._java_var_types = {}
+        self._java_field_types = {}
         for i, declared in enumerate(self._vjava_type):
             if declared and declared != "var":
+                if self._vraw_type[i] == "FieldDeclaration":
+                    field = _vattr(graph.vs[i], "java_field_slot", "")
+                    if field:
+                        self._java_field_types[self._vfile_path[i], field] = declared
                 slot = _vattr(graph.vs[i], "java_local_slot", "")
                 if slot:
                     self._java_var_types[self._vfile_path[i], slot] = declared
@@ -2416,6 +2421,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 nodes = [i for i, r in children if r == role]
                 return argument_type(nodes[0], depth + 1) if len(nodes) == 1 else None
 
+            field = _vattr(graph.vs[v], "java_field_slot", "")
+            if field:
+                result = self._java_field_types.get((self._vfile_path[v], field))
+                if any(role == "operand" for _, role in children):
+                    return result[:-2] if result and result.endswith("[]") else None
+                return result
             if raw == "MethodInvocation":
                 callee = [i for i, role in children if role == "callee"]
                 if (callee and self._vname[callee[-1]] == "length"
