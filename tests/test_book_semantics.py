@@ -51,12 +51,43 @@ def children(g, v):
     return {e['role']: g.vs[e.target] for e in g.es.select(_source=v.index, label_eq='ast')}
 
 
+def _check_books_call(g, target):
+    call, = g.vs.select(label_eq='operator', name_eq='books')
+    caller, = g.vs.select(label_eq='function', name_eq='show')
+    assert call['type'] == 'call'
+    assert children(g, call)['arg']['name'] == '0'
+    arg = children(g, call)['arg']
+    functions = {v['name']: v for v in g.vs.select(label_eq='function') if v['name'] in ('books', 'other')}
+    assert 'books' in functions
+    wanted = [functions[target]] if target else []
+    assert [b for a, b in pairs(g, 'use') if a == call] == wanted
+    assert [b for a, b in pairs(g, 'cg') if a == caller] == wanted
+    params = []
+    for name, fn in functions.items():
+        param, = [b for a, b in pairs(g, 'own') if a == fn and b['label'] == 'parameter']
+        assert param['name'] == 'i'
+        if name == target:
+            params.append(param)
+    assert [b for a, b in pairs(g, 'dfg') if a == arg and b['label'] == 'parameter'] == params
+    returns = [a for a, b in pairs(g, 'dfg') if b == call and a != arg and a['label'] == 'const']
+    assert [v['name'] for v in returns] == ([repr('River' if target == 'books' else 'Field')] if target else [])
+
+
+@pytest.mark.parametrize('target', [None, 'books', 'other'])
+def test_b2_known_call(build, target):
+    source = 'def books(i): return "River"\ndef other(i): return "Field"\n'
+    if target:
+        source += f'def show(books): return books(0)\ndef pages(): return show({target})'
+    else:
+        source += 'def show(): return books(0)'
+    _check_books_call(build(py=source), target or 'books')
+
+
 @pytest.mark.parametrize('expr', ['books[0]', 'books[:1]', 'books(0)'])
 def test_b2_index(build, expr):
     g = build(py='def books(i): return "River"\ndef show(books): return ' + expr)
     if expr == 'books(0)':
-        assert [(a['name'], b['name']) for a, b in pairs(g, 'use')] == [('books', 'books')]
-        assert any(a['name'] == "'River'" and b['name'] == 'books' for a, b in pairs(g, 'dfg'))
+        _check_books_call(g, None)
         return
     assert not pairs(g, 'use')
     assert not any(a['name'] == 'show' for a, b in pairs(g, 'cg'))
