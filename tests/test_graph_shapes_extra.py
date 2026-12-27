@@ -132,3 +132,24 @@ def test_P1_nested(tmp_path,subject,pattern,value):
     guard=child(g,g.vs.select(raw_type_eq='match_case')[0],'guard')
     for read in (guard,child(g,g.vs.select(label_eq='return')[0],'value')):
         assert [e.source for e in g.es.select(_target=read.index) if e['label']=='dfg']==[child(g,write,'lhs').index]
+
+
+def test_J2_scope(tmp_path):
+    g=java(tmp_path,'for(int i=0;i<1;i++){}\njava.util.function.IntSupplier f=()->i;\nreturn f.getAsInt();\n}\nint i=3;\nint other(){return i;')
+    fn,=g.vs.select(name_eq='<lambda>')
+    assert not [v for v in targets(g,fn,'use') if v['raw_type']=='VariableDeclarator']
+
+
+def test_J3_index(tmp_path):
+    g=java(tmp_path,'int[] books={3}; books[next()] += 1;\nreturn books[0];\n}\nint next(){return 0;')
+    a,=g.vs.select(raw_type_eq='Assignment')
+    assert a['operator']=='+='
+    call,=g.vs.select(raw_type_eq='MethodInvocation')
+    assert child(g,child(g,a,'lhs'),'operand')==call
+
+
+def test_J4_void(tmp_path):
+    g=java(tmp_path,'java.util.function.IntConsumer f=x -> System.out.println(x);\nreturn 1;')
+    fn,=g.vs.select(name_eq='<lambda>')
+    assert child(g,fn,'expression_body')['raw_type']=='MethodInvocation'
+    assert not [v for v in targets(g,fn,'own') if v['label']=='return']
