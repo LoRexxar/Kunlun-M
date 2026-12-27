@@ -2103,3 +2103,24 @@ def test_R48Extra_receiver(tmp_path):
 def test_R48Extra_else_if(tmp_path,kind):
     assert _r48_reads(tmp_path, kind, 'if c: x=22\nelif d: x=33\nelse: x=44',
                       'if(c)x=22;else if(d)x=33;else x=44;')[1] == [22,33,44]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('later', [True,False])
+@pytest.mark.parametrize('cond,jcond,expected', [
+    ('c and d and (x:=22)>0','c && d && (x=22)>0', [[22],[11]]),
+    ('not (c or (x:=22)<0)','!(c || (x=22)<0)', [[22],[11]]),
+    ('(x:=22)>0 and c','(x=22)>0 && c', [[22],[22]]),
+])
+def test_R49Short(tmp_path,kind,later,cond,jcond,expected):
+    py = f'if {cond}:\n    mark=x\nelse:\n    mark=x'
+    j = 'int mark;if('+jcond+'){mark=x;}else{mark=x;}'
+    marks, end = _r48_reads(tmp_path,kind,py,j,tail=later)
+    assert marks == expected
+    if later:
+        assert end == sorted(set(sum(expected, [])))
+
+
+@pytest.mark.parametrize('op', ['&','|'])
+def test_R49Short_eager(tmp_path,op):
+    assert _r48_reads(tmp_path,'local','',f'if(c {op} (x=22)>0){{}}')[1] == [22]
