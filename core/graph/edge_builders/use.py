@@ -334,7 +334,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         use_edges: list[tuple[int, int]] = []
         use_attrs: list[dict] = []
 
-        for v in graph.vs:
+        operators = self._java_call_order(graph) if language == "java" else graph.vs
+        for v in operators:
             vid = v.index
             if self._vlabel[vid] != NodeLabel.OPERATOR.value:
                 continue
@@ -391,6 +392,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
             if language == "java":
                 resolved_type = _vattr(v, "java_receiver_type", "") or resolved_type
+                slot = _vattr(v, "java_receiver_slot", "")
+                if slot:
+                    resolved_type = self._java_var_types.get((self._vfile_path[vid], slot))
+                    if not resolved_type:
+                        continue
+                    v["java_receiver_type"] = resolved_type
                 caller = self._java_type_key(self._enclosing_class_name_ast(graph, vid), vid)
                 field = _vattr(v, "java_receiver_field", "")
                 if caller and field:
@@ -2006,10 +2013,47 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         cached[fn_vid] = ""
         return ""
 
+    def _java_call_order(self, graph):
+        """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
+        self._java_var_types = {}
+        seen = set()
+        for root, kind in enumerate(self._vtype):
+            if kind not in _CALL_TYPES or root in seen:
+                continue
+            stack = [(root, False)]
+            while stack:
+                node, ready = stack.pop()
+                if ready:
+                    yield graph.vs[node]
+                elif node not in seen:
+                    seen.add(node)
+                    if self._vtype[node] in _CALL_TYPES:
+                        stack.append((node, True))
+                    stack.extend((child, False) for child, _ in reversed(self._ast_src_from.get(node, ())))
+
     def _java_select(self, graph, call, choices):
-        if choices and len(choices) == 1 and choices[0] not in self._java_bounds and choices[0] not in self._java_varargs:
-            return choices[0]
-        return self._java_exact_overload(graph, call, choices) if choices else None
+        if not choices:
+            return None
+        if len(choices) == 1 and choices[0] not in self._java_bounds and choices[0] not in self._java_varargs:
+            selected = choices[0]
+        else:
+            selected = self._java_exact_overload(graph, call, choices)
+        if selected is None:
+            return None
+        text = self._vreturn_type[selected]
+        owner = self._java_classes.get(self._java_owners.get(selected))
+        base = text.split("[", 1)[0]
+        if (text and text != "void" and base not in self._java_bounds.get(selected, {})
+                and base not in self._java_bounds.get(owner, {})):
+            result = self._java_type_key(text, selected)
+            if result:
+                self._vjava_type[call] = graph.vs[call]["java_type"] = result
+                for var, role in self._ast_to.get(call, ()):
+                    slot = _vattr(graph.vs[var], "java_var_slot", "")
+                    if role == "value" and slot:
+                        self._vjava_type[var] = graph.vs[var]["java_type"] = result
+                        self._java_var_types[self._vfile_path[var], slot] = result
+        return selected
 
     @staticmethod
     def _java_add_dimensions(value, suffix):
@@ -2311,7 +2355,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             elif not visible:
                 return None
         if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
-                    "Character", "Byte", "Short", "CharSequence", "Cloneable"}:
+                    "Character", "Byte", "Short", "CharSequence", "Cloneable", "Comparable"}:
             visible.add("java.lang")
         if visible:
             return next(iter(visible)) + "." + text if len(visible) == 1 else None
@@ -2325,8 +2369,35 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         def parameters(fn):
             return self._fn_params.get(fn, ())
 
-        def argument_type(v):
+        def argument_type(v, depth=0):
+            if depth > 64:
+                return None
             name = self._vname[v]
+            raw = self._vraw_type[v]
+            children = self._ast_src_from.get(v, ())
+
+            def part(role):
+                nodes = [i for i, r in children if r == role]
+                return argument_type(nodes[0], depth + 1) if len(nodes) == 1 else None
+
+            if raw == "MethodInvocation":
+                return self._vjava_type[v] or None
+            if raw == "TernaryExpression":
+                left, right = part("iftrue"), part("iffalse")
+                return left if left and left == right else None
+            if raw == "BinaryOperation" and name in ("+", "-", "*", "/", "%"):
+                left, right = part("left"), part("right")
+                pair = [unbox.get(self._java_type_key(x, call), x) for x in (left, right)]
+                if all(x in numeric or x == "char" for x in pair):
+                    return next((x for x in ("double", "float", "long") if x in pair), "int")
+                return None
+            if raw == "ArraySelector":
+                base = part("base")
+                return base[:-2] if base and base.endswith("[]") else None
+            if raw == "MemberReference" and any(
+                    role == "right" and self._vname[i] == "length" for i, role in children):
+                base = part("base")
+                return "int" if base and base.endswith("[]") else None
             if self._vtype[v] == OperatorType.UNARY_OP.value:
                 if self._vjava_type[v]:
                     return self._vjava_type[v]
@@ -2334,7 +2405,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     return None
                 operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
                 if len(operand) == 1:
-                    base = argument_type(operand[0])
+                    base = argument_type(operand[0], depth + 1)
                     primitive = unbox.get(self._java_type_key(base, call), base)
                     if primitive in ('byte', 'short', 'char'):
                         return 'int'
@@ -2343,14 +2414,20 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return 'null'
             if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
                 return self._vjava_type[v] or None
-            if self._vlabel[v] == 'identifier' and not self._ast_src_from.get(v):
+            if self._vlabel[v] == 'identifier' and (not children or
+                    (len(children) == 1 and children[0][1] == "operand")):
                 types = {self._vjava_type[s] for s in self._dfg_to.get(v, ())
                          if self._vjava_type[s]}
                 fn = self._enclosing_function(graph, call)
                 if fn is not None:
                     types.update(self._vjava_type[p] for p in parameters(fn) if self._vname[p] == name)
                 if len(types) == 1:
-                    return types.pop()
+                    result = types.pop()
+                    if result == "var":
+                        return None
+                    if children:
+                        return result[:-2] if result.endswith("[]") else None
+                    return result
             return None
 
         caller = self._java_type_key(self._enclosing_class_name_ast(graph, call), call)
@@ -2360,10 +2437,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         wrappers = {k: "java.lang." + v for k, v in boxed.items()}
         unbox = {v: k for k, v in wrappers.items()}
+        numeric = ("byte", "short", "int", "long", "float", "double")
         args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
         if not all(args):
             return None
-        numeric = ("byte", "short", "int", "long", "float", "double")
 
         def strict(src, dst):
             if not src or not dst:
@@ -2388,6 +2465,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return strict(src[:-2], dst[:-2])
             if dst == "java.io.Serializable" and (
                     src in unbox or src in ("java.lang.String", "java.lang.Number")):
+                return True
+            if dst == "java.lang.Comparable" and (src == "java.lang.String" or src in unbox):
                 return True
             if src == "java.lang.String" and dst == "java.lang.CharSequence":
                 return True
@@ -2433,7 +2512,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             inferred = {}
             uncertain = False
             types = []
-            for arg, formal in zip(args, params):
+            for index, (arg, formal) in enumerate(zip(args, params)):
                 actual = self._java_type_key(arg, call)
                 if actual is None:
                     return None
@@ -2449,6 +2528,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     target = actual
                 else:
                     target = resolve(formal)
+                    if target == "java.lang.Comparable" and _vattr(
+                            graph.vs[parameters(fn)[min(index, len(parameters(fn)) - 1)]], "java_constrained", False):
+                        target = None
                     if target is None:
                         uncertain = True
                         types.append(None)

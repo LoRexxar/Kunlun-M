@@ -165,8 +165,8 @@ class Normalizer:
         if not (scoped or label or boundary):
             return self._walk_expression(*args)
         if scoped:
-            saved = self._locals, getattr(self, "_local_var_types", {})
-            self._locals, self._local_var_types = map(dict, saved)
+            saved = self._locals
+            self._locals = saved.copy()
         pending = []
         self._jump_scopes.append((label, loop, kind, pending))
         try:
@@ -174,7 +174,7 @@ class Normalizer:
         finally:
             self._jump_scopes.pop()
             if scoped:
-                self._locals, self._local_var_types = saved
+                self._locals = saved
         if pos is not None:
             if label:
                 self._statement_labels[pos] = label
@@ -740,14 +740,13 @@ class Normalizer:
         # so annotation own edges point to the function node
         ctx_stack.append((pos, NodeLabel.FUNCTION.value, name))
         # Reset per-function local variable type tracking (for var inference)
-        previous = self._locals, self._capture, getattr(self, "_local_var_types", {})
+        previous = self._locals, self._capture
         self._locals = {}
         self._capture = None
         if node_type == "LambdaExpression":
             visible = dict(previous[1][1]) if previous[1] else {}
             visible.update(previous[0])
             self._capture = pos, visible, set()
-        self._local_var_types: dict[str, str] = {}
 
         # Annotations
         annotations = getattr(node, "annotations", []) or []
@@ -790,7 +789,7 @@ class Normalizer:
                 self._walk_node(body, add_node, add_edge, ctx_stack,
                                file_path, len(params))
 
-        self._locals, self._capture, self._local_var_types = previous
+        self._locals, self._capture = previous
         ctx_stack.pop()
         return pos
 
@@ -844,6 +843,11 @@ class Normalizer:
         if getattr(param_node, "varargs", False):
             type_text += "[]"
 
+        ref = ptype
+        while getattr(ref, "sub_type", None):
+            ref = ref.sub_type
+        type_args = getattr(ref, "arguments", None) or ()
+        constrained = any(arg.type or arg.pattern_type not in (None, "?") for arg in type_args)
         # Collect parameter-level annotations (e.g. @RequestParam)
         param_annotations = getattr(param_node, "annotations", []) or []
 
@@ -855,6 +859,7 @@ class Normalizer:
             "attrs": {
                 "type": IdentifierType.VARIABLE.value,
                 "java_type": type_text,
+                **({"java_constrained": True} if constrained else {}),
                 "file_path": file_path,
             },
         })
@@ -1636,6 +1641,8 @@ class Normalizer:
                 "type": call_type,
                 "raw_type": "MethodInvocation",
                 "java_receiver_field": field,
+                **({"java_receiver_slot": str(self._locals[qualifier])}
+                   if receiver == "var" and isinstance(qualifier, str) and qualifier in self._locals else {}),
                 **({"java_super_field": True} if parent_field else {}),
                 "java_receiver_args": json.dumps(args),
                 "java_receiver_type": receiver,
@@ -2310,35 +2317,14 @@ class Normalizer:
     # ===================================================================
 
     def _infer_var_type_from_init(self, initializer) -> str:
-        """Infer actual type for a Java 10+ ``var`` declaration from its
-        initializer expression.
-
-        Handles:
-        - ``var x = SomeClass.staticMethod()`` → ``SomeClass``
-        - ``var x = new SomeClass()`` → ``SomeClass``
-        - ``var x = (SomeType) expr`` → ``SomeType``
-        - ``var x = y.method()`` where *y* is a previously inferred ``var``
-          → look up *y*'s resolved type from ``self._local_var_types``
-        """
+        """只推断语法已明确的类型。调用结果留待选择声明后解析。"""
         init_type = type(initializer).__name__
-
-        if init_type == "MethodInvocation":
-            qualifier = getattr(initializer, "qualifier", None)
-            # Case 1: Static/qualified call — qualifier is a class name
-            if isinstance(qualifier, str) and qualifier and qualifier[0:1].isupper():
-                return qualifier
-            # Case 2: Instance call — qualifier is a local var (possibly another var)
-            if isinstance(qualifier, str) and qualifier:
-                resolved = getattr(self, "_local_var_types", {}).get(qualifier, "")
-                if resolved:
-                    return resolved
-
-        elif init_type == "ClassCreator":
+        if init_type == "ClassCreator":
             tname = self._type_text(getattr(initializer, "type", None))
             if tname and tname[0:1].isupper():
                 return tname
 
-        elif init_type == "CastExpression":
+        elif init_type in ("Cast", "CastExpression"):
             tname = self._type_text(getattr(initializer, "type", None))
             if tname:
                 return tname
@@ -2383,7 +2369,6 @@ class Normalizer:
                 inferred = self._infer_var_type_from_init(initializer)
                 if inferred:
                     effective_type = inferred
-                    self._local_var_types[decl_name] = inferred
             if effective_type:
                 id_attrs["java_type"] = effective_type
 
@@ -2395,6 +2380,8 @@ class Normalizer:
                 "attrs": id_attrs,
             })
 
+            if effective_type == "var":
+                id_attrs["java_var_slot"] = str(id_pos)
             self._locals[decl_name] = id_pos
             self._type_arguments[id_pos] = self._explicit_arguments(getattr(node, "type", None))
             # assign → identifier (LHS) — DFG builder 需要 LHS/RHS 才能串联

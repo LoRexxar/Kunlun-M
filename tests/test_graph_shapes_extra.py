@@ -1689,3 +1689,17 @@ def test_R44J_types(tmp_path, decl, arg, formal):
     params = [p for m in methods for p in targets(g,m,"own") if p["label"]=="parameter"]
     assert [p for p in targets(g,child(g,call,"arg"),"dfg") if p in params] == (
         [params[types.index(formal)]] if want else [])
+
+
+def test_R44J_var_receiver(tmp_path):
+    code = """class Shelf {
+        static Page title(){return new Page();}
+        int size(){return 1;}
+    }
+    class Page {int size(){return 2;}}
+    class Book {int pages(){var x=Shelf.title();return x.size();}}"""
+    g = build(tmp_path, "java", "java", code)
+    var, = g.vs.select(raw_type_eq="VariableDeclarator")
+    call, = g.vs.select(raw_type_eq="MethodInvocation",name_eq="x.size")
+    assert var["java_type"] == "Page"
+    assert [m["fullname"] for m in targets(g,call,"use")] == ["Page.size"]
