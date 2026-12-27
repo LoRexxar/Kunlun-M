@@ -2394,3 +2394,22 @@ def test_R53Rewrite_unknown(tmp_path):
 def test_R53Rewrite_scope(tmp_path):
     code = 'int mark;{boolean ok=c && (x=24)>0;} {boolean ok=d;if(ok){mark=x;}else{mark=x;}}'
     assert _r48_reads(tmp_path, 'local', '', code)[0] == [[11,24],[11,24]]
+
+
+@pytest.mark.parametrize('receiver,static', [
+    ('arg.', False), ('this.item.', True), ('item.', False), ('', False), ('', True),
+])
+def test_R53Kind(tmp_path, receiver, static):
+    code = ('class Page {Page item; ' + ('static ' if static else '') +
+            'int get(int n){return n;} int run(Page arg){return '+receiver+'get(7);}}')
+    g = build(tmp_path, 'java', 'java', code)
+    call, = g.vs.select(raw_type_eq='MethodInvocation')
+    fn, = g.vs.select(name_eq='get', raw_type_eq='MethodDeclaration')
+    caller, = g.vs.select(name_eq='run', raw_type_eq='MethodDeclaration')
+    kind = 'static' if static else 'method'
+    for src, label in [(call, 'use'), (caller, 'cg')]:
+        edge, = g.es.select(_source=src.index, _target=fn.index, label_eq=label)
+        assert edge['call_type'] == kind
+    assert call['type'] == kind+'_call'
+    param, = g.vs.select(name_eq='n', label_eq='parameter')
+    assert len(g.es.select(_source=child(g, call, 'arg').index, _target=param.index, label_eq='dfg')) == 1
