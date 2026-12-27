@@ -1986,13 +1986,15 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         def argument_type(v):
             name = self._vname[v]
             if self._vtype[v] == OperatorType.UNARY_OP.value and name in ('+', '-', '~'):
+                if self._vjava_type[v]:
+                    return self._vjava_type[v]
                 operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
                 if len(operand) == 1:
                     base = argument_type(operand[0])
-                    if base in ('byte', 'short', 'char', 'Byte', 'Short', 'Character',
-                                'java.lang.Byte', 'java.lang.Short', 'java.lang.Character'):
+                    primitive = unbox.get(self._java_type_key(base), base)
+                    if primitive in ('byte', 'short', 'char'):
                         return 'int'
-                    return base
+                    return primitive if primitive in ('int', 'long', 'float', 'double') else None
             if self._vlabel[v] == 'const' and name == 'null':
                 return 'null'
             if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
@@ -2007,9 +2009,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     return types.pop()
             return None
 
-        args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
-        if not all(args):
-            return None
         caller = self._enclosing_class_name_ast(graph, call)
         boxed = {"int": "Integer", "long": "Long", "float": "Float", "double": "Double",
                  "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
@@ -2017,6 +2016,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         wrappers = {k: "java.lang." + v for k, v in boxed.items()}
         unbox = {v: k for k, v in wrappers.items()}
+        args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
+        if not all(args):
+            return None
         numeric = ("byte", "short", "int", "long", "float", "double")
 
         def strict(src, dst):

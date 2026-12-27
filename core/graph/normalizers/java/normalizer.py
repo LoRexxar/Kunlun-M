@@ -113,11 +113,14 @@ class Normalizer:
         def _add_node(nd: dict[str, Any]) -> int:
             pos = len(nodes)
             nodes.append(nd)
+            if nd.get("attrs", {}).get("java_type"):
+                self._types[pos] = nd["attrs"]["java_type"]
             return pos
 
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        self._types = {}
         self._jump_scopes = []
         self._locals = {}
         self._capture = None
@@ -198,15 +201,25 @@ class Normalizer:
                 receiver = receiver.qualifier
                 receiver.prefix_operators = []
             operand = self._walk_node(bare, add_node, add_edge, ctx_stack, file_path, depth)
+            inferred = self._types.get(operand, "")
+            if node_type == "MemberReference" and not bare.qualifier and not bare.selectors:
+                inferred = self._types.get(self._locals.get(bare.member), "")
             operations = [(op, "old") for op in postfix or ()]
             operations.extend((op, "new") for op in reversed(prefix or ()))
             for op, version in operations:
                 update = op in ("++", "--")
+                if op in ("+", "-", "~"):
+                    if inferred in ("byte", "short", "char"):
+                        inferred = "int"
+                    elif inferred not in ("int", "long", "float", "double"):
+                        inferred = ""
+                elif op == "!":
+                    inferred = "boolean"
                 pos = add_node({
                     "label": NodeLabel.OPERATOR.value, "name": op,
                     "lineno": self._loc(ast_node)[0], "language": self.language,
                     "attrs": {"type": (OperatorType.AUG_ASSIGN if update else OperatorType.UNARY_OP).value,
-                              "operator": op, "raw_type": node_type,
+                              "operator": op, "raw_type": node_type, "java_type": inferred,
                               **({"result_version": version} if update else {})},
                 })
                 self._own_edge(add_edge, ctx_stack, pos, depth)
@@ -1015,11 +1028,8 @@ class Normalizer:
             "name": cond_text or "<ternary>",
             "lineno": lineno,
             "language": self.language,
-            "attrs": {
-                "type": BranchType.TERNARY.value,
-                "condition": cond_text,
-                "raw_type": "TernaryExpression",
-            },
+            "attrs": (attrs := {"type": BranchType.TERNARY.value, "condition": cond_text,
+                                "raw_type": "TernaryExpression"}),
         })
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
@@ -1030,6 +1040,7 @@ class Normalizer:
             if cond_pos is not None:
                 self._ast_edge(add_edge, pos, cond_pos, AstRole.CONDITION.value)
 
+        true_pos = false_pos = None
         if if_true is not None:
             true_pos = self._walk_node(if_true, add_node, add_edge,
                                          ctx_stack, file_path, 0)
@@ -1042,6 +1053,10 @@ class Normalizer:
             if false_pos is not None:
                 self._ast_edge(add_edge, pos, false_pos, AstRole.IFFALSE.value)
 
+        left = self._types.get(true_pos)
+        if left and left == self._types.get(false_pos):
+            self._types[pos] = left
+            attrs["java_type"] = left
         return pos
 
     # ===================================================================
