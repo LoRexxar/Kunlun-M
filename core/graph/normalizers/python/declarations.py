@@ -247,8 +247,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     replay_calls = {}
 
     def observe_alias(node, callee, replay):
-        # ????????????????????????????
-        # ????????????????????
+        # 回调实参仅在调用帧中可知。单独分析函数体时缺失的参数
+        # 不应覆盖实际调用时已经确定的绑定。
         records = replay_calls if replay else alias_calls
         values = callee if isinstance(callee, frozenset) else (callee,)
         known = records.setdefault(node, set())
