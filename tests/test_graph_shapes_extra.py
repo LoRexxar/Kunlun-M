@@ -2464,3 +2464,11 @@ def test_R54Reuse(tmp_path, negate):
     body = ('ok=(x:=24) if c else None\nif '+condition+': x=37\n'
             'if ok is not None:\n    mark=x\nelse:\n    mark=x')
     assert _r48_reads(tmp_path, 'python', body, '')[0] == ([[24],[37]] if negate else [[37],[11]])
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('pred,jpred', [('ok','ok'), ('True == ok','true == ok')])
+def test_R55Shared(tmp_path, kind, pred, jpred):
+    py = f'ok == ((x:=37)>0 if {pred} else (d is True))'
+    java = f'ok == ({jpred} ? (x=37)>0 : d)'
+    assert _paired_condition(tmp_path, kind, py, java) == [[11,37],[11]]
