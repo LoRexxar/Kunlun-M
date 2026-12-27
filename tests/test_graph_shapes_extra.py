@@ -568,3 +568,9 @@ def test_R18_limit(tmp_path):
         ' interface T21 extends Page {} class Leaf implements T0 {} class Book {'
         'int pick(Page x){return 3;} int pick(Object x){return 8;} int pages(Leaf x){return pick(x);}}'],False)
     _check_book_call(g,None)
+
+
+def test_R17_construct_receiver(tmp_path):
+    g = _book_packages(tmp_path, ['package desk; class Leaf {} class Book {'
+        'private int pick(Leaf x){return 3;} int pages(){Leaf x=new Leaf();return pick(x);}}'],False)
+    _check_book_call(g,'int pick(Leaf x)')
