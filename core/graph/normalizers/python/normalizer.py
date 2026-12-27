@@ -3278,7 +3278,10 @@ class _ExceptionFlow:
     def handlers(self, node, kind, state):
         if isinstance(kind, frozenset) and not isinstance(node, ast.Try):
             return self.group_handlers(node, kind, state)
-        raised = builtins.ExceptionGroup if isinstance(kind, frozenset) else kind
+        raised = kind
+        if isinstance(kind, frozenset):
+            raised = (builtins.ExceptionGroup if all(issubclass(member, Exception) for member in kind)
+                      else builtins.BaseExceptionGroup)
         result = {}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
