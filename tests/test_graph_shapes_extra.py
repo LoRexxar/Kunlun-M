@@ -388,3 +388,89 @@ def test_R15(tmp_path,star,first,second,line,flags):
 def test_R15_shadow(tmp_path,name):
     src=f'def pages({name}):\n    a=8\n    try:\n        try: raise ValueError()\n        except* {name}: a=1\n    except TypeError: a=2\n    return a'
     _check_exit_lines(tmp_path,src,[5,6])
+
+
+def _book_packages(tmp_path, units, reverse):
+    from core.graph import graph_pipeline
+    paths = []
+    for i, source in enumerate(units):
+        name = source.split('public class ')[1].split()[0] if 'public class ' in source else 'Book'
+        path = tmp_path / str(i) / (name + '.java')
+        path.parent.mkdir()
+        path.write_text(source, encoding='utf8')
+        paths.append(str(path))
+    if reverse:
+        paths.reverse()
+    graph = graph_pipeline.build_ast_graph(files=[('.java', {'list': paths})],
+                                            language=['java'], target_directory=str(tmp_path))
+    assert not graph_pipeline.graph_build_issue(graph)
+    return graph
+
+
+def _assert_page_target(graph, pages, signature, package):
+    target, = targets(graph, pages, 'cg')
+    assert target['signature'] == signature
+    assert any(v['java_package'] == package and target in targets(graph, v, 'own')
+               for v in graph.vs.select(label_eq='class'))
+    call, = [v for v in graph.vs.select(name_eq='.pick') if v['file_path'] == pages['file_path']]
+    assert targets(graph, call, 'use') == [target]
+    param, = [v for v in targets(graph, target, 'own') if v['label'] == 'parameter']
+    assert [v for v in targets(graph, child(graph, call, 'arg'), 'dfg') if v['label'] == 'parameter'] == [param]
+
+
+@pytest.mark.parametrize('package', ['', 'library'])
+@pytest.mark.parametrize('decl,expected', [
+    ('interface Page {} class Leaf implements Page {}', 'Page'),
+    ('class Page {} class Leaf extends Page {}', 'Page'),
+    ('interface Page {} class Node implements Page {} class Leaf extends Node {}', 'Page'),
+    ('class Page {} class Leaf {}', 'Object'), ('class Page {}', 'Page')])
+def test_R16_local(tmp_path, package, decl, expected):
+    head = f'package {package};' if package else ''
+    typ = 'Leaf' if 'Leaf' in decl else 'Page'
+    graph = _book_packages(tmp_path, [head + decl + ' class Book {int pick(Page x){return 3;} '
+                           'int pick(Object x){return 8;} int pages(' + typ + ' a){return pick(a);}}'], False)
+    _assert_page_target(graph, graph.vs.select(name_eq='pages')[0], f'int pick({expected} x)', package)
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+@pytest.mark.parametrize('derived', ['library', 'library.sub'])
+def test_R16_packages(tmp_path, reverse, derived):
+    units = []
+    for pkg in ('library', 'library.sub'):
+        ext = ' extends Page' if pkg == derived else ''
+        units.append(f'package {pkg}; class Page {{}} class Leaf{ext} {{}} class Book {{'
+                     'int pick(Page[] x){return 3;} int pick(Object x){return 8;} '
+                     'int pages(Leaf[] a){return pick(a);}}')
+    g = _book_packages(tmp_path, units, reverse)
+    assert len(g.vs.select(name_eq='pages')) == 2
+    for pages in g.vs.select(name_eq='pages'):
+        pkg, = [v['java_package'] for v in g.vs.select(label_eq='class') if pages in targets(g, v, 'own')]
+        _assert_page_target(g, pages, 'int pick(Page[] x)' if pkg == derived else 'int pick(Object x)', pkg)
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+@pytest.mark.parametrize('base', ['import paper.Page; public class Leaf extends Page {}',
+                                  'public class Leaf extends paper.Page {}'])
+def test_R16_import(tmp_path, reverse, base):
+    g = _book_packages(tmp_path, [
+        'package paper; public class Page {}',
+        'package paper.sub; ' + base,
+        'package library; import paper.sub.Leaf; class Page {} class Book {'
+        'int pick(paper.Page x){return 3;} int pick(Object x){return 8;} '
+        'int pages(Leaf a){return pick(a);}}'], reverse)
+    _assert_page_target(g, g.vs.select(name_eq='pages')[0], 'int pick(paper.Page x)', 'library')
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+@pytest.mark.parametrize('override', [True, False])
+def test_R16_inherited(tmp_path, reverse, override):
+    method = 'public int pick(paper.Page x){return 5;}' if override else ''
+    g = _book_packages(tmp_path, [
+        'package paper; public class Page {}',
+        'package stacks; import paper.Page; public class Shelf {public int pick(Page x){return 3;}}',
+        'package library; import stacks.Shelf; class Leaf extends paper.Page {} '
+        'class Book extends Shelf {' + method + ' int pick(Object x){return 8;} '
+        'int pages(Leaf a){return pick(a);}}'], reverse)
+    _assert_page_target(g, g.vs.select(name_eq='pages')[0],
+                        'int pick(paper.Page x)' if override else 'int pick(Page x)',
+                        'library' if override else 'stacks')
