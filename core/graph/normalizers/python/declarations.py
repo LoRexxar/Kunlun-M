@@ -862,12 +862,32 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 self.collect([local], optional=not certain)
             self.invalidate(set(_Writes([node]).counts))
 
-        def iter_kinds(self, expr):
-            if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-                return {self.kind(item) for item in expr.elts}
-            return set()
+        def visit_Set(self, node):
+            # 和列表、元组一样保存每项求值当时的身份，不把集合当有序位置参数。
+            self.results[node] = ('set', tuple(self.positional_values(node.elts)))
 
-        def backedge(self, expressions, *, iteration=None):
+        def iter_kinds(self, expr):
+            if not isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+                return set()
+            if any(isinstance(item, ast.Starred) for item in expr.elts):
+                return set()
+            return set(self.results[expr][1])
+
+        def bind_iteration(self, target, kinds):
+            # 只在循环体帧中合并可能到达同一调用点的声明，不把它当作循环终值。
+            if not isinstance(target, ast.Name) or not kinds:
+                return False
+            value = merge(kinds)
+            if len(kinds) > 1:
+                options = value if isinstance(value, frozenset) else (value,)
+                if not all(isinstance(v, Function) or
+                           (isinstance(v, tuple) and v[0] == 'bound' and isinstance(v[1], Function))
+                           for v in options):
+                    return False
+            self.names[target.id] = value
+            return True
+
+        def backedge(self, expressions, *, iteration=None, loop_target=None):
             # 下一轮可见前一轮任一调用的写回。只撤销可能变化的名字，
             # 每轮目标和显式赋值随后仍按执行顺序建立自己的身份。
             writes = _Writes(expressions)
@@ -877,6 +897,10 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
             preview.previewing = preview.replaying = True
             preview.deferred = []
             preview.exits, preview.returned = [], []
+            if loop_target is not None:
+                target, kinds = loop_target
+                if not preview.bind_iteration(target, kinds):
+                    preview.names.pop(target.id, None)
             if iteration is None:
                 preview.body(expressions)
             else:
@@ -901,9 +925,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 if gen is not node.generators[0]:
                     self.visit(gen.iter)
                     kinds = self.iter_kinds(gen.iter)
-                if isinstance(gen.target, ast.Name) and len(kinds) == 1 and not gen.is_async:
-                    self.names[gen.target.id] = next(iter(kinds))
-                else:
+                if gen.is_async or not self.bind_iteration(gen.target, kinds):
                     self.visit(gen.target)
                 for cond in gen.ifs:
                     self.visit(cond)
@@ -1140,7 +1162,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                                 return False
                             continue
                         kinds = self.iter_kinds(stmt.iter)
-                        self.backedge(stmt.body)
+                        binding = ((stmt.target, kinds) if isinstance(stmt, ast.For)
+                                   and isinstance(stmt.target, ast.Name) else None)
+                        self.backedge(stmt.body, loop_target=binding)
                     elif isinstance(stmt, ast.While):
                         if self.kind(stmt.test) == ('truth', False):
                             if not self.body(stmt.orelse):
@@ -1164,9 +1188,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                     for arm in arms:
                         if arm:
                             child = self.fork()
-                            if (isinstance(stmt, ast.For) and arm is stmt.body
-                                    and isinstance(stmt.target, ast.Name) and len(kinds) == 1):
-                                child.names[stmt.target.id] = next(iter(kinds))
+                            if isinstance(stmt, ast.For) and arm is stmt.body:
+                                child.bind_iteration(stmt.target, kinds)
                             child.body(arm)
                             self.invalidate(child.invalidated)
                             self.collect([child], optional=True)

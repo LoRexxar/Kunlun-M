@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 25,
     "javascript": 1,
     "typescript": 1,
-    "python": 54,  # 迭代回调按绑定顺序解析，隔离回边预演
+    "python": 55,  # 有限迭代源保留多个已证实的回调声明
     "go": 2,
     "c": 2,
     "cpp": 2,
