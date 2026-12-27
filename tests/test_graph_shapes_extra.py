@@ -1857,7 +1857,8 @@ def _r47_pick(tmp_path, field, body, want):
     code = ("class Line {long length(){return 0L;}} class Other {int f=9; int get(){return f;}}"
             "class Book {int pick(int a){return 1;} int pick(long b){return 2;}"
             "int pages(){" + body + "}" + field + "}")
-    g, call, _ = _expanded_pick(tmp_path, code)
+    g = build(tmp_path, "java", "java", code)
+    call, = [v for v in g.vs.select(raw_type_eq="MethodInvocation") if v["name"].split(".")[-1] == "pick"]
     methods = list(g.vs.select(raw_type_eq="MethodDeclaration", name_eq="pick"))
     assert targets(g, call, "use") == [methods[want]]
     assert [x for x in targets(g, g.vs.find(name="pages"), "cg") if x in methods] == [methods[want]]
