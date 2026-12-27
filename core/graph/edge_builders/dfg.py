@@ -4205,7 +4205,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 key = slots.get(target)
                 if state is not None and key in active and target in definitions:
                     state.forget(key)
-                    state[key] = frozenset((target,))
+                    # 比较右侧本次产生的写点不受左出口的旧定义限制。
+                    source = (rhs_depth, target) if rhs_depth else target
+                    state[key] = frozenset((source,))
 
             def bind_result(target, outcomes):
                 key = slots.get(target)
@@ -4251,8 +4253,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     slot_types[key] = _vattr(self.graph.vs[entries[key[1]]], "java_type", "")
             # 按值合并定义。未知操作数只记录真值，不能据此推断它等于布尔常量。
             python = self._language == "python"
-            incoming = object()
-            frames = []
+            rhs_depth = 0
 
             def put(out, value, env):
                 if env is not None:
@@ -4267,12 +4268,24 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 return tuple(merge(*(s for (_, v), s in outcomes.items() if bool(v) == truth))
                              for truth in (True, False))
 
-            def resolve(sources, key):
-                for entry in reversed(frames):
-                    if incoming not in sources:
-                        break
-                    sources = (sources - {incoming}) | entry[key]
-                return sources
+            def project_rhs(before, after):
+                # 旧写点须同时通过左右出口。新写点退出一层后仍属于外层右值。
+                def project(slot, sources):
+                    allowed = before.get(slot, ())
+                    kept = set()
+                    for src in sources:
+                        if isinstance(src, tuple) and src[0] == rhs_depth + 1:
+                            kept.add((rhs_depth, src[1]) if rhs_depth else src[1])
+                        elif src in allowed:
+                            kept.add(src)
+                    return frozenset(kept)
+
+                env = Flow((k, project(k, defs)) for k, defs in after.items())
+                for owner, cases in after.cases.items():
+                    env.cases[owner] = {
+                        val: {k: project(k, defs) for k, defs in delta.items()}
+                        for val, delta in cases.items()}
+                return env
 
             def comparison_result(op, lk, lv, rk, rv):
                 kinds = (lk, rk)
@@ -4299,40 +4312,24 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return relations[op](lv, rv)
                 return None
 
-            # 右侧求值使用占位入口，动态调用同样要使外层保存的关联失效。
-            calls_seen = 0
-
             def compare(left, steps, state):
+                nonlocal rhs_depth
                 current = values(left, state)
                 out = {}
                 for index, (op, right) in enumerate(steps):
                     if not current:
                         break
-                    # 右侧只计算一次。用占位符区分沿用的入口和右侧新写入，
-                    # 再按左值还原入口，避免不同左值的写入彼此串入。
-                    entry = merge(*current.values())
-                    prior_calls = calls_seen
-                    direct = slots.get(right) in entry.cases and right not in definitions
-                    if direct:
-                        rhs = values(right, entry.copy())
-                    else:
-                        frames.append(entry)
-                        rhs = values(right, Flow((k, frozenset((incoming,))) for k in entry))
-                        frames.pop()
+                    # 右侧只执行一次，并携带完整的局部结果分区。单一左值无需还原。
+                    split = len(current) > 1
+                    rhs_depth += split
+                    try:
+                        rhs = values(right, merge(*current.values()))
+                    finally:
+                        rhs_depth -= split
                     following = {}
                     for (lk, lv), before in current.items():
                         for (rk, rv), after in rhs.items():
-                            env = before.copy()
-                            if prior_calls != calls_seen:
-                                env.cases.clear()
-                            for k, defs in after.items():
-                                if direct:
-                                    env[k] = before.get(k, frozenset()) & defs
-                                else:
-                                    if defs - {incoming}:
-                                        env.forget(k)
-                                    env[k] = ((defs - {incoming}) | before.get(k, frozenset())
-                                              if incoming in defs else defs)
+                            env = project_rhs(before, after) if split else after
                             result = comparison_result(op, lk, lv, rk, rv)
                             # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
                             kind = ("unknown" if python and result is None and op not in
@@ -4348,7 +4345,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 return out
 
             def values(node, state):
-                nonlocal calls_seen
                 if state is None:
                     return {}
                 raw = self._vraw_type[node]
@@ -4465,7 +4461,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 observe(node, state)
                 write(node, state)
                 if self._vtype[node] in ("call", "method_call", "static_call", "new"):
-                    calls_seen += 1
                     state.cases.clear()
                 elif node not in definitions and slots.get(node) in state.cases:
                     return read_result(slots[node], state)
@@ -4486,7 +4481,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             def observe(node, state):
                 key = slots.get(node)
                 if key in active and (node not in definitions or node in augmented):
-                    results[node].update(resolve(state.get(key, frozenset()), key))
+                    results[node].update(src[1] if isinstance(src, tuple) else src
+                                         for src in state.get(key, ()))
 
             def condition(stmt, state):
                 test = role(stmt, "condition")
