@@ -154,8 +154,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if package is not None:
                     self._java_package_types[package].add(self._vname[i])
                     self._java_classes[_vattr(v, "java_declared_type", "")] = i
-                self._java_classes[self._vname[i]] = i
-                self._java_parent_args[self._vname[i]] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
+                self._java_parent_args[_vattr(v, "java_declared_type", self._vname[i])] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
             if self._vraw_type[i] == "Import" and _vattr(v, "language", "") == "java":
                 kind = _vattr(v, "java_import_kind", "")
                 self._java_imports[self._vfile_path[i]][kind].add(_vattr(v, "source", ""))
@@ -434,7 +433,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         _arity = sum(
                             1 for _tgt, _role in self._ast_src_from.get(vid, ())
                             if _role == "arg")
-                    overloads = self._java_candidates(_enc, callee_name, _arity)
+                    overloads = self._java_candidates(_enc, callee_name, _arity, vid)
                     if not overloads and len(self._func_fullname_multi.get(f"{_enc}.{callee_name}", ())) > 1:
                         continue
                     if len(overloads) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in overloads):
@@ -700,7 +699,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 owner, _, method = self._vfullname[target_vid].rpartition(".")
                 if owner and method == callee_name:
                     arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
-                    matches = self._java_candidates(owner, method, arity)
+                    matches = self._java_candidates(owner, method, arity, vid)
                     if len(matches) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in matches):
                         target_vid = self._java_exact_overload(graph, vid, matches)
                     elif matches:
@@ -1963,15 +1962,18 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             cur = parent
         return out
 
-    def _java_candidates(self, cls, name, arity):
+    def _java_candidates(self, cls, name, arity, call=None):
         # 只有相同的形参类型序列才会被近端声明覆盖，参数名称不参与。
         visible = []
         hidden = set()
         for owner in [cls] + self._java_superclass_chain(cls):
             local = set()
+            identity = self._java_type_key(owner, call) if call is not None else None
             for fn in self._func_fullname_multi.get(f"{owner}.{name}", ()):
                 params = self._fn_params.get(fn, ())
                 if not self._vfile_path[fn]:
+                    continue
+                if call is not None and (not identity or self._java_type_key(owner, fn) != identity):
                     continue
                 if len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
@@ -2111,8 +2113,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             bounds = self._java_bounds.get(fn, {})
             substitutions = {}
             if self._cls_extends.get(caller) == owner:
-                names = self._java_bounds.get(self._java_classes.get(owner), {})
-                substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
+                names = self._java_bounds.get(self._java_classes.get(self._java_type_key(owner, fn)), {})
+                substitutions = dict(zip(names, self._java_parent_args.get(self._java_type_key(caller, call), ())))
             inferred = {}
             uncertain = False
             types = []
