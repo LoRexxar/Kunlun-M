@@ -2008,12 +2008,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return key
         return None
 
-    def _java_environments_for(self, child):
+    def _java_environments_for(self, child, actuals=()):
         """按边的声明文件逐层代入，不在不同接收类型间共用父声明的实参。"""
-        if child in self._java_environments:
-            return self._java_environments[child]
+        key = (child, actuals)
+        if key in self._java_environments:
+            return self._java_environments[key]
         envs = {}
-        pending = [(child, ())]
+        pending = [(child, actuals)]
         while pending and len(envs) < 16:
             current, args = pending.pop()
             unit = self._java_classes.get(current)
@@ -2033,7 +2034,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 pending.append((parent, tuple(self._java_type_argument(t, unit, env) for t in actual)))
         if pending:
             envs = {}
-        self._java_environments[child] = envs
+        self._java_environments[key] = envs
         return envs
 
     def _java_dispatch_signature(self, fn, child):
@@ -2325,6 +2326,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return None
             return False
 
+        # 实参先在调用单元解析，再随声明边逐级传入。方法类型变量遮蔽类变量。
+        declared = _vattr(graph.vs[call], "java_receiver_type", "")
+        receiver = self._java_type_key(declared, call) if declared else caller
+        explicit = self._java_receiver_args.get(call, ("", ()))[1]
+        actuals = tuple(self._java_type_argument(t, call, {}) for t in explicit)
+        environments = self._java_environments_for(receiver, actuals)
+
         def applicable(fn, loose, expand):
             params = [self._vjava_type[p] for p in parameters(fn)]
             if expand:
@@ -2334,12 +2342,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 params.extend([tail] * (len(args) - len(params)))
             if len(args) != len(params):
                 return None
-            owner = self._java_type_key(self._vfullname[fn].rpartition(".")[0], fn)
+            owner = self._java_owners.get(fn)
             bounds = self._java_bounds.get(fn, {})
-            substitutions = {}
-            if self._cls_extends.get(caller) == owner:
-                names = self._java_bounds.get(self._java_classes.get(owner), {})
-                substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
+            substitutions = environments.get(owner, {})
+
+            def resolve(formal):
+                base = formal.split("[", 1)[0]
+                if base in substitutions and base not in bounds:
+                    value = substitutions[base]
+                    return value + formal[len(base):] if value else None
+                return self._java_type_key(formal, fn)
+
             inferred = {}
             uncertain = False
             types = []
@@ -2358,8 +2371,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         return None
                     target = actual
                 else:
-                    target = self._java_type_key(substitutions.get(formal, formal),
-                                                 call if formal in substitutions else fn)
+                    target = resolve(formal)
                     if target is None:
                         uncertain = True
                         types.append(None)
@@ -2374,8 +2386,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 types.append(target)
             # 仅具体性比较需要多看一个尾部位置，不向实际参数列表补值。
             if expand:
-                element = inferred.get(tail) if tail in bounds else substitutions.get(tail, tail)
-                types.append(self._java_type_key(element, fn))
+                types.append(inferred.get(tail) if tail in bounds else resolve(tail))
             return types, bool(inferred), uncertain
 
         def prefers(left, right):

@@ -880,3 +880,16 @@ def test_R24_before_overload(tmp_path, reverse, arg, formal, selected):
     assert targets(g,call,"use") == targets(g,pages,"cg") == [fn]
     assert [v for v in targets(g,child(g,call,"arg"),"dfg") if v["label"]=="parameter"] == [
         v for v in targets(g,fn,"own") if v["label"]=="parameter"]
+
+
+def test_R24_two_receivers(tmp_path):
+    src = _GENERIC_BOOK.replace("class Page {} class Cover {}",
+                                "class Paper {} class Page extends Paper {} class Cover extends Paper {}")
+    src = src.replace("class Shelf<T> {", "class Shelf<T> { int pick(Paper x){return 4;}")
+    src += """class Book {
+int pages(Shelf<Page> s,Page x){return s.pick(x);}
+int covers(Shelf<Cover> s,Cover x){return s.pick(x);}
+}"""
+    g = _book_packages(tmp_path, [src], False)
+    _assert_generic(g, "pages", ["Shelf", "Leaf", "Extra"])
+    _assert_generic(g, "covers", ["Shelf", "Other"])
