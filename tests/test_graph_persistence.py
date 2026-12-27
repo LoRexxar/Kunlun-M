@@ -295,7 +295,7 @@ def test_missing_evidence(tmp_path, kind):
                                       {'java': 5}, {'java': '4'}, {'java': 6}, {'java': '5'}, {'java': 7}, {'java': '6'},
                                       {'java': 8}, {'java': '7'}, {'java': 9}, {'java': '8'},
                                       {'java': 10}, {'java': '9'}, {'java': 11}, {'java': '10'},
-                                      {'java': 12}, {'java': '11'}, {'java': 13}, {'java': '12'}, {'java': 14}, {'java': '13'}, {'java': 15}, {'java': '14'}])
+                                      {'java': 12}, {'java': '11'}, {'java': 13}, {'java': '12'}, {'java': 14}, {'java': '13'}, {'java': 15}, {'java': '14'}, {'java': 16}, {'java': '15'}])
 def test_java_version(tmp_path, versions):
     args = inputs(tmp_path, 'java')
     g = pipeline.build_ast_graph(**args)
@@ -315,7 +315,7 @@ def test_java_version(tmp_path, versions):
         if versions is not None:
             assert json.dumps(g['build_versions']) == json.dumps(versions)
         current = pipeline.scan_input_digest(str(tmp_path), args['files'])
-        valid = json.dumps(versions) == '{"java": 14}'
+        valid = json.dumps(versions) == '{"java": 15}'
         if valid:
             assert pipeline.load_cached_graph(str(tmp_path))[1]['reason'] == 'input_unverified'
         for hit, info in (load(args), pipeline.load_cached_graph(str(tmp_path), None, current)):

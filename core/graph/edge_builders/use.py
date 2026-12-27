@@ -117,6 +117,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vfullname: list[str] = [""] * n
         self._java_classes = {}
         self._java_methods = defaultdict(list)
+        self._java_access = {}
         self._java_incomplete_bases = set()
         self._java_imports = defaultdict(lambda: defaultdict(set))
         self._java_packages = {}
@@ -239,6 +240,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     key = self._java_type_key(owner, i)
                     if key:
                         self._java_methods[key, method].append(i)
+                        self._java_access[i] = (_vattr(v, "java_access", ""), _vattr(v, "static", "") == "True")
             name = self._vname[i]
             if not name:
                 continue
@@ -345,6 +347,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 resolved_type = self._resolve_receiver_type(
                     graph, vid, callee_name, name_index)
 
+            if language == "java":
+                resolved_type = _vattr(v, "java_receiver_type", "") or resolved_type
+                caller = self._java_type_key(self._enclosing_class_name_ast(graph, vid), vid)
+
             # ── Fix 143a (CVE-2026-129448): super-call resolution ──
             # `super.execute(...)`, `super.characters(...)`,
             # `Qualifier.super.member(...)`: the callee identifier emitted
@@ -364,8 +370,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     parent = self._cls_extends.get(self._java_type_key(_enc, vid))
                     if parent:
                         arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
-                        choices = self._java_candidates(parent, _super_method, arity)
-                        if choices:
+                        choices = self._java_candidates(parent, _super_method, arity, caller, via_super=True)
+                        if choices is not None:
                             selected = self._java_select(graph, vid, choices)
                             if selected is not None and (vid, selected) not in self._use_pairs:
                                 self._use_pairs.add((vid, selected))
@@ -440,8 +446,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         _arity = sum(
                             1 for _tgt, _role in self._ast_src_from.get(vid, ())
                             if _role == "arg")
-                    overloads = self._java_candidates(_enc, callee_name, _arity, vid)
-                    if not overloads and len(self._func_fullname_multi.get(f"{_enc}.{callee_name}", ())) > 1:
+                    overloads = self._java_candidates(caller, callee_name, _arity, caller)
+                    if overloads == []:
                         continue
                     _iv = self._java_select(graph, vid, overloads)
                     if overloads and _iv is None:
@@ -701,13 +707,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 owner, _, method = self._vfullname[target_vid].rpartition(".")
                 if owner and method == callee_name:
                     arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
-                    receiver = self._java_type_key(resolved_type, vid)
-                    if receiver in self._java_classes:
-                        owner = receiver
-                    matches = self._java_candidates(owner, method, arity, vid)
-                    if matches:
+                    receiver = self._java_type_key(resolved_type or owner, vid)
+                    matches = self._java_candidates(receiver, method, arity, caller)
+                    if matches is not None:
                         target_vid = self._java_select(graph, vid, matches)
-                    elif len(self._func_fullname_multi.get(self._vfullname[target_vid], ())) > 1:
+                    elif target_vid in self._java_access:
                         target_vid = None
 
             if target_vid is not None:
@@ -1971,18 +1975,41 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             cur = parent
         return out
 
-    def _java_candidates(self, cls, name, arity, call=None):
-        # 只有相同的形参类型序列才会被近端声明覆盖，参数名称不参与。
+    def _java_accessible(self, fn, owner, path, caller, via_super):
+        access, static = self._java_access[fn]
+        if access == "public":
+            return True
+        if not caller:
+            return False
+        if access == "private":
+            return not path and not via_super and caller == owner
+        package = owner.rpartition(".")[0]
+        same = caller.rpartition(".")[0] == package
+        if access == "package":
+            # 包内方法不能跨过异包中间类重新成为继承成员。
+            return same and all(cls.rpartition(".")[0] == package for cls in path)
+        if access != "protected":
+            return False
+        if same:
+            return True
+        receiver = path[0] if path else owner
+        return owner in self._java_superclass_chain(caller) and (
+            static or via_super or receiver == caller or caller in self._java_superclass_chain(receiver))
+
+    def _java_candidates(self, root, name, arity, caller, via_super=False):
+        # None 表示未找到声明；空列表表示已知声明全部被排除，不能再按名称回退。
         visible = []
         hidden = set()
-        root = self._java_type_key(cls, call) if call is not None else cls
-        for owner in [root] + self._java_superclass_chain(root):
+        declared = False
+        chain = [root] + self._java_superclass_chain(root)
+        for depth, owner in enumerate(chain):
             local = set()
             for fn in self._java_methods.get((owner, name), ()):
+                declared = True
                 params = self._fn_params.get(fn, ())
-                if not self._vfile_path[fn]:
+                if not self._java_accessible(fn, owner, chain[:depth], caller, via_super):
                     continue
-                if len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
+                if arity is not None and len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
                 signature = tuple(self._java_type_key(self._vjava_type[p], fn) for p in params)
                 if signature not in hidden:
@@ -1990,7 +2017,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if all(signature):
                     local.add(signature)
             hidden.update(local)
-        return visible
+        return visible if declared else None
 
     def _java_type_key(self, text, owner):
         if not text:
@@ -2189,13 +2216,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         """只沿已解析的父类链查询，不按限定名末段回退。"""
         if not cls or not name:
             return None
-        if arity is not None:
-            matches = self._java_candidates(cls, name, arity)
-            return matches[0] if len(matches) == 1 else None
-        for owner in [cls] + self._java_superclass_chain(cls):
-            if (owner, name) in self._java_methods:
-                return self._java_single_method(owner, name)
-        return None
+        matches = self._java_candidates(cls, name, arity, cls)
+        return matches[0] if matches and len(matches) == 1 else None
 
     def _java_subtype_closure(self, cls: str) -> tuple[str, ...]:
         """按完整声明身份缓存反向闭包，同时遍历继承与接口实现。"""

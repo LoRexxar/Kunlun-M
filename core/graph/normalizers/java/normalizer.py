@@ -121,6 +121,7 @@ class Normalizer:
             edges.append(ed)
 
         self._types = {}
+        self._interfaces = set()
         self._jump_scopes = []
         self._locals = {}
         self._capture = None
@@ -548,6 +549,9 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
+        if node_type == "InterfaceDeclaration":
+            self._interfaces.add(pos)
+
         # CRG: extends
         extends = getattr(node, "extends", None)
         for parent in extends if isinstance(extends, list) else [extends]:
@@ -667,9 +671,11 @@ class Normalizer:
         # Resolve enclosing class name from ctx_stack for qualified fullname
         # e.g. "CommentsCache.parse" instead of bare "parse"
         enclosing_class = ""
+        interface = False
         for entry in reversed(ctx_stack):
             if entry[1] == NodeLabel.CLASS.value:
                 enclosing_class = entry[2]
+                interface = entry[0] in self._interfaces
                 break
         fullname = f"{enclosing_class}.{name}" if enclosing_class else name
 
@@ -681,6 +687,10 @@ class Normalizer:
             "attrs": {
                 "fullname": fullname,
                 "type": func_type,
+                "java_owner": f"{self._package}.{enclosing_class}" if self._package else enclosing_class,
+                "java_package": self._package,
+                "java_access": next((m for m in ("private", "protected", "public") if m in modifiers),
+                                    "public" if interface else "package"),
                 "java_bounds": json.dumps(self._type_bounds(node)),
                 "java_varargs": bool(params and getattr(params[-1], "varargs", False)),
                 "signature": signature,
@@ -1572,6 +1582,8 @@ class Normalizer:
             "attrs": {
                 "type": call_type,
                 "raw_type": "MethodInvocation",
+                "java_receiver_type": (self._types.get(self._locals.get(qualifier), "")
+                                       if isinstance(qualifier, str) else ""),
             },
         })
 
