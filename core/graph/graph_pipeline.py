@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 20,
     "javascript": 1,
     "typescript": 1,
-    "python": 43,  # 保留本地方法接收者与合流目标
+    "python": 44,  # 保留本地方法接收者与合流目标
     "go": 2,
     "c": 2,
     "cpp": 2,

@@ -235,6 +235,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     parents = {}
     super_bases = {}
     builtin_super = object()
+    builtin_object = object()
     # 在已知声明上写入属性后，类或实例可能已更换该方法。
     replaced = set()
 
@@ -382,6 +383,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 return self.names.get(expr.id, 'unknown')
             if isinstance(expr, ast.Attribute):
                 owner = self.kind(expr.value)
+                if owner == 'builtins' and expr.attr == 'object':
+                    return builtin_object
                 if owner == 'builtins' and expr.attr in descriptors:
                     return expr.attr
                 if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
@@ -788,9 +791,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             self.invalidate(child.invalidated)
             self.collect([child])
             members[node] = {k: child.names[k] for k in writes.counts if k in child.names}
-            if not values and not node.keywords and (not node.bases or
+            if not values and not node.keywords and (not node.bases or base is builtin_object or
                     (isinstance(base, tuple) and base[0] == 'class')):
-                parents[node] = base[1] if base else None
+                parents[node] = base[1] if isinstance(base, tuple) else None
                 # 方法体能在实例上安装替代属性，不能据类字典将其定为唯一实现。
                 for method in node.body:
                     if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -801,7 +804,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                             if (isinstance(ref, ast.Attribute) and not isinstance(ref.ctx, ast.Load)
                                     and isinstance(ref.value, ast.Name) and ref.value.id == params[0].arg):
                                 replaced.add((node, ref.attr))
-                    if base and not method.decorator_list and params:
+                    if parents[node] is not None and not method.decorator_list and params:
                         super_bases[method] = base[1]
             self.bind(node.name, self.apply_decorators(values, ('class', node)))
 
@@ -1038,7 +1041,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 else:
                     analyze(function, stable, module_frame)
 
-    analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super})
+    analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super, 'object': builtin_object})
     return result
 
 
