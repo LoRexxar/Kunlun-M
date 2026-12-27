@@ -211,3 +211,9 @@ def test_R5(tmp_path,decl,typ,setup,arg,expected):
     _,_,found=_expanded_pick(tmp_path,decl+' class Book {int pick(Object x){return 1;} int pick('+
         typ+' x){return 2;} int pages(){'+setup+'return pick('+arg+');}}')
     assert found==['int pick('+expected+' x)']
+
+
+@pytest.mark.parametrize('arg,want',[('!true','boolean'),('!!flag','boolean'),('flag','Boolean'),('missing()',None)])
+def test_R6(tmp_path,arg,want):
+    _,_,found=_expanded_pick(tmp_path,'class Book {int pick(Boolean x){return 1;} int pick(boolean x){return 2;} int pages(Boolean flag){return pick('+arg+');}}')
+    assert found==(['int pick('+want+' x)'] if want else [])
