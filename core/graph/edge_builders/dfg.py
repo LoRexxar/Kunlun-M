@@ -4096,13 +4096,16 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
         # 名字的写入在右值求值后生效。相同终点先完成内层，再按目标次序写入。
         completion = {}
-        if self._language == "python":
+        if self._language in ("python", "java"):
             ends = {}
             for lhs, owner in lhs_owner.items():
-                if self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr"):
+                declaration = self._language == "java" and self._vraw_type[lhs] == "VariableDeclarator"
+                if declaration:
+                    owner = lhs
+                elif self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr", "Assignment"):
                     continue
                 if owner not in ends:
-                    pending = self._get_ast_children(owner, role=AstRole.RHS.value)
+                    pending = self._get_ast_children(owner, role="value" if declaration else AstRole.RHS.value)
                     seen = set()
                     while pending:
                         item = pending.pop()
@@ -4376,7 +4379,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         cand = vids_sorted[j]
                         if cand not in assign_lhs_vids:
                             continue
-                        if vid_assign_op is not None and lhs_owner.get(cand) == vid_assign_op:
+                        if (vid_assign_op is not None and lhs_owner.get(cand) == vid_assign_op
+                                and not (self._language == "java" and self._vraw_type[cand] == "VariableDeclarator")):
                             continue  # same statement's LHS — skip
                         # Fix 21b-1: element-write LHS ($d['pop']=1) only
                         # defines its OWN element. For a different-offset
@@ -4536,6 +4540,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         # nearest same-name definition in each enclosing
                         # scope.
                         for _scope78 in self._closure_scope_iter(vid):
+                            if self._language == "java" and _scope78 == scope_vid:
+                                continue
                             if not self._closure_capture_allowed(
                                     _scope78, name):
                                 break
