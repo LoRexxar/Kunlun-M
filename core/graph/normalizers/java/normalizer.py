@@ -1515,6 +1515,17 @@ class Normalizer:
     # Operator: MethodInvocation
     # ===================================================================
 
+    def _capture_root(self, name, add_edge):
+        # 字符串限定名只解析根声明，链式调用的接收表达式由原遍历处理。
+        if not self._capture or not isinstance(name, str):
+            return
+        root = name.partition(".")[0]
+        fn, visible, used = self._capture
+        if root not in self._locals and root in visible and visible[root] not in used:
+            used.add(visible[root])
+            add_edge({"label": EdgeLabel.USE.value, "source": fn, "target": visible[root],
+                      "attrs": {"role": "capture"}})
+
     def _walk_call(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
         lineno, _ = self._loc(node)
@@ -1523,6 +1534,7 @@ class Normalizer:
         arguments = getattr(node, "arguments", []) or []
         selectors = getattr(node, "selectors", []) or []
 
+        self._capture_root(qualifier, add_edge)
         # Detect static calls: qualifier is a plain type name (str), not a node
         is_static_call = qualifier is not None and isinstance(qualifier, str)
         if is_static_call:
@@ -1940,17 +1952,13 @@ class Normalizer:
         member = getattr(node, "member", "")
         selectors = getattr(node, "selectors", []) or []
 
+        self._capture_root(qualifier, add_edge)
         # 无 qualifier 的 MemberReference 实际上是简单变量引用（如 "cmd"、"user"）
         # 不应作为 operator(method_call) 处理，而是作为 identifier(variable)
         if not qualifier:
             var_pos = self._emit_identifier(add_node, member, lineno,
                                             IdentifierType.VARIABLE)
-            if self._capture and member not in self._locals:
-                fn, visible, used = self._capture
-                if member in visible and member not in used:
-                    used.add(member)
-                    add_edge({"label": EdgeLabel.USE.value, "source": fn, "target": visible[member],
-                              "attrs": {"role": "capture"}})
+            self._capture_root(member, add_edge)
             # Fix 143l (CVE-2026-129448): `TABLE[i]` arrives as a no-qualifier
             # MemberReference with ArraySelector selectors — the index
             # expression was dropped entirely, so subscript semantics
