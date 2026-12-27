@@ -2456,3 +2456,11 @@ def test_R54Pair(tmp_path, kind, reverse):
     java = '(!flag) == ok' if reverse else 'ok == (!flag)'
     assert _paired_condition(tmp_path, kind, py, java, 'flag=(d is True) and (x:=37)>0\n',
                              'boolean flag=d && (x=37)>0;') == [[24,37],[11,37]]
+
+
+@pytest.mark.parametrize('negate', [True, False])
+def test_R54Reuse(tmp_path, negate):
+    condition = 'ok is None' if negate else 'ok is not None'
+    body = ('ok=(x:=24) if c else None\nif '+condition+': x=37\n'
+            'if ok is not None:\n    mark=x\nelse:\n    mark=x')
+    assert _r48_reads(tmp_path, 'python', body, '')[0] == ([[24],[37]] if negate else [[37],[11]])
