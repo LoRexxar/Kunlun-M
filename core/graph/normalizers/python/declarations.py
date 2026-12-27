@@ -249,12 +249,15 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
     alias_calls = {}
     replay_calls = {}
 
-    def observe_alias(node, callee, replay):
+    def observe_alias(node, callee, scope):
         # 回调实参仅在调用帧中可知。单独分析函数体时缺失的参数
         # 不应覆盖实际调用时已经确定的绑定。
-        records = replay_calls if replay else alias_calls
+        records = replay_calls if scope.replaying else alias_calls
         values = callee if isinstance(callee, frozenset) else (callee,)
-        known = records.setdefault(node, set())
+        # 词法遮蔽与值来源独立。多个外部回调可能都只留下一个未知值。
+        known, shadowed = records.get(node, (set(), False))
+        local = scope.owners.get(node.func.id, scope.module) is not scope.module
+        records[node] = known, shadowed or local
         for value in values:
             if isinstance(value, Function):
                 # 函数对象已经求值，声明与形参不能再从调用处的变量名猜测。
@@ -611,7 +614,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                             targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
             callee = self.kind(node.func)
             if isinstance(node.func, ast.Name):
-                observe_alias(node, callee, self.replaying)
+                observe_alias(node, callee, self)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
             args = self.positional_values(node.args, choices=len(node.args) == 1 and not node.keywords)
@@ -1158,7 +1161,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         return False
             return True
 
-    def analyze(node, outer, module_frame=None, entry=None):
+    def analyze(node, outer, module_frame=None, enclosing=None, entry=None):
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
         assignments = _Writes(statements)
         writes = assignments.counts
@@ -1168,6 +1171,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
         scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
         if module_frame is not None:
             scope.module = module_frame
+            # 延迟分析只从稳定快照取值，但未决的闭包名字仍属于外层函数。
+            scope.owners.update({name: owner for name, owner in enclosing.items()
+                                 if name not in locals_ and name not in assignments.globals})
         scope.super_base = super_bases.get(node)
         if node in instance_methods:
             options = ({entry} if entry else ()) if discovering else entering(node)
@@ -1188,7 +1194,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                     if function not in contexts:
                         by_name.setdefault(function.name, []).append(function)
                         final_methods.append(function)
-                    contexts[function] = (stable, module_frame)
+                    contexts[function] = (stable, module_frame, scope.owners)
                     if function.name in uncertain:
                         enter(function, None)
                 elif isinstance(function, tuple):
@@ -1196,7 +1202,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
                     Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
                 else:
-                    analyze(function, stable, module_frame)
+                    analyze(function, stable, module_frame, scope.owners)
 
     analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super, 'object': builtin_object})
     # 只从真实入口扩展工作队列。每次从词法快照创建独立帧，不回写调用者。
@@ -1211,10 +1217,10 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
     while final_methods:
         method = final_methods.popleft()
         analyze(method, *contexts[method])
-    for call, facts in {**alias_calls, **replay_calls}.items():
+    for call, (facts, shadowed) in {**alias_calls, **replay_calls}.items():
         if None in facts:
-            if len(facts) > 1:
-                # 局部可调用值已遮住同名函数，混入动态来源时禁止按名字回填。
+            if shadowed or any(fact is not None for fact in facts):
+                # 已遮蔽或混入动态来源，均不可按名字回填。
                 result[call] = 'unknown'
                 if targets is not None:
                     targets[call] = []
