@@ -1193,3 +1193,27 @@ int pages(Object x){return super.pick(x);}
     assert targets(g, call, "use") == targets(g, pages, "cg") == [owner]
     assert [v for v in targets(g,child(g,call,"arg"),"dfg") if v["label"]=="parameter"] == [
         v for v in targets(g,owner,"own") if v["label"]=="parameter"]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("extra", ["", "public int pick(Paper p){return 1;}"])
+@pytest.mark.parametrize("receiver", ["Leaf s", "Shelf<Page> s", ""])
+def test_R33_specialized_override(tmp_path, reverse, extra, receiver):
+    units = ["class Paper {} class Page extends Paper {}",
+             "class Shelf <T> {public int pick(T p){return 3;}"+extra+"}",
+             "class Mid <K> extends Shelf<K> {}",
+             "class Leaf extends Mid<Page> {public int pick(Page p){return 8;}}",
+             "class Book {\nint pages(" + (receiver+"," if receiver else "") + "Page x) {"
+             + ("" if receiver else "Leaf s=new Leaf();") + "return s.pick(x);}}"]
+    graph = _book_packages(tmp_path, units, reverse)
+    _assert_generic(graph, "pages", ["Shelf","Leaf"] if receiver.startswith("Shelf") else ["Leaf"])
+
+
+def test_R33_inherited_only(tmp_path):
+    src = """class Page {} class Cover {}
+class Shelf<T> {public int pick(T x){return 3;}}
+class Leaf extends Shelf<Page> {public int pick(Cover x){return 6;}}
+class Book {
+int pages(Leaf s,Page x){return s.pick(x);}
+}"""
+    _assert_generic(_book_packages(tmp_path,[src],False), "pages", ["Shelf"])
