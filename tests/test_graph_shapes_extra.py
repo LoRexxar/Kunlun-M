@@ -234,3 +234,17 @@ def test_R7_param(tmp_path):
     g=java(tmp_path,'java.util.function.ToIntFunction<String> f=title->title.length(); return f.applyAsInt("book");')
     fn,=g.vs.select(name_eq='<lambda>')
     assert targets(g,fn,'use')==[]
+
+
+@pytest.mark.parametrize('exc',['ValueError()', 'ExceptionGroup("book",[ValueError()])'])
+@pytest.mark.parametrize('first,second,line,flags',[
+    ('ValueError','(KeyError,ExceptionGroup)',5,['always','never']),
+    ('ValueError','KeyError',8,['always','never']),
+    ('BaseExceptionGroup','ValueError',2,['never','never'])])
+def test_R8(tmp_path,exc,first,second,line,flags):
+    source=(f'def pages():\n    a=8\n    try:\n        try: raise {exc}\n'
+            f'        except* {first}: a=1\n        except* {second}: a=2\n'
+            '    except TypeError: pass\n    else: a=3\n    return a')
+    _check_exit_lines(tmp_path,source,[line])
+    g=build(tmp_path,'python','py',source)
+    assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')][:2]==flags
