@@ -3180,7 +3180,33 @@ class _ExceptionFlow:
         return exits
 
     def _match_eval(self, expr, state, exits):
-        """记录求值时的读取和异常，返回是否存在正常延续。"""
+        """返回正常出口及其可证真值，异常按实际求值顺序另行合并。"""
+        if isinstance(expr, ast.Constant):
+            return True, bool(expr.value)
+        if isinstance(expr, ast.BoolOp):
+            stop = isinstance(expr.op, ast.Or)
+            optional = False
+            for i, item in enumerate(expr.values):
+                normal, truth = self._match_eval(item, state, exits)
+                if not normal or truth is stop:
+                    for skipped in expr.values[i + 1:]:
+                        self.unreachable.update(n for n in ast.walk(skipped) if isinstance(n, ast.Name))
+                    return normal or optional, stop
+                optional |= truth is None
+            return True, None if optional else truth
+        if isinstance(expr, (ast.List, ast.Tuple)) and not any(isinstance(e, ast.Starred) for e in expr.elts):
+            for item in expr.elts:
+                if not self._match_eval(item, state, exits)[0]:
+                    return False, None
+            return True, bool(expr.elts)
+        if isinstance(expr, ast.Dict) and None not in expr.keys:
+            for key, value in zip(expr.keys, expr.values):
+                for item in (key, value):
+                    if not self._match_eval(item, state, exits)[0]:
+                        return False, None
+                if not isinstance(key, ast.Constant):
+                    self.merge(exits, None, state)
+            return True, bool(expr.keys)
         for read in ast.walk(expr):
             if isinstance(read, ast.Name) and isinstance(read.ctx, ast.Load):
                 self.reads.setdefault(read, set()).update(state.get(read.id, {None}))
@@ -3188,17 +3214,15 @@ class _ExceptionFlow:
             if all(isinstance(x, ast.Constant) and type(x.value) in (int, float, bool)
                    for x in (expr.left, expr.right)) and expr.right.value == 0:
                 self.merge(exits, ZeroDivisionError, state)
-                return False
-        if not (isinstance(expr, ast.Constant)
-                or isinstance(expr, ast.Name) and None not in state.get(expr.id, {None})
-                or isinstance(expr, (ast.List, ast.Tuple)) and all(isinstance(x, ast.Constant) for x in expr.elts)):
+                return False, None
+        if not (isinstance(expr, ast.Name) and None not in state.get(expr.id, {None})):
             self.merge(exits, None, state)
-        return True
+        return True, None
 
     def statement(self, stmt, state, active):
         if isinstance(stmt, ast.Match):
             result = {}
-            if not self._match_eval(stmt.subject, state, result):
+            if not self._match_eval(stmt.subject, state, result)[0]:
                 return result
             for case in stmt.cases:
                 pat = case.pattern
@@ -3216,14 +3240,15 @@ class _ExceptionFlow:
                         if name:
                             captures.setdefault(name, set()).add(part)
                 bound.update(captures)
-                if case.guard and not self._match_eval(case.guard, bound, result):
+                normal, truth = self._match_eval(case.guard, bound, result) if case.guard else (True, True)
+                if not normal:
                     if certain:
                         return result
                     continue
-                if not isinstance(case.guard, ast.Constant) or case.guard.value:
+                if truth is not False:
                     for kind, values in self.block(case.body, bound, active).items():
                         self.merge(result, kind, values)
-                if case.guard and not (isinstance(case.guard, ast.Constant) and case.guard.value):
+                if truth is not True:
                     paths = {"normal": bound}
                     if not certain:
                         self.merge(paths, "normal", state)
