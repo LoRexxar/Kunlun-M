@@ -636,3 +636,50 @@ def test_R19_array(tmp_path):
     pages, = g.vs.select(name_eq='pages')
     assert sorted(v['signature'] for v in targets(g, pages, 'cg') if v['name']=='pick') == [
         'int pick(Object... x)', 'int pick(java.lang.Object[] y)']
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('default', [False, True])
+@pytest.mark.parametrize('kind,provider', [
+    ('inherited', 'Index'), ('overload', 'Index'), ('grandparent', 'Index'),
+    ('shared', 'Index'), ('direct', 'Leaf'), ('abstract', 'Leaf')])
+def test_R20_provider(tmp_path, reverse, default, kind, provider):
+    api = 'interface Shelf {' + ('default int pick(Object x){return 3;}' if default
+                                else 'int pick(Object x);') + '}'
+    impl = 'public int pick(Object item){return 8;}'
+    other = 'public int pick(Page p){return 9;}'
+    parts = [api, 'class Index {' + impl + '}']
+    base = 'Index'
+    if kind == 'grandparent':
+        parts.append('class Middle extends Index {' + other + '}')
+        base = 'Middle'
+    elif kind == 'abstract':
+        parts.append('abstract class Middle extends Index implements Shelf {public abstract int pick(Object x);}')
+        base = 'Middle'
+    elif kind == 'shared':
+        parts.append('class Volume extends Index implements Shelf {}')
+    body = impl if kind in ('direct', 'abstract') else other if kind == 'overload' else ''
+    parts.append('class Leaf extends ' + base + ' implements Shelf {' + body + '}')
+    source = 'class Page {}' + ''.join(reversed(parts) if reverse else parts)
+    source += 'class Book {int pages(){Shelf s=new Leaf();Page x=new Page();return s.pick(x);}}'
+    _assert_dispatch(_book_packages(tmp_path, [source], False), ['Shelf', provider])
+
+
+@pytest.mark.parametrize('decl', ['public int pick(Page p){return 9;}',
+                                  'private int pick(Object p){return 9;}'])
+def test_R20_default(tmp_path, decl):
+    source = ('class Page {} interface Shelf {default int pick(Object x){return 3;}}'
+              'class Index {' + decl + '} class Leaf extends Index implements Shelf {}'
+              'class Book {int pages(){Shelf s=new Leaf();Page x=new Page();return s.pick(x);}}')
+    _assert_dispatch(_book_packages(tmp_path, [source], False), ['Shelf'])
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_R20_final(tmp_path, reverse):
+    g = _book_packages(tmp_path, [
+        'package library; public class Index {public final int pick(java.lang.Object item){return 8;}}',
+        'package desk; import library.Index; interface Shelf {int pick(Object x);}'
+        'class Leaf extends Index implements Shelf {}'
+        'class Book {int pages(){Shelf s=new Leaf();Object x=new Object();return s.pick(x);}}'
+    ], reverse)
+    _assert_dispatch(g, ['desk.Shelf', 'library.Index'])
