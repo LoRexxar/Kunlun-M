@@ -2434,3 +2434,16 @@ def test_R54Nested(tmp_path, kind, py, java, want):
 def test_R54Nested_null(tmp_path):
     body = 'ok=(x:=24) if c else None\nif None is not (ok if d else None):\n    mark=x\nelse:\n    mark=x'
     assert _r48_reads(tmp_path, 'python', body, '')[0] == [[24],[11,24]]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,java,want', [
+    ('True == (ok and (x:=37)>0)', 'true == (ok && (x=37)>0)', [[37],[11]]),
+    ('False == (ok or (x:=37)<0)', 'false == (ok || (x=37)<0)', [[37],[24]]),
+    ('True == (ok if d else (x:=37)>0)', 'true == (d ? ok : (x=37)>0)', [[24,37],[11]]),
+    ('False == (ok:=not ok)', 'false == (ok=!ok)', [[24],[11]]),
+    ('True == ((x:=37)>0 and ok)', 'true == ((x=37)>0 && ok)', [[37],[37]]),
+    ('((x:=37)>0) == (not ok)', '((x=37)>0) == (!ok)', [[37],[37]]),
+])
+def test_R54Write(tmp_path, kind, py, java, want):
+    assert _paired_condition(tmp_path, kind, py, java) == want
