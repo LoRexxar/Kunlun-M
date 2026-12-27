@@ -228,6 +228,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
         self._java_slots = {}
         self._java_fields = {}
         self._java_receivers = {}
+        self._java_pending_fields = {}
         from utils.igraph_compat import _vattr
         for v in self.graph.vs:
             vi = v.index
@@ -242,6 +243,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             self._vraw_type[vi] = _vattr(v, 'raw_type', '')
             self._vsource[vi] = _vattr(v, 'source', '')
             if language == "java":
+                if _vattr(v, "java_receiver_field", ""):
+                    self._java_pending_fields[vi] = _vattr(v, "java_receiver_owner", "")
                 for key, index in (("java_local_slot", self._java_slots),
                                    ("java_field_slot", self._java_fields),
                                    ("java_receiver_field_slot", self._java_fields),
@@ -404,6 +407,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     "skipping cross-file DFG links"
                 )
         elif phase == 2:
+            if language == "java":
+                self._analyze_inherited_receivers()
             self._analyze_parameter_passing()
             self._analyze_return_values()
             self._analyze_fluent_api_returns()
@@ -672,7 +677,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 self._add_dfg_edge(receiver_vid, vid, DfgType.FORWARD_SLICE.value)
                 continue
 
-            if vid in self._java_fields:
+            if vid in self._java_pending_fields:
                 continue  # 由字段声明和写入时序统一处理
             # 2. 回退到 name-based 搜索（PHP/Go 等无 member chain 的情况）
             name = self._vname[v.index] or ""
@@ -3379,6 +3384,28 @@ class DataFlowBuilder(BaseEdgeBuilder):
             for a in arg_vids:
                 if a != receiver_vid:
                     self._add_dfg_edge(a, receiver_vid, DfgType.FORWARD_SLICE.value)
+
+    def _analyze_inherited_receivers(self):
+        """使用阶段解析的声明类与字段槽共同确定父类来源，不按调用文件的简名回填。"""
+        if not any(self._java_pending_fields.values()):
+            return
+        from utils.igraph_compat import _vattr
+        declarations = {}
+        writes = defaultdict(list)
+        for vid, slot in self._java_fields.items():
+            if self._vraw_type[vid] == "FieldDeclaration":
+                owner = _vattr(self.graph.vs[vid], "java_owner", "")
+                declarations[owner, slot[1]] = vid
+            elif any(self._vraw_type[i] == "Assignment" and vid in self._get_ast_children(i, role="lhs")
+                     for i in self._edges_to(vid, "ast")):
+                writes[slot].append(vid)
+        for call, owner in self._java_pending_fields.items():
+            if not owner or call not in self._java_fields:
+                continue
+            decl = declarations.get((owner, self._java_fields[call][1]))
+            if decl is not None:
+                for source in [decl, *writes[self._java_fields[decl]]]:
+                    self._add_dfg_edge(source, call, DfgType.FORWARD_SLICE.value)
 
     def _analyze_java_field_flows(self) -> None:
         """同类字段按编译单元和声明槽连接。显式成员以整个成员表达式为读写点。"""

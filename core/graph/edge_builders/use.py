@@ -408,11 +408,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     if declaration is False or (declaration is None and (parent_field or op_name.startswith("this."))):
                         continue
                     if declaration is not None:
-                        resolved_type, actuals = declaration
+                        resolved_type, actuals, field_id = declaration
+                        if not _vattr(v, "java_receiver_field_slot", ""):
+                            # 父级字段在完整继承表可用后才确定，保留其声明单元内的槽。
+                            declared = graph.vs[field_id]
+                            v["java_receiver_owner"] = _vattr(declared, "java_owner", "")
+                            v["java_receiver_field_slot"] = _vattr(declared, "java_field_slot", "")
                         v["java_receiver_type"] = resolved_type
                         v["java_receiver_args"] = json.dumps(actuals)
                         if actuals:
-                            self._java_receiver_args[vid] = declaration
+                            self._java_receiver_args[vid] = (resolved_type, actuals)
 
             # ── Fix 143a (CVE-2026-129448): super-call resolution ──
             # `super.execute(...)`, `super.characters(...)`,
@@ -2285,7 +2290,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if not receiver:
                 return False
             args = json.loads(_vattr(field, "java_field_args", "") or "[]")
-            return receiver, tuple(self._java_type_argument(t, field.index, env) for t in args)
+            return receiver, tuple(self._java_type_argument(t, field.index, env) for t in args), field.index
         return None
 
     def _java_accessible(self, fn, owner, path, caller, via_super):
