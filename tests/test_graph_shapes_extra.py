@@ -63,3 +63,14 @@ def test_J1(tmp_path,op,label,line):
     target,=targets(g,jump,'use')
     assert int(target['lineno'])==line and int(jump['lineno'])==4
     assert target['statement_label']==(label or 'inner')
+
+
+@pytest.mark.parametrize('init',['int i=1,j=2','i=1,j=2'])
+def test_J2(tmp_path,init):
+    g=java(tmp_path,('' if init.startswith('int') else 'int i,j;')+'for('+init+';i<4;i++,j++){ }\nreturn 3;')
+    loop,=g.vs.select(raw_type_eq='ForStatement')
+    def parts(role):
+        return sorted((int(e['index']),g.vs[e.target]) for e in g.es.select(_source=loop.index)
+                      if e['label']=='ast' and e['role']==role)
+    assert [(i,child(g,v,'lhs')['name'],child(g,v,'rhs')['name']) for i,v in parts('init')]==[(0,'i','1'),(1,'j','2')]
+    assert [i for i,_ in parts('update')]==[0,1]
