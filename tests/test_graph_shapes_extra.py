@@ -85,3 +85,13 @@ def test_J3(tmp_path,op):
     old=child(g,g.vs.select(raw_type_eq='LocalVariableDeclaration')[0],'lhs')
     assert (lhs in targets(g,old,'dfg')) == (op!='=')
     assert child(g,g.vs.select(label_eq='return')[0],'value') in targets(g,lhs,'dfg')
+
+
+@pytest.mark.parametrize('param',['x','(int x)'])
+def test_J4(tmp_path,param):
+    g=java(tmp_path,'int a=1;\njava.util.function.IntUnaryOperator f='+param+' -> x+a;\nreturn f.applyAsInt(7);')
+    fn,=g.vs.select(name_eq='<lambda>')
+    root=child(g,fn,'expression_body')
+    assert root['operator']=='+'
+    assert [v['name'] for v in targets(g,fn,'own') if v['label']=='parameter']==['x']
+    assert [v['name'] for v in targets(g,fn,'use')]==['a']
