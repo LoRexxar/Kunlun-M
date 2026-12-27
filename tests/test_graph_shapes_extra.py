@@ -2080,3 +2080,12 @@ def test_R48Join(tmp_path,kind,py,j,values):
 
 def test_R48Join_shadow(tmp_path):
     assert _r48_reads(tmp_path,'field','', 'if(c){int x=22;x=33;}else{x=44;}')[1] == [11,44]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,values', [
+    ('try:\n    if c: x=22\nfinally: x=33', 'try{if(c)x=22;}finally{x=33;}', [33]),
+    ('try: x=22\nfinally:\n    if c: x=33', 'try{x=22;}finally{if(c)x=33;}', [22,33]),
+])
+def test_R48Finally(tmp_path,kind,py,j,values):
+    assert _r48_reads(tmp_path,kind,py,j)[1] == values
