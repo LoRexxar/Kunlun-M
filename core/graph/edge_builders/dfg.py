@@ -4225,11 +4225,16 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             env = {k: (defs - {incoming}) | before.get(k, frozenset())
                                    if incoming in defs else defs for k, defs in after.items()}
                             result = None
-                            if lk != "unknown" and rk != "unknown":
-                                if op in relations and (python or lk == rk):
+                            if op in ("Is", "IsNot") and "bool" in (lk, rk):
+                                # 短路保留的是原对象。与单例真值矛盾时能排除身份，
+                                # 真值相同却不能证明身份，也不触发对象的相等运算。
+                                if lk == rk == "bool":
+                                    result = (lv is rv) == (op == "Is")
+                                elif "unknown" not in (lk, rk) or bool(lv) != bool(rv):
+                                    result = op == "IsNot"
+                            elif op in relations and "unknown" not in (lk, rk):
+                                if python or lk == rk or {lk, rk} == {"int", "long"}:
                                     result = relations[op](lv, rv)
-                                elif op in ("Is", "IsNot") and lk == rk == "bool":
-                                    result = (lv == rv) == (op == "Is")
                             # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
                             kind = ("unknown" if python and result is None and op not in
                                     ("Is", "IsNot", "In", "NotIn") else "bool")
@@ -4270,11 +4275,27 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             for val, done in values(arm, env).items():
                                 put(out, val, done)
                         return out
-                if op in ("!", "not") and role(node, "operand"):
-                    a, b = expression(role(node, "operand")[0], state)
-                    put(out, ("bool", False), a)
-                    put(out, ("bool", True), b)
-                    return out
+                # 一元包装和内层赋值可能有相同的原生类型，只有内层写槽。
+                if self._vtype[node] == OperatorType.UNARY_OP.value and len(role(node, "operand")) == 1:
+                    operand, = role(node, "operand")
+                    if op in ("!", "not"):
+                        a, b = expression(operand, state)
+                        put(out, ("bool", False), a)
+                        put(out, ("bool", True), b)
+                        return out
+                    if op in ("+", "-", "~"):
+                        for (kind, value), env in values(operand, state).items():
+                            if kind not in ("int", "long"):
+                                for key, possible in unknown(env).items():
+                                    put(out, key, possible)
+                                continue
+                            number = {"+": operator.pos, "-": operator.neg, "~": operator.invert}[op](value)
+                            if not python:
+                                # 小整型已提升为 int。取负溢出时按 Java 有符号位宽回绕。
+                                sign = 1 << (63 if kind == "long" else 31)
+                                number = (number + sign) % (2 * sign) - sign
+                            put(out, (kind, number), env)
+                        return out
                 if op in ("&&", "||") and operands[node]:
                     rest = state
                     for index, operand in enumerate(operands[node]):
@@ -4302,10 +4323,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             write(target, env)
                     if any(t in augmented for t in targets):
                         return unknown(merge(*out.values()))
-                    if raw == "Assignment" and any(
-                            slot_types.get(slots.get(t)) not in ("byte", "short", "char", "int", "long", "boolean")
-                            for t in targets):
-                        return unknown(merge(*out.values()))
+                    if raw == "Assignment":
+                        declared = slot_types.get(slots.get(targets[0])) if len(targets) == 1 else None
+                        if declared not in ("byte", "short", "char", "int", "long", "boolean"):
+                            return unknown(merge(*out.values()))
+                        if declared == "long":
+                            widened = {}
+                            for (kind, value), env in out.items():
+                                put(widened, ("long" if kind == "int" else kind, value), env)
+                            return widened
                     return out
 
                 # 声明项的 value 和声明语句的 rhs 指向同一初始化表达式。
@@ -4323,7 +4349,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     number = self._vname[node]
                     if (self._vtype[node] == "number" and number.isdecimal() and len(number) <= 18
                             and (len(number) == 1 or number[0] != "0")):
-                        return {("int", int(number)): state}
+                        if python or int(number) < 1 << 31:
+                            return {("int", int(number)): state}
                 return unknown(state)
 
             def observe(node, state):

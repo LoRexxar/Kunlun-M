@@ -205,7 +205,10 @@ class Normalizer:
         # 括号外前缀也可能挂在 BinaryOperation 上，且不出现在其打印字段中。
         prefix = getattr(ast_node, "prefix_operators", None)
         postfix = getattr(ast_node, "postfix_operators", None)
-        if (prefix or postfix) and node_type in (
+        # Assignment 的括号外前缀是解析器附加属性，赋值结果本身不能自增或自减。
+        wrapped_assignment = (node_type == "Assignment" and prefix and not postfix
+                              and all(op in ("!", "+", "-", "~") for op in prefix))
+        if wrapped_assignment or (prefix or postfix) and node_type in (
                 "MemberReference", "BinaryOperation", "Literal", "MethodInvocation", "ArrayCreator", "Cast", "TernaryExpression"):
             from copy import copy
 
