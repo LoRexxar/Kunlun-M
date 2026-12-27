@@ -1035,6 +1035,11 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                     self.cells[slot] = value
             self.names[name] = value
 
+        def bind_name(self, target, value):
+            if self.class_outer is not None:
+                self.private.add(target.id)
+            self.bind(target.id, value)
+
         def visit_Assign(self, node):
             if node.value is None:
                 return
@@ -1044,9 +1049,16 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 self.results[node] = value
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
-                    if self.class_outer is not None:
-                        self.private.add(target.id)
-                    self.bind(target.id, value)
+                    self.bind_name(target, value)
+                elif (isinstance(target, (ast.Tuple, ast.List))
+                      and isinstance(node.value, (ast.Tuple, ast.List))
+                      and len(target.elts) == len(node.value.elts)
+                      and all(isinstance(name, ast.Name) for name in target.elts)
+                      and not any(isinstance(item, ast.Starred) for item in node.value.elts)
+                      and isinstance(value, tuple) and value[0] == 'items'):
+                    # 右侧已全部求值，交换和重复目标都按左侧顺序写入。
+                    for name, item in zip(target.elts, value[1]):
+                        self.bind_name(name, item)
                 else:
                     self.visit(target)
 

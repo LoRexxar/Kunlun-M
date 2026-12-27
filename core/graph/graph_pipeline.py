@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 25,
     "javascript": 1,
     "typescript": 1,
-    "python": 55,  # 有限迭代源保留多个已证实的回调声明
+    "python": 56,  # 定长解构按右值快照依次绑定声明
     "go": 2,
     "c": 2,
     "cpp": 2,
