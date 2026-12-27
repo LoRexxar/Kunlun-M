@@ -1205,13 +1205,21 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
         method = final_methods.popleft()
         analyze(method, *contexts[method])
     for call, facts in {**alias_calls, **replay_calls}.items():
-        if not facts or None in facts:
+        if None in facts:
+            if len(facts) > 1:
+                # 局部可调用值已遮住同名函数，混入动态来源时禁止按名字回填。
+                result[call] = 'unknown'
+                if targets is not None:
+                    targets[call] = []
             continue
+        if not facts:
+            continue
+        # 此处只有已绑定的实例/类方法和静态描述符，具体绑定规则由
+        # 目标声明的 method_kind 提供，不把某一分支的访问方式套给其余目标。
         modes = {mode for _, mode in facts}
-        if len(modes) == 1:
-            result[call] = modes.pop()
-            if targets is not None:
-                targets[call] = sorted({f"{fn.lineno}:{fn.col_offset}" for fn, _ in facts})
+        result[call] = modes.pop() if len(modes) == 1 else 'bound'
+        if targets is not None:
+            targets[call] = sorted({f"{fn.lineno}:{fn.col_offset}" for fn, _ in facts})
     return result
 
 
@@ -1225,7 +1233,7 @@ def _implicit_receiver(graph, call, parameter_id):
         method = graph.vs[edge.source].attributes().get('method_kind')
         if method == 'instance':
             kind = call.attributes().get('receiver_kind')
-            return {'class': False, 'instance': True}.get(kind)
+            return {'class': False, 'instance': True, 'bound': True}.get(kind)
         return {'classmethod': True, 'staticmethod': False}.get(method)
     return None
 

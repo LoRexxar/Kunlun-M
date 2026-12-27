@@ -365,6 +365,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if not callee_name:
                 continue
 
+            if language == "python" and _vattr(v, "incomplete_callable", False):
+                continue
             if language == "python" and _vattr(v, "receiver_targets", ""):
                 origins = json.loads(v["receiver_targets"])
                 resolved = [python_origins.get((self._vfile_path[vid], origin)) for origin in origins]

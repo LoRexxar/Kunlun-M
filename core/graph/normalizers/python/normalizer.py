@@ -2291,7 +2291,7 @@ class Normalizer:
 
         if isinstance(node.func, ast.Name):
             callee_name = node.func.id
-            op_type = (OperatorType.METHOD_CALL.value if node in self._receiver_targets
+            op_type = (OperatorType.METHOD_CALL.value if self._receiver_targets.get(node)
                        else OperatorType.CALL.value)
         elif isinstance(node.func, ast.Attribute):
             callee_name = node.func.attr
@@ -2336,7 +2336,8 @@ class Normalizer:
                 "raw_type": "Call",
                 "receiver_kind": self._receiver_kinds.get(node, ""),
                 **({"receiver_targets": json.dumps(self._receiver_targets[node])}
-                   if node in self._receiver_targets else {}),
+                   if self._receiver_targets.get(node) else {}),
+                **({"incomplete_callable": True} if self._receiver_targets.get(node) == [] else {}),
                 "receiver_reason": "unproven_binding" if self._receiver_kinds.get(node) == "unknown" else "",
                 "argument_format": "roots",
                 "argument_count": len(node.args) + len(node.keywords),

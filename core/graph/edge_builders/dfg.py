@@ -5323,6 +5323,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             e = self.graph.es[eid]
             if self._elabel[e.index] == EdgeLabel.USE.value:
                 return e.target
+        if self._language == "python" and _vattr(self.graph.vs[vid], "incomplete_callable", False):
+            return None
         if self._language == "java" and self._vraw_type[vid] == "MethodInvocation":
             # 未确定方法时不能把调用名当成声明重新按名字解析。
             return None
@@ -5374,6 +5376,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         seen.add(tgt2)
                         expanded.append(tgt2)
             return expanded
+        if self._language == "python" and _vattr(self.graph.vs[vid], "incomplete_callable", False):
+            return []
         if self._language == "java" and self._vraw_type[vid] == "MethodInvocation":
             # 未确定方法时不能把调用名当成声明重新按名字解析。
             return []
