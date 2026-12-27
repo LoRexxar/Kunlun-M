@@ -4226,15 +4226,28 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             continue
                         if kind not in ("bool", "reference", "null"):
                             continue
+                    # 同一写点的不同稳定结果也需区分。复制和取反通过合流时的
+                    # 稀疏差异保留关联，覆盖其他槽不会消除这份依据。
+                    env[key] = frozenset(((rhs_depth, target, val),))
                     env.cases[key] = {val: {}}
+
+            def restrict(state, key, val):
+                path = state.copy()
+                for slot, sources in state.cases[key][val].items():
+                    path[slot] &= sources
+                path.cases[key] = {val: {}}
+                # 剔除与当前路径不相容的副本结果和比较入口。
+                for owner, cases in path.cases.items():
+                    if owner != key and len(cases) > 1:
+                        path.cases[owner] = {
+                            v: diff for v, diff in cases.items()
+                            if path[owner] & diff.get(owner, path[owner])}
+                return path
 
             def read_result(key, state):
                 out = {}
-                for val, delta in state.cases[key].items():
-                    path = state.copy()
-                    for slot, sources in delta.items():
-                        path[slot] &= sources
-                    path.cases[key] = {val: {}}
+                for val in state.cases[key]:
+                    path = restrict(state, key, val)
                     if val[0] == "unknown":
                         for possible, env in unknown(path).items():
                             put(out, possible, env)
@@ -4277,7 +4290,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     kept = set()
                     for src in sources:
                         if isinstance(src, tuple) and src[0] == rhs_depth + 1:
-                            kept.add((rhs_depth, src[1]) if rhs_depth else src[1])
+                            kept.add((rhs_depth, *src[1:]) if rhs_depth or len(src) > 2 else src[1])
                         elif src in allowed:
                             kept.add(src)
                     return frozenset(kept)
@@ -4335,15 +4348,32 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         break
                     # 右侧只执行一次，并携带完整的局部结果分区。单一左值无需还原。
                     split = len(current) > 1
+                    # 将本层左出口作为临时分区。右侧分支在合流前分别写入，
+                    # 即便返回值相同，merge 仍会记录各入口各自可达的写点。
+                    if split:
+                        guard = object()
+                        current = {val: env.copy() for val, env in current.items()}
+                        for token, before in enumerate(current.values()):
+                            before[guard] = frozenset((token,))
+                            before.cases[guard] = {token: {}}
                     rhs_depth += split
                     try:
                         rhs = values(right, merge(*current.values()))
                     finally:
                         rhs_depth -= split
                     following = {}
-                    for (lk, lv), before in current.items():
+                    for token, ((lk, lv), before) in enumerate(current.items()):
                         for (rk, rv), after in rhs.items():
-                            env = project_rhs(before, after) if split else after
+                            if split:
+                                if guard in after.cases:
+                                    if token not in after.cases[guard]:
+                                        continue
+                                    after = restrict(after, guard, token)
+                                env = project_rhs(before, after)
+                                env.forget(guard)
+                                env.pop(guard)
+                            else:
+                                env = after
                             result = comparison_result(op, lk, lv, rk, rv)
                             # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
                             kind = ("unknown" if python and result is None and op not in
