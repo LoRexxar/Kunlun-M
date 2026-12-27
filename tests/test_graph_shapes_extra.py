@@ -168,3 +168,14 @@ def test_R1(tmp_path, pattern, values):
     assert len(g.vs.select(raw_type_eq='PatternBinding'))==2
     if values!=['8']:
         assert sources(child(g,g.vs.select(raw_type_eq='match_case')[0],'guard'))==values
+
+
+@pytest.mark.parametrize('subject,pattern,guard,lines', [
+    ('1//0','_','True',[8]), ('3','_','1//0',[8]), ('3','2','1//0',[6]),
+    ('3','_','work()',[5,6,8]), ('work()','_','True',[5,8])])
+def test_R2(tmp_path,subject,pattern,guard,lines):
+    _check_exit_lines(tmp_path, f'def pages(work):\n    a=8\n    try:\n        match {subject}:\n            case {pattern} if {guard}: a=3\n            case _: a=4\n    except ZeroDivisionError:\n        a=5\n    return a',lines)
+
+
+def test_R2_bound(tmp_path):
+    _check_exit_lines(tmp_path,'def pages():\n    a=8\n    try:\n        match 3:\n            case a if 1//0: pass\n    except ZeroDivisionError:\n        return a',[5])
