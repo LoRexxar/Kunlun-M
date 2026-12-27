@@ -3139,9 +3139,27 @@ class _ExceptionFlow:
                 self.merge(exits, kind, values)
         return exits
 
+    def _match_eval(self, expr, state, exits):
+        """记录求值时的读取和异常，返回是否存在正常延续。"""
+        for read in ast.walk(expr):
+            if isinstance(read, ast.Name) and isinstance(read.ctx, ast.Load):
+                self.reads.setdefault(read, set()).update(state.get(read.id, {None}))
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+            if all(isinstance(x, ast.Constant) and type(x.value) in (int, float, bool)
+                   for x in (expr.left, expr.right)) and expr.right.value == 0:
+                self.merge(exits, ZeroDivisionError, state)
+                return False
+        if not (isinstance(expr, ast.Constant)
+                or isinstance(expr, ast.Name) and None not in state.get(expr.id, {None})
+                or isinstance(expr, (ast.List, ast.Tuple)) and all(isinstance(x, ast.Constant) for x in expr.elts)):
+            self.merge(exits, None, state)
+        return True
+
     def statement(self, stmt, state, active):
         if isinstance(stmt, ast.Match):
             result = {}
+            if not self._match_eval(stmt.subject, state, result):
+                return result
             for case in stmt.cases:
                 pat = case.pattern
                 discarded = set()
@@ -3158,18 +3176,19 @@ class _ExceptionFlow:
                         if name:
                             captures.setdefault(name, set()).add(part)
                 bound.update(captures)
-                if case.guard:
-                    self.block([ast.Expr(value=case.guard)], bound, active)
+                if case.guard and not self._match_eval(case.guard, bound, result):
+                    if certain:
+                        return result
+                    continue
                 if not isinstance(case.guard, ast.Constant) or case.guard.value:
                     for kind, values in self.block(case.body, bound, active).items():
                         self.merge(result, kind, values)
-                if case.guard:
+                if case.guard and not (isinstance(case.guard, ast.Constant) and case.guard.value):
                     paths = {"normal": bound}
                     if not certain:
                         self.merge(paths, "normal", state)
                     state = paths["normal"]
-                    if not isinstance(case.guard, ast.Constant) or not case.guard.value:
-                        continue
+                    continue
                 if certain:
                     return result
             self.merge(result, "normal", state)
