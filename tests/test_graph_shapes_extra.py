@@ -1703,3 +1703,18 @@ def test_R44J_var_receiver(tmp_path):
     call, = g.vs.select(raw_type_eq="MethodInvocation",name_eq="x.size")
     assert var["java_type"] == "Page"
     assert [m["fullname"] for m in targets(g,call,"use")] == ["Page.size"]
+
+
+@pytest.mark.parametrize("expr,first,second", [
+    ("-(true?3:4)", "int", "long"),
+    ("!(true?false:true)", "boolean", "Boolean"),
+])
+def test_R44Prefix(tmp_path, expr, first, second):
+    code = (f"class Book {{int pick({first} x){{return 1;}} int pick({second} x){{return 2;}}"
+            f"int pages(){{return pick({expr});}}}}")
+    g, call, found = _expanded_pick(tmp_path, code)
+    assert found == [f"int pick({first} x)"]
+    method, = targets(g,call,"use")
+    assert targets(g,g.vs.find(name="pages"),"cg") == [method]
+    param, = [p for p in targets(g,method,"own") if p["label"]=="parameter"]
+    assert [p for p in targets(g,child(g,call,"arg"),"dfg") if p["label"]=="parameter"] == [param]
