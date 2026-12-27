@@ -1572,9 +1572,31 @@ class Normalizer:
         return types if all(types) else None
 
     def _raised_type(self, exc):
-        if isinstance(exc, ast.Call) and not exc.keywords and all(isinstance(a, ast.Constant) for a in exc.args):
+        args = ()
+        if isinstance(exc, ast.Call):
+            if exc.keywords or not all(isinstance(a, ast.Constant) for a in exc.args):
+                return None
+            args = tuple(a.value for a in exc.args)
             exc = exc.func
-        return self._builtin_exception(exc)
+        cls = self._builtin_exception(exc)
+        if cls is OSError and 2 <= len(args) <= 5:
+            import errno
+            if type(args[0]) is not int or len(args) > 3:
+                return None
+            return {
+                errno.ENOENT: FileNotFoundError, errno.EACCES: PermissionError,
+                errno.EPERM: PermissionError, errno.EEXIST: FileExistsError,
+                errno.EISDIR: IsADirectoryError, errno.ENOTDIR: NotADirectoryError,
+                errno.EINTR: InterruptedError, errno.ETIMEDOUT: TimeoutError,
+                errno.EPIPE: BrokenPipeError, errno.EAGAIN: BlockingIOError,
+                errno.ECONNREFUSED: ConnectionRefusedError, errno.ECONNRESET: ConnectionResetError,
+            }.get(args[0])
+        if cls in (UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError):
+            arity = 4 if cls is UnicodeTranslateError else 5
+            return TypeError if len(args) != arity else None
+        if cls in (SyntaxError, IndentationError, TabError) and len(args) == 2:
+            return None
+        return cls
 
     def _static_group(self, expr):
         group = getattr(builtins, "ExceptionGroup", None)
