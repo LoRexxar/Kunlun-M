@@ -3118,12 +3118,15 @@ def _match_literal(pat, subject, parts, discarded=None):
         results = [_match_literal(item, subject.elts[i + (delta if star is not None and i > star else 0)], parts, discarded)
                    for i, item in enumerate(pat.patterns) if i != star]
     elif isinstance(pat, ast.MatchMapping) and isinstance(subject, ast.Dict):
-        if not all(isinstance(k, ast.Constant) for k in subject.keys + pat.keys):
+        keys = [_pattern_constant(k) for k in subject.keys]
+        wanted = [_pattern_constant(k) for k in pat.keys]
+        if any(k is NotImplemented for k in keys + wanted):
             return None
-        mapping = {key.value: value for key, value in zip(subject.keys, subject.values)}
-        if any(k.value not in mapping for k in pat.keys):
+        # 同值键采用最后一次写入的表达式，保留原节点作为捕获来源。
+        mapping = dict(zip(keys, subject.values))
+        if any(k not in mapping for k in wanted):
             return False
-        results = [_match_literal(item, mapping[k.value], parts, discarded) for k, item in zip(pat.keys, pat.patterns)]
+        results = [_match_literal(item, mapping[k], parts, discarded) for k, item in zip(wanted, pat.patterns)]
     else:
         return None
     return False if False in results else None if None in results else True
@@ -3228,7 +3231,7 @@ class _ExceptionFlow:
                 for item in (key, value):
                     if not self._match_eval(item, state, exits)[0]:
                         return False, None
-                if not isinstance(key, ast.Constant):
+                if _pattern_constant(key) is NotImplemented:
                     self.merge(exits, None, state)
             return True, bool(expr.keys)
         for read in ast.walk(expr):
