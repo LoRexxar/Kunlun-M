@@ -29,3 +29,14 @@ def test_J6(tmp_path,arg,decl,formal,expected):
         f'int pick({s} x){{return 1;}}' for s in formal.split()) + 'int pages(){'+decl+'return pick('+arg+');}}'
     _, _, actual = _expanded_pick(tmp_path,code)
     assert actual == ([f'int pick({expected} x)'] if expected else [])
+
+
+@pytest.mark.parametrize('pattern,expected', [('a',[4]),('_',[2]),('3 as a',[4]),('_ as a',[4])])
+def test_P1_capture(tmp_path,pattern,expected):
+    _check_exit_lines(tmp_path, f'def pages():\n    a=8\n    match 3:\n        case {pattern}: pass\n    return a',expected)
+
+
+def test_P1_structure(tmp_path):
+    g=build(tmp_path,'python','py','def pages(x):\n    match x:\n        case {"k":[1|2,*tail],**rest} if tail: return rest')
+    assert {'MatchMapping','MatchSequence','MatchOr','MatchStar'} <= set(g.vs['raw_type'])
+    assert sorted(child(g,v,'lhs')['name'] for v in g.vs if v['type']=='assign') == ['rest','tail']
