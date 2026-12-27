@@ -392,8 +392,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 caller = self._java_type_key(self._enclosing_class_name_ast(graph, vid), vid)
                 field = _vattr(v, "java_receiver_field", "")
                 if caller and field:
-                    declaration = self._java_field(graph, caller, field)
-                    if declaration is False or (declaration is None and op_name.startswith("this.")):
+                    parent_field = _vattr(v, "java_super_field", False)
+                    declaration = self._java_field(graph, caller, field, parent_field)
+                    if declaration is False or (declaration is None and (parent_field or op_name.startswith("this."))):
                         continue
                     if declaration is not None:
                         resolved_type, actuals = declaration
@@ -2175,10 +2176,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             cur = parent
         return out
 
-    def _java_field(self, graph, caller, name):
+    def _java_field(self, graph, caller, name, parent_field=False):
         """沿类链取最近字段。False 表示已知遮蔽或不可访问，None 表示未找到字段。"""
         chain = [caller] + self._java_superclass_chain(caller)
+        # super 仅改变查找起点，访问权限和类型代入仍从调用类计算。
         for depth, owner in enumerate(chain):
+            if parent_field and depth == 0:
+                continue
             if owner not in self._java_classes:
                 # 未知父类可能声明该字段。不能通过简名回退绑定到无关同名方法。
                 unit = self._java_classes.get(caller)

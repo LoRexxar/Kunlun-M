@@ -339,7 +339,7 @@ class Normalizer:
             return self._emit_identifier(add_node, "this", 0,
                                            IdentifierType.THIS)
 
-        if node_type == "MemberReference":
+        if node_type in ("MemberReference", "SuperMemberReference"):
             return self._walk_member_ref(ast_node, add_node, add_edge, ctx_stack,
                                           file_path, depth)
 
@@ -1584,7 +1584,11 @@ class Normalizer:
         qualifier = getattr(node, "qualifier", None)
         receiver, args = "", []
         field = ""
-        if isinstance(qualifier, str):
+        parent_field = (type(qualifier).__name__ == "SuperMemberReference"
+                        and not qualifier.qualifier and not qualifier.selectors)
+        if parent_field:
+            field = qualifier.member
+        elif isinstance(qualifier, str):
             if qualifier in self._locals:
                 local = self._locals[qualifier]
                 receiver, args = self._types.get(local, ""), self._type_arguments.get(local, [])
@@ -1613,7 +1617,7 @@ class Normalizer:
         elif qualifier:
             call_type = OperatorType.METHOD_CALL.value
             cg_call_type = CgCallType.METHOD
-            callee_text = self._expr_text(qualifier) + "." + member
+            callee_text = ("super." + field if parent_field else self._expr_text(qualifier)) + "." + member
             func_name = member
             func_fullname = callee_text
         else:
@@ -1632,6 +1636,7 @@ class Normalizer:
                 "type": call_type,
                 "raw_type": "MethodInvocation",
                 "java_receiver_field": field,
+                **({"java_super_field": True} if parent_field else {}),
                 "java_receiver_args": json.dumps(args),
                 "java_receiver_type": receiver,
             },
@@ -2022,6 +2027,8 @@ class Normalizer:
         member = getattr(node, "member", "")
         selectors = getattr(node, "selectors", []) or []
 
+        if type(node).__name__ == "SuperMemberReference" and not qualifier:
+            qualifier = "super"
         self._capture_root(qualifier, add_edge)
         # 无 qualifier 的 MemberReference 实际上是简单变量引用（如 "cmd"、"user"）
         # 不应作为 operator(method_call) 处理，而是作为 identifier(variable)
