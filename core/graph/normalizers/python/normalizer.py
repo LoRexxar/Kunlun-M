@@ -460,7 +460,8 @@ class Normalizer:
         self._key_types = {}
         self._module_imports = {}
         self._methods = {}
-        self._receiver_kinds = receiver_kinds(ast_nodes, self._methods) if isinstance(ast_nodes, ast.Module) else {}
+        self._receiver_targets = {}
+        self._receiver_kinds = receiver_kinds(ast_nodes, self._methods, self._receiver_targets) if isinstance(ast_nodes, ast.Module) else {}
         if isinstance(ast_nodes, ast.Module):
             if any(isinstance(n, ast.Raise) for n in ast.walk(ast_nodes)):
                 self._exception_bindings = {name for n in ast.walk(ast_nodes) for name in _python_bindings(n)}
@@ -2333,6 +2334,8 @@ class Normalizer:
                 "callee": callee_name,
                 "raw_type": "Call",
                 "receiver_kind": self._receiver_kinds.get(node, ""),
+                **({"receiver_targets": json.dumps(self._receiver_targets[node])}
+                   if node in self._receiver_targets else {}),
                 "receiver_reason": "unproven_binding" if self._receiver_kinds.get(node) == "unknown" else "",
                 "argument_format": "roots",
                 "argument_count": len(node.args) + len(node.keywords),

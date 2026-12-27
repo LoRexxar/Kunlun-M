@@ -767,3 +767,12 @@ def test_R21_uncertain(tmp_path, body):
     call, = g.vs.select(name_eq="pick",label_eq="operator")
     assert call["receiver_kind"]=="unknown"
     assert len(targets(g,call,"use")) > 1
+
+
+@pytest.mark.parametrize("before", ["s.pick=other", "Page.pick=other"])
+def test_R21_replacement(tmp_path, before):
+    src = _PY_BOOKS + f"def pages(other):\n    s=Page()\n    {before}\n    return s.pick(7)"
+    g = build(tmp_path, "python", "py", src)
+    call, = g.vs.select(name_eq="pick", label_eq="operator")
+    assert not call.attributes().get("receiver_targets")
+    assert len(targets(g,call,"use")) > 1

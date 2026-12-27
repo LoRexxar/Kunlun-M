@@ -226,12 +226,37 @@ def _overlay_mapping(values, segment, spread, uncertain):
     values.update(segment)
 
 
-def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
+def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.Call, str]:
     """即时语句按执行顺序处理，延迟执行的函数只继承稳定的外层绑定。"""
     result = {}
     descriptors = {'staticmethod', 'classmethod'}
     effects = {}
     members = {}
+    parents = {}
+    super_bases = {}
+    builtin_super = object()
+    # 在已知声明上写入属性后，类或实例可能已更换该方法。
+    replaced = set()
+
+    def lookup(cls, name):
+        seen = set()
+        found = None
+        while cls is not None:
+            if cls in seen or cls not in parents or (cls, name) in replaced:
+                return None
+            seen.add(cls)
+            attrs = members[cls]
+            if any(k in attrs for k in ('__getattribute__', '__getattr__', '__new__')):
+                return None
+            if found is None and name in attrs:
+                value = attrs[name]
+                if isinstance(value, tuple) and value[0] in descriptors:
+                    value = value[1]
+                if not isinstance(value, Function) or value.node not in cls.body:
+                    return None
+                found = value.node
+            cls = parents[cls]
+        return found
     active = set()
     summaries = {}
     cycles = 0
@@ -285,6 +310,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.names = names
             self.deferred = deferred
             self.class_outer = None
+            self.super_base = None
             self.invalidated = set()
             self.private = set()
             self.results = {}
@@ -302,6 +328,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         def fork(self):
             child = Scope(self.names.copy(), self.deferred, self.locals)
             child.class_outer = self.class_outer
+            child.super_base = self.super_base
             child.private = self.private.copy()
             child.replaying = self.replaying
             child.returned = self.returned
@@ -439,8 +466,14 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.visit(node.func)
             if not self.replaying and isinstance(node.func, ast.Attribute):
                 owner = self.kind(node.func.value)
-                result[node] = (owner[0] if isinstance(owner, tuple)
-                                and owner[0] in ('class', 'instance') else 'unknown')
+                options = owner if isinstance(owner, frozenset) else (owner,)
+                modes = {v[0] if isinstance(v, tuple) and v[0] in ('class', 'instance')
+                         else 'unknown' for v in options}
+                result[node] = next(iter(modes)) if len(modes) == 1 else 'unknown'
+                if targets is not None and result[node] != 'unknown':
+                    resolved = {lookup(v[1], node.func.attr) for v in options}
+                    if None not in resolved:
+                        targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
             callee = self.kind(node.func)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
@@ -461,7 +494,12 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             if duplicate:
                 self.results[node] = 'unknown'
                 return
-            self.results[node] = self.call_variants(callee, args, named)
+            if (callee is builtin_super and self.super_base is not None
+                    and isinstance(node.func, ast.Name) and node.func.id == 'super'
+                    and not node.args and not node.keywords):
+                self.results[node] = ('instance', self.super_base)
+            else:
+                self.results[node] = self.call_variants(callee, args, named)
 
         def call_variants(self, callee, args, named):
             # 一个展开项的可枚举分支保留整包关联，避免把缺省和显式值
@@ -737,6 +775,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             values = self.decorators(node)
             for expr in (*node.bases, *node.keywords):
                 self.visit(expr)
+            base = self.kind(node.bases[0]) if len(node.bases) == 1 else None
             child = self.free().fork()
             child.class_outer = self.free()
             child.private = set()
@@ -749,6 +788,21 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
             self.invalidate(child.invalidated)
             self.collect([child])
             members[node] = {k: child.names[k] for k in writes.counts if k in child.names}
+            if not values and not node.keywords and (not node.bases or
+                    (isinstance(base, tuple) and base[0] == 'class')):
+                parents[node] = base[1] if base else None
+                # 方法体能在实例上安装替代属性，不能据类字典将其定为唯一实现。
+                for method in node.body:
+                    if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        continue
+                    params = method.args.posonlyargs + method.args.args
+                    if params:
+                        for ref in ast.walk(method):
+                            if (isinstance(ref, ast.Attribute) and not isinstance(ref.ctx, ast.Load)
+                                    and isinstance(ref.value, ast.Name) and ref.value.id == params[0].arg):
+                                replaced.add((node, ref.attr))
+                    if base and not method.decorator_list and params:
+                        super_bases[method] = base[1]
             self.bind(node.name, self.apply_decorators(values, ('class', node)))
 
         def visit_FunctionDef(self, node):
@@ -838,6 +892,11 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                     if kind == 'builtins' or name == node.attr:
                         self.names.pop(name)
             self.generic_visit(node)
+            if not isinstance(node.ctx, ast.Load):
+                receiver = self.kind(node.value)
+                for v in receiver if isinstance(receiver, frozenset) else (receiver,):
+                    if isinstance(v, tuple) and v[0] in ('class', 'instance'):
+                        replaced.add((v[1], node.attr))
 
         def visit_IfExp(self, node):
             self.visit(node.test)
@@ -963,6 +1022,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
         scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
         if module_frame is not None:
             scope.module = module_frame
+        scope.super_base = super_bases.get(node)
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:
@@ -978,7 +1038,7 @@ def receiver_kinds(module: ast.Module, methods=None) -> dict[ast.Call, str]:
                 else:
                     analyze(function, stable, module_frame)
 
-    analyze(module, {name: name for name in descriptors})
+    analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super})
     return result
 
 

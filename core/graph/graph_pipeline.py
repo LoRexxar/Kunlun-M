@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 17,
     "javascript": 1,
     "typescript": 1,
-    "python": 42,  # 异常分支的出口定义
+    "python": 43,  # 保留本地方法接收者与合流目标
     "go": 2,
     "c": 2,
     "cpp": 2,

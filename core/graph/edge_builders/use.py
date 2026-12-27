@@ -138,6 +138,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vtype_hint: list[str] = [""] * n
         self._vreturn_type: list[str] = [""] * n
         self._vvalue: list[str] = [""] * n
+        python_origins = {}
         self._vraw_type: list[str] = [""] * n
         for v in graph.vs:
             i = v.index
@@ -155,6 +156,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._vreturn_type[i] = _vattr(v, "return_type", "") or ""
             self._vvalue[i] = _vattr(v, "value", "") or ""
             self._vraw_type[i] = _vattr(v, "raw_type", "") or ""
+            if language == "python" and self._vraw_type[i] in ("FunctionDef", "AsyncFunctionDef"):
+                python_origins[self._vfile_path[i], _vattr(v, "syntax_origin", "")] = i
 
             if self._vlabel[i] == "class" and not self._vis_external[i] and _vattr(v, "language", "") == "java":
                 path = self._vfile_path[i]
@@ -349,6 +352,18 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             callee_name = self._extract_callee_name(graph, vid, op_name)
             if not callee_name:
                 continue
+
+            if language == "python" and _vattr(v, "receiver_targets", ""):
+                origins = json.loads(v["receiver_targets"])
+                resolved = [python_origins.get((self._vfile_path[vid], origin)) for origin in origins]
+                if resolved and None not in resolved:
+                    for fn in resolved:
+                        if (vid, fn) not in self._use_pairs:
+                            self._use_pairs.add((vid, fn))
+                            use_edges.append((vid, fn))
+                            use_attrs.append({"label": "use", "call_type": cg_call_type, "lineno": lineno})
+                            count += 1
+                    continue
 
             # Resolve receiver type for method/static calls
             resolved_type = None
