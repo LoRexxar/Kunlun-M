@@ -832,3 +832,29 @@ def test_R22_shadow(tmp_path):
            "class Leaf extends Shelf<Page> {public int pick(Page x){return 8;}}"
            "class Book {int pages(Shelf<Page> s, Page x){return s.pick(x);}}")
     _assert_generic(_book_packages(tmp_path,[src],False),"pages",["Shelf"])
+
+
+_GENERIC_BOOK = """class Page {} class Cover {}
+class Shelf<T> { public int pick(T x){return 3;} }
+class Leaf extends Shelf<Page> {public int pick(Page x){return 8;}}
+class Other extends Shelf<Cover> {public int pick(Cover x){return 6;}}
+class Extra extends Shelf<Page> {public int pick(Page x){return 9;}}
+"""
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_R23_fields(tmp_path, reverse):
+    units = [_GENERIC_BOOK, """class Book {
+int pages(Page x){return s.pick(x);}
+int shadow(Shelf<Cover> s,Cover x){return s.pick(x);}
+int explicit(Shelf<Cover> s,Page x){return this.s.pick(x);}
+private final Shelf<Page> s=new Leaf();
+}
+class Album { Shelf<Cover> s=new Other();
+int covers(Cover x){return s.pick(x);}
+}"""]
+    g = _book_packages(tmp_path, units, reverse)
+    for name in ("pages", "explicit"):
+        _assert_generic(g, name, ["Shelf", "Leaf", "Extra"])
+    for name in ("covers", "shadow"):
+        _assert_generic(g, name, ["Shelf", "Other"])
