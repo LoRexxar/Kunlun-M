@@ -1482,3 +1482,69 @@ def pages():
     graph = build(tmp_path, "python", "py", code)
     calls = sorted(graph.vs.select(label_eq="operator", name_eq="choose"), key=lambda op:op["lineno"])
     assert [[fn["name"] for fn in targets(graph, op, "use")] for op in calls] == [["choose"],["other"],["choose"]]
+
+
+@pytest.mark.parametrize("loop", [True, False])
+@pytest.mark.parametrize("items,expected", [
+    ("left,right", ["left","right"]), ("right,left", ["right","left"]),
+    ("left,left", ["left","left"]), ("handler,left", []), ("right,handler", []),
+    ("left,Book().read", ["left","read"]), ("left,*unknown", []),
+])
+def test_R42_iterated_functions(tmp_path, loop, items, expected):
+    prefix = """def left(count, step):return count-step
+def right(step, count):return count+step
+class Book:
+    def read(self, step, count):return step*count
+def pages(handler):
+    unknown=(handler,)
+"""
+    if loop:
+        body = f"""    out=[]
+    for callback in ({items}):
+        out.append(callback(7,4))
+    return out
+"""
+    else:
+        body = f"    return [callback(step=4,count=7) for callback in [{items}]]"
+    ns = {}
+    exec(prefix+body, ns)
+    values = ns["pages"](lambda *args, **kwargs: 33)
+    assert len(values) == 2
+    if expected:
+        assert values == [dict(left=3, right=11, read=28)[name] for name in expected]
+    else:
+        assert 33 in values
+    graph = build(tmp_path, "python", "py", prefix+body)
+    op, = graph.vs.select(label_eq="operator", name_eq="callback")
+    caller, = graph.vs.select(raw_type_eq="FunctionDef", name_eq="pages")
+    fns = [m for m in graph.vs.select(raw_type_eq="FunctionDef") if m["name"] in expected]
+    assert len(fns) == len(set(expected))
+    assert sorted(m.index for m in targets(graph,op,"use")) == sorted(m.index for m in fns)
+    for owner in (caller, graph.vs.find(label="file")):
+        assert sorted(m.index for m in targets(graph,owner,"cg") if m["raw_type"]=="FunctionDef") == sorted(m.index for m in fns)
+    for value in ("7","4"):
+        arg, = graph.vs.select(label_eq="const",name_eq=value)
+        wanted = []
+        for m in fns:
+            reverse = loop and m["name"] != "left"
+            name = "count" if (value == "7") != reverse else "step"
+            param, = [p for p in targets(graph,m,"own") if p["name"] == name]
+            wanted.append(param.index)
+        assert sorted(p.index for p in targets(graph,arg,"dfg") if p["label"]=="parameter") == sorted(wanted)
+
+
+def test_R42_iterated_outer(tmp_path):
+    code = """def choose(i):return i
+def other(i):return -i
+def pages():
+    before=choose(1)
+    values=[choose(2) for choose in [choose,other]]
+    return before,values,choose(3)
+"""
+    ns = {}
+    exec(code, ns)
+    assert ns["pages"]() == (1,[2,-2],3)
+    graph = build(tmp_path, "python", "py", code)
+    calls = sorted(graph.vs.select(label_eq="operator",name_eq="choose"), key=lambda op:op["lineno"])
+    assert [sorted(m["name"] for m in targets(graph,op,"use")) for op in calls] == [
+        ["choose"], ["choose","other"], ["choose"]]
