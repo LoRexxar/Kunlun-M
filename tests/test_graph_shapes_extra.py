@@ -1929,3 +1929,34 @@ def test_R47Try_write_outer(tmp_path):
     write, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
     assert write["java_local_slot"] == read["java_local_slot"]
     assert write["raw_type"] != "VariableDeclarator"
+
+
+@pytest.mark.parametrize("field,body,want", [
+    ("int f=1;", "for(long f:new long[]{2}){{return pick(f);}}return 0;", 1),
+    ("int f=1;", "for(long f:new long[]{2}){}return pick(f);", 0),
+    ("int f=1;", "for(int f:new int[]{1}){}for(long f:new long[]{2}){return pick(f);}return 0;", 1),
+    ("int f=1;", "for(long f=0;f<1;f++){return pick(f);}return 0;", 1),
+])
+def test_R47Loop_scope(tmp_path, field, body, want):
+    g, read = _r47_pick(tmp_path, field, body, want)
+    decl, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
+    key = "java_local_slot" if want else "java_field_slot"
+    assert decl[key] and decl[key] == read[key]
+    assert decl["java_type"] == ("int", "long")[want]
+
+
+def test_R47Loop_iterable(tmp_path):
+    g, read = _r47_pick(tmp_path, "long[] f={1};", "for(long f:f){return pick(f);}return 0;", 1)
+    loop = g.vs.find(type="foreach")
+    binding, source = child(g, loop, "lhs"), child(g, loop, "rhs")
+    assert source["java_field_slot"] == g.vs.find(raw_type="FieldDeclaration", java_owner="Book")["java_field_slot"]
+    assert read["java_local_slot"] == binding["java_local_slot"]
+    assert read in targets(g, binding, "dfg")
+
+
+def test_R47Loop_receiver(tmp_path):
+    g, call = _r47_pick(tmp_path, "Line s=new Line();", 'for(String s:new String[]{"a"}){return pick(s.length());}return 0;', 0)
+    binding = child(g, g.vs.find(type="foreach"), "lhs")
+    assert call["java_receiver_slot"] == binding["java_local_slot"]
+    assert call in targets(g, binding, "dfg")
+    assert not [x for x in targets(g, call, "use") if x["raw_type"] == "MethodDeclaration"]
