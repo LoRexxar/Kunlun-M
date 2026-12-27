@@ -2317,3 +2317,27 @@ def test_R52Numeric(tmp_path, expr, want):
 ])
 def test_R52Null(tmp_path, expr, want):
     assert _comparison_marks(tmp_path, 'python', expr) == want
+
+
+@pytest.mark.parametrize('target', ['v', 'this.v', 'local'])
+@pytest.mark.parametrize('expr,want', [
+    ('c && (V=null)==null', [[1], [0]]),
+    ('c && null!=(V="")', [[1], [0]]),
+    ('c && (V="null")!=null', [[1], [0]]),
+    ('null==(c?(V="old"):null)', [[0], [1]]),
+    ('c && (V="old")==arg', [[1], [0, 1]]),
+    ('c && (V="old")=="old"', [[1], [0, 1]]),
+])
+def test_R52Reference(tmp_path, target, expr, want):
+    code = ('class Box { String v="old"; String read(boolean c, String arg){'
+            'String local="old"; if (' + expr.replace('V', target) + ') {return '
+            + target + ';} else {return ' + target + ';}}}')
+    g = build(tmp_path, 'java', 'java', code)
+    entry, = [v.index for v in g.vs if v['name']==target.split('.')[-1]
+              and v['raw_type'] in ('VariableDeclarator', 'FieldDeclaration')]
+    assign, = [v for v in g.vs if v['raw_type']=='Assignment' and v['name']=='=']
+    slots = [entry, child(g, assign, 'lhs').index]
+    for ret, expected in zip(g.vs.select(label_eq='return'), want, strict=True):
+        read = child(g, ret, 'value')
+        assert sorted(e.source for e in g.es if e.target==read.index and e['label']=='dfg') == sorted(
+            slots[i] for i in expected)
