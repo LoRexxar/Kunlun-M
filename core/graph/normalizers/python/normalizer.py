@@ -1546,16 +1546,18 @@ class Normalizer:
     # Branch: Try
     # ===================================================================
 
-    def _builtin_exception(self, expr):
-        """只认未被绑定遮蔽的内建异常类，不执行源程序。"""
+    def _builtin_type(self, expr):
+        """只认未被绑定遮蔽的内建类型，不执行源程序。"""
         if not isinstance(expr, ast.Name) or self._exception_bindings is None:
             return None
         if expr.id in self._exception_bindings or "*" in self._exception_bindings:
             return None
         cls = vars(builtins).get(expr.id)
-        if isinstance(cls, type) and issubclass(cls, BaseException):
-            return cls
-        return None
+        return cls if isinstance(cls, type) else None
+
+    def _builtin_exception(self, expr):
+        cls = self._builtin_type(expr)
+        return cls if cls is not None and issubclass(cls, BaseException) else None
 
     @staticmethod
     def _simple_write(stmt, local=False):
@@ -1569,7 +1571,7 @@ class Normalizer:
         if expr is None:
             return (BaseException,)
         items = expr.elts if isinstance(expr, ast.Tuple) else [expr]
-        types = tuple(self._builtin_exception(item) for item in items)
+        types = tuple(self._builtin_type(item) for item in items)
         return types if all(types) else None
 
     def _construction_error(self, expr):
@@ -1675,7 +1677,7 @@ class Normalizer:
             caught = self._caught_types(handler.type)
             if caught is None:
                 return "never", paths[:i] + possible[i:]
-            if star and _invalid_star(caught):
+            if _invalid_handler(caught, star):
                 break
             matched = {cls for cls in remaining if issubclass(cls, caught)}
             if matched:
@@ -3132,8 +3134,10 @@ def _match_literal(pat, subject, parts, discarded=None):
     return False if False in results else None if None in results else True
 
 
-def _invalid_star(caught):
-    return any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught)
+def _invalid_handler(caught, star):
+    # 先验证整个捕获元组，再尝试匹配其中任意类型。
+    return any(not issubclass(cls, BaseException) or
+               (star and issubclass(cls, builtins.BaseExceptionGroup)) for cls in caught)
 
 
 def _group_type(members):
@@ -3346,7 +3350,7 @@ class _ExceptionFlow:
                     for end, written in self.handlers(node, None, values).items():
                         self.merge(result, self._pending_group(prior, end), written)
                 return result
-            if _invalid_star(caught):
+            if _invalid_handler(caught, True):
                 invalid = {}
                 for values in pending.values():
                     self.merge(invalid, TypeError, values)
@@ -3375,7 +3379,7 @@ class _ExceptionFlow:
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
             star = not isinstance(node, ast.Try)
-            if star and caught and _invalid_star(caught):
+            if caught and _invalid_handler(caught, star):
                 self.merge(result, TypeError, state)
                 return result
             if kind is not None and caught is not None and not issubclass(raised, caught):
