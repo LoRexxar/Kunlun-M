@@ -1838,3 +1838,16 @@ def test_R46J1_assignment(tmp_path, decl, expr, first, second, want):
 ])
 def test_R46J3_receiver(tmp_path, decl, expr, want):
     _check_R45_choice(tmp_path, decl, expr, "int", "long", want)
+
+
+@pytest.mark.parametrize("init", ["", "=null", "=new Page()"])
+def test_R46Write_missing_position(tmp_path, init):
+    g = build(tmp_path, "java", "java",
+              "class Page {} class Book {Object pages(){Object t" + init +
+              ";t=new Page();return t;}}")
+    read = child(g, g.vs.find(label="return"), "value")
+    write, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
+    assert write["java_local_slot"] == read["java_local_slot"]
+    assert write["raw_type"] != "VariableDeclarator"
+    assert [g.vs[e.source]["raw_type"] for e in g.es.select(
+        _target=write.index, label_eq="dfg")] == ["ClassCreator"]
