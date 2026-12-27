@@ -102,3 +102,13 @@ def test_J4(tmp_path,param):
     ('raise ValueError() from TypeError()',[5]),('b=work()',[5,6]),('b=-work()',[5,6])])
 def test_P4(tmp_path,stmt,lines):
     _check_exit_lines(tmp_path,f'def pages(work):\n    a=8\n    try:\n        {stmt}\n    except ValueError: a=3\n    else: a=4\n    return a',lines)
+
+
+@pytest.mark.parametrize('expr,root,inner', [
+    ('-(short)3','int','short'), ('+((short)3)','int','short'),
+    ('-(true?3:8)','int','int'), ('(short)-3','short','int')])
+def test_J5_type(tmp_path,expr,root,inner):
+    g=java(tmp_path,'return '+expr+';')
+    value=child(g,g.vs.select(label_eq='return')[0],'value')
+    assert value['java_type']==root
+    assert child(g,value,'right' if value['type']=='type_cast' else 'operand')['java_type']==inner
