@@ -1996,3 +1996,18 @@ def test_R47Capture_source(tmp_path, decl, expr):
     assert (read.attributes().get("java_receiver_slot") or read["java_local_slot"]) == local["java_local_slot"]
     assert targets(g, local, "dfg").count(read) == 1
     assert read not in targets(g, field, "dfg")
+
+
+@pytest.mark.parametrize("receiver", ["s", "this.s", "super.s"])
+def test_R47Inherited_receiver(tmp_path, receiver):
+    code = ("class Owner {protected String s;Owner(String x){s=x;}} "
+            'class Other {String s;} class Book extends Owner {Book(){super("a");}'
+            "int pages(){{int s=1;}return " + receiver + ".length();}}")
+    g = build(tmp_path, "java", "java", code)
+    call, = g.vs.select(raw_type_eq="MethodInvocation")
+    field, = g.vs.select(raw_type_eq="FieldDeclaration", java_owner_eq="Owner")
+    write = child(g, g.vs.find(raw_type="Assignment"), "lhs")
+    incoming = [g.vs[e.source] for e in g.es.select(_target=call.index, label_eq="dfg")]
+    assert incoming.count(write) == 1
+    assert all(v["java_field_slot"] == field["java_field_slot"] for v in incoming if v["name"] == "s")
+    assert call["java_receiver_type"] == "java.lang.String"
