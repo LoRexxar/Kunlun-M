@@ -186,3 +186,14 @@ def test_R2_bound(tmp_path):
     ('ValueError','raise',6),('SystemExit','raise ValueError()',8)])
 def test_R3(tmp_path,exc,action,line):
     _check_exit_lines(tmp_path,f'def pages():\n    try:\n        try:\n            raise {exc}()\n        except* {exc}: {action}\n    except ExceptionGroup: a=3\n    except BaseExceptionGroup: a=4\n    except ValueError: a=5\n    return a',[line])
+
+
+@pytest.mark.parametrize('items,line', [
+    ('ValueError(), UnicodeDecodeError()',4), ('UnicodeEncodeError(), ValueError()',4),
+    ('UnicodeTranslateError()',4), ('TypeError()',5), ('ValueError(), TypeError()',5)])
+def test_R4(tmp_path,items,line):
+    src=f'def pages():\n    try:\n        raise ExceptionGroup("books",[{items}])\n    except TypeError: a=3\n    except ExceptionGroup: a=4\n    return a'
+    _check_exit_lines(tmp_path,src,[line])
+    g=build(tmp_path,'python','py',src)
+    assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')]==(
+        ['always','never'] if line==4 else ['never','always'])
