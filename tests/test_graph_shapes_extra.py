@@ -2259,3 +2259,22 @@ def test_R51Prefix_shape(tmp_path, prefix):
 ])
 def test_R51Prefix_result(tmp_path, kind, cond, want):
     assert _comparison_marks(tmp_path, kind, cond) == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,want', [
+    ('c and -(x:=24)<0','c && -(x=24)<0',[[24],[11]]),
+    ('c or -(x:=24)>0','c || -(x=24)>0',[[11],[24]]),
+    ('c and ~(x:=24)<0','c && ~(x=24)<0',[[24],[11]]),
+    ('c and -~(x:=24)==25','c && -~(x=24)==25',[[24],[11]]),
+    ('c and ~-(x:=24)==23','c && ~-(x=24)==23',[[24],[11]]),
+    ('c and +(x:=24)==24','c && +(x=24)==24',[[24],[11]]),
+])
+def test_R51Unary_result(tmp_path, kind, py, j, want):
+    assert _comparison_marks(tmp_path, kind, py if kind=='python' else j) == want
+
+
+@pytest.mark.parametrize('typ,want', [('int',[[24],[11]]),('long',[[],[11]])])
+def test_R51Unary_width(tmp_path, typ, want):
+    stmt = typ+' y;int mark;if(c && -~(y=2147483647)<0){x=24;mark=x;}else{mark=x;}'
+    assert _r48_reads(tmp_path,'local','',stmt)[0] == want
