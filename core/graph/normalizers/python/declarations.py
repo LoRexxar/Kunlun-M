@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ast
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 
 
@@ -238,6 +238,45 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     receivers = {}
     unbound = set()
     children = {}
+    contexts = {}
+    by_name = {}
+    final_methods = deque()
+    pending = deque()
+    uncertain = set()
+    discovering = False
+    emitting = False
+
+    def enter(method, cls):
+        if method not in instance_methods:
+            return
+        if cls is None:
+            if method in unbound:
+                return
+            unbound.add(method)
+        else:
+            known = receivers.setdefault(method, set())
+            if cls in known:
+                return
+            known.add(cls)
+        pending.append((method, cls))
+
+    def observe(name, options, mode):
+        # 每对声明和实际接收类只传播一次。super 改变查找起点，不改变实例。
+        for option in options:
+            if not isinstance(option, tuple) or option[0] not in ('class', 'instance'):
+                if name not in uncertain:
+                    uncertain.add(name)
+                    for fn in by_name.get(name, ()):
+                        enter(fn, None)
+                continue
+            fn = lookup(option[1], name)
+            if mode != 'instance':
+                enter(fn, None)
+                continue
+            bound = option[2] if len(option) == 3 else option
+            for value in bound if isinstance(bound, frozenset) else (bound,):
+                enter(fn, value[1] if isinstance(value, tuple) and value[0] == 'instance' else None)
+
 
     def after_anchor(anchor, receiver):
         if not isinstance(anchor, tuple) or anchor[0] != 'class':
@@ -519,22 +558,15 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 options = owner if isinstance(owner, frozenset) else (owner,)
                 modes = {v[0] if isinstance(v, tuple) and v[0] in ('class', 'instance')
                          else 'unknown' for v in options}
-                result[node] = next(iter(modes)) if len(modes) == 1 else 'unknown'
-                if result[node] != 'unknown':
-                    resolved = {lookup(v[1], node.func.attr) for v in options}
-                    if None not in resolved:
-                        if targets is not None:
+                mode = next(iter(modes)) if len(modes) == 1 else 'unknown'
+                if not emitting:
+                    observe(node.func.attr, options, mode)
+                if not discovering:
+                    result[node] = mode
+                    if targets is not None and mode != 'unknown':
+                        resolved = {lookup(v[1], node.func.attr) for v in options}
+                        if None not in resolved:
                             targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
-                        if result[node] == 'class':
-                            unbound.update(resolved)
-                        elif result[node] == 'instance':
-                            for option in options:
-                                fn = lookup(option[1], node.func.attr)
-                                if fn in instance_methods:
-                                    bound = option[2] if len(option) == 3 else option
-                                    for value in bound if isinstance(bound, frozenset) else (bound,):
-                                        if isinstance(value, tuple) and value[0] == 'instance':
-                                            receivers.setdefault(fn, set()).add(value[1])
             callee = self.kind(node.func)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
@@ -1080,7 +1112,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                         return False
             return True
 
-    def analyze(node, outer, module_frame=None):
+    def analyze(node, outer, module_frame=None, entry=None):
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
         assignments = _Writes(statements)
         writes = assignments.counts
@@ -1092,7 +1124,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             scope.module = module_frame
         scope.super_base = super_bases.get(node)
         if node in instance_methods:
-            options = entering(node)
+            options = ({entry} if entry else ()) if discovering else entering(node)
             if options:
                 first = (node.args.posonlyargs + node.args.args)[0]
                 scope.first_parameter = first.arg
@@ -1105,20 +1137,34 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 # 延迟函数共享同一份稳定模块环境，写入只进入各自的槽位覆盖表。
                 module_frame = Scope(stable, [])
             # 先收集外部入口，再分析实例方法中的首参读取。
-            pending_methods = []
             for function in scope.deferred:
                 if not isinstance(function, tuple) and function in instance_methods:
-                    pending_methods.append(function)
+                    if function not in contexts:
+                        by_name.setdefault(function.name, []).append(function)
+                        final_methods.append(function)
+                    contexts[function] = (stable, module_frame)
+                    if function.name in uncertain:
+                        enter(function, None)
                 elif isinstance(function, tuple):
                     gen, captured, kinds = function
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
                     Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
                 else:
                     analyze(function, stable, module_frame)
-            for method in sorted(pending_methods, key=lambda fn: fn not in receivers):
-                analyze(method, stable, module_frame)
 
     analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super, 'object': builtin_object})
+    # 只从真实入口扩展工作队列。每次从词法快照创建独立帧，不回写调用者。
+    discovering = True
+    while pending:
+        method, cls = pending.popleft()
+        if method in contexts:
+            analyze(method, *contexts[method], entry=cls)
+    discovering = False
+    emitting = True
+    # 无入口的保守候选仅用于本方法的最终读数，不向其他方法传播。
+    while final_methods:
+        method = final_methods.popleft()
+        analyze(method, *contexts[method])
     return result
 
 
