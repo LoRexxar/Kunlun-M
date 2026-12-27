@@ -197,3 +197,17 @@ def test_R4(tmp_path,items,line):
     g=build(tmp_path,'python','py',src)
     assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')]==(
         ['always','never'] if line==4 else ['never','always'])
+
+
+@pytest.mark.parametrize('decl,typ,setup,arg,expected', [
+    ('','Cloneable','int[] x={1};','x','Cloneable'),
+    ('interface Cloneable {}','Cloneable','int[] x={1};','x','Object'),
+    ('','java.io.Serializable','','"abc"','java.io.Serializable'),
+    ('','java.io.Serializable','Integer n=7;','n','java.io.Serializable'),
+    ('class Integer {}','java.io.Serializable','Integer n=new Integer();','n','Object'),
+    ('','java.io.Serializable','String[] x={};','x','java.io.Serializable'),
+])
+def test_R5(tmp_path,decl,typ,setup,arg,expected):
+    _,_,found=_expanded_pick(tmp_path,decl+' class Book {int pick(Object x){return 1;} int pick('+
+        typ+' x){return 2;} int pages(){'+setup+'return pick('+arg+');}}')
+    assert found==['int pick('+expected+' x)']
