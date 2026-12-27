@@ -217,3 +217,20 @@ def test_R5(tmp_path,decl,typ,setup,arg,expected):
 def test_R6(tmp_path,arg,want):
     _,_,found=_expanded_pick(tmp_path,'class Book {int pick(Boolean x){return 1;} int pick(boolean x){return 2;} int pages(Boolean flag){return pick('+arg+');}}')
     assert found==(['int pick('+want+' x)'] if want else [])
+
+
+@pytest.mark.parametrize('expr,names', [
+    ('title.length()+title.length()',['title']),('title.trim().length()',['title']),
+    ('items.length',['items']),('b.n',['b']),('Math.abs(-3)',[]),('this.n',[]),('n',[]),
+])
+def test_R7(tmp_path,expr,names):
+    g=build(tmp_path,'java','java','class Book {int n; int pages(String title){int[] items={1}; Book b=this; java.util.function.IntSupplier f=()->'+expr+';return f.getAsInt();}}')
+    fn,=g.vs.select(name_eq='<lambda>')
+    assert [v['name'] for v in targets(g,fn,'use')]==names
+    assert child(g,fn,'expression_body') is not None
+
+
+def test_R7_param(tmp_path):
+    g=java(tmp_path,'java.util.function.ToIntFunction<String> f=title->title.length(); return f.applyAsInt("book");')
+    fn,=g.vs.select(name_eq='<lambda>')
+    assert targets(g,fn,'use')==[]
