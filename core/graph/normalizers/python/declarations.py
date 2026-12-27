@@ -465,23 +465,31 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 return self.names.get(expr.id, 'unknown')
             if isinstance(expr, ast.Attribute):
                 owner = self.kind(expr.value)
-                if owner == 'builtins' and expr.attr == 'object':
-                    return builtin_object
-                if owner == 'builtins' and expr.attr in descriptors:
-                    return expr.attr
-                if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
-                    member = member_value(owner[1], expr.attr)
-                    receiver = owner[2] if len(owner) == 3 else owner
-                    if isinstance(member, tuple) and member[0] == 'staticmethod':
-                        return member[1]
-                    if isinstance(member, tuple) and member[0] == 'classmethod':
-                        classes = merge(('class', v[1]) for v in (
-                            receiver if isinstance(receiver, frozenset) else (receiver,))
-                            if isinstance(v, tuple) and v[0] in ('class', 'instance'))
-                        return ('bound', member[1], classes) if classes else 'unknown'
-                    if isinstance(member, Function) and owner[0] == 'instance':
-                        return ('bound', member, receiver)
-                    return member
+                # 先在各分支上完成描述符绑定。调用阶段只求值一次实参，
+                # 再由 apply_effects 从同一入口分别计算各绑定的返回和写回。
+                if isinstance(owner, frozenset):
+                    return merge(self.attribute(option, expr.attr) for option in owner)
+                return self.attribute(owner, expr.attr)
+            return 'unknown'
+
+        def attribute(self, owner, attr):
+            if owner == 'builtins' and attr == 'object':
+                return builtin_object
+            if owner == 'builtins' and attr in descriptors:
+                return attr
+            if isinstance(owner, tuple) and owner[0] in ('class', 'instance'):
+                member = member_value(owner[1], attr)
+                receiver = owner[2] if len(owner) == 3 else owner
+                if isinstance(member, tuple) and member[0] == 'staticmethod':
+                    return member[1]
+                if isinstance(member, tuple) and member[0] == 'classmethod':
+                    classes = merge(('class', v[1]) for v in (
+                        receiver if isinstance(receiver, frozenset) else (receiver,))
+                        if isinstance(v, tuple) and v[0] in ('class', 'instance'))
+                    return ('bound', member[1], classes) if classes else 'unknown'
+                if isinstance(member, Function) and owner[0] == 'instance':
+                    return ('bound', member, receiver)
+                return member
             return 'unknown'
 
         def positional_values(self, items, *, choices=False):
