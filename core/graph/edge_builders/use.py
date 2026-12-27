@@ -119,6 +119,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_methods = defaultdict(list)
         self._java_access = {}
         self._java_incomplete_bases = set()
+        self._java_bases = defaultdict(set)
+        self._java_base_cache = {}
         self._java_imports = defaultdict(lambda: defaultdict(set))
         self._java_packages = {}
         self._java_unit_types = defaultdict(set)
@@ -190,6 +192,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             self._java_incomplete_bases.add(child)
                         if not parent:
                             continue
+                        self._java_bases[child].add(parent)
                         e["java_parent_type"] = parent
                     self._iface_implementors[parent].add(child)
                     if (_vattr(e, "type", "") == "extends"
@@ -1961,6 +1964,28 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         methods = self._java_methods.get((owner, name), ())
         return methods[0] if len(methods) == 1 else None
 
+    def _java_supertypes(self, source):
+        """适用性沿 extends 和 implements 上溯。保留已证实的边，缺证及截断不证明无关。"""
+        if source in self._java_base_cache:
+            return self._java_base_cache[source]
+        known = set()
+        visited = set()
+        pending = [source]
+        incomplete = False
+        while pending and len(visited) < 16:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            incomplete |= current in self._java_incomplete_bases
+            for parent in sorted(self._java_bases.get(current, ())):
+                if parent not in known:
+                    known.add(parent)
+                    pending.append(parent)
+        result = frozenset(known), incomplete or bool(pending)
+        self._java_base_cache[source] = result
+        return result
+
     def _java_superclass_chain(self, cls: str) -> list[str]:
         """Extends-only ancestor chain of a corpus class (bounded 6)."""
         out: list[str] = []
@@ -2128,12 +2153,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return True
             if src == "java.lang.String" and dst == "java.lang.CharSequence":
                 return True
-            if src in self._java_subtype_closure(dst) or dst in self._java_superclass_chain(src):
+            bases, incomplete = self._java_supertypes(src)
+            if dst in bases:
                 return True
             if dst.endswith("[]") or src in wrappers.values() or src == "java.lang.String":
                 return False
             # 外部声明没有完整父类型证据，不能排除比 Object 更具体的候选。
-            if any(c in self._java_incomplete_bases for c in [src] + self._java_superclass_chain(src)):
+            if incomplete:
                 return None
             if src not in self._java_classes and src not in ("java.lang.Object", "java.lang.Number"):
                 return None
@@ -2204,10 +2230,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             choices = {fn: shape for fn in candidates
                        if (shape := applicable(fn, loose, expand)) is not None}
             if choices:
-                if any(shape[2] for shape in choices.values()):
-                    return None
+                # 缺证候选不能胜出；只有确定候选比所有可能匹配者更具体时才可定案。
                 winners = [fn for fn, shape in choices.items()
-                           if all(fn == other or prefers(shape, alt) for other, alt in choices.items())]
+                           if not shape[2] and all(fn == other or prefers(shape, alt)
+                                                   for other, alt in choices.items())]
                 return winners[0] if len(winners) == 1 else None
         return None
 
