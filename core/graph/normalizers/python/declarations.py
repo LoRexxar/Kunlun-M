@@ -234,6 +234,40 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     members = {}
     parents = {}
     super_bases = {}
+    instance_methods = {}
+    receivers = {}
+    unbound = set()
+    children = {}
+
+    def after_anchor(anchor, receiver):
+        if not isinstance(anchor, tuple) or anchor[0] != 'class':
+            return None
+        for option in receiver if isinstance(receiver, frozenset) else (receiver,):
+            if not isinstance(option, tuple) or option[0] != 'instance':
+                return None
+            cls = option[1]
+            seen = set()
+            while cls is not anchor[1]:
+                if cls not in parents or cls in seen:
+                    return None
+                seen.add(cls)
+                cls = parents[cls]
+        return parents.get(anchor[1])
+
+    def entering(method):
+        if method in unbound:
+            return set()
+        if method in receivers:
+            return receivers[method]
+        # 未观察到入口时，保留可继承该方法的本地子类，不能固定到词法宿主。
+        pending = [instance_methods[method]]
+        possible = set()
+        while pending:
+            cls = pending.pop()
+            if cls not in possible and lookup(cls, method.name) is method:
+                possible.add(cls)
+                pending.extend(children.get(cls, ()))
+        return possible
     builtin_super = object()
     builtin_object = object()
     # 在已知声明上写入属性后，类或实例可能已更换该方法。
@@ -312,6 +346,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             self.deferred = deferred
             self.class_outer = None
             self.super_base = None
+            self.first_parameter = None
             self.invalidated = set()
             self.private = set()
             self.results = {}
@@ -330,6 +365,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             child = Scope(self.names.copy(), self.deferred, self.locals)
             child.class_outer = self.class_outer
             child.super_base = self.super_base
+            child.first_parameter = self.first_parameter
             child.private = self.private.copy()
             child.replaying = self.replaying
             child.returned = self.returned
@@ -394,7 +430,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                     if isinstance(member, tuple) and member[0] == 'classmethod':
                         return ('bound', member[1], ('class', owner[1]))
                     if isinstance(member, Function) and owner[0] == 'instance':
-                        return ('bound', member, owner)
+                        return ('bound', member, owner[2] if len(owner) == 3 else owner)
                     return member
             return 'unknown'
 
@@ -473,10 +509,21 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 modes = {v[0] if isinstance(v, tuple) and v[0] in ('class', 'instance')
                          else 'unknown' for v in options}
                 result[node] = next(iter(modes)) if len(modes) == 1 else 'unknown'
-                if targets is not None and result[node] != 'unknown':
+                if result[node] != 'unknown':
                     resolved = {lookup(v[1], node.func.attr) for v in options}
                     if None not in resolved:
-                        targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
+                        if targets is not None:
+                            targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
+                        if result[node] == 'class':
+                            unbound.update(resolved)
+                        elif result[node] == 'instance':
+                            for option in options:
+                                fn = lookup(option[1], node.func.attr)
+                                if fn in instance_methods:
+                                    bound = option[2] if len(option) == 3 else option
+                                    for value in bound if isinstance(bound, frozenset) else (bound,):
+                                        if isinstance(value, tuple) and value[0] == 'instance':
+                                            receivers.setdefault(fn, set()).add(value[1])
             callee = self.kind(node.func)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
@@ -500,7 +547,11 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             if (callee is builtin_super and self.super_base is not None
                     and isinstance(node.func, ast.Name) and node.func.id == 'super'
                     and not node.args and not node.keywords):
-                self.results[node] = ('instance', self.super_base)
+                receiver = self.names.get(self.first_parameter)
+                self.results[node] = ('instance', self.super_base, receiver) if receiver else 'unknown'
+            elif callee is builtin_super and len(args) == 2 and not node.keywords:
+                base = after_anchor(*args)
+                self.results[node] = ('instance', base, args[1]) if base else 'unknown'
             else:
                 self.results[node] = self.call_variants(callee, args, named)
 
@@ -794,6 +845,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             if not values and not node.keywords and (not node.bases or base is builtin_object or
                     (isinstance(base, tuple) and base[0] == 'class')):
                 parents[node] = base[1] if isinstance(base, tuple) else None
+                children.setdefault(parents[node], set()).add(node)
                 # 方法体能在实例上安装替代属性，不能据类字典将其定为唯一实现。
                 for method in node.body:
                     if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -804,8 +856,10 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                             if (isinstance(ref, ast.Attribute) and not isinstance(ref.ctx, ast.Load)
                                     and isinstance(ref.value, ast.Name) and ref.value.id == params[0].arg):
                                 replaced.add((node, ref.attr))
-                    if parents[node] is not None and not method.decorator_list and params:
-                        super_bases[method] = base[1]
+                    if not method.decorator_list and params:
+                        instance_methods[method] = node
+                        if parents[node] is not None:
+                            super_bases[method] = parents[node]
             self.bind(node.name, self.apply_decorators(values, ('class', node)))
 
         def visit_FunctionDef(self, node):
@@ -1026,6 +1080,12 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
         if module_frame is not None:
             scope.module = module_frame
         scope.super_base = super_bases.get(node)
+        if node in instance_methods:
+            options = entering(node)
+            if options:
+                first = (node.args.posonlyargs + node.args.args)[0]
+                scope.first_parameter = first.arg
+                scope.names[first.arg] = merge(('instance', cls) for cls in options)
         scope.body(statements)
         # 函数调用可能晚于定义，不能把定义时看到的可重绑名字固定下来。
         if scope.deferred:
@@ -1033,13 +1093,19 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
             if module_frame is None:
                 # 延迟函数共享同一份稳定模块环境，写入只进入各自的槽位覆盖表。
                 module_frame = Scope(stable, [])
+            # 先收集外部入口，再分析实例方法中的首参读取。
+            pending_methods = []
             for function in scope.deferred:
-                if isinstance(function, tuple):
+                if not isinstance(function, tuple) and function in instance_methods:
+                    pending_methods.append(function)
+                elif isinstance(function, tuple):
                     gen, captured, kinds = function
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
                     Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
                 else:
                     analyze(function, stable, module_frame)
+            for method in sorted(pending_methods, key=lambda fn: fn not in receivers):
+                analyze(method, stable, module_frame)
 
     analyze(module, {**{name: name for name in descriptors}, 'super': builtin_super, 'object': builtin_object})
     return result
