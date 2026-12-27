@@ -113,6 +113,9 @@ class Normalizer:
         def _add_node(nd: dict[str, Any]) -> int:
             pos = len(nodes)
             nodes.append(nd)
+            attrs = nd.get("attrs", {})
+            if nd["label"] == NodeLabel.PARAMETER.value or attrs.get("raw_type") == "VariableDeclarator":
+                attrs["java_local_slot"] = str(pos)
             if nd.get("attrs", {}).get("java_type"):
                 self._types[pos] = nd["attrs"]["java_type"]
             return pos
@@ -442,7 +445,9 @@ class Normalizer:
             "name": name,
             "lineno": lineno,
             "language": self.language,
-            "attrs": {"type": id_type.value},
+            "attrs": {"type": id_type.value,
+                      **({"java_local_slot": str(self._locals[name])}
+                         if id_type == IdentifierType.VARIABLE and name in self._locals else {})},
         })
 
     @staticmethod
@@ -1645,7 +1650,7 @@ class Normalizer:
                 "raw_type": "MethodInvocation",
                 "java_receiver_field": field,
                 **({"java_receiver_slot": str(self._locals[qualifier])}
-                   if receiver == "var" and isinstance(qualifier, str) and qualifier in self._locals else {}),
+                   if isinstance(qualifier, str) and qualifier in self._locals else {}),
                 **({"java_super_field": True} if parent_field else {}),
                 "java_receiver_args": json.dumps(args),
                 "java_receiver_type": receiver,

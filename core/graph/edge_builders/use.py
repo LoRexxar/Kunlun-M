@@ -2015,7 +2015,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
     def _java_call_order(self, graph):
         """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
+        # 声明槽仅在本编译单元内唯一。赋值改变值来源，但不改变声明类型。
         self._java_var_types = {}
+        for i, declared in enumerate(self._vjava_type):
+            if declared and declared != "var":
+                slot = _vattr(graph.vs[i], "java_local_slot", "")
+                if slot:
+                    self._java_var_types[self._vfile_path[i], slot] = declared
         seen = set()
         for root, kind in enumerate(tuple(self._vtype)):
             slot = (_vattr(graph.vs[root], "java_var_slot", "")
@@ -2441,18 +2447,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return self._vjava_type[v] or None
             if self._vlabel[v] == 'identifier' and (not children or
                     (len(children) == 1 and children[0][1] == "operand")):
-                types = {self._vjava_type[s] for s in self._dfg_to.get(v, ())
-                         if self._vjava_type[s]}
-                fn = self._enclosing_function(graph, call)
-                if fn is not None:
-                    types.update(self._vjava_type[p] for p in self._fn_params.get(fn, ()) if self._vname[p] == name)
-                if len(types) == 1:
-                    result = types.pop()
-                    if result == "var":
-                        return None
-                    if children:
-                        return result[:-2] if result.endswith("[]") else None
-                    return result
+                slot = _vattr(graph.vs[v], "java_local_slot", "")
+                result = self._java_var_types.get((self._vfile_path[v], slot))
+                if result and children:
+                    return result[:-2] if result.endswith("[]") else None
+                return result
             return None
 
         return argument_type(root)
