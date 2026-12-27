@@ -542,3 +542,29 @@ def test_R17_same_owner(tmp_path):
     _check_book_call(g,'int pick(int x)')
     assert g.vs.select(signature_eq='int pick(int x)')[0]['java_access']=='private'
     assert g.vs.select(signature_eq='int label()')[0]['java_access']=='public'
+
+
+@pytest.mark.parametrize('decl,remote,expected', [
+    ('class Leaf implements Marker {}','',None),
+    ('class Parent implements Marker {} class Leaf extends Parent {}','',None),
+    ('class Leaf implements Marker, Page {}','','Page'),
+    ('class Parent implements Page {} class Leaf extends Parent implements Marker {}','','Page'),
+    ('class Leaf implements Marker {}','extends paper.Page','Page'),
+    ('class Leaf implements Marker {}',' ','Object')])
+def test_R18_interface(tmp_path,decl,remote,expected):
+    units = ['package paper; public interface Page {}',
+             'package desk; import paper.Page; interface Marker extends ext.Remote {} '+decl+
+             ' class Book {int pick(Page x){return 3;} int pick(Object x){return 8;} '
+             'int pages(Leaf x){return pick(x);}}']
+    if remote:
+        units.append('package ext; public interface Remote '+remote+' {}')
+    g = _book_packages(tmp_path,units,False)
+    _check_book_call(g, f'int pick({expected} x)' if expected else None)
+
+
+def test_R18_limit(tmp_path):
+    chain = ' '.join(f'interface T{i} extends T{i+1} {{}}' for i in range(21))
+    g = _book_packages(tmp_path, ['package desk; interface Page {} '+chain+
+        ' interface T21 extends Page {} class Leaf implements T0 {} class Book {'
+        'int pick(Page x){return 3;} int pick(Object x){return 8;} int pages(Leaf x){return pick(x);}}'],False)
+    _check_book_call(g,None)
