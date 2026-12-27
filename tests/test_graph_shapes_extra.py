@@ -2304,3 +2304,16 @@ def test_R51Identity(tmp_path, reverse, op, expr, singleton, want):
 ])
 def test_R52Numeric(tmp_path, expr, want):
     assert _comparison_marks(tmp_path, 'python', expr) == want
+
+
+@pytest.mark.parametrize('expr,want', [
+    ('((x:=24) if c else None) is None', [[11], [24]]),
+    ('None is not (c and (x:=24))', [[11, 24], [11]]),
+    ('(c or (x:=24)) is None', [[], [11, 24]]),
+    ('(c or (x:=24)) == None', [[11], [11, 24]]),
+    ('None != (c and (x:=24))', [[11, 24], [11]]),
+    ('(None if c else (x:=24)>0) == None', [[11], [24]]),
+    ('None or (x:=24)', [[24], []]),
+])
+def test_R52Null(tmp_path, expr, want):
+    assert _comparison_marks(tmp_path, 'python', expr) == want
