@@ -1778,3 +1778,15 @@ def _check_R45_choice(tmp_path, pre, expr, first, second, want):
 ])
 def test_R45J3_choice(tmp_path, pre, expr, first, second, want):
     _check_R45_choice(tmp_path, pre, expr, first, second, want)
+
+
+@pytest.mark.parametrize("pre,expr,first,second,want", [
+    ("", '"abc"', "Comparable<String>", "Object", 0),
+    ("", '"abc"', "Comparable<Integer>", "Object", 1),
+    ("", "7", "Object", "Comparable<Integer>", 1),
+    ("", "7", "Comparable<Long>", "Object", 1),
+    ("", "7", "Object", "Comparable<?>", 1),
+    ("", '"abc"', "java.lang.Comparable<java.lang.String>", "Object", 0),
+])
+def test_R45J4_choice(tmp_path, pre, expr, first, second, want):
+    _check_R45_choice(tmp_path, pre, expr, first, second, want)
