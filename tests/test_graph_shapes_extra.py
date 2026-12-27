@@ -2124,3 +2124,14 @@ def test_R49Short(tmp_path,kind,later,cond,jcond,expected):
 @pytest.mark.parametrize('op', ['&','|'])
 def test_R49Short_eager(tmp_path,op):
     assert _r48_reads(tmp_path,'local','',f'if(c {op} (x=22)>0){{}}')[1] == [22]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,want', [
+    ('side=(x:=22) if c else 0','int side=c?(x=22):0;', [11,22]),
+    ('side=0 if c else (x:=33)','int side=c?0:(x=33);', [11,33]),
+    ('side=(x:=22) if c else (x:=33)','int side=c?(x=22):(x=33);', [22,33]),
+    ('side=(x:=22) if c else (x:=33)\nx=44','int side=c?(x=22):(x=33);x=44;', [44]),
+])
+def test_R49Choice(tmp_path,kind,py,j,want):
+    assert _r48_reads(tmp_path,kind,py,j)[1] == want
