@@ -903,6 +903,8 @@ class Normalizer:
                 "type": import_type,
                 "source": path,
                 "raw_type": "Import",
+                "java_import_kind": ("static_" if static else "") + (
+                    "wildcard" if getattr(node, "wildcard", False) else "single"),
             },
         })
 

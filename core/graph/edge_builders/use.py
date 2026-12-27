@@ -116,6 +116,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vis_external: list[bool] = [False] * n
         self._vfullname: list[str] = [""] * n
         self._java_classes = {}
+        self._java_imports = defaultdict(lambda: defaultdict(set))
+        self._java_unit_types = defaultdict(set)
         self._java_bounds = {}
         self._java_parent_args = {}
         self._java_varargs = set()
@@ -143,8 +145,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._vraw_type[i] = _vattr(v, "raw_type", "") or ""
 
             if self._vlabel[i] == "class" and not self._vis_external[i] and _vattr(v, "language", "") == "java":
+                self._java_unit_types[self._vfile_path[i]].add(self._vname[i])
                 self._java_classes[self._vname[i]] = i
                 self._java_parent_args[self._vname[i]] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
+            if self._vraw_type[i] == "Import" and _vattr(v, "language", "") == "java":
+                kind = _vattr(v, "java_import_kind", "")
+                self._java_imports[self._vfile_path[i]][kind].add(_vattr(v, "source", ""))
             if self._vlabel[i] in ("class", "function"):
                 if _vattr(v, "java_varargs", "") == "True":
                     self._java_varargs.add(i)
@@ -1961,7 +1967,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     continue
                 if len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
-                signature = tuple(self._vjava_type[p] for p in params)
+                signature = tuple(self._java_type_key(self._vjava_type[p], fn) for p in params)
                 if signature not in hidden:
                     visible.append(fn)
                 if all(signature):
@@ -1969,10 +1975,22 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             hidden.update(local)
         return visible
 
-    def _java_type_key(self, text):
+    def _java_type_key(self, text, owner):
         if not text:
             return None
         base = text.split("[", 1)[0]
+        path = self._vfile_path[owner]
+        if "." in base or base in self._java_unit_types.get(path, ()):
+            return text
+        imports = self._java_imports.get(path, {})
+        explicit = [s for s in imports.get("single", ()) if s.rpartition(".")[2] == base]
+        if explicit:
+            return explicit[0] + text[len(base):] if len(explicit) == 1 else None
+        if base == "Serializable" and base not in self._java_classes:
+            packages = imports.get("wildcard", set())
+            if "java.io" in packages and not packages.difference({"java.io", "java.lang", "java.util"}):
+                return "java.io." + text
+            return None
         if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
                     "Character", "Byte", "Short", "CharSequence", "Cloneable"} and base not in self._java_classes:
             return "java.lang." + text
@@ -1993,7 +2011,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
                 if len(operand) == 1:
                     base = argument_type(operand[0])
-                    primitive = unbox.get(self._java_type_key(base), base)
+                    primitive = unbox.get(self._java_type_key(base, call), base)
                     if primitive in ('byte', 'short', 'char'):
                         return 'int'
                     return primitive if primitive in ('int', 'long', 'float', 'double') else None
@@ -2077,7 +2095,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             uncertain = False
             types = []
             for arg, formal in zip(args, params):
-                actual = self._java_type_key(arg)
+                actual = self._java_type_key(arg, call)
+                if actual is None:
+                    return None
                 if formal in bounds:
                     if actual in wrappers:
                         if not loose:
@@ -2085,11 +2105,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         actual = wrappers[actual]
                     if inferred.setdefault(formal, actual) != actual:
                         return None
-                    if not all(strict(actual, self._java_type_key(limit)) for limit in bounds[formal]):
+                    if not all(strict(actual, self._java_type_key(limit, fn)) for limit in bounds[formal]):
                         return None
                     target = actual
                 else:
-                    target = self._java_type_key(substitutions.get(formal, formal))
+                    target = self._java_type_key(substitutions.get(formal, formal),
+                                                 call if formal in substitutions else fn)
+                    if target is None:
+                        uncertain = True
+                        types.append(None)
+                        continue
                     conversion = strict(actual, target)
                     if conversion is None:
                         uncertain = True
@@ -2101,7 +2126,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # 仅具体性比较需要多看一个尾部位置，不向实际参数列表补值。
             if expand:
                 element = inferred.get(tail) if tail in bounds else substitutions.get(tail, tail)
-                types.append(self._java_type_key(element))
+                types.append(self._java_type_key(element, fn))
             return types, bool(inferred), uncertain
 
         def prefers(left, right):
