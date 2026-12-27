@@ -1114,3 +1114,49 @@ int pages(Page x){return s.pick(x);}
 }"""
     _assert_generic(_book_packages(tmp_path,[src],False), "pages",
                     ["desk.Shelf","desk.Leaf","desk.Extra"])
+
+
+@pytest.mark.parametrize("body,caller,owners", [
+    ("f=Page().pick; return f(7)", "pages", ["Page"]),
+    ("x=Page(); f=x.pick; x=Cover(); a=f; return a(7)", "pages", ["Page"]),
+    ("f=Page().pick if flag else Cover().pick; return f(7)", "pages", ["Page", "Cover"]),
+    ("f=Cover().pick; f=Page().pick; return f(7)", "pages", ["Page"]),
+    ("f=Page().pick; return f((f:=Cover().pick) and 7)", "pages", ["Page"]),
+    ("def run(fn): return fn(7)\n    return run(Page().pick)", "run", ["Page"]),
+    ("f=Page().pick if flag else unknown(); return f(7)", "pages", []),
+])
+def test_R31_alias(tmp_path, body, caller, owners):
+    src = _PY_BOOKS + "def f(x): return x\ndef pages(flag):\n    " + body
+    graph = build(tmp_path, "python", "py", src)
+    call, = [v for v in graph.vs if v["label"] == "operator" and v["name"] in ("a", "fn", "f")]
+    if not owners:
+        assert not call.attributes().get("receiver_targets")
+        return
+    expected = sorted(m.index for c in graph.vs.select(label_eq="class") if c["name"] in owners
+                      for m in targets(graph,c,"own") if m["name"] == "pick")
+    context, = graph.vs.select(label_eq="function", name_eq=caller)
+    assert sorted(m.index for m in targets(graph,call,"use")) == expected
+    assert sorted(m.index for m in targets(graph,context,"cg") if m["name"] in ("pick","f")) == expected
+    arg, = targets(graph,call,"arg")
+    assert sorted(p.index for p in targets(graph,arg,"dfg") if p["label"]=="parameter") == sorted(
+        p.index for m in expected for p in targets(graph,graph.vs[m],"own") if p["name"]=="count")
+
+
+@pytest.mark.parametrize("entry,owners", [
+    ("f=Tab().read; return Leaf().read() if flag else f()", ["Leaf","Tab"]),
+    ("f=Tab().read; return Leaf().read()", ["Leaf"]),
+    ("def run(fn):return fn()\n    return run(Tab().read)", ["Tab"]),
+    ("f=Leaf().read; g=Tab().read; return f()+g()", ["Leaf","Tab"]),
+])
+def test_R31_entry(tmp_path, entry, owners):
+    src = _PY_BOOKS + """class Base(Page):
+    def read(b): return b.pick(7)
+class Leaf(Base):
+    def pick(b,count): return count
+class Tab(Base):
+    def pick(b,count): return count+1
+class Spare(Base):
+    def pick(b,count): return count+2
+def pages(flag):
+    """ + entry
+    _python_pick(build(tmp_path, "python", "py", src), owners, "read")
