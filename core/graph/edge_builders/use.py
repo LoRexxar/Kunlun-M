@@ -1985,10 +1985,14 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         def argument_type(v):
             name = self._vname[v]
-            if self._vtype[v] == OperatorType.UNARY_OP.value and name in ('+', '-'):
+            if self._vtype[v] == OperatorType.UNARY_OP.value and name in ('+', '-', '~'):
                 operand = [i for i, role in self._ast_src_from.get(v, ()) if role == 'operand']
-                if len(operand) == 1 and self._vlabel[operand[0]] == 'const':
-                    return argument_type(operand[0])
+                if len(operand) == 1:
+                    base = argument_type(operand[0])
+                    if base in ('byte', 'short', 'char', 'Byte', 'Short', 'Character',
+                                'java.lang.Byte', 'java.lang.Short', 'java.lang.Character'):
+                        return 'int'
+                    return base
             if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
                 return self._vjava_type[v] or None
             if self._vlabel[v] == 'identifier' and not self._ast_src_from.get(v):

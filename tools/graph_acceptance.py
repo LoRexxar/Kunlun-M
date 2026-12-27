@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SUITE = ('graph_assembly graph_build_cache_versions graph_books graph_registry_compat '
+SUITE = ('graph_shapes_extra graph_assembly graph_build_cache_versions graph_books graph_registry_compat '
          'php_graph_cache scan_coverage graph_review_regressions python_declarations '
          'graph_collections python_comparisons engine_artifact_contract php_lexer '
          'graph_persistence semantic_readers frontend_review graph_delivery '

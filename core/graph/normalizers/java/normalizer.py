@@ -157,7 +157,7 @@ class Normalizer:
         prefix = getattr(ast_node, "prefix_operators", None)
         postfix = getattr(ast_node, "postfix_operators", None)
         if (prefix or postfix) and node_type in (
-                "MemberReference", "BinaryOperation", "Literal", "MethodInvocation", "ArrayCreator"):
+                "MemberReference", "BinaryOperation", "Literal", "MethodInvocation", "ArrayCreator", "Cast", "TernaryExpression"):
             from copy import copy
 
             bare = copy(ast_node)

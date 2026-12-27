@@ -38,7 +38,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 # 某语言的规范化或边构建输出语义变化时递增该语言版本；展示层改动不递增。
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
-    "java": 9,
+    "java": 10,
     "javascript": 1,
     "typescript": 1,
     "python": 38,  # 异常分支的出口定义
@@ -364,8 +364,21 @@ def _parse_source(filepath: str, language: str, parse_context=None):
     logger.debug("[GraphPipeline] _parse_source: %s (%s), code_len=%d", filepath, language, len(code))
     try:
         if language == "java":
-            import javalang.parse
-            return javalang.parse.parse(code)
+            from javalang.parser import Parser
+            from javalang.tokenizer import Operator, tokenize
+
+            class ExpressionParser(Parser):
+                def parse_expression_3(self):
+                    # 依赖在强转分支提前返回，尚未把已消费的外层前缀挂回节点。
+                    ops = []
+                    while self.tokens.look(len(ops)).value in Operator.PREFIX:
+                        ops.append(self.tokens.look(len(ops)).value)
+                    expr = super().parse_expression_3()
+                    if ops and type(expr).__name__ == "Cast" and not getattr(expr, "prefix_operators", None):
+                        expr.prefix_operators = ops
+                    return expr
+
+            return ExpressionParser(tokenize(code)).parse()
 
         elif language == "javascript":
             import esprima
