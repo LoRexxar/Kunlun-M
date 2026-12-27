@@ -551,7 +551,7 @@ class Normalizer:
         # CRG: extends
         extends = getattr(node, "extends", None)
         for parent in extends if isinstance(extends, list) else [extends]:
-            ext_name = getattr(parent, "name", "")
+            ext_name = self._type_text(parent)
             if ext_name:
                 parent_pos = add_node({
                     "label": NodeLabel.CLASS.value,
@@ -574,7 +574,7 @@ class Normalizer:
         # CRG: implements
         implements = getattr(node, "implements", []) or []
         for impl in implements:
-            impl_name = getattr(impl, "name", "")
+            impl_name = self._type_text(impl)
             if impl_name:
                 impl_pos = add_node({
                     "label": NodeLabel.CLASS.value,

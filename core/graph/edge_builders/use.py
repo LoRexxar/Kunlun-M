@@ -116,6 +116,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vis_external: list[bool] = [False] * n
         self._vfullname: list[str] = [""] * n
         self._java_classes = {}
+        self._java_methods = defaultdict(list)
+        self._java_incomplete_bases = set()
         self._java_imports = defaultdict(lambda: defaultdict(set))
         self._java_packages = {}
         self._java_unit_types = defaultdict(set)
@@ -174,22 +176,24 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             elif elabel == "member":
                 self._member_to[e.target].append(e.source)
             elif elabel == "crg":
-                # Fix 137g: class→external-class 引用边在 java 里承载
-                # implements/extends 关系；只收 class→(external class)，
-                # 外部节点名=接口/父类简名。
-                if (self._vlabel[e.source] == "class"
-                        and self._vlabel[e.target] == "class"
-                        and self._vis_external[e.target]
-                        and self._vfullname[e.source]):
-                    self._iface_implementors[self._vname[e.target]].add(
-                        self._vfullname[e.source])
-                    # Fix 143a (CVE-2026-129448): extends-only map for
-                    # super-call resolution (implements edges must NOT be
-                    # walked by super.X()).  crg edges carry the direction
-                    # in attrs.type (extends/implements).
-                    if _vattr(e, "type", "") == "extends":
-                        self._cls_extends[self._vname[e.source]] = \
-                            self._vname[e.target]
+                # 此时所有编译单元已登记。引用端点按子声明文件解析，不能按占位节点所在目录猜测。
+                if (self._vlabel[e.source] == "class" and self._vlabel[e.target] == "class"
+                        and self._vis_external[e.target] and self._vfullname[e.source]):
+                    child, parent = self._vfullname[e.source], self._vname[e.target]
+                    if language == "java":
+                        child = self._java_type_key(child, e.source)
+                        parent = self._java_type_key(parent, e.source)
+                        if not child:
+                            continue
+                        if parent not in self._java_classes and parent != "java.lang.Object":
+                            self._java_incomplete_bases.add(child)
+                        if not parent:
+                            continue
+                        e["java_parent_type"] = parent
+                    self._iface_implementors[parent].add(child)
+                    if (_vattr(e, "type", "") == "extends"
+                            and self._vraw_type[e.source] != "InterfaceDeclaration"):
+                        self._cls_extends[child] = parent
             elif elabel == "own":
                 self._own_to[e.target].append(e.source)
                 # Fix 203e: declared parameter count per function node
@@ -230,6 +234,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if fn:
                 self._func_fullname_idx[fn] = i
                 self._func_fullname_multi.setdefault(fn, []).append(i)
+                if language == "java" and not self._vis_external[i] and "." in fn:
+                    owner, _, method = fn.rpartition(".")
+                    key = self._java_type_key(owner, i)
+                    if key:
+                        self._java_methods[key, method].append(i)
             name = self._vname[i]
             if not name:
                 continue
@@ -352,20 +361,18 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if _super_method and language == "java":
                 _enc = self._enclosing_class_name_ast(graph, vid)
                 if _enc:
-                    for _anc in self._java_superclass_chain(_enc):
-                        _sv = self._func_fullname_idx.get(
-                            f"{_anc}.{_super_method}")
-                        if _sv is not None and self._vfile_path[_sv]:
-                            if (vid, _sv) not in self._use_pairs:
-                                self._use_pairs.add((vid, _sv))
-                                use_edges.append((vid, _sv))
-                                use_attrs.append({
-                                    "label": "use",
-                                    "call_type": cg_call_type,
-                                    "lineno": lineno,
-                                })
+                    parent = self._cls_extends.get(self._java_type_key(_enc, vid))
+                    if parent:
+                        arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
+                        choices = self._java_candidates(parent, _super_method, arity)
+                        if choices:
+                            selected = self._java_select(graph, vid, choices)
+                            if selected is not None and (vid, selected) not in self._use_pairs:
+                                self._use_pairs.add((vid, selected))
+                                use_edges.append((vid, selected))
+                                use_attrs.append({"label": "use", "call_type": cg_call_type, "lineno": lineno})
                                 count += 1
-                            break
+                            continue
 
             # ── Fix 143b (CVE-2026-129448): implicit-this inherited call ──
             # A bare method call `setResult(...)` / `.writeBuffer(...)`
@@ -436,13 +443,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     overloads = self._java_candidates(_enc, callee_name, _arity, vid)
                     if not overloads and len(self._func_fullname_multi.get(f"{_enc}.{callee_name}", ())) > 1:
                         continue
-                    if len(overloads) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in overloads):
-                        _iv = self._java_exact_overload(graph, vid, overloads)
-                        if _iv is None:
-                            # 不能回落到按名称取首项的通用路径。
-                            continue
-                    else:
-                        _iv = overloads[0] if overloads else None
+                    _iv = self._java_select(graph, vid, overloads)
+                    if overloads and _iv is None:
+                        continue
                     if _iv is not None:
                         if (vid, _iv) not in self._use_pairs:
                             self._use_pairs.add((vid, _iv))
@@ -462,8 +465,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             _tcls = self._class_of_function(graph, _iv)
                             if _tcls:
                                 for _child in self._java_subtype_closure(_tcls):
-                                    _fv = self._func_fullname_idx.get(
-                                        f"{_child}.{callee_name}")
+                                    _fv = self._java_single_method(_child, callee_name)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != _iv
@@ -699,11 +701,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 owner, _, method = self._vfullname[target_vid].rpartition(".")
                 if owner and method == callee_name:
                     arity = sum(role == "arg" for _, role in self._ast_src_from.get(vid, ()))
+                    receiver = self._java_type_key(resolved_type, vid)
+                    if receiver in self._java_classes:
+                        owner = receiver
                     matches = self._java_candidates(owner, method, arity, vid)
-                    if len(matches) > 1 or any(f in self._java_bounds or f in self._java_varargs for f in matches):
-                        target_vid = self._java_exact_overload(graph, vid, matches)
-                    elif matches:
-                        target_vid = matches[0]
+                    if matches:
+                        target_vid = self._java_select(graph, vid, matches)
                     elif len(self._func_fullname_multi.get(self._vfullname[target_vid], ())) > 1:
                         target_vid = None
 
@@ -763,13 +766,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     _fan_targets: set[int] = set()
                     if language == "java":
                         if resolved_type:
-                            _rt = resolved_type.rsplit(".", 1)[-1]
-                            if (_rt in self._cls_decl_names
+                            _rt = self._java_type_key(resolved_type, vid)
+                            if (_rt in self._java_classes
                                     or _rt in self._iface_implementors):
-                                for _child in self._java_subtype_closure(
-                                        resolved_type):
-                                    _fv = self._func_fullname_idx.get(
-                                        f"{_child}.{callee_name}")
+                                for _child in self._java_subtype_closure(_rt):
+                                    _fv = self._java_single_method(_child, callee_name)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -782,8 +783,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             if _tcls:
                                 for _child in self._java_subtype_closure(
                                         _tcls):
-                                    _fv = self._func_fullname_idx.get(
-                                        f"{_child}.{callee_name}")
+                                    _fv = self._java_single_method(_child, callee_name)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -1183,7 +1183,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     _enc190 = self._enclosing_class_name_ast(graph, op_vid)
                     if _enc190:
                         _iv190 = self._java_lookup_method(
-                            graph, _enc190, inner_callee)
+                            graph, self._java_type_key(_enc190, op_vid), inner_callee)
                         if _iv190 is not None:
                             _rt190 = (self._vreturn_type[_iv190] or "").split("<")[0].strip()
                             if _rt190 and _rt190 != "void":
@@ -1948,6 +1948,15 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         cached[fn_vid] = ""
         return ""
 
+    def _java_select(self, graph, call, choices):
+        if len(choices) == 1 and choices[0] not in self._java_bounds and choices[0] not in self._java_varargs:
+            return choices[0]
+        return self._java_exact_overload(graph, call, choices) if choices else None
+
+    def _java_single_method(self, owner, name):
+        methods = self._java_methods.get((owner, name), ())
+        return methods[0] if len(methods) == 1 else None
+
     def _java_superclass_chain(self, cls: str) -> list[str]:
         """Extends-only ancestor chain of a corpus class (bounded 6)."""
         out: list[str] = []
@@ -1966,14 +1975,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         # 只有相同的形参类型序列才会被近端声明覆盖，参数名称不参与。
         visible = []
         hidden = set()
-        for owner in [cls] + self._java_superclass_chain(cls):
+        root = self._java_type_key(cls, call) if call is not None else cls
+        for owner in [root] + self._java_superclass_chain(root):
             local = set()
-            identity = self._java_type_key(owner, call) if call is not None else None
-            for fn in self._func_fullname_multi.get(f"{owner}.{name}", ()):
+            for fn in self._java_methods.get((owner, name), ()):
                 params = self._fn_params.get(fn, ())
                 if not self._vfile_path[fn]:
-                    continue
-                if call is not None and (not identity or self._java_type_key(owner, fn) != identity):
                     continue
                 if len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
@@ -2018,6 +2025,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             visible.add("java.lang")
         if visible:
             return next(iter(visible)) + "." + text if len(visible) == 1 else None
+        # 具名包不能借用默认包中同名但不可见的声明。
+        if package and base in self._java_package_types.get("", ()):
+            return None
         return text
 
     def _java_exact_overload(self, graph, call, candidates):
@@ -2053,7 +2063,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     return types.pop()
             return None
 
-        caller = self._enclosing_class_name_ast(graph, call)
+        caller = self._java_type_key(self._enclosing_class_name_ast(graph, call), call)
         boxed = {"int": "Integer", "long": "Long", "float": "Float", "double": "Double",
                  "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
         numbers = {"java.lang." + boxed[k] for k in ("int", "long", "float", "double", "byte", "short")}
@@ -2096,6 +2106,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if dst.endswith("[]") or src in wrappers.values() or src == "java.lang.String":
                 return False
             # 外部声明没有完整父类型证据，不能排除比 Object 更具体的候选。
+            if any(c in self._java_incomplete_bases for c in [src] + self._java_superclass_chain(src)):
+                return None
             if src not in self._java_classes and src not in ("java.lang.Object", "java.lang.Number"):
                 return None
             return False
@@ -2109,12 +2121,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 params.extend([tail] * (len(args) - len(params)))
             if len(args) != len(params):
                 return None
-            owner = self._vfullname[fn].rpartition(".")[0]
+            owner = self._java_type_key(self._vfullname[fn].rpartition(".")[0], fn)
             bounds = self._java_bounds.get(fn, {})
             substitutions = {}
             if self._cls_extends.get(caller) == owner:
-                names = self._java_bounds.get(self._java_classes.get(self._java_type_key(owner, fn)), {})
-                substitutions = dict(zip(names, self._java_parent_args.get(self._java_type_key(caller, call), ())))
+                names = self._java_bounds.get(self._java_classes.get(owner), {})
+                substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
             inferred = {}
             uncertain = False
             types = []
@@ -2174,40 +2186,20 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
     def _java_lookup_method(self, graph: "ig.Graph", cls: str,
                             name: str, arity: int | None = None) -> int | None:
-        """Own-class + extends-chain method lookup (file-backed only).
-
-        Handles dotted declared types (``Base64.Decoder`` → try
-        ``Base64.Decoder.name`` then ``Decoder.name``), then walks the
-        superclass chain — implicit-this calls in a subclass execute
-        inherited methods (ByteArrayParser.endElement's setResult lives
-        in TypeParserImpl).
-
-        """
+        """只沿已解析的父类链查询，不按限定名末段回退。"""
         if not cls or not name:
             return None
-        cands = [cls]
-        if "." in cls:
-            cands.append(cls.rsplit(".", 1)[-1])
         if arity is not None:
-            for c in cands:
-                matches = self._java_candidates(c, name, arity)
-                if matches:
-                    return matches[0] if len(matches) == 1 else None
-            return None
-        for c in cands:
-            for k in [c] + self._java_superclass_chain(c):
-                fv = self._func_fullname_idx.get(f"{k}.{name}")
-                if fv is not None and self._vfile_path[fv]:
-                    return fv
+            matches = self._java_candidates(cls, name, arity)
+            return matches[0] if len(matches) == 1 else None
+        for owner in [cls] + self._java_superclass_chain(cls):
+            if (owner, name) in self._java_methods:
+                return self._java_single_method(owner, name)
         return None
 
     def _java_subtype_closure(self, cls: str) -> tuple[str, ...]:
-        """Transitive subtype closure (extends+implements), cap 16, cached.
-
-        Keys are simple class names (crg stub names); dotted inputs are
-        reduced to their last segment.
-        """
-        root = cls.rsplit(".", 1)[-1] if "." in cls else cls
+        """按完整声明身份缓存反向闭包，同时遍历继承与接口实现。"""
+        root = cls
         cached = self._subtype_closure_cache.get(root)
         if cached is not None:
             return cached
@@ -2216,7 +2208,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         frontier = [root]
         while frontier and len(out) < 16:
             cur = frontier.pop()
-            for child in self._iface_implementors.get(cur, ()):
+            for child in sorted(self._iface_implementors.get(cur, ())):
+                if len(out) == 16:
+                    break
                 if child not in seen:
                     seen.add(child)
                     out.append(child)
@@ -2257,7 +2251,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 break
             visited.add(current)
             if self._vlabel[current] == NodeLabel.CLASS.value:
-                return self._vname[current] or ""
+                return self._java_type_key(self._vname[current], current) or ""
             own = self._own_to.get(current, [])
             if not own:
                 break
@@ -2412,13 +2406,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 cls_vid = self._enclosing_class_vid(graph, target_vid)
                 if cls_vid is not None and self._vraw_type[cls_vid] == \
                         "InterfaceDeclaration":
-                    impls = self._vname[cls_vid] or ""
+                    impls = self._java_type_key(self._vname[cls_vid], cls_vid) or ""
             self._iface_of_target[target_vid] = impls
         if not impls:
             return []
         out: list[int] = []
         for impl_cls in list(self._iface_implementors.get(impls, ()))[:16]:
-            iv = self._func_fullname_idx.get(f"{impl_cls}.{callee_name}")
+            iv = self._java_single_method(impl_cls, callee_name)
             if iv is not None and iv != target_vid:
                 out.append(iv)
         return out
