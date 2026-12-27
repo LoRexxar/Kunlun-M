@@ -2011,12 +2011,19 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return choices[0]
         return self._java_exact_overload(graph, call, choices) if choices else None
 
+    @staticmethod
+    def _java_add_dimensions(value, suffix):
+        if isinstance(value, tuple):
+            owner, position, dimensions = value
+            return owner, position, dimensions + suffix
+        return value + suffix if value else None
+
     def _java_type_argument(self, text, unit, env):
         if not text:
             return None
         base = text.split("[", 1)[0]
         if base in env:
-            return env[base] + text[len(base):] if env[base] else None
+            return self._java_add_dimensions(env[base], text[len(base):])
         key = self._java_type_key(text, unit)
         if not key:
             return None
@@ -2068,10 +2075,15 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if not base or base in self._java_bounds.get(fn, {}):
                 return None
             if base in variables:
-                env = self._java_environments_for(child).get(owner, {})
-                if not env.get(base):
-                    return None
-                key = env[base] + text[len(base):]
+                # 以接收类声明及形参位置作为符号，沿继承边传递，避免同名
+                # 异义或不同拼写。覆写只依赖声明，不受调用点专门化污染。
+                unit = self._java_classes.get(child)
+                slots = tuple((unit, i, "") for i, _ in enumerate(self._java_bounds.get(unit, {})))
+                env = self._java_environments_for(child, slots).get(owner, {})
+                key = self._java_add_dimensions(env.get(base), text[len(base):])
+                if isinstance(key, tuple):
+                    types.append(key)
+                    continue
             else:
                 key = self._java_type_key(text, fn)
             if not key:
@@ -2250,12 +2262,21 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     continue
                 if arity is not None and len(params) != arity and not (fn in self._java_varargs and arity >= len(params) - 1):
                     continue
-                signature = tuple(self._java_type_key(self._vjava_type[p], fn) for p in params)
+                variables = self._java_bounds.get(self._java_classes.get(owner), {})
+                method_variables = self._java_bounds.get(fn, {})
+                def plain_type(param):
+                    text = self._vjava_type[param]
+                    base = text.split("[", 1)[0] if text else ""
+                    if base not in variables and base not in method_variables:
+                        return self._java_type_key(text, fn)
+
+                signature = tuple(plain_type(p) for p in params)
                 # 泛型祖先的源码形参可能与子类拼写不同。只在接收类型下
                 # 已证明合法覆写且该实现也可见时，才移除重复的祖先候选。
                 if signature not in hidden and not (
                         depth and visible and self._java_override_declaration(fn, root) in visible):
                     visible.append(fn)
+                # 类型变量受声明作用域约束，不按原始名字参与普通签名遮蔽。
                 if all(signature):
                     local.add(signature)
             hidden.update(local)
