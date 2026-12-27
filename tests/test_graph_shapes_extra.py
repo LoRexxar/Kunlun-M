@@ -179,3 +179,10 @@ def test_R2(tmp_path,subject,pattern,guard,lines):
 
 def test_R2_bound(tmp_path):
     _check_exit_lines(tmp_path,'def pages():\n    a=8\n    try:\n        match 3:\n            case a if 1//0: pass\n    except ZeroDivisionError:\n        return a',[5])
+
+
+@pytest.mark.parametrize('exc,action,line', [
+    ('SystemExit','raise',7),('KeyboardInterrupt','raise',7),
+    ('ValueError','raise',6),('SystemExit','raise ValueError()',8)])
+def test_R3(tmp_path,exc,action,line):
+    _check_exit_lines(tmp_path,f'def pages():\n    try:\n        try:\n            raise {exc}()\n        except* {exc}: {action}\n    except ExceptionGroup: a=3\n    except BaseExceptionGroup: a=4\n    except ValueError: a=5\n    return a',[line])
