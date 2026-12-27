@@ -1336,7 +1336,7 @@ def two(step,count): return step-count
     caller, = graph.vs.select(label_eq="function", name_eq="invoke" if callback else "pages")
     owners = {m.index:c["name"] for c in graph.vs.select(label_eq="class") for m in targets(graph,c,"own")}
     wanted = sorted(m.index for m in graph.vs.select(label_eq="function")
-                    if owners.get(m.index,m["name"]) in expected)
+                    if m["raw_type"]=="FunctionDef" and owners.get(m.index,m["name"]) in expected)
     assert len(wanted)==len(expected)
     assert sorted(m.index for m in targets(graph,call,"use"))==wanted
     assert sorted(m.index for m in targets(graph,caller,"cg") if m["name"] in ("pick","save","one","two"))==wanted
