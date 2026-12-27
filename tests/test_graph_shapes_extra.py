@@ -778,9 +778,9 @@ def test_R21_replacement(tmp_path, before):
     assert len(targets(g,call,"use")) > 1
 
 
-def _assert_generic(g, caller, owners):
+def _assert_generic(g, caller, owners, call_name="s.pick"):
     pages, = g.vs.select(name_eq=caller, label_eq="function")
-    call, = [v for v in g.vs.select(name_eq="s.pick") if v["label"]=="operator"
+    call, = [v for v in g.vs.select(name_eq=call_name) if v["label"]=="operator"
              and v["lineno"]==pages["lineno"]]
     methods = {v.index:v["java_owner"] for v in g.vs if v["raw_type"]=="MethodDeclaration" and v["name"]=="pick"}
     expected = sorted(i for i,owner in methods.items() if owner in owners and "Paper " not in g.vs[i]["signature"])
@@ -855,6 +855,7 @@ int covers(Cover x){return s.pick(x);}
 }"""]
     g = _book_packages(tmp_path, units, reverse)
     for name in ("pages", "explicit"):
-        _assert_generic(g, name, ["Shelf", "Leaf", "Extra"])
+        _assert_generic(g, name, ["Shelf", "Leaf", "Extra"],
+                        "this.s.pick" if name == "explicit" else "s.pick")
     for name in ("covers", "shadow"):
         _assert_generic(g, name, ["Shelf", "Other"])

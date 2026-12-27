@@ -122,6 +122,7 @@ class Normalizer:
 
         self._types = {}
         self._type_arguments = {}
+        self._fields = {}
         self._interfaces = set()
         self._jump_scopes = []
         self._locals = {}
@@ -621,6 +622,15 @@ class Normalizer:
         body = getattr(node, "body", []) or []
         ctx_stack.append((pos, NodeLabel.CLASS.value, name))
 
+        # 字段可在方法之后声明。以当前类为边界，和局部变量共用声明类型表示。
+        previous_fields = self._fields
+        self._fields = {
+            decl.name: (self._declared_type(self._type_text(field.type), decl),
+                        self._explicit_arguments(field.type))
+            for field in body if type(field).__name__ == "FieldDeclaration"
+            for decl in field.declarators
+        }
+
         # Annotations — must be after class push so annotation own edges
         # point to the class node (find_sinks a: prefix relies on this)
         annotations = getattr(node, "annotations", []) or []
@@ -630,6 +640,7 @@ class Normalizer:
         for idx, child in enumerate(body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path,
                            idx)
+        self._fields = previous_fields
         ctx_stack.pop()
 
         return pos
@@ -1571,6 +1582,18 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno, _ = self._loc(node)
         qualifier = getattr(node, "qualifier", None)
+        receiver, args = "", []
+        if isinstance(qualifier, str):
+            if qualifier in self._locals:
+                local = self._locals[qualifier]
+                receiver, args = self._types.get(local, ""), self._type_arguments.get(local, [])
+            else:
+                receiver, args = self._fields.get(qualifier, ("", []))
+        elif (type(qualifier).__name__ == "MemberReference"
+              and type(qualifier.qualifier).__name__ == "This"
+              and not qualifier.qualifier.qualifier and not qualifier.selectors):
+            receiver, args = self._fields.get(qualifier.member, ("", []))
+
         member = getattr(node, "member", "")
         arguments = getattr(node, "arguments", []) or []
         selectors = getattr(node, "selectors", []) or []
@@ -1605,10 +1628,8 @@ class Normalizer:
             "attrs": {
                 "type": call_type,
                 "raw_type": "MethodInvocation",
-                "java_receiver_args": json.dumps(self._type_arguments.get(self._locals.get(qualifier), [])
-                                                 if isinstance(qualifier, str) else []),
-                "java_receiver_type": (self._types.get(self._locals.get(qualifier), "")
-                                       if isinstance(qualifier, str) else ""),
+                "java_receiver_args": json.dumps(args),
+                "java_receiver_type": receiver,
             },
         })
 
