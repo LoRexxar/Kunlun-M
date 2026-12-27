@@ -574,3 +574,65 @@ def test_R17_construct_receiver(tmp_path):
     g = _book_packages(tmp_path, ['package desk; class Leaf {} class Book {'
         'private int pick(Leaf x){return 3;} int pages(){Leaf x=new Leaf();return pick(x);}}'],False)
     _check_book_call(g,'int pick(Leaf x)')
+
+
+def _assert_dispatch(g, owners):
+    pages, = g.vs.select(name_eq='pages')
+    call, = [v for v in g.vs.select(label_eq='operator') if v['name'].split('.')[-1] == 'pick']
+    methods = [v for v in g.vs.select(name_eq='pick') if v['raw_type'] == 'MethodDeclaration']
+    selected = [v for v in methods if v['java_owner'] in owners and 'Page ' not in v['signature']
+                and ',' not in v['signature']]
+    assert sorted(v['java_owner'] for v in selected) == sorted(owners)
+    ids = sorted(v.index for v in selected)
+    params = sorted(p.index for m in selected for p in targets(g, m, 'own') if p['label'] == 'parameter')
+    assert len(params) == len(ids)
+    actual = [sorted(v.index for v in targets(g, src, label) if v in methods)
+              for src, label in [(call, 'use'), (pages, 'cg')]]
+    actual.append(sorted(v.index for v in targets(g, child(g, call, 'arg'), 'dfg')
+                         if v['label'] == 'parameter'))
+    assert actual == [ids, ids, params]
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+@pytest.mark.parametrize('interface', [False, True])
+@pytest.mark.parametrize('extra,override', [
+    ('', False), ('private int pick(Page p){return 2;}', False),
+    ('public int pick(Page p){return 2;}', False),
+    ('public int pick(Object x,int n){return n;}', False),
+    ('', True), ('private int pick(Page p){return 2;}', True),
+    ('public int pick(Page p){return 2;}', True)])
+def test_R19_dispatch(tmp_path, reverse, interface, extra, override):
+    parent = ('interface Shelf {default ' if interface else 'class Shelf {public ')
+    parent += 'int pick(Object x){return 3;}}'
+    impl = 'public int pick(Object item){return 8;}' if override else ''
+    leaf = 'class Leaf ' + ('implements' if interface else 'extends') + ' Shelf {' + impl + extra + '}'
+    source = 'class Page {}' + (leaf + parent if reverse else parent + leaf)
+    source += 'class Book {int pages(){Shelf s=new Leaf(); Page x=new Page();return s.pick(x);}}'
+    _assert_dispatch(_book_packages(tmp_path, [source], False), ['Shelf', 'Leaf'] if override else ['Shelf'])
+
+
+@pytest.mark.parametrize('decl,expected', [
+    ('class Shelf {public static int pick(Object x){return 3;}}'
+     'class Leaf extends Shelf {public static int pick(Object x){return 8;}}', ['Shelf']),
+    ('class Shelf {public int pick(Object x){return 3;}}'
+     'class Middle extends Shelf {public int pick(Object x){return 8;}}'
+     'class Leaf extends Middle {public int pick(Page x){return 9;}}', ['Shelf', 'Middle']),
+    ('interface Shelf {int pick(Object x);}'
+     'class Leaf implements Shelf {public int pick(Object x){return 8;} public int pick(Page x){return 9;}}',
+     ['Shelf', 'Leaf']),
+    ('abstract class Shelf {abstract int pick(Object x);}'
+     'class Leaf extends Shelf {int pick(Object x){return 8;} int pick(Page x){return 9;}}', ['Shelf', 'Leaf'])])
+def test_R19_dispatch_chain(tmp_path, decl, expected):
+    source = 'class Page {}' + decl + 'class Book {int pages(){Shelf s=new Leaf(); Page x=new Page();return s.pick(x);}}'
+    _assert_dispatch(_book_packages(tmp_path, [source], False), expected)
+
+
+def test_R19_array(tmp_path):
+    source = ('class Shelf {public int pick(Object... x){return 3;}}'
+              'class Leaf extends Shelf {public int pick(java.lang.Object[] y){return 8;} '
+              'public int pick(Object[][] y){return 9;}}'
+              'class Book {int pages(){Shelf s=new Leaf();Object[] x={};return s.pick(x);}}')
+    g = _book_packages(tmp_path, [source], False)
+    pages, = g.vs.select(name_eq='pages')
+    assert sorted(v['signature'] for v in targets(g, pages, 'cg') if v['name']=='pick') == [
+        'int pick(Object... x)', 'int pick(java.lang.Object[] y)']
