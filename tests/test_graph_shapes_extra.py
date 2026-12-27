@@ -1975,3 +1975,24 @@ def test_R47Value_assignment(tmp_path, target):
     assert targets(g, rhs, "dfg").count(expr) == 1
     assert not [v for v in targets(g, rhs, "dfg") if v["type"] == "this"]
     assert [g.vs[e.source] for e in g.es.select(_target=expr.index, label_eq="dfg")] == [rhs]
+
+
+@pytest.mark.parametrize("decl,expr", [
+    ("int n=3;", "n"), ('String n="abc";', "n.length()"),
+    ("int[] n={3};", "n[0]"), ("Book n=this;", "n.value"),
+])
+def test_R47Capture_source(tmp_path, decl, expr):
+    code = ("class Book {int n=8; int value=1;int pages(){" + decl +
+            "java.util.function.IntSupplier f=()->this.n+" + expr + ";return f.getAsInt();}}")
+    g = build(tmp_path, "java", "java", code)
+    local = g.vs.find(raw_type="VariableDeclarator", name="n")
+    field = g.vs.find(raw_type="FieldDeclaration", name="n")
+    closure = g.vs.find(raw_type="LambdaExpression")
+    assert targets(g, closure, "use").count(local) == 1
+    explicit = g.vs.find(raw_type="MemberReference", name="this.n")
+    assert targets(g, field, "dfg").count(explicit) == 1
+    read, = [v for v in g.vs if v["name"] in ("n", "n.length")
+             and v["type"] in ("variable", "static_call") and v != local]
+    assert (read.attributes().get("java_receiver_slot") or read["java_local_slot"]) == local["java_local_slot"]
+    assert targets(g, local, "dfg").count(read) == 1
+    assert read not in targets(g, field, "dfg")
