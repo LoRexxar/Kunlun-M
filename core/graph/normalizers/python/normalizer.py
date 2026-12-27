@@ -1621,11 +1621,16 @@ class Normalizer:
             return None
         message, items = expr.args
         if not (isinstance(message, ast.Constant) and isinstance(message.value, str)
-                and isinstance(items, (ast.List, ast.Tuple)) and items.elts):
+                and isinstance(items, (ast.List, ast.Tuple))):
             return None
+        invalid = not items.elts
         members = set()
         for item in items.elts:
             # 构造实参先于组对象，先失败的成员不会作为组内的异常实例。
+            if isinstance(item, ast.Constant) or self._builtin_exception(item):
+                # 无效成员要等整个实参序列求值后才由组构造器拒绝。
+                invalid = True
+                continue
             if not isinstance(item, ast.Call):
                 return None
             error = self._construction_error(item)
@@ -1635,6 +1640,8 @@ class Normalizer:
             if not cls or issubclass(cls, builtins.BaseExceptionGroup):
                 return None
             members.add(cls)
+        if invalid:
+            return ValueError
         if self._builtin_exception(expr.func) is group and not all(issubclass(c, Exception) for c in members):
             return TypeError
         return frozenset(members)
