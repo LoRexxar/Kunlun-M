@@ -1956,7 +1956,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         return ""
 
     def _java_select(self, graph, call, choices):
-        if len(choices) == 1 and choices[0] not in self._java_bounds and choices[0] not in self._java_varargs:
+        if choices and len(choices) == 1 and choices[0] not in self._java_bounds and choices[0] not in self._java_varargs:
             return choices[0]
         return self._java_exact_overload(graph, call, choices) if choices else None
 
