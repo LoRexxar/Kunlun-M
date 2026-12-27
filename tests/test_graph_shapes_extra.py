@@ -1284,3 +1284,30 @@ def test_R35_static_alias(tmp_path, body):
     src = _ALIAS_BOOKS + "def pages(flag):\n    " + body
     _check_saved_pick(build(tmp_path,"python","py",src), ["Cover"],
                       "run" if "def run" in body else "pages")
+
+
+@pytest.mark.parametrize("body,owners", [
+    ("f=Leaf().pick if flag else Tab.pick; return f(count=7)", ["Leaf","Tab"]),
+    ("f=Cover.pick if flag else Leaf().pick; return f(7)", ["Leaf","Cover"]),
+    ("f=Tab.pick if flag else Cover.pick; return f(7)", ["Tab","Cover"]),
+    ("f=Leaf().pick if flag else Leaf().pick; return f(7)", ["Leaf"]),
+    ("f=Leaf().pick if flag else factory(); return f(7)", []),
+    ("f=Tab.pick if flag else factory(); return f(count=7)", []),
+    ("return run(Leaf().pick) if flag else run(Tab.pick)", ["Leaf","Tab"]),
+    ("return run(Tab.pick) if flag else run(Leaf().pick)", ["Leaf","Tab"]),
+])
+def test_R36_mixed(tmp_path, body, owners):
+    helper = "def run(f):return f(7)\n" if "run(" in body else ""
+    src = _ALIAS_BOOKS + helper + "def pages(flag):\n    " + body
+    _check_saved_pick(build(tmp_path,"python","py",src), owners, "run" if helper else "pages")
+
+
+def test_R36_parameter_names(tmp_path):
+    src = _ALIAS_BOOKS.replace("cls,count", "cls,amount").replace("count+2", "amount+2")
+    src += "def pages(flag):\n    f=Leaf().pick if flag else Tab.pick\n    return f(7)"
+    graph = build(tmp_path,"python","py",src)
+    call, = graph.vs.select(name_eq="f",label_eq="operator")
+    args = [p for p in targets(graph,child(graph,call,"arg"),"dfg") if p["label"]=="parameter"]
+    assert sorted(p["name"] for p in args)==["amount","count"]
+    assert sorted(m.index for m in targets(graph,call,"use")) == sorted(
+        e.source for p in args for e in p.in_edges() if e["label"]=="own")
