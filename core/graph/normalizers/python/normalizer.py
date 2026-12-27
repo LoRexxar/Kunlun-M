@@ -2291,7 +2291,8 @@ class Normalizer:
 
         if isinstance(node.func, ast.Name):
             callee_name = node.func.id
-            op_type = OperatorType.CALL.value
+            op_type = (OperatorType.METHOD_CALL.value if node in self._receiver_targets
+                       else OperatorType.CALL.value)
         elif isinstance(node.func, ast.Attribute):
             callee_name = node.func.attr
             call_type = CgCallType.METHOD

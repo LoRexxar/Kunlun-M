@@ -1137,7 +1137,7 @@ def test_R31_alias(tmp_path, body, caller, owners):
     context, = graph.vs.select(label_eq="function", name_eq=caller)
     assert sorted(m.index for m in targets(graph,call,"use")) == expected
     assert sorted(m.index for m in targets(graph,context,"cg") if m["name"] in ("pick","f")) == expected
-    arg, = targets(graph,call,"arg")
+    arg = child(graph, call, "arg")
     assert sorted(p.index for p in targets(graph,arg,"dfg") if p["label"]=="parameter") == sorted(
         p.index for m in expected for p in targets(graph,graph.vs[m],"own") if p["name"]=="count")
 

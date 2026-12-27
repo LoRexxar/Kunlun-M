@@ -243,6 +243,29 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     final_methods = deque()
     pending = deque()
     uncertain = set()
+    alias_calls = {}
+    replay_calls = {}
+
+    def observe_alias(node, callee, replay):
+        # ????????????????????????????
+        # ????????????????????
+        records = replay_calls if replay else alias_calls
+        values = callee if isinstance(callee, frozenset) else (callee,)
+        known = records.setdefault(node, set())
+        for value in values:
+            if not (isinstance(value, tuple) and value[0] == 'bound'
+                    and isinstance(value[1], Function)):
+                known.add(None)
+                continue
+            fn, receiver = value[1].node, value[2]
+            for item in receiver if isinstance(receiver, frozenset) else (receiver,):
+                if not isinstance(item, tuple) or item[0] not in ('class', 'instance'):
+                    known.add(None)
+                    continue
+                known.add((fn, item[0]))
+                if not emitting and item[0] == 'instance':
+                    enter(fn, item[1])
+
     discovering = False
     emitting = False
 
@@ -576,6 +599,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                         if None not in resolved:
                             targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
             callee = self.kind(node.func)
+            if isinstance(node.func, ast.Name):
+                observe_alias(node, callee, self.replaying)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
             args = self.positional_values(node.args, choices=len(node.args) == 1 and not node.keywords)
@@ -1173,6 +1198,14 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     while final_methods:
         method = final_methods.popleft()
         analyze(method, *contexts[method])
+    for call, facts in {**alias_calls, **replay_calls}.items():
+        if not facts or None in facts:
+            continue
+        modes = {mode for _, mode in facts}
+        if len(modes) == 1:
+            result[call] = modes.pop()
+            if targets is not None:
+                targets[call] = sorted({f"{fn.lineno}:{fn.col_offset}" for fn, _ in facts})
     return result
 
 
