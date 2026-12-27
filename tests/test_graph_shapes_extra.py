@@ -1217,3 +1217,31 @@ class Book {
 int pages(Leaf s,Page x){return s.pick(x);}
 }"""
     _assert_generic(_book_packages(tmp_path,[src],False), "pages", ["Shelf"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("children", [0, 2])
+@pytest.mark.parametrize("argument", ["Page", "Paper"])
+def test_R34_abstract_redeclaration(tmp_path, reverse, children, argument):
+    units = ["package lib; public class Paper {}",
+             "package lib; public class Page extends Paper {}",
+             """package lib; public class Shelf <T> {
+public int pick(T p){return 4;} public int pick(Paper p){return 3;}
+}""",
+             "package lib; abstract class Mid extends Shelf<Page> {public abstract int pick(Page p);}",
+             "package lib; class Book {\nint pages(Mid s," + argument + " x){return s.pick(x);}}"]
+    names = ["Leaf", "Tab"][:children]
+    units.extend("package lib; class "+name+" extends Mid {public int pick(Page p){return 8;}}"
+                 for name in names)
+    graph = _book_packages(tmp_path, units, reverse)
+    call, = graph.vs.select(name_eq="s.pick", label_eq="operator")
+    pages, = graph.vs.select(name_eq="pages", label_eq="function")
+    owners = ["lib.Mid"] + ["lib."+name for name in names] if argument=="Page" else ["lib.Shelf"]
+    expected = sorted(v.index for v in graph.vs.select(name_eq="pick",label_eq="function")
+                      if v["java_owner"] in owners and argument+" p" in v["signature"])
+    assert len(expected) == len(owners)
+    assert [sorted(v.index for v in targets(graph,src,edge)) for src,edge in
+            [(call,"use"),(pages,"cg")]] == [expected, expected]
+    assert sorted(v.index for v in targets(graph,child(graph,call,"arg"),"dfg")
+                  if v["label"]=="parameter") == sorted(
+        v.index for m in expected for v in targets(graph,graph.vs[m],"own") if v["label"]=="parameter")
