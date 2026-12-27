@@ -1766,3 +1766,15 @@ def _check_R45_choice(tmp_path, pre, expr, first, second, want):
     if "var x=" in pre:
         var = g.vs.find(raw_type="VariableDeclarator", name="x")
         assert var["java_type"].removeprefix("java.lang.") == (first, second)[want]
+
+
+@pytest.mark.parametrize("pre,expr,first,second,want", [
+    ('var x="a"+1;', "x", "Object", "String", 1),
+    ("", '1+"b"', "String", "Object", 0),
+    ("", 'Shelf.name()+1', "String", "Object", 0),
+    ("", '"x".length()', "String", "int", 1),
+    ("", "1+2", "int", "String", 0),
+    ("class Line {long length(){return 1L;}} Line line=new Line();", "line.length()", "long", "int", 0),
+])
+def test_R45J3_choice(tmp_path, pre, expr, first, second, want):
+    _check_R45_choice(tmp_path, pre, expr, first, second, want)
