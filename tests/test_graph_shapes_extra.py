@@ -1428,3 +1428,57 @@ def test_R40_callback_shadow(tmp_path, args, body, target):
                   if p["label"] == "parameter" and p["name"] == name]
         assert len(wanted) == len(expected)
         assert [p for p in targets(graph, arg, "dfg") if p["label"] == "parameter"] == wanted
+
+
+@pytest.mark.parametrize("expr", [
+    "[CALL for choose in ITEMS][0]",
+    "next(iter({CALL for choose in ITEMS}))",
+    "{0: CALL for choose in ITEMS}[0]",
+    "next(CALL for choose in ITEMS)",
+    "[1 for choose in ITEMS if CALL][0]",
+    "[n for choose in ITEMS for n in (CALL,)][0]",
+])
+@pytest.mark.parametrize("source", ["handler", "other", "choose"])
+def test_R41_iteration_callback(tmp_path, expr, source):
+    keyword = "if CALL" in expr or "for n" in expr
+    call = "choose(step=4,count=7)" if keyword else "choose(7,4)"
+    body = expr.replace("CALL", call).replace("ITEMS", f"({source},)")
+    code = f"""def choose(count,step):return count-step
+def other(step,count):return count-step
+def pages(handler):
+    return {body}
+"""
+    namespace = {}
+    exec(code, namespace)
+    expected = 33 if source == "handler" else -3 if source == "other" and not keyword else 3
+    assert namespace["pages"](lambda *args, **kwargs: 33) == (1 if "if CALL" in expr else expected)
+    graph = build(tmp_path, "python", "py", code)
+    op, = graph.vs.select(label_eq="operator", name_eq="choose")
+    pages, = graph.vs.select(label_eq="function", name_eq="pages")
+    funcs = list(graph.vs.select(raw_type_eq="FunctionDef", name_in=["choose", "other"]))
+    wanted = [m for m in funcs if m["name"] == source]
+    assert len(wanted) == int(source != "handler")
+    for node, label in ((op, "use"), (pages, "cg")):
+        assert [m for m in targets(graph, node, label) if m in funcs] == wanted
+    names = ("step", "count") if source == "other" and not keyword else ("count", "step")
+    for value, name in zip(("7", "4"), names):
+        arg, = graph.vs.select(label_eq="const", name_eq=value)
+        params = [v for m in wanted for v in targets(graph, m, "own") if v["name"] == name]
+        assert len(params) == len(wanted)
+        assert [v for v in targets(graph, arg, "dfg") if v["label"] == "parameter"] == params
+
+
+def test_R41_outer_scope(tmp_path):
+    code = """def choose(i):return i
+def other(i):return -i
+def pages():
+    a=choose(1)
+    b=[choose(2) for choose in (other,)][0]
+    return a,b,choose(3)
+"""
+    namespace = {}
+    exec(code, namespace)
+    assert namespace["pages"]() == (1,-2,3)
+    graph = build(tmp_path, "python", "py", code)
+    calls = sorted(graph.vs.select(label_eq="operator", name_eq="choose"), key=lambda op:op["lineno"])
+    assert [[fn["name"] for fn in targets(graph, op, "use")] for op in calls] == [["choose"],["other"],["choose"]]
