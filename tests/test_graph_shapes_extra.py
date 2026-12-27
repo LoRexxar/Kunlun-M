@@ -2292,3 +2292,15 @@ def test_R51Identity(tmp_path, reverse, op, expr, singleton, want):
     parts = ['('+expr+')', singleton]
     cond = (' '+op+' ').join(parts[::-1] if reverse else parts)
     assert _comparison_marks(tmp_path,'python',cond) == (want if op=='is' else want[::-1])
+
+
+@pytest.mark.parametrize('expr,want', [
+    ('+((c is True) and (x:=24)>0)>0', [[24], [11]]),
+    ('-((c is True) and (x:=24)>0)<0', [[24], [11]]),
+    ('--((c is True) and (x:=24)>0)==1', [[24], [11]]),
+    ('+(c and (x:=24)>0)>0', [[11, 24], [11]]),
+    ('-(c and (x:=24)>0)<0', [[11, 24], [11]]),
+    ('(+((c is True) and (x:=24)>0)) is True', [[], [11, 24]]),
+])
+def test_R52Numeric(tmp_path, expr, want):
+    assert _comparison_marks(tmp_path, 'python', expr) == want
