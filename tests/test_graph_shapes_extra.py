@@ -1824,3 +1824,17 @@ def test_R46J2_write(tmp_path, param, decl):
 ])
 def test_R46J1_assignment(tmp_path, decl, expr, first, second, want):
     _check_R45_choice(tmp_path, decl, expr, first, second, want)
+
+
+@pytest.mark.parametrize("decl,expr,want", [
+    ('String title="a";title="b";', "title.length()", 0),
+    ('var title="a";var x=title.length();', "x", 0),
+    ("", '("a"+1).length()', 0),
+    ("", '(true?"a":"b").length()', 0),
+    ("", "Shelf.name().length()", 0),
+    ("long[] values={1L};", "values.length", 0),
+    ("class Line {long length(int n){return n;}} Line a=new Line();", "a.length(3)", 1),
+    ("class String {long length(){return 3L;}} String s=new String();", "s.length()", 1),
+])
+def test_R46J3_receiver(tmp_path, decl, expr, want):
+    _check_R45_choice(tmp_path, decl, expr, "int", "long", want)
