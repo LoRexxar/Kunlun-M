@@ -2140,7 +2140,7 @@ def test_R49Choice(tmp_path,kind,py,j,want):
 @pytest.mark.parametrize('kind', ['python','local','field','explicit'])
 @pytest.mark.parametrize('py,j,expected', [
     ('for t in (1,):\n    side=t', 'for(int t:new int[]{1}){int side=t;}',[22,33]),
-    ('for t in items:\n    x=44', 'for(int t:new int[]{1}){x=44;}',[22,33,44]),
+    ('for t in ((1,) if d else ()):\n    x=44', 'for(int t:(d?new int[]{1}:new int[]{})){x=44;}',[22,33,44]),
     ('side=1 if d else 0', 'int side=d?1:0;', [22,33]),
 ])
 def test_R49Side(tmp_path,kind,py,j,expected):
