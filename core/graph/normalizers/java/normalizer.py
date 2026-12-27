@@ -121,6 +121,7 @@ class Normalizer:
             edges.append(ed)
 
         self._types = {}
+        self._type_arguments = {}
         self._interfaces = set()
         self._jump_scopes = []
         self._locals = {}
@@ -510,6 +511,22 @@ class Normalizer:
     # Class
     # ===================================================================
 
+    def _explicit_arguments(self, ref):
+        """只保留可直接代入的实参；限定名的实参位于末段。"""
+        for _ in range(9):
+            if not getattr(ref, "sub_type", None):
+                break
+            if getattr(ref, "arguments", None):
+                return [None]
+            ref = ref.sub_type
+        result = []
+        for arg in getattr(ref, "arguments", None) or ():
+            part = arg.type
+            while part and not getattr(part, "arguments", None):
+                part = getattr(part, "sub_type", None)
+            result.append(None if part or arg.pattern_type or not arg.type else self._type_text(arg.type))
+        return result
+
     def _type_bounds(self, node):
         return {p.name: [self._type_text(b) for b in p.extends or ()]
                 for p in getattr(node, "type_parameters", None) or ()}
@@ -572,7 +589,8 @@ class Normalizer:
                     "label": EdgeLabel.CRG.value,
                     "source": pos,
                     "target": parent_pos,
-                    "attrs": {"type": CrgType.EXTENDS.value},
+                    "attrs": {"type": CrgType.EXTENDS.value,
+                              "java_type_args": json.dumps(self._explicit_arguments(parent))},
                 })
 
         # CRG: implements
@@ -595,7 +613,8 @@ class Normalizer:
                     "label": EdgeLabel.CRG.value,
                     "source": pos,
                     "target": impl_pos,
-                    "attrs": {"type": CrgType.IMPLEMENTS.value},
+                    "attrs": {"type": CrgType.IMPLEMENTS.value,
+                              "java_type_args": json.dumps(self._explicit_arguments(impl))},
                 })
 
         # Body (methods, fields, inner classes)
@@ -730,6 +749,7 @@ class Normalizer:
             if p_pos is not None:
                 pname = param if isinstance(param, str) else getattr(param, "name", None) or getattr(param, "member", "")
                 self._locals[pname] = p_pos
+                self._type_arguments[p_pos] = self._explicit_arguments(getattr(param, "type", None))
                 add_edge({
                     "label": EdgeLabel.OWN.value,
                     "source": pos,
@@ -1585,6 +1605,8 @@ class Normalizer:
             "attrs": {
                 "type": call_type,
                 "raw_type": "MethodInvocation",
+                "java_receiver_args": json.dumps(self._type_arguments.get(self._locals.get(qualifier), [])
+                                                 if isinstance(qualifier, str) else []),
                 "java_receiver_type": (self._types.get(self._locals.get(qualifier), "")
                                        if isinstance(qualifier, str) else ""),
             },
@@ -2342,6 +2364,7 @@ class Normalizer:
             })
 
             self._locals[decl_name] = id_pos
+            self._type_arguments[id_pos] = self._explicit_arguments(getattr(node, "type", None))
             # assign → identifier (LHS) — DFG builder 需要 LHS/RHS 才能串联
             self._ast_edge(add_edge, pos, id_pos, AstRole.LHS.value)
 

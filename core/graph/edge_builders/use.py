@@ -132,6 +132,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_package_types = defaultdict(set)
         self._java_bounds = {}
         self._java_parent_args = {}
+        self._java_edge_args = defaultdict(set)
+        self._java_environments = {}
+        self._java_receiver_args = {}
         self._java_varargs = set()
         self._vjava_type: list[str] = [""] * n
         self._vdtype: list[str] = [""] * n
@@ -168,6 +171,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     self._java_package_types[package].add(self._vname[i])
                     self._java_classes[_vattr(v, "java_declared_type", "")] = i
                 self._java_parent_args[_vattr(v, "java_declared_type", self._vname[i])] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
+            if self._vraw_type[i] == "MethodInvocation" and language == "java":
+                args = json.loads(_vattr(v, "java_receiver_args", "") or "[]")
+                if args:
+                    self._java_receiver_args[i] = (_vattr(v, "java_receiver_type", ""), args)
             if self._vraw_type[i] == "Import" and _vattr(v, "language", "") == "java":
                 kind = _vattr(v, "java_import_kind", "")
                 self._java_imports[self._vfile_path[i]][kind].add(_vattr(v, "source", ""))
@@ -201,6 +208,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         if not parent:
                             continue
                         self._java_bases[child].add(parent)
+                        args = tuple(json.loads(_vattr(e, "java_type_args", "") or "[]"))
+                        self._java_edge_args[child, parent].add(args)
                         e["java_parent_type"] = parent
                     self._iface_implementors[parent].add(child)
                     if (_vattr(e, "type", "") == "extends"
@@ -499,7 +508,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             _tcls = self._class_of_function(graph, _iv)
                             if _tcls:
                                 for _child in self._java_subtype_closure(_tcls):
-                                    _fv = self._java_override(_iv, _child)
+                                    _fv = self._java_override(_iv, _child, vid)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != _iv
@@ -766,7 +775,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if op_type in (OperatorType.METHOD_CALL.value,
                                OperatorType.STATIC_CALL.value):
                     for impl_vid in self._java_iface_dispatch_targets(
-                            graph, target_vid, func_name):
+                            graph, target_vid, func_name, vid):
                         if (vid, impl_vid) not in self._use_pairs:
                             self._use_pairs.add((vid, impl_vid))
                             use_edges.append((vid, impl_vid))
@@ -802,7 +811,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             if (_rt in self._java_classes
                                     or _rt in self._iface_implementors):
                                 for _child in self._java_subtype_closure(_rt):
-                                    _fv = self._java_override(target_vid, _child)
+                                    _fv = self._java_override(target_vid, _child, vid)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -815,7 +824,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                             if _tcls:
                                 for _child in self._java_subtype_closure(
                                         _tcls):
-                                    _fv = self._java_override(target_vid, _child)
+                                    _fv = self._java_override(target_vid, _child, vid)
                                     if (_fv is not None
                                             and self._vfile_path[_fv]
                                             and _fv != target_vid):
@@ -1985,19 +1994,68 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return choices[0]
         return self._java_exact_overload(graph, call, choices) if choices else None
 
-    def _java_dispatch_signature(self, fn):
+    def _java_type_argument(self, text, unit, env):
+        if not text:
+            return None
+        base = text.split("[", 1)[0]
+        if base in env:
+            return env[base] + text[len(base):] if env[base] else None
+        key = self._java_type_key(text, unit)
+        if not key:
+            return None
+        root = key.split("[", 1)[0]
+        if root in self._java_classes or root.startswith("java.lang.") or root == "java.io.Serializable":
+            return key
+        return None
+
+    def _java_environments_for(self, child):
+        """按边的声明文件逐层代入，不在不同接收类型间共用父声明的实参。"""
+        if child in self._java_environments:
+            return self._java_environments[child]
+        envs = {}
+        pending = [(child, ())]
+        while pending and len(envs) < 16:
+            current, args = pending.pop()
+            unit = self._java_classes.get(current)
+            if unit is None:
+                continue
+            names = self._java_bounds.get(unit, {})
+            env = dict(zip(names, args)) if len(names) == len(args) else dict.fromkeys(names)
+            if current in envs:
+                if envs[current] != env:
+                    envs = {}
+                    break
+                continue
+            envs[current] = env
+            for parent in self._java_bases.get(current, ()):
+                variants = self._java_edge_args[current, parent]
+                actual = next(iter(variants)) if len(variants) == 1 else ()
+                pending.append((parent, tuple(self._java_type_argument(t, unit, env) for t in actual)))
+        if pending:
+            envs = {}
+        self._java_environments[child] = envs
+        return envs
+
+    def _java_dispatch_signature(self, fn, child):
         """比较声明单元中的形参类型。前端已将可变参数记为数组。"""
-        if fn in self._java_dispatch_signatures:
-            return self._java_dispatch_signatures[fn]
+        cache_key = (fn, child)
+        if cache_key in self._java_dispatch_signatures:
+            return self._java_dispatch_signatures[cache_key]
         owner = self._java_owners[fn]
         variables = self._java_bounds.get(self._java_classes.get(owner), {})
         types = []
         for param in self._fn_params.get(fn, ()):
             text = self._vjava_type[param]
             base = text.split("[", 1)[0] if text else ""
-            if not base or base in variables or base in self._java_bounds.get(fn, {}):
+            if not base or base in self._java_bounds.get(fn, {}):
                 return None
-            key = self._java_type_key(text, fn)
+            if base in variables:
+                env = self._java_environments_for(child).get(owner, {})
+                if not env.get(base):
+                    return None
+                key = env[base] + text[len(base):]
+            else:
+                key = self._java_type_key(text, fn)
             if not key:
                 return None
             root = key.split("[", 1)[0]
@@ -2006,11 +2064,18 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return None
             types.append(key)
         signature = tuple(types)
-        self._java_dispatch_signatures[fn] = signature
+        self._java_dispatch_signatures[cache_key] = signature
         return signature
 
-    def _java_override(self, selected, child):
+    def _java_override(self, selected, child, call):
         """四个分派入口按已选声明和接收类型共享实现查找结果。"""
+        if call in self._java_receiver_args:
+            declared, args = self._java_receiver_args[call]
+            root = self._java_type_key(declared, call)
+            env = self._java_environments_for(child).get(root)
+            wanted = tuple(self._java_type_argument(t, call, {}) for t in args)
+            if not env or None in wanted or tuple(env.values()) != wanted:
+                return None
         key = (selected, child)
         if key not in self._java_implementations:
             self._java_implementations[key] = self._java_implementation(selected, child)
@@ -2026,7 +2091,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
         if access == "package" and owner.rpartition(".")[0] != child.rpartition(".")[0]:
             return None
-        signature = self._java_dispatch_signature(selected)
+        signature = self._java_dispatch_signature(selected, child)
         if signature is None:
             return None
         chain = [child] + self._java_superclass_chain(child)
@@ -2042,7 +2107,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     continue
                 if len(self._fn_params.get(fn, ())) != len(signature):
                     continue
-                candidate = self._java_dispatch_signature(fn)
+                candidate = self._java_dispatch_signature(fn, child)
                 if candidate is None:
                     return None
                 if candidate != signature:
@@ -2529,7 +2594,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
     def _java_iface_dispatch_targets(self, graph: "ig.Graph",
                                      target_vid: int,
-                                     callee_name: str) -> list[int]:
+                                     callee_name: str, call: int) -> list[int]:
         """Fix 137g: 接口方法 target → 实现类重写方法 vids。
 
         target 的 enclosing class 是 corpus 内 InterfaceDeclaration 时，
@@ -2555,7 +2620,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return []
         out: list[int] = []
         for impl_cls in list(self._iface_implementors.get(impls, ()))[:16]:
-            iv = self._java_override(target_vid, impl_cls)
+            iv = self._java_override(target_vid, impl_cls, call)
             if iv is not None and iv != target_vid:
                 out.append(iv)
         return out
