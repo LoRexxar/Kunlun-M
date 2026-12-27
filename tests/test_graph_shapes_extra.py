@@ -2341,3 +2341,26 @@ def test_R52Reference(tmp_path, target, expr, want):
         read = child(g, ret, 'value')
         assert sorted(e.source for e in g.es if e.target==read.index and e['label']=='dfg') == sorted(
             slots[i] for i in expected)
+
+
+def _stored_marks(tmp_path, kind, py, java, test='ok'):
+    body = 'ok=(c is True) and (x:=24)>0\n' + py
+    code = 'int mark;boolean ok=c && (x=24)>0;' + java
+    return _r48_reads(tmp_path, kind, body + f'if {test}:\n    mark=x\nelse:\n    mark=x',
+                      code + 'if('+test+'){mark=x;}else{mark=x;}')[0]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,java,test', [
+    ('', '', 'ok'),
+    ('alias=ok\n', 'boolean alias=ok;', 'alias'),
+    ('mark=x\n', 'mark=x;', 'ok'),
+    ('if ok:\n    mark=x\nelse:\n    mark=x\n', 'if(ok){mark=x;}else{mark=x;}', 'ok'),
+])
+def test_R53Stored(tmp_path, kind, py, java, test):
+    expected = [[24], [11]]
+    if py.startswith('mark'):
+        expected.insert(0, [11, 24])
+    elif py.startswith('if'):
+        expected *= 2
+    assert _stored_marks(tmp_path, kind, py, java, test) == expected
