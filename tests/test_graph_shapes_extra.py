@@ -2033,7 +2033,7 @@ def _r48_reads(tmp_path, kind, python, java_body, tail=True):
         return sorted(int(g.vs[e.source]['name']) for e in edges if g.vs[e.source]['type']=='number')
     def read(v):
         return sorted(n for e in g.es.select(_target=v.index, label_eq='dfg') for n in origins(e.source))
-    marks = [read(child(g,v,'rhs')) for v in g.vs if v['type']=='assign'
+    marks = [read(child(g,v,'rhs')) for v in g.vs if v['type']=='assign' and v['raw_type']!='LocalVariableDeclaration'
              and any(g.vs[e.target]['name']=='mark' for e in g.es.select(_source=v.index,label_eq='ast',role_eq='lhs'))]
     return marks, read(child(g,g.vs.select(label_eq='return')[-1],'value'))
 
