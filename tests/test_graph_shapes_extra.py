@@ -1973,4 +1973,5 @@ def test_R47Value_assignment(tmp_path, target):
     rhs, lhs = child(g, expr, "rhs"), child(g, expr, "lhs")
     assert targets(g, rhs, "dfg").count(lhs) == 1
     assert targets(g, rhs, "dfg").count(expr) == 1
+    assert not [v for v in targets(g, rhs, "dfg") if v["type"] == "this"]
     assert [g.vs[e.source] for e in g.es.select(_target=expr.index, label_eq="dfg")] == [rhs]

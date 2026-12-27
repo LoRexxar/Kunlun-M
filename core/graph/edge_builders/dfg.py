@@ -1055,7 +1055,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 if (lhs_label == NodeLabel.OPERATOR.value
                         and self._language == "java"):
                     self._java_member_assign_flow(lhs_vid, rhs_nodes)
-                continue
+                # 已解析的 this 成员也使用普通赋值的值传播和赋值表达式返回路径。
+                if lhs_vid not in self._java_fields:
+                    continue
 
             # RHS 可以是 identifier、const 或 operator（如函数调用）
             rhs_label = self._vlabel[rhs_vid]
@@ -1115,7 +1117,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             NodeLabel.IDENTIFIER.value, NodeLabel.CONST.value):
                             _cont_vid = _ch_vid
                             break
-                if _cont_vid is not None and _cont_vid != lhs_vid:
+                if _cont_vid is not None and _cont_vid != lhs_vid and lhs_vid not in self._java_fields:
                     self._add_dfg_edge(rhs_vid, _cont_vid, DfgType.SAME.value)
 
             # TernaryOp (branch type): iftrue/iffalse values flow to LHS.
@@ -1182,8 +1184,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
                              ('method_call', 'member_call'))
                     if not _bare:
                         continue
-            if lhs_vid in self._java_fields:
-                self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
             for _role in ("right", "callee", "value"):
                 for _ch in self._ast_role_from.get((lhs_vid, _role), []):
                     if self._vlabel[_ch] != NodeLabel.IDENTIFIER.value:
