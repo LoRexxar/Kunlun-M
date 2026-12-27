@@ -2017,17 +2017,27 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
         self._java_var_types = {}
         seen = set()
-        for root, kind in enumerate(self._vtype):
-            if kind not in _CALL_TYPES or root in seen:
+        for root, kind in enumerate(tuple(self._vtype)):
+            slot = (_vattr(graph.vs[root], "java_var_slot", "")
+                    if self._vraw_type[root] == "VariableDeclarator" else "")
+            if (kind not in _CALL_TYPES and not slot) or root in seen:
                 continue
             stack = [(root, False)]
             while stack:
                 node, ready = stack.pop()
                 if ready:
-                    yield graph.vs[node]
+                    if slot and node == root:
+                        values = [i for i, role in self._ast_src_from.get(node, ()) if role == "value"]
+                        if len(values) == 1:
+                            result = self._java_expression_type(graph, node, values[0])
+                            if result and result != "null":
+                                self._vjava_type[node] = graph.vs[node]["java_type"] = result
+                                self._java_var_types[self._vfile_path[node], slot] = result
+                    else:
+                        yield graph.vs[node]
                 elif node not in seen:
                     seen.add(node)
-                    if self._vtype[node] in _CALL_TYPES:
+                    if self._vtype[node] in _CALL_TYPES or (node == root and slot):
                         stack.append((node, True))
                     stack.extend((child, False) for child, _ in reversed(self._ast_src_from.get(node, ())))
 
@@ -2048,11 +2058,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             result = self._java_type_key(text, selected)
             if result:
                 self._vjava_type[call] = graph.vs[call]["java_type"] = result
-                for var, role in self._ast_to.get(call, ()):
-                    slot = _vattr(graph.vs[var], "java_var_slot", "")
-                    if role == "value" and slot:
-                        self._vjava_type[var] = graph.vs[var]["java_type"] = result
-                        self._java_var_types[self._vfile_path[var], slot] = result
         return selected
 
     @staticmethod
@@ -2364,10 +2369,20 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
         return text
 
-    def _java_exact_overload(self, graph, call, candidates):
-        """仅用明确的字面量及声明类型消歧，不推测转换或动态类型。"""
-        def parameters(fn):
-            return self._fn_params.get(fn, ())
+    @staticmethod
+    def _java_conversions():
+        boxed = {"int": "Integer", "long": "Long", "float": "Float", "double": "Double",
+                 "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
+        numbers = {"java.lang." + boxed[k] for k in ("int", "long", "float", "double", "byte", "short")}
+
+        wrappers = {k: "java.lang." + v for k, v in boxed.items()}
+        unbox = {v: k for k, v in wrappers.items()}
+        numeric = ("byte", "short", "int", "long", "float", "double")
+        return boxed, numbers, wrappers, unbox, numeric
+
+    def _java_expression_type(self, graph, call, root):
+        """在调用或声明的编译单元内求整个表达式的静态类型。"""
+        _, _, _, unbox, numeric = self._java_conversions()
 
         def argument_type(v, depth=0):
             if depth > 64:
@@ -2421,7 +2436,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                          if self._vjava_type[s]}
                 fn = self._enclosing_function(graph, call)
                 if fn is not None:
-                    types.update(self._vjava_type[p] for p in parameters(fn) if self._vname[p] == name)
+                    types.update(self._vjava_type[p] for p in self._fn_params.get(fn, ()) if self._vname[p] == name)
                 if len(types) == 1:
                     result = types.pop()
                     if result == "var":
@@ -2431,15 +2446,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     return result
             return None
 
-        caller = self._java_type_key(self._enclosing_class_name_ast(graph, call), call)
-        boxed = {"int": "Integer", "long": "Long", "float": "Float", "double": "Double",
-                 "byte": "Byte", "short": "Short", "boolean": "Boolean", "char": "Character"}
-        numbers = {"java.lang." + boxed[k] for k in ("int", "long", "float", "double", "byte", "short")}
+        return argument_type(root)
 
-        wrappers = {k: "java.lang." + v for k, v in boxed.items()}
-        unbox = {v: k for k, v in wrappers.items()}
-        numeric = ("byte", "short", "int", "long", "float", "double")
-        args = [argument_type(v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
+    def _java_exact_overload(self, graph, call, candidates):
+        """仅用明确的字面量及声明类型消歧，不推测转换或动态类型。"""
+        def parameters(fn):
+            return self._fn_params.get(fn, ())
+
+        caller = self._java_type_key(self._enclosing_class_name_ast(graph, call), call)
+        boxed, numbers, wrappers, unbox, numeric = self._java_conversions()
+        args = [self._java_expression_type(graph, call, v) for v, role in self._ast_src_from.get(call, ()) if role == 'arg']
         if not all(args):
             return None
 
