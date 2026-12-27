@@ -1974,7 +1974,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
         base = text.split("[", 1)[0]
         if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
-                    "Character", "Byte", "Short"} and base not in self._java_classes:
+                    "Character", "Byte", "Short", "CharSequence"} and base not in self._java_classes:
             return "java.lang." + text
         return text
 
@@ -1993,6 +1993,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                                 'java.lang.Byte', 'java.lang.Short', 'java.lang.Character'):
                         return 'int'
                     return base
+            if self._vlabel[v] == 'const' and name == 'null':
+                return 'null'
             if self._vlabel[v] == 'const' or self._vraw_type[v] == 'Cast':
                 return self._vjava_type[v] or None
             if self._vlabel[v] == 'identifier' and not self._ast_src_from.get(v):
@@ -2030,7 +2032,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return False
             if dst == "java.lang.Object" or (dst == "java.lang.Number" and src in numbers):
                 return True
-            return dst in self._java_superclass_chain(src)
+            if src == 'null':
+                return True
+            if src.endswith("[]"):
+                if dst in ("java.lang.Cloneable", "java.io.Serializable"):
+                    return True
+                if not dst.endswith("[]") or src[:-2] in boxed or dst[:-2] in boxed:
+                    return False
+                return strict(src[:-2], dst[:-2])
+            if src == "java.lang.String" and dst == "java.lang.CharSequence":
+                return True
+            return src in self._java_subtype_closure(dst) or dst in self._java_superclass_chain(src)
 
         def applicable(fn, loose, expand):
             params = [self._vjava_type[p] for p in parameters(fn)]
