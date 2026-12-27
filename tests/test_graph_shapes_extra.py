@@ -1739,3 +1739,30 @@ def test_R45P1_order(tmp_path, body, expected):
 ])
 def test_R45J1_order(tmp_path, body, expected):
     test_R44D_assignment(tmp_path, "java", body, expected, "")
+
+
+@pytest.mark.parametrize("pre,expr,first,second,want", [
+    ("var x=Shelf.one()+1;", "x", "long", "int", 1),
+    ("var x=Shelf.titles().length;", "x", "int", "long", 0),
+    ("var x=Shelf.titles()[0];", "x", "Page", "Page[]", 0),
+    ("var x=true?1:2;", "x", "long", "int", 1),
+    ("char c='c';var x=c+1;", "x", "long", "int", 1),
+])
+def test_R45J2_choice(tmp_path, pre, expr, first, second, want):
+    _check_R45_choice(tmp_path, pre, expr, first, second, want)
+
+
+def _check_R45_choice(tmp_path, pre, expr, first, second, want):
+    code = ("class Page {} class Shelf {static Page[] titles(){return null;} "
+            "static int one(){return 1;} static String name(){return null;}} "
+            "class Book {int pick(" + first + " a){return 1;} int pick(" + second +
+            " b){return 2;} int pages(){" + pre + "return pick(" + expr + ");}}")
+    g, call, _ = _expanded_pick(tmp_path, code)
+    methods = list(g.vs.select(raw_type_eq="MethodDeclaration", name_eq="pick"))
+    assert targets(g, call, "use") == [methods[want]]
+    assert [x for x in targets(g, g.vs.find(name="pages"), "cg") if x in methods] == [methods[want]]
+    params = [p for m in methods for p in targets(g, m, "own") if p["label"] == "parameter"]
+    assert [x for x in targets(g, child(g, call, "arg"), "dfg") if x in params] == [params[want]]
+    if "var x=" in pre:
+        var = g.vs.find(raw_type="VariableDeclarator", name="x")
+        assert var["java_type"].removeprefix("java.lang.") == (first, second)[want]
