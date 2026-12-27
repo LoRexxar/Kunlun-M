@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 25,
     "javascript": 1,
     "typescript": 1,
-    "python": 53,  # 未决局部回调保留词法遮蔽
+    "python": 54,  # 迭代回调按绑定顺序解析，隔离回边预演
     "go": 2,
     "c": 2,
     "cpp": 2,

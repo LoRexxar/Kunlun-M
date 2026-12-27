@@ -432,6 +432,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
             self.private = set()
             self.results = {}
             self.replaying = False
+            self.previewing = False
             self.returned = []
             self.exits = []
             self.external = set()
@@ -449,6 +450,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
             child.first_parameter = self.first_parameter
             child.private = self.private.copy()
             child.replaying = self.replaying
+            child.previewing = self.previewing
             child.returned = self.returned
             child.exits = self.exits
             child.external = self.external
@@ -613,7 +615,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         if None not in resolved:
                             targets[node] = sorted(f"{fn.lineno}:{fn.col_offset}" for fn in resolved)
             callee = self.kind(node.func)
-            if isinstance(node.func, ast.Name):
+            if not self.previewing and isinstance(node.func, ast.Name):
                 observe_alias(node, callee, self)
             # Python 先求值位置序列，再求值关键字序列。同步保存值，避免
             # 后续赋值表达式改变已求值的前项，也不二次访问展开元素。
@@ -801,6 +803,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
             before, prior_unknown = cycles, uncertain_calls
             frame = Scope(env, [], local)
             frame.replaying = True
+            frame.previewing = self.previewing
             frame.caller = self
             frame.module = self.module
             frame.owners = {**owners, **frame.owners}
@@ -826,7 +829,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         updates[slot] = new
                 value = merge(frame.returned) if frame.returned else 'unknown'
                 # 遇递归截断时结果依赖活动栈。返回新函数时不能折叠闭包实例。
-                if (cycles == before and prior_unknown == uncertain_calls and reusable(value)
+                if (not self.previewing and cycles == before and prior_unknown == uncertain_calls and reusable(value)
                         and all(owner is not frame and (reusable(new) or
                             # 写回只记录已有类声明及类别，不缓存新实例或其成员。
                             isinstance(new, tuple) and new[0] in ('class', 'instance')
@@ -864,30 +867,42 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 return {self.kind(item) for item in expr.elts}
             return set()
 
-        def backedge(self, expressions):
+        def backedge(self, expressions, *, iteration=None):
             # 下一轮可见前一轮任一调用的写回。只撤销可能变化的名字，
             # 每轮目标和显式赋值随后仍按执行顺序建立自己的身份。
             writes = _Writes(expressions)
             preview = self.fork()
-            preview.replaying = True
+            # 预演仅用于传播可能的写回。隔离延迟任务，禁止把推测入口
+            # 或其嵌套调用写入正式回放记录和摘要缓存。
+            preview.previewing = preview.replaying = True
+            preview.deferred = []
             preview.exits, preview.returned = [], []
-            preview.body(expressions)
+            if iteration is None:
+                preview.body(expressions)
+            else:
+                preview.iteration_body(*iteration)
             self.invalidate(preview.invalidated | set(writes.counts))
             self.collect([preview], optional=True)
 
         def comprehension(self, node, kinds):
             # 第一项迭代对象在外层已求值，不属于重复执行的部分。
-            repeated = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-            repeated.extend(node.generators[0].ifs)
-            repeated.extend(node.generators[1:])
-            self.backedge(repeated)
+            names = set(_Writes([gen.target for gen in node.generators]).counts)
+            self.private.update(names)
+            self.owners = {**self.owners, **dict.fromkeys(names, self)}
+            for name in names:
+                self.names.pop(name, None)
+            repeated = [*node.generators[0].ifs, *node.generators[1:]]
+            repeated.extend([node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt])
+            self.backedge(repeated, iteration=(node, kinds))
+            self.iteration_body(node, kinds)
+
+        def iteration_body(self, node, kinds):
             for gen in node.generators:
                 if gen is not node.generators[0]:
                     self.visit(gen.iter)
                     kinds = self.iter_kinds(gen.iter)
-                self.private.update(_Writes([gen.target]).counts)
                 if isinstance(gen.target, ast.Name) and len(kinds) == 1 and not gen.is_async:
-                    self.names[gen.target.id] = kinds.pop()
+                    self.names[gen.target.id] = next(iter(kinds))
                 else:
                     self.visit(gen.target)
                 for cond in gen.ifs:
@@ -1200,7 +1215,10 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 elif isinstance(function, tuple):
                     gen, captured, kinds = function
                     visible = {k: v for k, v in captured.items() if stable.get(k) == v}
-                    Scope(visible, scope.deferred, locals_).comprehension(gen, kinds)
+                    delayed = Scope(visible, scope.deferred, locals_)
+                    delayed.module = module_frame
+                    delayed.owners = scope.owners.copy()
+                    delayed.comprehension(gen, kinds)
                 else:
                     analyze(function, stable, module_frame, scope.owners)
 
