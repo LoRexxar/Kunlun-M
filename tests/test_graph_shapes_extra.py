@@ -121,3 +121,14 @@ def test_J5_type(tmp_path,expr,root,inner):
 def test_J6_external(tmp_path,decl,expected):
     _,_,actual=_expanded_pick(tmp_path,decl+' class Book {int pick(Page x){return 1;} int pick(Object x){return 2;} int pages(Leaf x){return pick(x);}}')
     assert actual==expected
+
+
+@pytest.mark.parametrize('subject,pattern,value',[('[3,4]','[a,_]','3'),('[3,4]','[_,a]','4'),('{"k":3}','{"k":a}','3')])
+def test_P1_nested(tmp_path,subject,pattern,value):
+    src=f'def pages():\n    a=8\n    match {subject}:\n        case {pattern} if a: pass\n    return a'
+    g=build(tmp_path,'python','py',src)
+    write,=g.vs.select(raw_type_eq='PatternBinding')
+    assert child(g,write,'rhs')['name']==value
+    guard=child(g,g.vs.select(raw_type_eq='match_case')[0],'guard')
+    for read in (guard,child(g,g.vs.select(label_eq='return')[0],'value')):
+        assert [e.source for e in g.es.select(_target=read.index) if e['label']=='dfg']==[child(g,write,'lhs').index]
