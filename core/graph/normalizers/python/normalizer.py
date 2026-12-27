@@ -1616,6 +1616,13 @@ class Normalizer:
             members.add(cls)
         return frozenset(members)
 
+    def _known_cause(self, expr):
+        if expr is None or isinstance(expr, ast.Constant) and expr.value is None:
+            return True
+        if isinstance(expr, ast.Call) and not expr.args and not expr.keywords:
+            return self._builtin_exception(expr.func) in (ValueError, TypeError, RuntimeError, Exception, KeyError)
+        return False
+
     def _handler_paths(self, node, local):
         if all(self._simple_write(stmt, local) for stmt in node.body):
             return "always", ["never"] * len(node.handlers)
@@ -1623,7 +1630,7 @@ class Normalizer:
         last = node.body[-1]
         if not isinstance(last, ast.Raise):
             return "possible", possible
-        if not all(self._simple_write(stmt, local) for stmt in node.body[:-1]) or last.cause is not None:
+        if not all(self._simple_write(stmt, local) for stmt in node.body[:-1]) or not self._known_cause(last.cause):
             return "never", possible
         raised = self._raised_type(last.exc)
         if raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
@@ -3121,7 +3128,7 @@ class _ExceptionFlow:
         if isinstance(stmt, _TRY_TYPES):
             return self.attempt(stmt, state, active)
         if isinstance(stmt, ast.If):
-            if isinstance(stmt.test, ast.Constant) and type(stmt.test.value) is bool:
+            if isinstance(stmt.test, ast.Constant):
                 return self.block(stmt.body if stmt.test.value else stmt.orelse, state, active)
             result = self.block(stmt.body, state, active)
             for kind, values in self.block(stmt.orelse, state, active).items():
@@ -3136,13 +3143,19 @@ class _ExceptionFlow:
             return result
         if isinstance(stmt, ast.Raise):
             kind = active if stmt.exc is None else self.frontend._raised_type(stmt.exc)
-            if stmt.cause or (isinstance(kind, type) and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
+            if not self.frontend._known_cause(stmt.cause) or (isinstance(kind, type) and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
                 kind = None
             if not stmt.cause and stmt.exc is not None:
                 kind = self.frontend._static_group(stmt.exc) or kind
             return {kind: state}
         result = {}
-        if not self.frontend._simple_write(stmt, local=True):
+        expr = getattr(stmt, "value", None)
+        known_read = isinstance(expr, ast.Name) and None not in state.get(expr.id, {None})
+        numeric = (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub))
+                   and isinstance(expr.operand, ast.Constant)
+                   and type(expr.operand.value) in (int, float, complex, bool))
+        if not (self.frontend._simple_write(stmt, local=True) or known_read or numeric
+                or isinstance(expr, ast.Constant)):
             result[None] = state
         if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
