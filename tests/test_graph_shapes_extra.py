@@ -776,3 +776,59 @@ def test_R21_replacement(tmp_path, before):
     call, = g.vs.select(name_eq="pick", label_eq="operator")
     assert not call.attributes().get("receiver_targets")
     assert len(targets(g,call,"use")) > 1
+
+
+def _assert_generic(g, caller, owners):
+    pages, = g.vs.select(name_eq=caller, label_eq="function")
+    call, = [v for v in g.vs.select(name_eq="s.pick") if v["label"]=="operator"
+             and v["lineno"]==pages["lineno"]]
+    methods = {v.index:v["java_owner"] for v in g.vs if v["raw_type"]=="MethodDeclaration" and v["name"]=="pick"}
+    expected = sorted(i for i,owner in methods.items() if owner in owners and "Paper " not in g.vs[i]["signature"])
+    assert len(expected)==len(owners)
+    arg = child(g,call,"arg")
+    assert [sorted(v.index for v in targets(g,src,label) if v.index in methods)
+            for src,label in [(call,"use"),(pages,"cg")]] == [expected,expected]
+    assert sorted(v.index for v in targets(g,arg,"dfg") if v["label"]=="parameter")==sorted(
+        v.index for i in expected for v in targets(g,g.vs[i],"own") if v["label"]=="parameter")
+
+
+@pytest.mark.parametrize("reverse", [True,False])
+@pytest.mark.parametrize("link,extra,typ,owner", [
+    ("extends Shelf<Page>","","Page","Leaf"),
+    ("implements Shelf<Page>","","Page","Leaf"),
+    ("extends Mid<Page>","class Mid<K> extends Shelf<K> {}","Page","Leaf"),
+    ("extends Shelf<Page>","","Page[]","Leaf"),
+    ("extends Index implements Shelf<Page>","class Index {public int pick(Page y){return 8;}}","Page","Index"),
+    ("extends Shelf","","Page",None),
+    ("extends Shelf<Missing>","","Page",None)])
+def test_R22_signature(tmp_path,reverse,link,extra,typ,owner):
+    formal = "T[]" if typ.endswith("[]") else "T"
+    api = ("interface Shelf<T> {int pick("+formal+" p);}" if "implements" in link else
+           "class Shelf<T> {public int pick("+formal+" p){return 3;}}")
+    leaf = "class Leaf "+link+" {public int pick(Paper p){return 9;}"
+    if owner != "Index":
+        leaf += "public int pick("+typ+" p){return 8;}"
+    units = ["class Paper {} class Page extends Paper {} "+api+extra,leaf+"}",
+             "class Book {int pages(Shelf<Page> s,"+typ+" x){return s.pick(x);}}"]
+    _assert_generic(_book_packages(tmp_path,units,reverse),"pages",["Shelf"]+([owner] if owner else []))
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_R22_units(tmp_path, reverse):
+    units = ["package paper; public class Page {}", "package other; public class Page {}",
+             "package api; public interface Shelf<T> {int pick(T x);}",
+             "package library; import paper.Page; class A implements api.Shelf<Page> {public int pick(Page x){return 8;}}",
+             "package desk; import other.Page; class B implements api.Shelf<Page> {public int pick(Page x){return 9;}}",
+             "package books; import api.Shelf; class Book {\n"
+             "int pages(Shelf<paper.Page> s,paper.Page x){return s.pick(x);}\n"
+             "int covers(Shelf<other.Page> s,other.Page x){return s.pick(x);}}"]
+    g = _book_packages(tmp_path,units,reverse)
+    _assert_generic(g,"pages",["api.Shelf","library.A"])
+    _assert_generic(g,"covers",["api.Shelf","desk.B"])
+
+
+def test_R22_shadow(tmp_path):
+    src = ("class Page {} class Shelf<T> {public <T> int pick(T x){return 3;}}"
+           "class Leaf extends Shelf<Page> {public int pick(Page x){return 8;}}"
+           "class Book {int pages(Shelf<Page> s, Page x){return s.pick(x);}}")
+    _assert_generic(_book_packages(tmp_path,[src],False),"pages",["Shelf"])
