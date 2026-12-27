@@ -47,3 +47,10 @@ def test_P1_structure(tmp_path):
     ('except* ValueError','raise TypeError()',8)])
 def test_P2(tmp_path,catch,op,line):
     _check_exit_lines(tmp_path, f'def pages():\n    a=8\n    try:\n        try:\n            raise ValueError()\n        {catch}: {op}\n    except ExceptionGroup: a=3\n    except TypeError: a=5\n    except ValueError: a=4\n    return a',[line])
+
+
+@pytest.mark.parametrize('expr,catch,line', [('OSError(2,"book")','FileNotFoundError',4),
+    ('OSError(13,"book")','PermissionError',4),('OSError()','FileNotFoundError',5),
+    ('UnicodeDecodeError()','TypeError',4)])
+def test_P3(tmp_path,expr,catch,line):
+    _check_exit_lines(tmp_path, f'def pages():\n    try:\n        raise {expr}\n    except {catch}: a=3\n    except Exception: a=4\n    return a',[line])
