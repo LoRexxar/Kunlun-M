@@ -2422,6 +2422,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         and not any(role == "arg" for _, role in children)):
                     return "int"
                 return self._vjava_type[v] or None
+            if raw == "Assignment":
+                # 赋值转换后的表达式类型取决于目标，右侧仅提供值来源。
+                return part("lhs")
             if raw == "TernaryExpression":
                 left, right = part("iftrue"), part("iffalse")
                 return left if left and left == right else None

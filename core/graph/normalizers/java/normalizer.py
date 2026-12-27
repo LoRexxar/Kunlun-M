@@ -2337,12 +2337,6 @@ class Normalizer:
             if tname:
                 return tname
 
-        elif init_type == "Assignment":
-            # var x = y; (rare but possible)
-            rhs = getattr(initializer, "expressionr", None) or getattr(initializer, "value", None)
-            if rhs is not None:
-                return self._infer_var_type_from_init(rhs)
-
         return ""
 
     def _walk_var_decl(self, node, add_node, add_edge,
