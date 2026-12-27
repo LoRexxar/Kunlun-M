@@ -1242,6 +1242,10 @@ class Normalizer:
         })
         self._ast_edge(add_edge, parent_pos, elif_pos, AstRole.IFFALSE.value)
 
+        condition = self._walk_node(elif_node.test, add_node, add_edge, ctx_stack, file_path, 0)
+        if condition is not None:
+            self._ast_edge(add_edge, elif_pos, condition, AstRole.CONDITION.value)
+
         # Walk elif body
         ctx_stack.append((elif_pos, NodeLabel.BRANCH.value))
         for idx, child in enumerate(elif_node.body):
@@ -2040,7 +2044,7 @@ class Normalizer:
             )
             if val_pos is not None:
                 role = AstRole.LEFT.value if idx == 0 else AstRole.RIGHT.value
-                self._ast_edge(add_edge, pos, val_pos, role)
+                self._ast_edge(add_edge, pos, val_pos, role, {"operand_index": idx})
 
         return pos
 

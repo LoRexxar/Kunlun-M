@@ -4039,8 +4039,23 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if self._language not in ("java", "python"):
             return {}
         controls = set()
+        operators = {}
+        operands = {}
         for i, raw in enumerate(self._vraw_type):
-            if raw in ("If", "IfStatement", "While", "WhileStatement", "TryStatement"):
+            op = _vattr(self.graph.vs[i], "operator", "")
+            if op:
+                operators[i] = op
+            if op in ("&&", "||"):
+                if raw == "BoolOp":
+                    indexed = [(int(self.graph.es[e]["operand_index"]), self.graph.es[e].target)
+                               for e in self.graph.incident(i, mode="out")
+                               if self._elabel[e] == "ast" and self._erole[e] in ("left", "right")]
+                    operands[i] = [child for _, child in sorted(indexed)]
+                else:
+                    operands[i] = [child for role in ("left", "right")
+                                   for child in self._ast_role_from.get((i, role), ())]
+            if i in operands or raw in ("If", "IfStatement", "While", "WhileStatement",
+                                        "TryStatement", "IfExp", "TernaryExpression"):
                 controls.add(self._get_scope_parent(i))
         results = defaultdict(set)
         fields = defaultdict(list)
@@ -4067,14 +4082,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
         for scope in controls:
             if scope is None or self._vlabel[scope] != NodeLabel.FUNCTION.value:
                 continue
-            # 仅在有完整块结构时接管，异常筛选、模式和复杂循环沿用专用分析。
+            # 复杂块只影响内部涉及的声明槽，不让无关语句改变其他读点。
             blocks = {scope}
             pending = [scope]
             children = {}
-            supported = True
+            opaque = set()
             while pending:
                 block = pending.pop()
-                body = sorted(set(self._edges_from(block, "own")))
+                body = sorted({i for i in self._edges_from(block, "own")
+                               if not self._edges_to(i, "ast")})
                 if block == scope:
                     # Java return 另有一条函数归属边，不重复执行。
                     body = [i for i in body if self._vlabel[i] != NodeLabel.RETURN.value
@@ -4085,20 +4101,19 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     if self._vlabel[i] != NodeLabel.BRANCH.value:
                         continue
                     if self._vraw_type[i] not in ("If", "IfStatement", "Else", "Elif",
-                                                 "While", "WhileStatement", "TryStatement", "Finally"):
-                        supported = False
+                                                 "For", "ForStatement", "While", "WhileStatement",
+                                                 "TryStatement", "Finally"):
+                        opaque.add(i)
                     if i not in blocks:
                         blocks.add(i)
                         pending.append(i)
-            if not supported:
-                continue
-
             slots = {}
             for name, ids in scope_vars.get((scope, NodeLabel.FUNCTION.value), {}).items():
-                if any(i in definitions and i not in completion and
-                       self._vlabel[i] != NodeLabel.PARAMETER.value for i in ids):
-                    continue
+                deferred = {self._java_slots.get(i) for i in ids if i in definitions
+                            and i not in completion and self._vlabel[i] != NodeLabel.PARAMETER.value}
                 for i in ids:
+                    if self._java_slots.get(i) in deferred:
+                        continue
                     if self._language == "python":
                         slots[i] = ("local", name)
                     elif i in self._java_slots:
@@ -4115,76 +4130,166 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             w for w in self._java_field_writes if self._java_fields[w] == slot
                             and self._get_scope_parent(w) != scope])
 
-            # 表达式中的读在写入生效前完成。沿 AST 回到所在语句，条件单独执行。
-            events = defaultdict(list)
-            active = set()
+            # 只让词法语句执行自己的表达式。ast 子表达式可能另外带有 own。
+            active = {key for i, key in slots.items() if i in definitions}
             invalid = set()
             for i, key in slots.items():
                 stmt = i
                 seen = set()
                 while stmt not in seen and stmt not in blocks:
                     seen.add(stmt)
-                    # 显式成员还挂有 own，先沿表达式回到赋值或返回语句。
                     parents = self._edges_to(stmt, "ast")
-                    if not parents and any(p in blocks for p in self._edges_to(stmt, "own")):
-                        break
                     if not parents:
-                        invalid.add(key)
-                        break
+                        parents = self._edges_to(stmt, "own")
+                        if not parents:
+                            invalid.add(key)
+                            break
                     stmt = parents[0]
-                if i not in definitions or i in augmented:
-                    events[stmt].append(((i, 0, 0), i, False))
-                if i in definitions:
-                    order = completion.get(i, (0, i, -i))
-                    events[stmt].append(((order[1], 1, order[2]), i, True))
-                    active.add(key)
+                if stmt in opaque:
+                    invalid.add(key)
             active -= invalid
             if not active:
                 continue
-            for group in events.values():
-                group.sort()
-                for _, i, write in group:
-                    if not write and slots[i] in active:
-                        results.setdefault(i, set())  # 不可达读点也不能触发按名称回填。
+            for i, key in slots.items():
+                if key in active and (i not in definitions or i in augmented):
+                    results.setdefault(i, set())
 
-            def evaluate(stmt, state):
-                for _, i, write in events.get(stmt, ()):
-                    key = slots[i]
-                    if key not in active:
-                        continue
-                    if write:
-                        state[key] = frozenset((i,))
-                    else:
-                        results[i].update(state.get(key, ()))
-                return state
+            def role(node, kind):
+                return self._ast_role_from.get((node, kind), ())
+
+            def write(target, state):
+                key = slots.get(target)
+                if state is not None and key in active and target in definitions:
+                    state[key] = frozenset((target,))
+
+            def integer(node):
+                # 只对图中可证明的十进制整数字面量求关系，不计算任意源码。
+                while self._vraw_type[node] in ("NamedExpr", "Assignment"):
+                    if self._vtype[node] != OperatorType.ASSIGN.value or len(role(node, "rhs")) != 1:
+                        return None
+                    node = role(node, "rhs")[0]
+                value = self._vname[node]
+                if (self._vlabel[node] == NodeLabel.CONST.value and self._vtype[node] == "number"
+                        and value.isdecimal() and len(value) <= 18 and (len(value) == 1 or value[0] != "0")):
+                    return int(value)
+                return None
+
+            def expression(node, state):
+                """两个出口只描述完成求值的环境，表达式值仍由原有数据边传递。"""
+                if state is None:
+                    return None, None
+                raw = self._vraw_type[node]
+                op = operators.get(node)
+                if raw in ("IfExp", "TernaryExpression") and op != "!":
+                    test = role(node, "condition")
+                    yes, no = role(node, "iftrue"), role(node, "iffalse")
+                    if test and yes and no:
+                        a, b = expression(test[0], state)
+                        yt, yf = expression(yes[0], a)
+                        nt, nf = expression(no[0], b)
+                        return merge(yt, nt), merge(yf, nf)
+                if op in ("!", "not") and role(node, "operand"):
+                    a, b = expression(role(node, "operand")[0], state)
+                    return b, a
+                if op in ("&&", "||"):
+                    rest, stopped = state, None
+                    for operand in operands[node]:
+                        if rest is None:
+                            break
+                        a, b = expression(operand, rest)
+                        rest, skip = (a, b) if op == "&&" else (b, a)
+                        stopped = merge(stopped, skip)
+                    return (rest, stopped) if op == "&&" else (stopped, rest)
+                if raw in ("Assign", "AnnAssign", "NamedExpr", "Assignment", "AugAssign"):
+                    targets = role(node, "lhs")
+                    for target in targets:
+                        if target in augmented:
+                            observe(target, state)
+                    a, b = state, state.copy()
+                    for rhs in role(node, "rhs"):
+                        a, b = expression(rhs, merge(a, b))
+                    for target in targets:
+                        write(target, a)
+                        write(target, b)
+                    if any(t in augmented for t in targets):
+                        state = merge(a, b)
+                        return state, state.copy()
+                    return a, b
+
+                # 声明项的 value 和声明语句的 rhs 指向同一初始化表达式。
+                if raw == "LocalVariableDeclaration":
+                    children_ids = role(node, "lhs")
+                else:
+                    children_ids = sorted(set(self._edges_from(node, "ast")))
+                for item in children_ids:
+                    state = merge(*expression(item, state))
+                observe(node, state)
+                write(node, state)
+                if op in ("<", ">", "<=", ">=") and len(role(node, "right")) == 1 and role(node, "left"):
+                    left, right = integer(role(node, "left")[0]), integer(role(node, "right")[0])
+                    if left is not None and right is not None:
+                        truth = {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right}[op]
+                        return (state, None) if truth else (None, state)
+                if self._vlabel[node] == NodeLabel.CONST.value:
+                    if self._vtype[node] == "boolean":
+                        return (state, None) if self._vname[node].lower() == "true" else (None, state)
+                    number = integer(node)
+                    if number is not None and self._language == "python":
+                        return (state, None) if number else (None, state)
+                return state, state.copy()
+
+            def observe(node, state):
+                key = slots.get(node)
+                if key in active and (node not in definitions or node in augmented):
+                    results[node].update(state.get(key, ()))
+
+            def condition(stmt, state):
+                test = role(stmt, "condition")
+                return expression(test[0], state) if test else (state, state.copy())
 
             def sequence(body, state):
-                abrupt = None
+                abrupt = {}
+
+                def collect(exits):
+                    for reason, env in exits.items():
+                        if env is not None:
+                            abrupt[reason] = merge(abrupt.get(reason), env)
+
                 for stmt in body:
                     if state is None:
                         break
                     raw = self._vraw_type[stmt]
-                    if raw in ("While", "WhileStatement"):
+                    if raw in ("While", "WhileStatement", "For", "ForStatement"):
+                        for item in (*role(stmt, "init"), *role(stmt, "rhs")):
+                            state = merge(*expression(item, state))
                         head = state
                         while True:
-                            test = evaluate(stmt, head.copy())
-                            back, stop = sequence(children[stmt], test.copy())
-                            abrupt = merge(abrupt, stop)
+                            enter, leave = condition(stmt, head.copy())
+                            back, stop = sequence(children[stmt], enter)
+                            back = merge(back, stop.pop(("continue", stmt), None),
+                                         stop.pop(("continue", None), None))
+                            leave = merge(leave, stop.pop(("break", stmt), None),
+                                          stop.pop(("break", None), None))
+                            if back is not None:
+                                for update in role(stmt, "update"):
+                                    back = merge(*expression(update, back))
+                            collect(stop)
                             joined = merge(state, back)
                             if joined == head:
-                                state = test
+                                state = leave
                                 break
                             head = joined
                         continue
-                    evaluate(stmt, state)
                     if raw in ("If", "IfStatement", "Elif"):
-                        yes, a = sequence(children[stmt], state.copy())
-                        no, b = sequence(self._ast_role_from.get((stmt, "iffalse"), ()), state)
+                        truth, falsehood = condition(stmt, state)
+                        yes, a = sequence(children[stmt], truth)
+                        no, b = sequence(role(stmt, "iffalse"), falsehood)
                         state = merge(yes, no)
-                        abrupt = merge(abrupt, a, b)
+                        collect(a)
+                        collect(b)
                     elif raw == "Else":
                         state, stop = sequence(children[stmt], state)
-                        abrupt = merge(abrupt, stop)
+                        collect(stop)
                     elif raw == "TryStatement":
                         body_ids = children[stmt]
                         normal = [s for s in body_ids if self._vraw_type[s] != "Finally"]
@@ -4192,11 +4297,27 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         for cleanup in body_ids:
                             if self._vraw_type[cleanup] == "Finally":
                                 state, override = sequence(children[cleanup], state)
-                                leaving, replacement = sequence(children[cleanup], stop)
-                                stop = merge(override, leaving, replacement)
-                        abrupt = merge(abrupt, stop)
-                    elif self._vlabel[stmt] == NodeLabel.RETURN.value or raw in ("ThrowStatement", "Raise"):
-                        abrupt, state = merge(abrupt, state), None
+                                collect(override)
+                                for reason, env in stop.items():
+                                    leaving, replacement = sequence(children[cleanup], env)
+                                    collect({reason: leaving})
+                                    collect(replacement)
+                                stop = {}
+                        collect(stop)
+                    elif stmt in opaque:
+                        # 可能正常跳过，也可能进入并中断。被影响的名字沿用各自的专用分析。
+                        possible, stop = sequence(children[stmt], state.copy())
+                        state = merge(state, possible)
+                        collect(stop)
+                    elif raw in ("Break", "Continue", "BreakStatement", "ContinueStatement"):
+                        target = next(iter(self._edges_from(stmt, "use")), None)
+                        collect({(self._vtype[stmt], target): state})
+                        state = None
+                    else:
+                        state = merge(*expression(stmt, state))
+                        if self._vlabel[stmt] == NodeLabel.RETURN.value or raw in ("ThrowStatement", "Raise"):
+                            collect({"exit": state})
+                            state = None
                 return state, abrupt
 
             sequence(children[scope], initial)
@@ -4250,7 +4371,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 declaration = self._language == "java" and self._vraw_type[lhs] == "VariableDeclarator"
                 if declaration:
                     owner = lhs
-                elif self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr", "Assignment"):
+                elif self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr", "Assignment", "AugAssign"):
                     continue
                 if owner not in ends:
                     pending = self._get_ast_children(owner, role="value" if declaration else AstRole.RHS.value)
