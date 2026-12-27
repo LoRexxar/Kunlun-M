@@ -2413,3 +2413,24 @@ def test_R53Kind(tmp_path, receiver, static):
     assert call['type'] == kind+'_call'
     param, = g.vs.select(name_eq='n', label_eq='parameter')
     assert len(g.es.select(_source=child(g, call, 'arg').index, _target=param.index, label_eq='dfg')) == 1
+
+
+def _paired_condition(tmp_path, kind, py, java, before='', setup=''):
+    return _stored_marks(tmp_path, kind, before, setup, py if kind == 'python' else java)
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,java,want', [
+    ('False == (not ok)', 'false == (!ok)', [[24],[11]]),
+    ('True == (ok and d)', 'true == (ok && d)', [[24],[11,24]]),
+    ('True == (ok or d)', 'true == (ok || d)', [[11,24],[11]]),
+    ('False == (False if ok else True)', 'false == (ok ? false : true)', [[24],[11]]),
+    ('True == (False == (not ok))', 'true == (false == (!ok))', [[24],[11]]),
+])
+def test_R54Nested(tmp_path, kind, py, java, want):
+    assert _paired_condition(tmp_path, kind, py, java) == want
+
+
+def test_R54Nested_null(tmp_path):
+    body = 'ok=(x:=24) if c else None\nif None is not (ok if d else None):\n    mark=x\nelse:\n    mark=x'
+    assert _r48_reads(tmp_path, 'python', body, '')[0] == [[24],[11,24]]
