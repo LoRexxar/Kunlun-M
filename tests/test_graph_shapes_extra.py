@@ -1892,3 +1892,39 @@ def test_R47Field_write(tmp_path, write, read):
                if g.vs[e.source]["name"] in ("f", "this.f")]
     assert [g.vs[e.source]["name"] for e in g.es.select(_target=source.index, label_eq="dfg")
             if g.vs[e.source]["label"] == "const"] == ["2"]
+
+
+@pytest.mark.parametrize("body", [
+    "try{int f=2;}finally{}return pick(f);",
+    "try{}finally{int f=2;}return pick(f);",
+    "try{int f=2;throw new RuntimeException();}catch(RuntimeException e){return pick(f);}",
+    "try{}catch(IllegalArgumentException e){int f=3;}catch(RuntimeException e){return pick(f);}return 0;",
+    "try{}catch(RuntimeException e){int f=3;}finally{return pick(f);}",
+])
+def test_R47Try_exit(tmp_path, body):
+    g, read = _r47_pick(tmp_path, "long f=8;", body, 1)
+    field, = g.vs.select(raw_type_eq="FieldDeclaration", java_owner_eq="Book")
+    assert [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")] == [field]
+
+
+@pytest.mark.parametrize("decl,stmt,raw", [
+    ("RuntimeException", "try{throw new RuntimeException();}catch(RuntimeException s){return s;}", "CatchClauseParameter"),
+    ("AutoCloseable", "try(AutoCloseable s=null){return s;}", "TryResource"),
+])
+def test_R47Try_binding(tmp_path, decl, stmt, raw):
+    code = "class Book {long s; Object pages() throws Exception {" + stmt + "finally{long x=s;}}}"
+    g = build(tmp_path, "java", "java", code)
+    binding, = g.vs.select(raw_type_eq=raw)
+    read = child(g, g.vs.find(label="return"), "value")
+    assert binding["java_type"] == decl
+    assert binding["java_local_slot"] == read["java_local_slot"]
+    assert read in targets(g, binding, "dfg")
+    after = child(g, g.vs.find(raw_type="VariableDeclarator", name="x"), "value")
+    assert after["java_field_slot"] == g.vs.find(raw_type="FieldDeclaration")["java_field_slot"]
+
+
+def test_R47Try_write_outer(tmp_path):
+    g, read = _r47_pick(tmp_path, "", "long f=1;try{f=2;}finally{}return pick(f);", 1)
+    write, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
+    assert write["java_local_slot"] == read["java_local_slot"]
+    assert write["raw_type"] != "VariableDeclarator"
