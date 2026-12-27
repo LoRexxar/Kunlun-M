@@ -1187,4 +1187,9 @@ public int pick(Object o){return 4;}
 int pages(Object x){return super.pick(x);}
 }"""
     g = _book_packages(tmp_path, [src], False)
-    _assert_generic(g, "pages", ["Owner"], "super.pick")
+    pages, = g.vs.select(name_eq="pages", label_eq="function")
+    call, = [v for v in targets(g,pages,"own") if v["name"]=="super.pick"]
+    owner, = [v for v in g.vs.select(name_eq="pick") if v["java_owner"]=="Owner"]
+    assert targets(g, call, "use") == targets(g, pages, "cg") == [owner]
+    assert [v for v in targets(g,child(g,call,"arg"),"dfg") if v["label"]=="parameter"] == [
+        v for v in targets(g,owner,"own") if v["label"]=="parameter"]
