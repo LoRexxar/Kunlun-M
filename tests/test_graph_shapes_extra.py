@@ -493,3 +493,52 @@ def test_R16_super(tmp_path):
     fn, = targets(g, g.vs.select(name_eq='pages')[0], 'cg')
     assert fn['signature'] == 'int pick(Page x)'
     assert any(fn in targets(g, call, 'use') for call in g.vs.select(name_eq='super.pick'))
+
+
+def _check_book_call(g, expected):
+    pages, = g.vs.select(name_eq='pages')
+    call, = [v for v in g.vs.select(label_eq='operator') if v['name'].split('.')[-1]=='pick']
+    methods = [v for v in g.vs.select(name_eq='pick') if v['raw_type']=='MethodDeclaration']
+    chosen = [v for v in methods if v['signature']==expected]
+    assert len(chosen)==int(expected is not None)
+    assert [v for v in targets(g,call,'use') if v in methods]==chosen
+    assert [v for v in targets(g,pages,'cg') if v in methods]==chosen
+    assert [v for v in targets(g,child(g,call,'arg'),'dfg') if v['label']=='parameter']==[
+        v for m in chosen for v in targets(g,m,'own') if v['label']=='parameter']
+
+
+@pytest.mark.parametrize('pkg,access,entry,want', [
+    ('desk','public','','Page'), ('desk','protected','','Page'),
+    ('stacks','','','Page'), ('desk','','','Object'),
+    ('stacks','private','','Object'), ('desk','private','','Object'),
+    ('desk','','super.','Object'), ('desk','protected','super.','Page'),
+    ('desk','','s.','Object'), ('desk','protected','s.','Object'),
+    ('desk','protected','b.','Page'), ('stacks','protected','s.','Page')])
+def test_R17_access(tmp_path,pkg,access,entry,want):
+    g = _book_packages(tmp_path, [
+        'package stacks; public class Page {}',
+        'package stacks; public class Shelf { '+access+' int pick(Page x){return 3;} public int pick(Object x){return 8;}}',
+        'package '+pkg+'; import stacks.Shelf; import stacks.Page; public class Book extends Shelf {'
+        'int pages(Shelf s,Book b,Page x){return '+entry+'pick(x);}}'],False)
+    _check_book_call(g,'int pick('+want+' x)')
+    method, = g.vs.select(signature_eq='int pick(Page x)')
+    assert method['java_access']==(access or 'package')
+    assert method['java_owner']=='stacks.Shelf' and method['java_package']=='stacks'
+
+
+@pytest.mark.parametrize('entry',['','super.','s.'])
+def test_R17_no_fallback(tmp_path,entry):
+    g = _book_packages(tmp_path, [
+        'package stacks; public class Shelf {private int pick(int x){return 3;}}',
+        'package desk; import stacks.Shelf; public class Book extends Shelf {'
+        'int pages(Shelf s){return '+entry+'pick(3);}}'],False)
+    _check_book_call(g,None)
+
+
+def test_R17_same_owner(tmp_path):
+    g = _book_packages(tmp_path, [
+        'package library; interface Title {int label();} class Book {'
+        'private static int pick(int x){return 3;} int pages(){return pick(1);}}'],False)
+    _check_book_call(g,'int pick(int x)')
+    assert g.vs.select(signature_eq='int pick(int x)')[0]['java_access']=='private'
+    assert g.vs.select(signature_eq='int label()')[0]['java_access']=='public'
