@@ -2472,3 +2472,16 @@ def test_R55Shared(tmp_path, kind, pred, jpred):
     py = f'ok == ((x:=37)>0 if {pred} else (d is True))'
     java = f'ok == ({jpred} ? (x=37)>0 : d)'
     assert _paired_condition(tmp_path, kind, py, java) == [[11,37],[11]]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,java,pred,want', [
+    ('alias=ok\n','boolean alias=ok;', 'alias', [[37],[11]]),
+    ('alias=not ok\n','boolean alias=!ok;', 'inverse', [[37],[11]]),
+    ('alias=ok\nalias=d is True\n','boolean alias=ok;alias=d;', 'alias', [[24,37],[11,37]]),
+])
+def test_R55Copy(tmp_path, kind, py, java, pred, want):
+    a = 'not alias' if pred == 'inverse' else pred
+    b = '!alias' if pred == 'inverse' else pred
+    assert _paired_condition(tmp_path, kind, f'ok == ((x:=37)>0 if {a} else d is True)',
+                             f'ok == ({b} ? (x=37)>0 : true)', py, java) == want
