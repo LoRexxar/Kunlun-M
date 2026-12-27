@@ -979,3 +979,51 @@ def pages(): return Shop().make().pick(7)
     else:
         call, = g.vs.select(name_eq="pick", label_eq="operator")
         assert not call.attributes().get("receiver_targets")
+
+
+@pytest.mark.parametrize("order", ["read wrap relay", "read relay wrap", "wrap read relay",
+                                    "wrap relay read", "relay read wrap", "relay wrap read"])
+@pytest.mark.parametrize("entry,owners", [
+    ("Leaf().relay()", ["Leaf"]),
+    ("Leaf().read() if flag else Tab().relay()", ["Leaf", "Tab"]),
+    ("Leaf().wrap() if flag else Tab().relay()", ["Leaf", "Tab"])])
+def test_R28_order(tmp_path, order, entry, owners):
+    bodies = dict(read="b.pick(7)", wrap="b.read()", relay="b.wrap()")
+    methods = "".join(f"    def {name}(b): return {bodies[name]}\n" for name in order.split())
+    src = _PY_BOOKS + "class Base(Page):\n" + methods + """
+class Leaf(Base):
+    def pick(b,count): return count
+class Tab(Base):
+    def pick(b,count): return count+1
+class Spare(Base):
+    def pick(b,count): return count+2
+def pages(flag): return """ + entry
+    _python_pick(build(tmp_path, "python", "py", src), owners, "read")
+
+
+@pytest.mark.parametrize("entry", ["Leaf().start()", "Leaf().start() if flag else Leaf().read()",
+                                   "Leaf().read() if flag else Tab().start()"])
+def test_R28_cycle(tmp_path, entry):
+    src = _PY_BOOKS + """class Base(Page):
+    def read(b): return b.pick(7)
+    def step(b): return b.read()
+    def wrap(b): return b.step()
+    def relay(b): return b.wrap() if flag else b.start()
+    def start(b): return b.relay()
+class Leaf(Base):
+    def pick(b,count): return count
+class Tab(Base):
+    def pick(b,count): return count+1
+def pages(flag): return """ + entry
+    _python_pick(build(tmp_path, "python", "py", src),
+                 ["Leaf","Tab"] if "Tab" in entry else ["Leaf"], "read")
+
+
+def test_R28_partial_entry(tmp_path):
+    src = _PY_BOOKS + """class Leaf(Page):
+    def read(b): return b.pick(7)
+def pages(flag, factory): return Leaf().read() if flag else factory().read()
+"""
+    g = build(tmp_path, "python", "py", src)
+    call, = g.vs.select(name_eq="pick", label_eq="operator")
+    assert not call.attributes().get("receiver_targets")
