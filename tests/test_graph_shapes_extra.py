@@ -292,3 +292,14 @@ def test_R11(tmp_path, subject, pattern, value):
     assert [child(g,w,'rhs')['name'] for w in g.vs if w['type']=='assign'
             and read in targets(g,child(g,w,'lhs'),'dfg')]==[value]
     assert len(g.vs.select(raw_type_eq='PatternBinding'))==2
+
+
+@pytest.mark.parametrize('items,line', [
+    ('',5), ('ValueError(), TypeError',5), ('3',5),
+    ('TypeError, UnicodeDecodeError()',4), ('ValueError()',6)])
+def test_R12(tmp_path,items,line):
+    src=f'def pages():\n    try:\n        raise ExceptionGroup("books",[{items}])\n    except TypeError: a=3\n    except ValueError: a=5\n    except ExceptionGroup: a=4\n    return a'
+    _check_exit_lines(tmp_path,src,[line])
+    g=build(tmp_path,'python','py',src)
+    assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')]==[
+        'always' if n==line else 'never' for n in (4,5,6)]
