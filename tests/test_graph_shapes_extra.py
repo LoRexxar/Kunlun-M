@@ -2011,3 +2011,47 @@ def test_R47Inherited_receiver(tmp_path, receiver):
     assert incoming.count(write) == 1
     assert all(v["java_field_slot"] == field["java_field_slot"] for v in incoming if v["name"] == "s")
     assert call["java_receiver_type"] == "java.lang.String"
+
+
+def _r48_reads(tmp_path, kind, python, java_body, tail=True):
+    if kind == 'python':
+        src = 'def run(c,d):\n    x=11\n    ' + python.replace('\n', '\n    ') + '\n    return x'
+        if not tail: src=src.replace('return x','return mark')
+        g = build(tmp_path, 'python', 'py', src)
+    else:
+        field = 'int x=11;' if kind != 'local' else ''
+        local = '' if field else 'int x=11;'
+        if kind == 'explicit':
+            java_body = java_body.replace('x', 'this.x')
+        src = ('class Lab {' + field + 'int run(boolean c,boolean d){' +
+               local + java_body + 'return ' + ('this.' if kind == 'explicit' else '') + 'x;}}')
+        if not tail: src=src.replace('return this.x','return mark').replace('return x','return mark')
+        g = build(tmp_path, 'java', 'java', src)
+    def origins(i):
+        edges = g.es.select(_target=i, label_eq='dfg')
+        assert len(edges) == len({e.source for e in edges})
+        return sorted(int(g.vs[e.source]['name']) for e in edges if g.vs[e.source]['type']=='number')
+    def read(v):
+        return sorted(n for e in g.es.select(_target=v.index, label_eq='dfg') for n in origins(e.source))
+    marks = [read(child(g,v,'rhs')) for v in g.vs if v['type']=='assign'
+             and any(i['name']=='mark' for i in targets(g,v,'ast','lhs'))]
+    return marks, read(child(g,g.vs.select(label_eq='return')[-1],'value'))
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('later', [False,True])
+@pytest.mark.parametrize('write', [False,True])
+def test_R48Branch(tmp_path,kind,later,write):
+    py = 'if not c:\n    x=22\n    mark=x\nelse:\n    ' + ('x=33\n    ' if write else '') + 'mark=x'
+    java_body = 'int mark;if(!c){x=22;mark=x;}else{' + ('x=33;' if write else '') + 'mark=x;}'
+    # 最后读取可改用其他名字，使被测变量在分支以后没有读点。
+    marks,_ = _r48_reads(tmp_path,kind,py+('\nlater=x' if later else ''),
+                          java_body+('int later=x;' if later else ''), tail=later)
+    assert marks == [[22],[33 if write else 11]]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field'])
+def test_R48Branch_nested(tmp_path,kind):
+    py = 'if c:\n    if d: x=22\n    else: x=33\n    mark=x\nelse:\n    mark=x'
+    j = 'int mark;if(c){if(d)x=22;else x=33;mark=x;}else{int y=2;mark=x;}'
+    assert _r48_reads(tmp_path,kind,py,j)[0] == [[22,33],[11]]
