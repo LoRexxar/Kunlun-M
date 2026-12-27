@@ -1398,3 +1398,33 @@ int tabs(Mid<a.Page,b.Page> s,b.Page p){return s.pick(p);}
     graph = _book_packages(tmp_path,units,reverse)
     for caller,impl in [("pages","desk.Leaf"),("tabs","desk.Tab")]:
         _assert_generic(graph,caller,["desk.Mid",impl])
+
+
+@pytest.mark.parametrize("args", ["7,4", "step=4,count=7"])
+@pytest.mark.parametrize("body,target", [
+    ("def read(choose):return choose({})", None),
+    ("def read(cb):\n    choose=cb\n    return choose({})", None),
+    ("def outer(choose):\n    def read():return choose({})\n    return read", None),
+    ("def outer(choose):\n    def read():\n        global choose\n        return choose({})\n    return read", "choose"),
+    ("def read(cb):\n    choose=other\n    choose=cb\n    return choose({})", None),
+    ("def read(choose):return choose({})\ndef pages():return read(choose)", "choose"),
+    ("def read(choose):return choose({})\ndef pages(cb):return read(cb)", None),
+    ("def read(choose):return choose({})\ndef pages(cb):return read(choose), read(cb)", None),
+    ("def read(choose):\n    choose=other\n    return choose({})", "other"),
+    ("def read():return choose({})", "choose"),
+])
+def test_R40_callback_shadow(tmp_path, args, body, target):
+    source = "def choose(count,step):return count\ndef other(step,count):return step\n" + body.format(args)
+    graph = build(tmp_path, "python", "py", source)
+    call, = graph.vs.select(label_eq="operator", name_eq="choose")
+    caller, = graph.vs.select(label_eq="function", name_eq="read")
+    expected = list(graph.vs.select(label_eq="function", name_eq=target)) if target else []
+    assert len(expected) == int(bool(target))
+    assert targets(graph, call, "use") == expected
+    assert targets(graph, caller, "cg") == expected
+    for value, name in zip(("7", "4"), ("step", "count") if target == "other" and args == "7,4" else ("count", "step")):
+        arg, = graph.vs.select(label_eq="const", name_eq=value)
+        wanted = [p for m in expected for p in targets(graph, m, "own")
+                  if p["label"] == "parameter" and p["name"] == name]
+        assert len(wanted) == len(expected)
+        assert [p for p in targets(graph, arg, "dfg") if p["label"] == "parameter"] == wanted
