@@ -4038,6 +4038,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """按语句结构传递声明槽的可达定义。None 表示该出口不可达。"""
         if self._language not in ("java", "python"):
             return {}
+        import operator
+        from core.graph.semantic_view import python_comparisons
+
+        relations = {"<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge,
+                     "==": operator.eq, "!=": operator.ne, "Lt": operator.lt, "Gt": operator.gt,
+                     "LtE": operator.le, "GtE": operator.ge, "Eq": operator.eq, "NotEq": operator.ne}
+        comparisons = {}
         controls = set()
         operators = {}
         operands = {}
@@ -4054,6 +4061,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 else:
                     operands[i] = [child for role in ("left", "right")
                                    for child in self._ast_role_from.get((i, role), ())]
+            if raw == "Compare" and self._language == "python":
+                comparisons[i] = python_comparisons(self.graph, i)
+                if len(self._ast_role_from.get((i, "right"), ())) > 1:
+                    controls.add(self._get_scope_parent(i))
             if i in operands or raw in ("If", "IfStatement", "While", "WhileStatement",
                                         "TryStatement", "IfExp", "TernaryExpression"):
                 controls.add(self._get_scope_parent(i))
@@ -4162,59 +4173,140 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 if state is not None and key in active and target in definitions:
                     state[key] = frozenset((target,))
 
-            def integer(node):
-                # 只对图中可证明的十进制整数字面量求关系，不计算任意源码。
-                while self._vraw_type[node] in ("NamedExpr", "Assignment"):
-                    if self._vtype[node] != OperatorType.ASSIGN.value or len(role(node, "rhs")) != 1:
-                        return None
-                    node = role(node, "rhs")[0]
-                value = self._vname[node]
-                if (self._vlabel[node] == NodeLabel.CONST.value and self._vtype[node] == "number"
-                        and value.isdecimal() and len(value) <= 18 and (len(value) == 1 or value[0] != "0")):
-                    return int(value)
-                return None
+            slot_types = {}
+            if self._language == "java":
+                for i, key in slots.items():
+                    declared = _vattr(self.graph.vs[i], "java_type", "")
+                    if declared:
+                        slot_types[key] = declared
+            for key in active:
+                if key[0] == "field":
+                    slot_types[key] = _vattr(self.graph.vs[entries[key[1]]], "java_type", "")
+            # 按值合并定义。未知操作数只记录真值，不能据此推断它等于布尔常量。
+            python = self._language == "python"
+            incoming = object()
+            frames = []
+
+            def put(out, value, env):
+                if env is not None:
+                    out[value] = merge(out.get(value), env)
+
+            def unknown(state, boolean=False):
+                kind = "bool" if boolean else "unknown"
+                return {(kind, True): state, (kind, False): state.copy()}
 
             def expression(node, state):
-                """两个出口只描述完成求值的环境，表达式值仍由原有数据边传递。"""
+                outcomes = values(node, state)
+                return tuple(merge(*(s for (_, v), s in outcomes.items() if bool(v) == truth))
+                             for truth in (True, False))
+
+            def resolve(sources, key):
+                for entry in reversed(frames):
+                    if incoming not in sources:
+                        break
+                    sources = (sources - {incoming}) | entry[key]
+                return sources
+
+            def compare(left, steps, state):
+                current = values(left, state)
+                out = {}
+                for index, (op, right) in enumerate(steps):
+                    if not current:
+                        break
+                    # 右侧只计算一次。用占位符区分沿用的入口和右侧新写入，
+                    # 再按左值还原入口，避免不同左值的写入彼此串入。
+                    entry = merge(*current.values())
+                    frames.append(entry)
+                    rhs = values(right, {k: frozenset((incoming,)) for k in entry})
+                    frames.pop()
+                    following = {}
+                    for (lk, lv), before in current.items():
+                        for (rk, rv), after in rhs.items():
+                            env = {k: (defs - {incoming}) | before.get(k, frozenset())
+                                   if incoming in defs else defs for k, defs in after.items()}
+                            result = None
+                            if lk != "unknown" and rk != "unknown":
+                                if op in relations and (python or lk == rk):
+                                    result = relations[op](lv, rv)
+                                elif op in ("Is", "IsNot") and lk == rk == "bool":
+                                    result = (lv == rv) == (op == "Is")
+                            # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
+                            kind = ("unknown" if python and result is None and op not in
+                                    ("Is", "IsNot", "In", "NotIn") else "bool")
+                            if result is not True:
+                                put(out, (kind, False), env)
+                            if result is not False:
+                                if index + 1 == len(steps):
+                                    put(out, (kind, True), env)
+                                else:
+                                    put(following, (rk, rv), env)
+                    current = following
+                return out
+
+            def values(node, state):
                 if state is None:
-                    return None, None
+                    return {}
                 raw = self._vraw_type[node]
                 op = operators.get(node)
+                out = {}
+                if node in comparisons:
+                    view = comparisons[node]
+                    if view.exact:
+                        return compare(view.operands[0].root_id,
+                                       [(s.kind, s.right_id) for s in view.operators], state)
+                    # 旧图缺少顺序时，只能确定首项必执行，不能让后项无条件杀死入口。
+                    for child in role(node, "left"):
+                        state = merge(*values(child, state).values())
+                    return unknown(merge(state, *(merge(*values(child, state.copy()).values())
+                                                  for child in role(node, "right"))))
+                if raw == "BinaryOperation" and op in relations and role(node, "left") and role(node, "right"):
+                    return compare(role(node, "left")[0], [(op, role(node, "right")[0])], state)
                 if raw in ("IfExp", "TernaryExpression") and op != "!":
                     test = role(node, "condition")
                     yes, no = role(node, "iftrue"), role(node, "iffalse")
                     if test and yes and no:
                         a, b = expression(test[0], state)
-                        yt, yf = expression(yes[0], a)
-                        nt, nf = expression(no[0], b)
-                        return merge(yt, nt), merge(yf, nf)
+                        for arm, env in ((yes[0], a), (no[0], b)):
+                            for val, done in values(arm, env).items():
+                                put(out, val, done)
+                        return out
                 if op in ("!", "not") and role(node, "operand"):
                     a, b = expression(role(node, "operand")[0], state)
-                    return b, a
-                if op in ("&&", "||"):
-                    rest, stopped = state, None
-                    for operand in operands[node]:
+                    put(out, ("bool", False), a)
+                    put(out, ("bool", True), b)
+                    return out
+                if op in ("&&", "||") and operands[node]:
+                    rest = state
+                    for index, operand in enumerate(operands[node]):
                         if rest is None:
                             break
-                        a, b = expression(operand, rest)
-                        rest, skip = (a, b) if op == "&&" else (b, a)
-                        stopped = merge(stopped, skip)
-                    return (rest, stopped) if op == "&&" else (stopped, rest)
+                        step = values(operand, rest)
+                        rest = None
+                        for val, env in step.items():
+                            truth = bool(val[1])
+                            if index + 1 < len(operands[node]) and truth == (op == "&&"):
+                                rest = merge(rest, env)
+                            else:
+                                put(out, val if python else ("bool", truth), env)
+                    return out
                 if raw in ("Assign", "AnnAssign", "NamedExpr", "Assignment", "AugAssign"):
                     targets = role(node, "lhs")
                     for target in targets:
                         if target in augmented:
                             observe(target, state)
-                    a, b = state, state.copy()
+                    out = unknown(state)
                     for rhs in role(node, "rhs"):
-                        a, b = expression(rhs, merge(a, b))
+                        out = values(rhs, merge(*out.values()))
                     for target in targets:
-                        write(target, a)
-                        write(target, b)
+                        for env in out.values():
+                            write(target, env)
                     if any(t in augmented for t in targets):
-                        state = merge(a, b)
-                        return state, state.copy()
-                    return a, b
+                        return unknown(merge(*out.values()))
+                    if raw == "Assignment" and any(
+                            slot_types.get(slots.get(t)) not in ("byte", "short", "char", "int", "long", "boolean")
+                            for t in targets):
+                        return unknown(merge(*out.values()))
+                    return out
 
                 # 声明项的 value 和声明语句的 rhs 指向同一初始化表达式。
                 if raw == "LocalVariableDeclaration":
@@ -4222,26 +4314,22 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 else:
                     children_ids = sorted(set(self._edges_from(node, "ast")))
                 for item in children_ids:
-                    state = merge(*expression(item, state))
+                    state = merge(*values(item, state).values())
                 observe(node, state)
                 write(node, state)
-                if op in ("<", ">", "<=", ">=") and len(role(node, "right")) == 1 and role(node, "left"):
-                    left, right = integer(role(node, "left")[0]), integer(role(node, "right")[0])
-                    if left is not None and right is not None:
-                        truth = {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right}[op]
-                        return (state, None) if truth else (None, state)
                 if self._vlabel[node] == NodeLabel.CONST.value:
                     if self._vtype[node] == "boolean":
-                        return (state, None) if self._vname[node].lower() == "true" else (None, state)
-                    number = integer(node)
-                    if number is not None and self._language == "python":
-                        return (state, None) if number else (None, state)
-                return state, state.copy()
+                        return {("bool", self._vname[node].lower() == "true"): state}
+                    number = self._vname[node]
+                    if (self._vtype[node] == "number" and number.isdecimal() and len(number) <= 18
+                            and (len(number) == 1 or number[0] != "0")):
+                        return {("int", int(number)): state}
+                return unknown(state)
 
             def observe(node, state):
                 key = slots.get(node)
                 if key in active and (node not in definitions or node in augmented):
-                    results[node].update(state.get(key, ()))
+                    results[node].update(resolve(state.get(key, frozenset()), key))
 
             def condition(stmt, state):
                 test = role(stmt, "condition")
