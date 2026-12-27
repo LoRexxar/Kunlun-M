@@ -2221,3 +2221,14 @@ def test_R50Equal(tmp_path,kind,py,j,swap):
 @pytest.mark.parametrize('constant,want', [('True',[[11,24],[11]]), ('False',[[11],[11,24]])])
 def test_R50Equal_operand(tmp_path,constant,want):
     assert _comparison_marks(tmp_path,'python','(c and (x:=24)>0)=='+constant) == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,want', [
+    ('((x:=24) if c else (x:=35))<30','(c?(x=24):(x=35))<30',[[24],[35]]),
+    ('30>((x:=35) if c else (x:=24))','30>(c?(x=35):(x=24))',[[24],[35]]),
+    ('d and ((x:=24) if c else 35)<30','d && (c?(x=24):35)<30',[[24],[11]]),
+    ('((x:=24) if c else (x:=35))<(x:=30)','(c?(x=24):(x=35))<(x=30)',[[30],[30]]),
+])
+def test_R50Value(tmp_path,kind,py,j,want):
+    assert _comparison_marks(tmp_path,kind,py if kind=='python' else j) == want
