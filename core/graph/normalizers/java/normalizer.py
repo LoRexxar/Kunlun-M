@@ -119,6 +119,8 @@ class Normalizer:
             edges.append(ed)
 
         self._jump_scopes = []
+        self._locals = {}
+        self._capture = None
         self._statement_labels = {}
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str, str]] = [(file_pos, NodeLabel.FILE.value, "<file>")]
@@ -618,7 +620,7 @@ class Normalizer:
         params = getattr(node, "parameters", []) or []
         param_strs = []
         for p in params:
-            pname = getattr(p, "name", "?")
+            pname = p if isinstance(p, str) else getattr(p, "name", None) or getattr(p, "member", "?")
             ptype = getattr(p, "type", None)
             type_text = self._type_text(ptype) if ptype else "?"
             if getattr(p, "varargs", False):
@@ -670,6 +672,13 @@ class Normalizer:
         # so annotation own edges point to the function node
         ctx_stack.append((pos, NodeLabel.FUNCTION.value, name))
         # Reset per-function local variable type tracking (for var inference)
+        previous = self._locals, self._capture, getattr(self, "_local_var_types", {})
+        self._locals = {}
+        self._capture = None
+        if node_type == "LambdaExpression":
+            visible = dict(previous[1][1]) if previous[1] else {}
+            visible.update(previous[0])
+            self._capture = pos, visible, set()
         self._local_var_types: dict[str, str] = {}
 
         # Annotations
@@ -681,6 +690,8 @@ class Normalizer:
         for idx, param in enumerate(params):
             p_pos = self._walk_parameter(param, add_node, add_edge, file_path)
             if p_pos is not None:
+                pname = param if isinstance(param, str) else getattr(param, "name", None) or getattr(param, "member", "")
+                self._locals[pname] = p_pos
                 add_edge({
                     "label": EdgeLabel.OWN.value,
                     "source": pos,
@@ -701,10 +712,16 @@ class Normalizer:
                 for child_idx, child in enumerate(body.statements or []):
                     self._walk_node(child, add_node, add_edge, ctx_stack,
                                    file_path, body_offset + child_idx)
+            elif node_type == "LambdaExpression":
+                # 目标接口可能为 void，保留表达式根而不虚构 return。
+                root = self._walk_node(body, add_node, add_edge, ctx_stack, file_path, len(params))
+                if root is not None:
+                    self._ast_edge(add_edge, pos, root, "expression_body")
             elif isinstance(body, type(node)):  # Could be a Node
                 self._walk_node(body, add_node, add_edge, ctx_stack,
                                file_path, len(params))
 
+        self._locals, self._capture, self._local_var_types = previous
         ctx_stack.pop()
         return pos
 
@@ -1907,6 +1924,12 @@ class Normalizer:
         if not qualifier:
             var_pos = self._emit_identifier(add_node, member, lineno,
                                             IdentifierType.VARIABLE)
+            if self._capture and member not in self._locals:
+                fn, visible, used = self._capture
+                if member in visible and member not in used:
+                    used.add(member)
+                    add_edge({"label": EdgeLabel.USE.value, "source": fn, "target": visible[member],
+                              "attrs": {"role": "capture"}})
             # Fix 143l (CVE-2026-129448): `TABLE[i]` arrives as a no-qualifier
             # MemberReference with ArraySelector selectors — the index
             # expression was dropped entirely, so subscript semantics
@@ -2266,6 +2289,7 @@ class Normalizer:
                 "attrs": id_attrs,
             })
 
+            self._locals[decl_name] = id_pos
             # assign → identifier (LHS) — DFG builder 需要 LHS/RHS 才能串联
             self._ast_edge(add_edge, pos, id_pos, AstRole.LHS.value)
 
