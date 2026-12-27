@@ -1620,3 +1620,39 @@ def test_R44D_assignment(tmp_path, lang, body, expected, empty):
     assert [g.vs[i]["name"] for i in seen if g.vs[i]["name"].isdigit()] == [expected]
     if empty:
         assert not list(g.es.select(_target=g.vs.find(name=empty).index, label_eq="dfg"))
+
+
+@pytest.mark.parametrize("before,body,after,want", [
+    ("pick=other", "", "", ["other"]),
+    ("", "", "pick=other", ["other"]),
+    ("", "", "pages()\npick=other", ["pick"]),
+    ("", "", "pages()\npick=other\npages()", ["other","pick"]),
+    ("pick=external()", "", "", []),
+    ("", "pick=(pick2,other)[-1]", "", ["other"]),
+    ("", "pair=(pick2,other)\npick=pair[1]", "", ["other"]),
+    ("", "pick=[pick2,other][1]", "", ["other"]),
+    ("", "pick={'a':pick2,'b':other}['b']", "", ["other"]),
+    ("", "pick={-1:other}[-1]", "", ["other"]),
+    ("", "pair=[pick2,other]\npair[1]=pick2\npick=pair[1]", "", []),
+    ("", "pick=(other,)[1]", "", []),
+    ("", "pick=(*values,other)[0]", "", []),
+    ("", "match (other,pick2):\n    case (pick,_): pass", "", ["other"]),
+])
+def test_R44P_call(tmp_path, before, body, after, want):
+    from textwrap import indent
+    code = ("def pick(count,step):return 1\ndef other(step,count):return 2\n"
+            "def pick2(count,step):return 3\n" + before + "\ndef pages():\n"
+            + indent(body, "    ") + "\n    return pick(7,4)\n" + after)
+    g = build(tmp_path, "python", "py", code)
+    call, = g.vs.select(label_eq="operator", name_eq="pick")
+    defs = {m["name"]:m for m in g.vs.select(raw_type_eq="FunctionDef")}
+    methods = [defs[k] for k in want]
+    assert sorted(m.index for m in targets(g,call,"use")) == sorted(m.index for m in methods)
+    for caller in (defs["pages"],g.vs.find(label="file")):
+        assert sorted(m["name"] for m in targets(g,caller,"cg")
+                      if m in defs.values() and m != defs["pages"]) == want
+    for val, pos in (("7",0),("4",1)):
+        arg, = g.vs.select(label_eq="const", name_eq=val)
+        expected = [sorted(p.index for p in targets(g,m,"own") if p["label"]=="parameter")[pos]
+                    for m in methods]
+        assert sorted(p.index for p in targets(g,arg,"dfg") if p["label"]=="parameter") == sorted(expected)
