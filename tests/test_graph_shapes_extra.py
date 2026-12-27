@@ -893,3 +893,30 @@ int covers(Shelf<Cover> s,Cover x){return s.pick(x);}
     g = _book_packages(tmp_path, [src], False)
     _assert_generic(g, "pages", ["Shelf", "Leaf", "Extra"])
     _assert_generic(g, "covers", ["Shelf", "Other"])
+
+
+@pytest.mark.parametrize("prefix,base", [("", "object"), ("Root=object", "Root")])
+def test_R25_root(tmp_path, prefix, base):
+    src = prefix + "\n" + _PY_BOOKS.replace("Page:", f"Page({base}):")
+    _python_pick(build(tmp_path, "python", "py", src + """
+class Leaf(Page):
+    def pages(book): return super().pick(7)
+"""), ["Page"])
+
+
+@pytest.mark.parametrize("setup,base,owner", [
+    ("Root=object; Root=Cover", "Root", "Cover"),
+    ("class object(Page): pass", "object", "Page"),
+    ("", "factory()", None)])
+def test_R25_shadow(tmp_path, setup, base, owner):
+    src = _PY_BOOKS + f"""def pages(factory):
+    {setup}
+    class Book({base}): pass
+    return Book().pick(7)
+"""
+    g = build(tmp_path, "python", "py", src)
+    if owner:
+        _python_pick(g, [owner])
+    else:
+        call, = g.vs.select(name_eq="pick", label_eq="operator")
+        assert not call.attributes().get("receiver_targets")
