@@ -1819,16 +1819,19 @@ class Normalizer:
         # javalang Assignment is actually MemberReference with qualifier
         # In javalang, assignment is part of MemberReference or VariableDeclarator
         # Check for expressionl, expressionr
+        op = node.type
         expressionl = getattr(node, "expressionl", None)
+        lineno = lineno or self._loc(expressionl)[0]
         expressionr = getattr(node, "expressionr", None) or getattr(node, "value", None)
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
-            "name": "=",
+            "name": op,
             "lineno": lineno,
             "language": self.language,
             "attrs": {
-                "type": OperatorType.ASSIGN.value,
+                "type": (OperatorType.ASSIGN if op == "=" else OperatorType.AUG_ASSIGN).value,
+                "operator": op,
                 "raw_type": "Assignment",
             },
         })
