@@ -4090,6 +4090,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
         for v in self.graph.vs:
             if self._vlabel[v.index] == NodeLabel.PARAMETER.value:
                 assign_lhs_vids.add(v.index)
+            elif self._language == "java" and self._vraw_type[v.index] in ("TryResource", "CatchClauseParameter"):
+                assign_lhs_vids.add(v.index)
 
         # C/Go normalizer may label function parameters as "identifier" (not
         # "parameter").  An identifier that is an own-child of a function node

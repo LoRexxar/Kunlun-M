@@ -114,7 +114,8 @@ class Normalizer:
             pos = len(nodes)
             nodes.append(nd)
             attrs = nd.get("attrs", {})
-            if nd["label"] == NodeLabel.PARAMETER.value or attrs.get("raw_type") == "VariableDeclarator":
+            if nd["label"] == NodeLabel.PARAMETER.value or attrs.get("raw_type") in (
+                    "VariableDeclarator", "TryResource", "CatchClauseParameter"):
                 attrs["java_local_slot"] = str(pos)
             if nd.get("attrs", {}).get("java_type"):
                 self._types[pos] = nd["attrs"]["java_type"]
@@ -1459,6 +1460,9 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
+        # 资源声明只延伸到 try 正文，各处理块均从外层词法环境开始。
+        outer = self._locals
+        self._locals = outer.copy()
         # try-with-resources: 处理 resource 变量声明
         # 每个资源如 try (Response response = client.newCall(request).execute())
         # 需要生成图节点以便 sink 检测能找到这些调用
@@ -1487,6 +1491,9 @@ class Normalizer:
                     "language": self.language,
                     "attrs": id_attrs,
                 })
+                self._locals[res_name] = id_pos
+                self._type_arguments[id_pos] = self._explicit_arguments(res.type)
+                self._ast_edge(add_edge, pos, id_pos, "resource")
                 # value → identifier 的 dfg 边（数据流）
                 add_edge({
                     "label": EdgeLabel.DFG.value,
@@ -1504,6 +1511,7 @@ class Normalizer:
 
         # catches
         for c_idx, cc in enumerate(catches):
+            self._locals = outer.copy()
             catch_pos = self._walk_catch(cc, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if catch_pos is not None:
@@ -1517,6 +1525,7 @@ class Normalizer:
 
         # finally
         if finally_block is not None:
+            self._locals = outer.copy()
             fin_pos = add_node({
                 "label": NodeLabel.BRANCH.value,
                 "name": "<finally>",
@@ -1539,6 +1548,7 @@ class Normalizer:
                                  file_path, 0)
             ctx_stack.pop()
 
+        self._locals = outer
         return pos
 
     def _walk_catch(self, node, add_node, add_edge,
@@ -1571,6 +1581,17 @@ class Normalizer:
         })
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        if exc_name:
+            binding = add_node({
+                "label": NodeLabel.IDENTIFIER.value, "name": exc_name,
+                "lineno": lineno, "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value,
+                          "raw_type": "CatchClauseParameter",
+                          "java_type": exc_type_text if len(exc_types) == 1 else ""},
+            })
+            self._ast_edge(add_edge, pos, binding, AstRole.LHS.value)
+            self._locals[exc_name] = binding
 
         # Walk exception type(s)
         for et in exc_types:
