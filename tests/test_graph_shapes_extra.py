@@ -2201,3 +2201,23 @@ def test_R50Chain(tmp_path,expr,want):
 @pytest.mark.parametrize('suffix,want', [('',[11,24]), ('\nx=37',[37])])
 def test_R50Chain_assignment(tmp_path,suffix,want):
     assert _r48_reads(tmp_path,'python','side=c < 1 < (x:=24)'+suffix,'')[1] == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,swap', [
+    ('c and 24==(x:=24)','c && 24==(x=24)',False),
+    ('c or (x:=24)!=24','c || (x=24)!=24',True),
+    ('True==((c is True) and (x:=24)>0)','true==(c && (x=24)>0)',False),
+    ('((c is not None) and (x:=24)>0)!=True','(c && (x=24)>0)!=true',True),
+    ('not ((c and (x:=24)>0)==False)','!((c && (x=24)>0)==false)',False),
+])
+def test_R50Equal(tmp_path,kind,py,j,swap):
+    want = [[11],[24]] if swap else [[24],[11]]
+    if kind=='python' and py.startswith('not '):
+        want = [[11,24],[11]]
+    assert _comparison_marks(tmp_path,kind,py if kind=='python' else j) == want
+
+
+@pytest.mark.parametrize('constant,want', [('True',[[11,24],[11]]), ('False',[[11],[11,24]])])
+def test_R50Equal_operand(tmp_path,constant,want):
+    assert _comparison_marks(tmp_path,'python','(c and (x:=24)>0)=='+constant) == want
