@@ -1813,3 +1813,14 @@ def test_R46J2_write(tmp_path, param, decl):
     write, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
     assert write["name"] == "t"
     assert [g.vs[e.source]["name"] for e in g.es.select(_target=write.index, label_eq="dfg")] == ["1"]
+
+
+@pytest.mark.parametrize("decl,expr,first,second,want", [
+    ("long t;", "t=1", "int", "long", 1),
+    ("Object t;", "t=new Page()", "Object", "Page", 0),
+    ("Object t;Page u;var x=(t=(u=new Page()));", "x", "Page", "Object", 1),
+    ("long t;int u;var x=(t=(u=1));", "x", "long", "int", 0),
+    ("Object t;var x=(t=Shelf.name());", "x", "String", "Object", 1),
+])
+def test_R46J1_assignment(tmp_path, decl, expr, first, second, want):
+    _check_R45_choice(tmp_path, decl, expr, first, second, want)
