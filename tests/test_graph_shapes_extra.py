@@ -474,3 +474,22 @@ def test_R16_inherited(tmp_path, reverse, override):
     _assert_page_target(g, g.vs.select(name_eq='pages')[0],
                         'int pick(paper.Page x)' if override else 'int pick(Page x)',
                         'library' if override else 'stacks')
+
+
+def test_R16_unknown_parent(tmp_path):
+    g = _book_packages(tmp_path, [
+        'package library; class Page {} class Leaf extends external.Base {} '
+        'class Book {int pick(Page x){return 3;} int pick(Object x){return 8;} '
+        'int pages(Leaf a){return pick(a);}}'], False)
+    assert not targets(g, g.vs.select(name_eq='pages')[0], 'cg')
+    assert not targets(g, g.vs.select(name_eq='.pick')[0], 'use')
+
+
+def test_R16_super(tmp_path):
+    g = _book_packages(tmp_path, [
+        'package library; class Page {} class Leaf extends Page {} '
+        'class Shelf {int pick(Page x){return 3;} int pick(Object x){return 8;}} '
+        'class Book extends Shelf {int pages(Leaf a){return super.pick(a);}}'], False)
+    fn, = targets(g, g.vs.select(name_eq='pages')[0], 'cg')
+    assert fn['signature'] == 'int pick(Page x)'
+    assert any(fn in targets(g, call, 'use') for call in g.vs.select(name_eq='super.pick'))
