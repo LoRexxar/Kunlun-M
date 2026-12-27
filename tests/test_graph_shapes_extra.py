@@ -1380,3 +1380,21 @@ def pages():
     ("one","factory()",[])])
 def test_R38_mixed_functions(tmp_path,left,right,expected,callback,keyword):
     _check_callable_pair(tmp_path,left,right,callback,keyword,expected)
+
+
+@pytest.mark.parametrize("reverse", [False,True])
+@pytest.mark.parametrize("symbol", ["V","T"])
+@pytest.mark.parametrize("body", ["abstract int pick({} p);", "int pick({} p){{return 1;}}"])
+def test_R39_forwarding(tmp_path,reverse,symbol,body):
+    units = ["package a; public class Page {}","package b; public class Page {}",
+             "package desk; class Shelf<T,U> {public int pick(T p){return 0;} public int pick(String p){return 4;}}",
+             "package desk; abstract class Mid<K,"+symbol+"> extends Shelf<"+symbol+",K> {public "+body.format(symbol)+"}",
+             "package desk; class Leaf extends Mid<b.Page,a.Page> {public int pick(a.Page p){return 8;}}",
+             "package desk; class Tab extends Mid<a.Page,b.Page> {public int pick(b.Page p){return 9;}}",
+             """package desk; class Book {
+int pages(Mid<b.Page,a.Page> s,a.Page p){return s.pick(p);}
+int tabs(Mid<a.Page,b.Page> s,b.Page p){return s.pick(p);}
+}"""]
+    graph = _book_packages(tmp_path,units,reverse)
+    for caller,impl in [("pages","desk.Leaf"),("tabs","desk.Tab")]:
+        _assert_generic(graph,caller,["desk.Mid",impl])
