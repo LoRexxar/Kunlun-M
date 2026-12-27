@@ -879,7 +879,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     calls[src].append((tgt, attrs))
             for src, targets in calls.items():
                 flags = {str(_vattr(graph.vs[tgt], "static", ""))
-                         if self._vraw_type[tgt] == "MethodDeclaration" else ""
+                         if _vattr(graph.vs[tgt], "raw_type", "") == "MethodDeclaration" else ""
                          for tgt, _ in targets}
                 if flags == {"True"}:
                     node_type, edge_type = OperatorType.STATIC_CALL.value, CgCallType.STATIC.value
