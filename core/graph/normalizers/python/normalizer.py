@@ -1656,21 +1656,26 @@ class Normalizer:
         if not all(self._simple_write(stmt, local) for stmt in node.body[:-1]) or not self._known_cause(last.cause):
             return "never", possible
         raised = self._raise_outcome(last.exc)
-        if isinstance(raised, frozenset):
-            if not isinstance(node, ast.Try):
-                return "never", possible
-            raised = _group_type(raised)
-        elif raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
+        if raised is None or (isinstance(raised, type) and
+                             issubclass(raised, getattr(builtins, "BaseExceptionGroup", ()))):
             return "never", possible
-        # 单个普通异常在 except* 中也只会被第一个匹配的处理器消费。
+        star = not isinstance(node, ast.Try)
+        remaining = raised if isinstance(raised, frozenset) else frozenset([raised])
+        if not star and isinstance(raised, frozenset):
+            remaining = frozenset([_group_type(raised)])
         paths = ["never"] * len(node.handlers)
         for i, handler in enumerate(node.handlers):
             caught = self._caught_types(handler.type)
             if caught is None:
-                return "never", possible
-            if issubclass(raised, caught):
-                paths[i] = "always"
+                return "never", paths[:i] + possible[i:]
+            if star and _invalid_star(caught):
                 break
+            matched = {cls for cls in remaining if issubclass(cls, caught)}
+            if matched:
+                paths[i] = "always"
+                remaining = remaining - matched
+                if not star:
+                    break
         return "never", paths
 
     def _walk_try(self, node: ast.Try, add_node, add_edge,
@@ -3101,6 +3106,10 @@ def _match_literal(pat, subject, parts, discarded=None):
     return False if False in results else None if None in results else True
 
 
+def _invalid_star(caught):
+    return any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught)
+
+
 def _group_type(members):
     return (builtins.ExceptionGroup if all(issubclass(member, Exception) for member in members)
             else builtins.BaseExceptionGroup)
@@ -3272,7 +3281,9 @@ class _ExceptionFlow:
             return kind if isinstance(kind, frozenset) else frozenset([kind])
         return members(first) | members(second)
 
-    def group_handlers(self, node, remaining, state):
+    def group_handlers(self, node, kind, state):
+        grouped = isinstance(kind, frozenset)
+        remaining = kind if grouped else frozenset([kind])
         # 待外抛的异常不参加后续匹配，但写入仍传给下一处理器。
         pending = {"normal": state}
         for handler in node.handlers:
@@ -3283,7 +3294,7 @@ class _ExceptionFlow:
                     for end, written in self.handlers(node, None, values).items():
                         self.merge(result, self._pending_group(prior, end), written)
                 return result
-            if any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught):
+            if _invalid_star(caught):
                 invalid = {}
                 for values in pending.values():
                     self.merge(invalid, TypeError, values)
@@ -3297,29 +3308,27 @@ class _ExceptionFlow:
                 for end, written in self.block(handler.body, values, matched).items():
                     self.merge(updated, self._pending_group(prior, end), written)
             pending = updated
-            if not remaining:
-                break
+            # 成员耗尽后仍须检查后续捕获类型，但不再进入正文。
         result = {}
         for prior, values in pending.items():
-            self.merge(result, self._pending_group(prior, remaining or "normal"), values)
+            residual = (remaining if grouped else kind) if remaining else "normal"
+            self.merge(result, self._pending_group(prior, residual), values)
         return result
 
     def handlers(self, node, kind, state):
-        if isinstance(kind, frozenset) and not isinstance(node, ast.Try):
+        if kind is not None and not isinstance(node, ast.Try):
             return self.group_handlers(node, kind, state)
         raised = _group_type(kind) if isinstance(kind, frozenset) else kind
         result = {}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
             star = not isinstance(node, ast.Try)
-            if star and caught and any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught):
+            if star and caught and _invalid_star(caught):
                 self.merge(result, TypeError, state)
                 return result
             if kind is not None and caught is not None and not issubclass(raised, caught):
                 continue
-            # 仅命中星号处理器时才包装单个异常，未捕获时保留原类型。
-            active = frozenset([kind]) if star and kind is not None else kind
-            for exit_kind, values in self.block(handler.body, state, active).items():
+            for exit_kind, values in self.block(handler.body, state, kind).items():
                 self.merge(result, exit_kind, values)
             if caught and (kind is not None or BaseException in caught):
                 return result
