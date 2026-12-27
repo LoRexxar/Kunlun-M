@@ -1974,7 +1974,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
         base = text.split("[", 1)[0]
         if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
-                    "Character", "Byte", "Short", "CharSequence"} and base not in self._java_classes:
+                    "Character", "Byte", "Short", "CharSequence", "Cloneable"} and base not in self._java_classes:
             return "java.lang." + text
         return text
 
@@ -2042,6 +2042,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 if not dst.endswith("[]") or src[:-2] in boxed or dst[:-2] in boxed:
                     return False
                 return strict(src[:-2], dst[:-2])
+            if dst == "java.io.Serializable" and (
+                    src in unbox or src in ("java.lang.String", "java.lang.Number")):
+                return True
             if src == "java.lang.String" and dst == "java.lang.CharSequence":
                 return True
             if src in self._java_subtype_closure(dst) or dst in self._java_superclass_chain(src):
