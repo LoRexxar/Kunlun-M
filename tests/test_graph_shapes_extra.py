@@ -1593,3 +1593,30 @@ def pages(callback,items):
         params = [p for m in wanted for p in targets(graph,m,"own") if p["name"] == name]
         assert len(params) == len(wanted)
         assert [p for p in targets(graph,arg,"dfg") if p["label"]=="parameter"] == params
+
+
+@pytest.mark.parametrize("lang,body,expected,empty", [
+    ("python", "a=b=c=11;return c", "11", ""),
+    ("python", "a,b=11,22;return b", "22", ""),
+    ("python", "[b,a]=11,22;return a", "22", ""),
+    ("python", "a,b=11,22;a,b=b,a;return a", "22", ""),
+    ("python", "a,a=11,22;return a", "22", ""),
+    ("python", "both=a,b=(11,22);return a", "11", ""),
+    ("java", "int a,b=22;return b;", "22", "a"),
+    ("java", "int a=11,b,c=33;return c;", "33", "b"),
+    ("java", "int b=22,a=11;return a;", "11", ""),
+    ("java", "int a,b;a=b=11;return a;", "11", ""),
+])
+def test_R44D_assignment(tmp_path, lang, body, expected, empty):
+    g = java(tmp_path, body) if lang == "java" else build(
+        tmp_path, lang, "py", "def pages():\n    " + body)
+    read = child(g, g.vs.find(label="return"), "value")
+    seen, todo = set(), [read.index]
+    while todo:
+        cur = todo.pop()
+        if cur not in seen:
+            seen.add(cur)
+            todo.extend(e.source for e in g.es.select(_target=cur, label_eq="dfg"))
+    assert [g.vs[i]["name"] for i in seen if g.vs[i]["name"].isdigit()] == [expected]
+    if empty:
+        assert not list(g.es.select(_target=g.vs.find(name=empty).index, label_eq="dfg"))
