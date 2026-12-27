@@ -2089,3 +2089,17 @@ def test_R48Join_shadow(tmp_path):
 ])
 def test_R48Finally(tmp_path,kind,py,j,values):
     assert _r48_reads(tmp_path,kind,py,j)[1] == values
+
+
+def test_R48Extra_receiver(tmp_path):
+    g = java(tmp_path,'String word="start";if(check()){word="left";}else{word="right";}return word.length();')
+    call, = [v for v in g.vs if v['raw_type']=='MethodInvocation' and v['name'].endswith('length')]
+    sources = [g.vs[e.source] for e in g.es.select(_target=call.index,label_eq='dfg')
+               if g.vs[e.source]['name']=='word']
+    assert len(sources)==2 and all(v['raw_type']!='VariableDeclarator' for v in sources)
+
+
+@pytest.mark.parametrize('kind', ['local','python','field'])
+def test_R48Extra_else_if(tmp_path,kind):
+    assert _r48_reads(tmp_path, kind, 'if c: x=22\nelif d: x=33\nelse: x=44',
+                      'if(c)x=22;else if(d)x=33;else x=44;')[1] == [22,33,44]
