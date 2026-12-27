@@ -683,3 +683,87 @@ def test_R20_final(tmp_path, reverse):
         'class Book {int pages(){Shelf s=new Leaf();Object x=new Object();return s.pick(x);}}'
     ], reverse)
     _assert_dispatch(g, ['desk.Shelf', 'library.Index'])
+
+
+_PY_BOOKS = """class Page:
+    def pick(self, count): return count+1
+class Cover:
+    def pick(self, count): return count+5
+class Extra:
+    def pick(self, count): return count+9
+"""
+
+
+def _python_pick(g, expected, caller="pages"):
+    call, = [v for v in g.vs.select(name_eq="pick") if v["label"] == "operator"]
+    context, = g.vs.select(name_eq=caller, label_eq="function")
+    arg, = g.vs.select(name_eq="7", label_eq="const")
+    methods = {m.index: c for c in g.vs.select(label_eq="class")
+               for m in targets(g, c, "own") if m["name"] == "pick"}
+    params = {p.index: fn for fn in methods for p in targets(g, g.vs[fn], "own") if p["label"]=="parameter"}
+    chosen = sorted(fn for fn,c in methods.items() if c["name"] in expected)
+    assert len(chosen) == len(expected)
+    assert [sorted(m.index for m in targets(g, src, edge) if m.index in methods)
+            for src,edge in [(call,"use"),(context,"cg")]] == [chosen,chosen]
+    assert sorted(p.index for p in targets(g,arg,"dfg") if p.index in params) == sorted(
+        i for i,m in params.items() if m in chosen and g.vs[i]["name"]=="count")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("return Page().pick(7)", ["Page"]),
+    ("s=Page(); a=s; s=Cover(); return a.pick(count=7)", ["Page"]),
+    ("C=Cover; s=C(); return s.pick(7)", ["Cover"]),
+    ("s=Cover(); s=Page(); return s.pick(7)", ["Page"]),
+    ("return Page.pick(Page(),7)", ["Page"]),
+    ("s=Page(); return s.pick(7 if (s:=Cover()) else 0)", ["Page"]),
+    ("if flag: s=Page()\n    else: s=Cover()\n    return s.pick(7)", ["Page","Cover"]),
+    ("return Leaf().pick(7)", ["Page"]),
+])
+def test_R21_receivers(tmp_path, body, expected):
+    src = _PY_BOOKS + "class Leaf(Page): pass\ndef pages(flag=True):\n    " + body
+    g = build(tmp_path, "python", "py", src)
+    if ":=" in body:
+        call, = g.vs.select(name_eq="pick", label_eq="operator")
+        fn, = targets(g, call, "use")
+        assert fn in targets(g,g.vs.select(name_eq="Page")[0],"own")
+    else:
+        _python_pick(g, expected)
+
+
+@pytest.mark.parametrize("deco,params", [("staticmethod","count"),("classmethod","cls,count")])
+@pytest.mark.parametrize("receiver", ["Page","Page()"])
+def test_R21_descriptor(tmp_path, deco, params, receiver):
+    src = _PY_BOOKS.replace("def pick(self, count)",f"@{deco}\n    def pick({params})",1)
+    _python_pick(build(tmp_path,"python","py",src+f"def pages(): return {receiver}.pick(7)"), ["Page"])
+
+
+def test_R21_super(tmp_path):
+    src = _PY_BOOKS + """class Leaf(Page):
+    def pick(self,count): return 11
+    def pages(self): return super().pick(7)
+"""
+    _python_pick(build(tmp_path,"python","py",src), ["Page"])
+
+
+def test_R21_local(tmp_path):
+    src = _PY_BOOKS + """def pages():
+    class Page:
+        def pick(self,count): return count
+    return Page().pick(7)
+"""
+    g = build(tmp_path,"python","py",src)
+    pages, = g.vs.select(name_eq="pages")
+    inner, = [v for v in targets(g,pages,"own") if v["label"]=="class"]
+    fn, = [v for v in targets(g,inner,"own") if v["label"]=="function"]
+    call, = g.vs.select(name_eq="pick",label_eq="operator")
+    assert targets(g,call,"use")==[fn]
+
+
+@pytest.mark.parametrize("body", ["factory().pick(7)", "super().pick(7)", "(Page() if flag else factory()).pick(7)",
+                                   "(Page() if flag else Page).pick(7)"])
+def test_R21_uncertain(tmp_path, body):
+    src = _PY_BOOKS + "class Leaf(Page):\n    def pages(self,super,factory,flag): return " + body
+    g = build(tmp_path,"python","py",src)
+    call, = g.vs.select(name_eq="pick",label_eq="operator")
+    assert call["receiver_kind"]=="unknown"
+    assert len(targets(g,call,"use")) > 1
