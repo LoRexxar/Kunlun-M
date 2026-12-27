@@ -1790,3 +1790,26 @@ def test_R45J3_choice(tmp_path, pre, expr, first, second, want):
 ])
 def test_R45J4_choice(tmp_path, pre, expr, first, second, want):
     _check_R45_choice(tmp_path, pre, expr, first, second, want)
+
+
+@pytest.mark.parametrize("decl,expr,first,second,want", [
+    ("long t=2;t=1;", "t", "int", "long", 1),
+    ("Object t;t=new Page();", "t", "Object", "Page", 0),
+    ("Object t=new Page();t=new Page();var x=t;", "x", "Page", "Object", 1),
+    ("var t=1L;t=2;var x=t;", "x", "long", "int", 0),
+    ("{int t=1;t=2;}long t=2;t=1;", "t", "int", "long", 1),
+])
+def test_R46J2_local(tmp_path, decl, expr, first, second, want):
+    _check_R45_choice(tmp_path, decl, expr, first, second, want)
+
+
+@pytest.mark.parametrize("param,decl", [("long t", ""), ("", "long t=2;")])
+def test_R46J2_write(tmp_path, param, decl):
+    code = ("class Book {int pick(long a){return 1;} int pick(int b){return 2;}"
+            "int pages(" + param + "){" + decl + "t=1;return pick(t);}}")
+    g, call, _ = _expanded_pick(tmp_path, code)
+    assert targets(g, call, "use") == [g.vs.find(raw_type="MethodDeclaration", name="pick")]
+    read = child(g, call, "arg")
+    write, = [g.vs[e.source] for e in g.es.select(_target=read.index, label_eq="dfg")]
+    assert write["name"] == "t"
+    assert [g.vs[e.source]["name"] for e in g.es.select(_target=write.index, label_eq="dfg")] == ["1"]
