@@ -95,3 +95,10 @@ def test_J4(tmp_path,param):
     assert root['operator']=='+'
     assert [v['name'] for v in targets(g,fn,'own') if v['label']=='parameter']==['x']
     assert [v['name'] for v in targets(g,fn,'use')]==['a']
+
+
+@pytest.mark.parametrize('stmt,lines',[('b=a',[6]),('a',[6]),('b=-1',[6]),('if 0: raise ValueError()',[6]),
+    ('if 1: raise ValueError()',[5]),('raise ValueError() from None',[5]),
+    ('raise ValueError() from TypeError()',[5]),('b=work()',[5,6]),('b=-work()',[5,6])])
+def test_P4(tmp_path,stmt,lines):
+    _check_exit_lines(tmp_path,f'def pages(work):\n    a=8\n    try:\n        {stmt}\n    except ValueError: a=3\n    else: a=4\n    return a',lines)
