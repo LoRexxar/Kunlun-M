@@ -1245,3 +1245,42 @@ public int pick(T p){return 4;} public int pick(Paper p){return 3;}
     assert sorted(v.index for v in targets(graph,child(graph,call,"arg"),"dfg")
                   if v["label"]=="parameter") == sorted(
         v.index for m in expected for v in targets(graph,graph.vs[m],"own") if v["label"]=="parameter")
+
+
+_ALIAS_BOOKS = """class Leaf:
+    def pick(self,count): return count+1
+class Tab:
+    @classmethod
+    def pick(cls,count): return count+2
+class Cover:
+    @staticmethod
+    def pick(count): return count+3
+def f(count): return count+10
+"""
+
+
+def _check_saved_pick(graph, owners, caller="pages"):
+    call, = [v for v in graph.vs if v["label"]=="operator" and v["name"]=="f"]
+    context, = graph.vs.select(label_eq="function", name_eq=caller)
+    chosen = sorted(m.index for c in graph.vs.select(label_eq="class") if c["name"] in owners
+                    for m in targets(graph,c,"own") if m["name"]=="pick")
+    assert len(chosen)==len(owners)
+    assert sorted(m.index for m in targets(graph,call,"use")) == chosen
+    assert sorted(m.index for m in targets(graph,context,"cg") if m["name"] in ("pick","f")) == chosen
+    assert sorted(p.index for p in targets(graph,child(graph,call,"arg"),"dfg")
+                  if p["label"]=="parameter") == sorted(
+        p.index for m in chosen for p in targets(graph,graph.vs[m],"own") if p["name"]=="count")
+
+
+@pytest.mark.parametrize("body", [
+    "f=Cover.pick; return f(7)",
+    "f=Cover().pick; return f(count=7)",
+    "a=Cover.pick; f=a; a=Leaf().pick; return f(7)",
+    "f=Leaf().pick; f=Cover.pick; return f(7)",
+    "def run(f): return f(count=7)\n    return run(Cover.pick)",
+    "f=Cover.pick if flag else Cover().pick; return f(7)",
+])
+def test_R35_static_alias(tmp_path, body):
+    src = _ALIAS_BOOKS + "def pages(flag):\n    " + body
+    _check_saved_pick(build(tmp_path,"python","py",src), ["Cover"],
+                      "run" if "def run" in body else "pages")
