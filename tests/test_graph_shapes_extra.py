@@ -1729,3 +1729,13 @@ def test_R44Prefix(tmp_path, expr, first, second):
 ])
 def test_R45P1_order(tmp_path, body, expected):
     test_R44D_assignment(tmp_path, "python", body, expected, "")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("int a=11,b=a,c=(a=33);return b;", "11"),
+    ("int a=11,b=a;a=33;return b;", "11"),
+    ("int a=11,c=(a=33),b=a;return b;", "33"),
+    ("int a=11,b=a,c=a;return c;", "11"),
+])
+def test_R45J1_order(tmp_path, body, expected):
+    test_R44D_assignment(tmp_path, "java", body, expected, "")
