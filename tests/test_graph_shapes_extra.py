@@ -2483,7 +2483,7 @@ def test_R55Shared(tmp_path, kind, pred, jpred):
 def test_R55Copy(tmp_path, kind, py, java, pred, want):
     a = 'not alias' if pred == 'inverse' else pred
     b = '!alias' if pred == 'inverse' else pred
-    assert _paired_condition(tmp_path, kind, f'ok == ((x:=37)>0 if {a} else d is True)',
+    assert _paired_condition(tmp_path, kind, f'ok == ((x:=37)>0 if {a} else True)',
                              f'ok == ({b} ? (x=37)>0 : true)', py, java) == want
 
 
