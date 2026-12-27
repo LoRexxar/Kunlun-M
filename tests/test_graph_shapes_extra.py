@@ -920,3 +920,38 @@ def test_R25_shadow(tmp_path, setup, base, owner):
     else:
         call, = g.vs.select(name_eq="pick", label_eq="operator")
         assert not call.attributes().get("receiver_targets")
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("return book.pick(7)", ["Leaf"]),
+    ("return super(Leaf,book).pick(7)", ["Page"]),
+    ("book=Cover(); return book.pick(7)", ["Cover"])])
+def test_R26_receiver(tmp_path, body, expected):
+    src = _PY_BOOKS + f"""class Leaf(Page):
+    def pick(book,count): return count
+    def read(book): {body}
+def pages(): return Leaf().read()
+"""
+    _python_pick(build(tmp_path, "python", "py", src), expected, "read")
+
+
+@pytest.mark.parametrize("other", [True, False])
+def test_R26_inherited_body(tmp_path, other):
+    src = _PY_BOOKS + """class Base(Page):
+    def read(book): return book.pick(7)
+class Leaf(Base):
+    def pick(book,count): return count
+class Tab(Base): pass
+class Spare(Base):
+    def pick(book,count): return count+10
+def pages(flag): return """ + ("(Leaf() if flag else Tab())" if other else "Leaf()") + ".read()"
+    _python_pick(build(tmp_path, "python", "py", src), ["Page","Leaf"] if other else ["Leaf"], "read")
+
+
+@pytest.mark.parametrize("method", [
+    "@staticmethod\n    def read(book): return book.pick(7)",
+    "def read(book,super): return super(Leaf,book).pick(7)"])
+def test_R26_unproven(tmp_path, method):
+    g = build(tmp_path, "python", "py", _PY_BOOKS + f"class Leaf(Page):\n    {method}\n")
+    call, = g.vs.select(name_eq="pick", label_eq="operator")
+    assert not call.attributes().get("receiver_targets")
