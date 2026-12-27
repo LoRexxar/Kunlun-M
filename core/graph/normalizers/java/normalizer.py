@@ -118,6 +118,8 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        self._jump_scopes = []
+        self._statement_labels = {}
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str, str]] = [(file_pos, NodeLabel.FILE.value, "<file>")]
 
@@ -132,6 +134,8 @@ class Normalizer:
             self._walk_node(td, _add_node, _add_edge, ctx_stack, file_path, top_idx)
             top_idx += 1
 
+        for index, label in self._statement_labels.items():
+            nodes[index]["attrs"]["statement_label"] = label
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -139,7 +143,29 @@ class Normalizer:
     # Walk dispatch
     # ===================================================================
 
-    def _walk_node(
+    def _walk_node(self, ast_node, add_node, add_edge, ctx_stack, file_path, depth):
+        kind = type(ast_node).__name__
+        label = getattr(ast_node, "label", None)
+        loop = kind in ("ForStatement", "WhileStatement", "DoStatement")
+        boundary = kind in _FUNCTION_TYPES
+        args = ast_node, add_node, add_edge, ctx_stack, file_path, depth
+        if not (loop or label or boundary or kind == "SwitchStatement"):
+            return self._walk_expression(*args)
+        pending = []
+        self._jump_scopes.append((label, loop, kind, pending))
+        try:
+            pos = self._walk_expression(*args)
+        finally:
+            self._jump_scopes.pop()
+        if pos is not None:
+            if label:
+                self._statement_labels[pos] = label
+            for jump in pending:
+                add_edge({"label": EdgeLabel.USE.value, "source": jump, "target": pos,
+                          "attrs": {"role": "jump_target"}})
+        return pos
+
+    def _walk_expression(
         self,
         ast_node: Any,
         add_node,
@@ -332,13 +358,8 @@ class Normalizer:
             return self._walk_throw(ast_node, add_node, add_edge, ctx_stack,
                                       file_path, depth)
 
-        if node_type == "BreakStatement":
-            return self._walk_break(add_node, add_edge, ctx_stack, file_path,
-                                     depth)
-
-        if node_type == "ContinueStatement":
-            return self._walk_continue(add_node, add_edge, ctx_stack, file_path,
-                                        depth)
+        if node_type in ("BreakStatement", "ContinueStatement"):
+            return self._walk_jump(ast_node, add_node, add_edge, ctx_stack, depth)
 
         if node_type == "YieldStatement":
             return self._walk_yield(ast_node, add_node, add_edge, ctx_stack,
@@ -2025,32 +2046,27 @@ class Normalizer:
 
         return pos
 
-    def _walk_break(self, add_node, add_edge, ctx_stack, file_path, depth) -> int:
-        pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": "<break>",
-            "lineno": 0,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.BREAK.value,
-                "raw_type": "BreakStatement",
-            },
-        })
+    def _walk_jump(self, node, add_node, add_edge, ctx_stack, depth):
+        breaking = type(node).__name__ == "BreakStatement"
+        op = OperatorType.BREAK if breaking else OperatorType.CONTINUE
+        target = node.goto
+        pos = add_node({"label": NodeLabel.OPERATOR.value, "name": f"<{op.value}>",
+                        "lineno": self._loc(node)[0], "language": self.language,
+                        "attrs": {"type": op.value, "raw_type": type(node).__name__,
+                                  "jump_label": target or ""}})
         self._own_edge(add_edge, ctx_stack, pos, depth)
-        return pos
-
-    def _walk_continue(self, add_node, add_edge, ctx_stack, file_path, depth) -> int:
-        pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": "<continue>",
-            "lineno": 0,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.CONTINUE.value,
-                "raw_type": "ContinueStatement",
-            },
-        })
-        self._own_edge(add_edge, ctx_stack, pos, depth)
+        for label, loop, kind, pending in reversed(self._jump_scopes):
+            if kind in _FUNCTION_TYPES:
+                break
+            if target:
+                if label != target:
+                    continue
+                if not breaking and not loop:
+                    break
+            elif not loop and not (breaking and kind == "SwitchStatement"):
+                continue
+            pending.append(pos)
+            break
         return pos
 
     def _walk_yield(self, node, add_node, add_edge,
@@ -2291,6 +2307,13 @@ class Normalizer:
     def _walk_block(self, node, add_node, add_edge,
                     ctx_stack, file_path, depth) -> int:
         stmts = getattr(node, "statements", []) or []
+        if getattr(node, "label", None):
+            pos = add_node({"label": NodeLabel.BRANCH.value, "name": "<block>",
+                            "lineno": self._loc(node)[0], "language": self.language,
+                            "attrs": {"type": "block", "raw_type": "BlockStatement"}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            self._walk_stmt_list(stmts, add_node, add_edge, ctx_stack + [(pos, NodeLabel.BRANCH.value)], file_path, 0)
+            return pos
         last_pos = None
         for idx, child in enumerate(stmts):
             pos = self._walk_node(child, add_node, add_edge, ctx_stack,
@@ -2450,7 +2473,7 @@ class Normalizer:
             for idx, child in enumerate(stmt):
                 self._walk_node(child, add_node, add_edge, ctx_stack,
                                file_path, start_idx + idx)
-        elif hasattr(stmt, "statements"):
+        elif hasattr(stmt, "statements") and not getattr(stmt, "label", None):
             for idx, child in enumerate(stmt.statements or []):
                 self._walk_node(child, add_node, add_edge, ctx_stack,
                                file_path, start_idx + idx)
