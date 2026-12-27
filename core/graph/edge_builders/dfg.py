@@ -4067,7 +4067,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             assign_lhs_vids.add(rhv)
                             lhs_owner[rhv] = v.index
 
-        python_exits = self._language == "python" and "normal_exit" in self.graph.vs.attributes()
+        python_exits = self._language == "python" and ("normal_exit" in self.graph.vs.attributes() or "try_sources" in self.graph.vs.attributes())
 
         # Fix 103 (CVE-2026-126483): AUG_ASSIGN (`.=`/`+=`…) 的 LHS 是
         # 「读+写」节点 — `$query .= "AND x = '$tainted' "` 的新值 = 旧值

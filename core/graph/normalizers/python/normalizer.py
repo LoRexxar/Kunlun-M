@@ -586,52 +586,6 @@ class Normalizer:
             return self._walk_match(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
-        # Match pattern nodes
-        if isinstance(ast_node, ast.MatchValue):
-            return self._walk_node(
-                ast_node.value, add_node, add_edge, ctx_stack, file_path, depth,
-            )
-        if isinstance(ast_node, ast.MatchSingleton):
-            # Match True/False/None → emit const node
-            name = repr(ast_node.value)
-            return self._emit_const(add_node, name=name, lineno=0,
-                                   const_type=ConstType.CONSTANT)
-        if isinstance(ast_node, ast.MatchStar):
-            return self._emit_const(add_node, name="_", lineno=0,
-                                   const_type=ConstType.CONSTANT)
-        if isinstance(ast_node, ast.MatchAs):
-            if ast_node.pattern:
-                return self._walk_node(
-                    ast_node.pattern, add_node, add_edge, ctx_stack,
-                    file_path, depth,
-                )
-            return self._emit_const(add_node, name="_", lineno=0,
-                                   const_type=ConstType.CONSTANT)
-        if isinstance(ast_node, ast.MatchOr):
-            # Walk first pattern
-            if ast_node.patterns:
-                return self._walk_node(
-                    ast_node.patterns[0], add_node, add_edge, ctx_stack,
-                    file_path, depth,
-                )
-            return None
-        if isinstance(ast_node, ast.MatchSequence):
-            # Walk first element
-            if ast_node.patterns:
-                return self._walk_node(
-                    ast_node.patterns[0], add_node, add_edge, ctx_stack,
-                    file_path, depth,
-                )
-            return None
-        if isinstance(ast_node, ast.MatchMapping):
-            return self._walk_children(
-                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
-            )
-        if isinstance(ast_node, ast.MatchClass):
-            return self._walk_children(
-                ast_node, add_node, add_edge, ctx_stack, file_path, depth,
-            )
-
         # ---- Operators -------------------------------------------------
         if isinstance(ast_node, ast.Compare):
             return self._walk_compare(
@@ -996,7 +950,7 @@ class Normalizer:
             # Also walk the decorator expression for deeper analysis
             self._walk_node(dec, add_node, add_edge, ctx_stack, file_path, 0)
 
-        if any(isinstance(stmt, _TRY_TYPES) for stmt in node.body):
+        if any(isinstance(stmt, _TRY_TYPES + (ast.Match,)) for stmt in node.body):
             flow = _ExceptionFlow(self)
             flow.annotate(node.body, self._try_names)
 
@@ -1838,15 +1792,53 @@ class Normalizer:
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
         for case_idx, case in enumerate(node.cases):
             self._walk_match_case(
-                case, add_node, add_edge, ctx_stack, file_path, case_idx,
+                case, add_node, add_edge, ctx_stack, file_path, case_idx, subj_pos,
             )
         ctx_stack.pop()
 
         return pos
 
+    def _pattern(self, node, subject, add_node, add_edge, ctx, path):
+        kind = type(node).__name__
+        name = getattr(node, "name", None) or getattr(node, "rest", None)
+        pos = add_node({"label": NodeLabel.OPERATOR.value, "name": name or kind,
+                        "lineno": node.lineno, "language": self.language,
+                        "attrs": {"type": "pattern", "raw_type": kind}})
+        for field, values in ast.iter_fields(node):
+            if field in ("name", "rest"):
+                continue
+            for i, part in enumerate(values if isinstance(values, list) else [values]):
+                if isinstance(part, ast.pattern):
+                    value = subject if isinstance(node, (ast.MatchAs, ast.MatchOr)) else None
+                    target = self._pattern(part, value, add_node, add_edge, ctx, path)
+                elif isinstance(part, ast.expr):
+                    target = self._walk_node(part, add_node, add_edge, ctx, path, i)
+                elif field in ("value", "kwd_attrs"):
+                    target = self._emit_const(add_node, repr(part), node.lineno, ConstType.CONSTANT)
+                else:
+                    continue
+                if target is not None:
+                    self._ast_edge(add_edge, pos, target, field, {"index": i})
+        if name:
+            write = add_node({"label": NodeLabel.OPERATOR.value, "name": "=",
+                              "lineno": node.lineno, "language": self.language,
+                              "attrs": {"type": OperatorType.ASSIGN.value, "raw_type": "PatternBinding"}})
+            self._own_edge(add_edge, ctx, write, 0)
+            self._ast_edge(add_edge, pos, write, "rest" if isinstance(node, ast.MatchMapping) else "capture")
+            lhs = self._emit_identifier(add_node, name, node.lineno, IdentifierType.VARIABLE,
+                                        path, flow=self._try_names.get(node))
+            self._ast_edge(add_edge, write, lhs, "lhs")
+            # 子模式取匹配成功的局部值，不把整个容器当作该值。
+            if subject is None or isinstance(node, ast.MatchMapping):
+                subject = add_node({"label": NodeLabel.OPERATOR.value, "name": kind,
+                                    "lineno": node.lineno, "language": self.language,
+                                    "attrs": {"type": "pattern_value", "raw_type": kind}})
+            self._ast_edge(add_edge, write, subject, "rhs")
+        return pos
+
     def _walk_match_case(self, node: ast.match_case, add_node, add_edge,
-                         ctx_stack, file_path, depth) -> int:
-        lineno = node.lineno if hasattr(node, "lineno") else 0
+                         ctx_stack, file_path, depth, subject) -> int:
+        lineno = node.pattern.lineno
 
         pattern_text = self._expr_text(node.pattern)
 
@@ -1864,13 +1856,10 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk pattern
-        if node.pattern:
-            pat_pos = self._walk_node(
-                node.pattern, add_node, add_edge, ctx_stack, file_path, 0,
-            )
-            if pat_pos is not None:
-                self._ast_edge(add_edge, pos, pat_pos, AstRole.CONDITION.value)
+        ctx_stack.append((pos, NodeLabel.BRANCH.value))
+        pattern = self._pattern(node.pattern, subject, add_node, add_edge, ctx_stack, file_path)
+        self._ast_edge(add_edge, pos, pattern, AstRole.CONDITION.value)
+        ctx_stack.pop()
 
         # Walk guard
         if node.guard:
@@ -3027,7 +3016,7 @@ class _ExceptionFlow:
         for stmt in body:
             for n in ast.walk(stmt):
                 if isinstance(n, ast.stmt) and not isinstance(n, _TRY_TYPES + (
-                        ast.Assign, ast.AnnAssign, ast.Expr, ast.If, ast.Return, ast.Pass, ast.Raise)):
+                        ast.Match, ast.Assign, ast.AnnAssign, ast.Expr, ast.If, ast.Return, ast.Pass, ast.Raise)):
                     return
                 if isinstance(n, (ast.NamedExpr, ast.Lambda, ast.comprehension)):
                     return
@@ -3070,6 +3059,43 @@ class _ExceptionFlow:
         return exits
 
     def statement(self, stmt, state, active):
+        if isinstance(stmt, ast.Match):
+            result = {}
+            for case in stmt.cases:
+                pat = case.pattern
+                check = pat
+                while isinstance(check, ast.MatchAs):
+                    check = check.pattern
+                certain = check is None
+                if (isinstance(stmt.subject, ast.Constant) and isinstance(check, ast.MatchValue)
+                        and isinstance(check.value, ast.Constant)):
+                    if stmt.subject.value != check.value.value:
+                        continue
+                    certain = True
+                bound = dict(state)
+                captures = {}
+                for part in ast.walk(pat):
+                    if isinstance(part, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+                        name = getattr(part, "name", None) or getattr(part, "rest", None)
+                        if name:
+                            captures.setdefault(name, set()).add(part)
+                bound.update(captures)
+                if case.guard:
+                    self.block([ast.Expr(value=case.guard)], bound, active)
+                if not isinstance(case.guard, ast.Constant) or case.guard.value:
+                    for kind, values in self.block(case.body, bound, active).items():
+                        self.merge(result, kind, values)
+                if case.guard:
+                    paths = {"normal": bound}
+                    if not certain:
+                        self.merge(paths, "normal", state)
+                    state = paths["normal"]
+                    if not isinstance(case.guard, ast.Constant) or not case.guard.value:
+                        continue
+                if certain:
+                    return result
+            self.merge(result, "normal", state)
+            return result
         if isinstance(stmt, _TRY_TYPES):
             return self.attempt(stmt, state, active)
         if isinstance(stmt, ast.If):
