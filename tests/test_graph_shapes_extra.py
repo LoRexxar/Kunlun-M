@@ -2155,3 +2155,25 @@ def test_R49Side_shadow(tmp_path):
     assert sorted(g.vs[a.source]['name'] for b in g.es.select(_target=r.index,label_eq='dfg')
                   for a in g.es.select(_target=b.source,label_eq='dfg')
                   if g.vs[a.source]['label']=='const') == ['11','22']
+
+
+@pytest.mark.parametrize('kind', ['python','local','field'])
+@pytest.mark.parametrize('jump', ['break','continue'])
+def test_R49Jump(tmp_path,kind,jump):
+    py = f'while c:\n    c=False\n    if d:\n        x=22\n        {jump}\n    x=33'
+    j = 'while(c){c=false;if(d){x=22;'+jump+';}x=33;}'
+    assert _r48_reads(tmp_path,kind,py,j)[1] == [11,22,33]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field'])
+def test_R49Jump_elif(tmp_path,kind):
+    py = 'if d: x=33\nelif c and (x:=22)>0: pass'
+    j = 'if(d)x=33;else if(c && (x=22)>0){}'
+    assert _r48_reads(tmp_path,kind,py,j)[1] == [11,22,33]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field'])
+def test_R49Jump_aug(tmp_path,kind):
+    py = 'side=c and (x:=22)\nx+=3'
+    j = 'boolean side=c && (x=22)>0;x+=3;'
+    assert _r48_reads(tmp_path,kind,py,j)[1] == [3,11,22]
