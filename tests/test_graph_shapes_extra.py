@@ -1548,3 +1548,48 @@ def pages():
     calls = sorted(graph.vs.select(label_eq="operator",name_eq="choose"), key=lambda op:op["lineno"])
     assert [sorted(m["name"] for m in targets(graph,op,"use")) for op in calls] == [
         ["choose"], ["choose","other"], ["choose"]]
+
+
+@pytest.mark.parametrize("keyword", [False, True])
+@pytest.mark.parametrize("assignment,expected", [
+    ("pick,spare=left,right", "left"),
+    ("[spare,pick]=[left,right]", "right"),
+    ("pick=left; spare=right; pick,spare=spare,pick", "right"),
+    ("pick,pick=left,right", "right"),
+    ("pick,spare=left,callback", "left"),
+    ("pick=left; pick,spare=callback,right", None),
+    ("pick,spare=items", None),
+    ("pick,spare=left,*items", None),
+    ("pick,spare=left,right,callback", None),
+    ("pick,spare=take(),take()", "left"),
+])
+def test_R43_unpack_call(tmp_path, assignment, expected, keyword):
+    args = "step=4,count=7" if keyword else "7,4"
+    code = f"""def pick(count,step):return -1
+def left(count,step):return count-step
+def right(step,count):return count-step
+def pages(callback,items):
+    current=left
+    def take():
+        nonlocal current
+        old=current
+        current=right
+        return old
+    {assignment}
+    return pick({args})
+"""
+    graph = build(tmp_path, "python", "py", code)
+    call, = graph.vs.select(label_eq="operator", name_eq="pick")
+    caller, = graph.vs.select(raw_type_eq="FunctionDef", name_eq="pages")
+    funcs = [m for m in graph.vs.select(raw_type_eq="FunctionDef") if m["name"] in ("pick","left","right")]
+    wanted = [m for m in funcs if m["name"] == expected]
+    assert len(wanted) == int(expected is not None)
+    assert targets(graph, call, "use") == wanted
+    for owner in (caller, graph.vs.find(label="file")):
+        assert [m for m in targets(graph, owner, "cg") if m in funcs] == wanted
+    for value in ("7", "4"):
+        arg, = graph.vs.select(label_eq="const", name_eq=value)
+        name = "count" if (value == "7") != (expected == "right" and not keyword) else "step"
+        params = [p for m in wanted for p in targets(graph,m,"own") if p["name"] == name]
+        assert len(params) == len(wanted)
+        assert [p for p in targets(graph,arg,"dfg") if p["label"]=="parameter"] == params
