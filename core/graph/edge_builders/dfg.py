@@ -1076,7 +1076,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 NodeLabel.OPERATOR.value,
             ):
                 self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
-                if (self._language == "java" and self._vraw_type[vid] == "Assignment"
+                if ((self._language, self._vraw_type[vid]) in {
+                        ("java", "Assignment"), ("python", "NamedExpr")}
                         and any(self._elabel[i] == "ast" for i in self.graph.incident(vid, mode="in"))):
                     self._add_dfg_edge(rhs_vid, vid, DfgType.FORWARD_SLICE.value)
                 # CVE-2026-62007 (Unlimited Elements ≤2.0.26): array-item
@@ -4093,6 +4094,25 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             assign_lhs_vids.add(rhv)
                             lhs_owner[rhv] = v.index
 
+        # 名字的写入在右值求值后生效。相同终点先完成内层，再按目标次序写入。
+        completion = {}
+        if self._language == "python":
+            ends = {}
+            for lhs, owner in lhs_owner.items():
+                if self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr"):
+                    continue
+                if owner not in ends:
+                    pending = self._get_ast_children(owner, role=AstRole.RHS.value)
+                    seen = set()
+                    while pending:
+                        item = pending.pop()
+                        if item not in seen:
+                            seen.add(item)
+                            pending.extend(self._get_ast_children(item))
+                    ends[owner] = max(((self._vlineno[x], x) for x in seen),
+                                      default=(self._vlineno[owner], owner))
+                completion[lhs] = (*ends[owner], -owner)
+
         python_exits = self._language == "python" and ("normal_exit" in self.graph.vs.attributes() or "try_sources" in self.graph.vs.attributes())
 
         # Fix 103 (CVE-2026-126483): AUG_ASSIGN (`.=`/`+=`…) 的 LHS 是
@@ -4280,8 +4300,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 vids_sorted = sorted(
                     vids,
                     key=lambda vid: (
-                        self._vlineno[vid],
+                        completion[vid][0] if vid in completion else self._vlineno[vid],
                         0 if vid in foreach_header_vids else 1,
+                        completion[vid][1:] if vid in completion else (vid,),
                         vid,
                     ),
                 )
