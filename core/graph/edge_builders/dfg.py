@@ -4270,8 +4270,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
             def project_rhs(before, after):
                 # 旧写点须同时通过左右出口。新写点退出一层后仍属于外层右值。
-                def project(slot, sources):
-                    allowed = before.get(slot, ())
+                def project(slot, sources, restrictions=None):
+                    allowed = before.get(slot, frozenset())
+                    if restrictions and slot in restrictions:
+                        allowed = allowed & restrictions[slot]
                     kept = set()
                     for src in sources:
                         if isinstance(src, tuple) and src[0] == rhs_depth + 1:
@@ -4282,9 +4284,21 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
                 env = Flow((k, project(k, defs)) for k, defs in after.items())
                 for owner, cases in after.cases.items():
-                    env.cases[owner] = {
-                        val: {k: project(k, defs) for k, defs in delta.items()}
-                        for val, delta in cases.items()}
+                    # 合并入口可能重新带入左出口已排除的条件值。只有右侧
+                    # 确实重写该条件时，才允许这些值由新定义再次产生。
+                    prior = before.cases.get(owner, {})
+                    selected = {}
+                    for val, delta in cases.items():
+                        limits = prior.get(val, {owner: frozenset()})
+                        diff = {}
+                        for k in delta.keys() | limits.keys():
+                            defs = project(k, delta.get(k, after[k]), limits)
+                            if defs != env[k]:
+                                diff[k] = defs
+                        if diff.get(owner, env[owner]):
+                            selected[val] = diff
+                    if selected:
+                        env.cases[owner] = selected
                 return env
 
             def comparison_result(op, lk, lv, rk, rv):
