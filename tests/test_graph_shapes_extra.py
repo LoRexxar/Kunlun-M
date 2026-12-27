@@ -1071,3 +1071,45 @@ def test_R29_effects(tmp_path):
     return result.pick(7)
 """
     _python_pick(build(tmp_path, "python", "py", src), ["Page", "Cover"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("generic,access", [(True,"protected"), (False,"public"), (False,"protected")])
+def test_R30_units(tmp_path, reverse, generic, access):
+    units = [
+        "package paper; public class Page {}",
+        "package other; public class Page {}",
+        "package shelf; public class Shelf<T> {public int pick(T p){return 3;}}",
+        "package desk; class Leaf extends shelf.Shelf<paper.Page> {public int pick(paper.Page p){return 8;}}",
+        "package desk; class Other extends shelf.Shelf<other.Page> {public int pick(other.Page p){return 9;}}",
+        "package storage; import paper.Page; import shelf.Shelf; public class Owner"
+        + ("<A>" if generic else "") + " {"+access+" Shelf<"+("A" if generic else "Page")+"> s;}",
+        "package desk; class Mid<K> extends storage.Owner"+("<K>" if generic else "")+" {}",
+        """package desk; import other.Page; class Book extends Mid<paper.Page> {
+int pages(paper.Page x){return s.pick(x);}
+int covers(shelf.Shelf<Page> s,paper.Page x){return this.s.pick(x);}
+}"""]
+    g = _book_packages(tmp_path, units, reverse)
+    _assert_generic(g, "pages", ["shelf.Shelf", "desk.Leaf"])
+    _assert_generic(g, "covers", ["shelf.Shelf", "desk.Leaf"], "this.s.pick")
+
+
+@pytest.mark.parametrize("parent", ["Missing", "Hidden", "Middle"])
+def test_R30_unavailable(tmp_path, parent):
+    src = _GENERIC_BOOK + """class Owner {protected Shelf<Page> s;}
+class Hidden {private Shelf<Page> s;}
+class Middle extends Owner {private Shelf<Cover> s;}
+class Book extends """ + parent + """ {
+int pages(Page x){return this.s.pick(x);}
+}"""
+    g = _book_packages(tmp_path,[src],False)
+    _assert_generic(g, "pages", [], "this.s.pick")
+
+
+def test_R30_same_package(tmp_path):
+    src = "package desk; " + _GENERIC_BOOK + """class Owner {Shelf<Page> s;}
+class Book extends Owner {
+int pages(Page x){return s.pick(x);}
+}"""
+    _assert_generic(_book_packages(tmp_path,[src],False), "pages",
+                    ["desk.Shelf","desk.Leaf","desk.Extra"])
