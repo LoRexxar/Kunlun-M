@@ -1572,6 +1572,21 @@ class Normalizer:
         types = tuple(self._builtin_exception(item) for item in items)
         return types if all(types) else None
 
+    def _construction_error(self, expr):
+        if isinstance(expr, ast.Call):
+            if expr.keywords or not all(isinstance(a, ast.Constant) for a in expr.args):
+                return None
+            cls, count = self._builtin_exception(expr.func), len(expr.args)
+        else:
+            cls, count = self._builtin_exception(expr), 0
+        if cls in (UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError):
+            if count != (4 if cls is UnicodeTranslateError else 5):
+                return TypeError
+        return None
+
+    def _raise_outcome(self, expr):
+        return self._construction_error(expr) or self._static_group(expr) or self._raised_type(expr)
+
     def _raised_type(self, exc):
         args = ()
         if isinstance(exc, ast.Call):
@@ -1593,15 +1608,15 @@ class Normalizer:
                 errno.ECONNREFUSED: ConnectionRefusedError, errno.ECONNRESET: ConnectionResetError,
             }.get(args[0])
         if cls in (UnicodeDecodeError, UnicodeEncodeError, UnicodeTranslateError):
-            arity = 4 if cls is UnicodeTranslateError else 5
-            return TypeError if len(args) != arity else None
+            return None
         if cls in (SyntaxError, IndentationError, TabError) and len(args) == 2:
             return None
         return cls
 
     def _static_group(self, expr):
         group = getattr(builtins, "ExceptionGroup", None)
-        if (not group or not isinstance(expr, ast.Call) or self._builtin_exception(expr.func) is not group
+        if (not group or not isinstance(expr, ast.Call)
+                or self._builtin_exception(expr.func) not in (group, builtins.BaseExceptionGroup)
                 or expr.keywords or len(expr.args) != 2):
             return None
         message, items = expr.args
@@ -1610,11 +1625,18 @@ class Normalizer:
             return None
         members = set()
         for item in items.elts:
+            # 构造实参先于组对象，先失败的成员不会作为组内的异常实例。
+            if not isinstance(item, ast.Call):
+                return None
+            error = self._construction_error(item)
+            if error:
+                return error
             cls = self._raised_type(item)
-            if (not isinstance(item, ast.Call) or not cls or not issubclass(cls, Exception)
-                    or issubclass(cls, group)):
+            if not cls or issubclass(cls, builtins.BaseExceptionGroup):
                 return None
             members.add(cls)
+        if self._builtin_exception(expr.func) is group and not all(issubclass(c, Exception) for c in members):
+            return TypeError
         return frozenset(members)
 
     def _known_cause(self, expr):
@@ -1633,8 +1655,12 @@ class Normalizer:
             return "possible", possible
         if not all(self._simple_write(stmt, local) for stmt in node.body[:-1]) or not self._known_cause(last.cause):
             return "never", possible
-        raised = self._raised_type(last.exc)
-        if raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
+        raised = self._raise_outcome(last.exc)
+        if isinstance(raised, frozenset):
+            if not isinstance(node, ast.Try):
+                return "never", possible
+            raised = _group_type(raised)
+        elif raised is None or issubclass(raised, getattr(builtins, "BaseExceptionGroup", ())):
             return "never", possible
         # 单个普通异常在 except* 中也只会被第一个匹配的处理器消费。
         paths = ["never"] * len(node.handlers)
@@ -3075,6 +3101,11 @@ def _match_literal(pat, subject, parts, discarded=None):
     return False if False in results else None if None in results else True
 
 
+def _group_type(members):
+    return (builtins.ExceptionGroup if all(issubclass(member, Exception) for member in members)
+            else builtins.BaseExceptionGroup)
+
+
 class _ExceptionFlow:
     """按出口类别合并局部名字的末次写入。未知语句沿用通用图构建。"""
 
@@ -3210,11 +3241,9 @@ class _ExceptionFlow:
                 result[None] = state
             return result
         if isinstance(stmt, ast.Raise):
-            kind = active if stmt.exc is None else self.frontend._raised_type(stmt.exc)
+            kind = active if stmt.exc is None else self.frontend._raise_outcome(stmt.exc)
             if not self.frontend._known_cause(stmt.cause) or (isinstance(kind, type) and issubclass(kind, getattr(builtins, "BaseExceptionGroup", ()))):
                 kind = None
-            if not stmt.cause and stmt.exc is not None:
-                kind = self.frontend._static_group(stmt.exc) or kind
             return {kind: state}
         result = {}
         expr = getattr(stmt, "value", None)
@@ -3278,10 +3307,7 @@ class _ExceptionFlow:
     def handlers(self, node, kind, state):
         if isinstance(kind, frozenset) and not isinstance(node, ast.Try):
             return self.group_handlers(node, kind, state)
-        raised = kind
-        if isinstance(kind, frozenset):
-            raised = (builtins.ExceptionGroup if all(issubclass(member, Exception) for member in kind)
-                      else builtins.BaseExceptionGroup)
+        raised = _group_type(kind) if isinstance(kind, frozenset) else kind
         result = {}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
