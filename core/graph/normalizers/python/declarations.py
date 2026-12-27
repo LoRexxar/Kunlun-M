@@ -243,6 +243,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
     final_methods = deque()
     pending = deque()
     uncertain = set()
+    static_methods = set()
     alias_calls = {}
     replay_calls = {}
 
@@ -253,6 +254,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
         values = callee if isinstance(callee, frozenset) else (callee,)
         known = records.setdefault(node, set())
         for value in values:
+            if isinstance(value, Function) and value.node in static_methods:
+                known.add((value.node, 'static'))
+                continue
             if not (isinstance(value, tuple) and value[0] == 'bound'
                     and isinstance(value[1], Function)):
                 known.add(None)
@@ -504,6 +508,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None) -> dict[ast.C
                 member = member_value(owner[1], attr)
                 receiver = owner[2] if len(owner) == 3 else owner
                 if isinstance(member, tuple) and member[0] == 'staticmethod':
+                    # 仅从已解析的静态描述符登记声明，普通函数仍按原规则调用。
+                    static_methods.add(member[1].node)
                     return member[1]
                 if isinstance(member, tuple) and member[0] == 'classmethod':
                     classes = merge(('class', v[1]) for v in (
