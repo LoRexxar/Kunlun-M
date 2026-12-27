@@ -1644,7 +1644,7 @@ def test_R44P_call(tmp_path, before, body, after, want):
             "def pick2(count,step):return 3\n" + before + "\ndef pages():\n"
             + indent(body, "    ") + "\n    return pick(7,4)\n" + after)
     g = build(tmp_path, "python", "py", code)
-    call, = g.vs.select(label_eq="operator", name_eq="pick")
+    call, = g.vs.select(label_eq="operator", name_eq="pick", raw_type_eq="Call")
     defs = {m["name"]:m for m in g.vs.select(raw_type_eq="FunctionDef")}
     methods = [defs[k] for k in want]
     assert sorted(m.index for m in targets(g,call,"use")) == sorted(m.index for m in methods)

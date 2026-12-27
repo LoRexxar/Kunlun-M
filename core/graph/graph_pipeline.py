@@ -41,7 +41,7 @@ _GRAPH_BUILD_VERSIONS = {
     "java": 26,
     "javascript": 1,
     "typescript": 1,
-    "python": 57,  # 多目标赋值按组和位置传递数值
+    "python": 58,  # 模块函数重绑定、固定下标与匹配捕获
     "go": 2,
     "c": 2,
     "cpp": 2,

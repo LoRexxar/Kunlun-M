@@ -246,6 +246,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
     uncertain = set()
     static_methods = set()
     class_methods = set()
+    module_writes = Counter()
     alias_calls = {}
     replay_calls = {}
 
@@ -257,7 +258,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
         # 词法遮蔽与值来源独立。多个外部回调可能都只留下一个未知值。
         known, shadowed = records.get(node, (set(), False))
         local = scope.owners.get(node.func.id, scope.module) is not scope.module
-        records[node] = known, shadowed or local
+        records[node] = known, shadowed or local or module_writes[node.func.id] > 1
         for value in values:
             if isinstance(value, Function):
                 # 函数对象已经求值，声明与形参不能再从调用处的变量名猜测。
@@ -496,7 +497,7 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
         def kind(self, expr):
             if isinstance(expr, ast.Constant) and type(expr.value) in (bool, int):
                 return ('truth', bool(expr.value))
-            if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.GeneratorExp, ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
+            if isinstance(expr, (ast.List, ast.Tuple, ast.Dict, ast.Subscript, ast.GeneratorExp, ast.Lambda, ast.NamedExpr, ast.IfExp, ast.BoolOp, ast.Call)):
                 return self.results.get(expr, 'unknown')
             if isinstance(expr, ast.Name):
                 return self.names.get(expr.id, 'unknown')
@@ -552,7 +553,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
 
         def visit_List(self, node):
             if isinstance(node.ctx, ast.Load):
-                self.results[node] = ('items', tuple(self.positional_values(node.elts)))
+                items = tuple(self.positional_values(node.elts))
+                immutable = isinstance(node, ast.Tuple) and not any(isinstance(x, ast.Starred) for x in node.elts)
+                self.results[node] = ('items', items, immutable)
             else:
                 self.generic_visit(node)
 
@@ -568,14 +571,25 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                 return {spread: ('kw_choices', tuple(v[1] for v in value))}
             return {spread: ambiguous}
 
+        @staticmethod
+        def literal_key(expr):
+            if isinstance(expr, ast.Constant):
+                return expr.value
+            if (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd))
+                    and isinstance(expr.operand, ast.Constant) and type(expr.operand.value) in (int, float)):
+                return -expr.operand.value if isinstance(expr.op, ast.USub) else expr.operand.value
+            return spread
+
         def visit_Dict(self, node):
             values = {}
+            literal = {}
             for key, expr in zip(node.keys, node.values):
                 if key is None:
                     segment = self.keywords(expr)
                 else:
                     self.visit(key)
                     self.visit(expr)
+                    literal[self.literal_key(key)] = self.kind(expr)
                     kind, name = mapping_key_kind(key)
                     if kind == 'entry':
                         segment = {name: self.kind(expr)}
@@ -585,6 +599,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         segment = {spread: ambiguous}
                 _overlay_mapping(values, segment, spread, lambda v: merge([v, ambiguous]))
             self.results[node] = ('options', tuple(values.items()))
+            if None not in node.keys and spread not in literal:
+                self.results[node, 'literal'] = literal
 
         def forget_container(self, expr):
             value = self.kind(expr)
@@ -594,9 +610,21 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         self.write_cell((self.owners.get(name, self.module), name), 'unknown')
 
         def visit_Subscript(self, node):
-            self.generic_visit(node)
+            self.visit(node.value)
+            value = self.kind(node.value)
+            self.visit(node.slice)
             if not isinstance(node.ctx, ast.Load):
                 self.forget_container(node.value)
+                return
+            key = self.literal_key(node.slice)
+            if isinstance(node.value, ast.Dict):
+                self.results[node] = self.results.get((node.value, 'literal'), {}).get(key, 'unknown')
+            elif (type(key) is int and isinstance(value, tuple) and value[0] == 'items'
+                  and ((len(value) == 3 and value[2]) or
+                       (isinstance(node.value, ast.List) and not any(
+                           isinstance(x, ast.Starred) for x in node.value.elts)))
+                  and -len(value[1]) <= key < len(value[1])):
+                self.results[node] = value[1][key]
 
         def visit_Call(self, node):
             self.visit(node.func)
@@ -1186,6 +1214,22 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
                         self.visit(stmt.test)
                     elif isinstance(stmt, ast.Match):
                         self.visit(stmt.subject)
+                        subject = self.kind(stmt.subject)
+                        case = stmt.cases[0]
+                        if (len(stmt.cases) == 1 and case.guard is None
+                                and isinstance(case.pattern, ast.MatchSequence)
+                                and len(case.pattern.patterns) == 2
+                                and all(isinstance(x, ast.MatchAs) and x.pattern is None
+                                        for x in case.pattern.patterns)
+                                and isinstance(stmt.subject, (ast.Tuple, ast.List))
+                                and not any(isinstance(x, ast.Starred) for x in stmt.subject.elts)
+                                and len(stmt.subject.elts) == 2):
+                            for capture, item in zip(case.pattern.patterns, subject[1]):
+                                if capture.name:
+                                    self.bind(capture.name, item)
+                            if not self.body(case.body):
+                                return False
+                            continue
                     elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                         for item in stmt.items:
                             self.visit(item.context_expr)
@@ -1215,7 +1259,9 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
         statements = [node.body] if isinstance(node, ast.Lambda) else node.body
         assignments = _Writes(statements)
         writes = assignments.counts
-        if not isinstance(node, ast.Module):
+        if isinstance(node, ast.Module):
+            module_writes.update(writes)
+        else:
             writes.update(p.arg.arg for p in declarations(node.args))
         locals_ = set() if isinstance(node, ast.Module) else set(writes) - assignments.globals - assignments.nonlocals
         scope = Scope({k: v for k, v in outer.items() if k not in locals_}, [], locals_)
@@ -1236,6 +1282,8 @@ def receiver_kinds(module: ast.Module, methods=None, targets=None, bindings=None
         if scope.deferred:
             stable = {k: v for k, v in scope.names.items() if writes[k] <= 1 and v != 'unknown'}
             if module_frame is None:
+                # 模块完成后的外部入口读取最终函数值，初始化期间的调用仍优先采用实际帧。
+                stable.update((k, v) for k, v in scope.names.items() if isinstance(v, Function))
                 # 延迟函数共享同一份稳定模块环境，写入只进入各自的槽位覆盖表。
                 module_frame = Scope(stable, [])
             # 先收集外部入口，再分析实例方法中的首参读取。
