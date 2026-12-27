@@ -117,7 +117,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._vfullname: list[str] = [""] * n
         self._java_classes = {}
         self._java_imports = defaultdict(lambda: defaultdict(set))
+        self._java_packages = {}
         self._java_unit_types = defaultdict(set)
+        self._java_package_types = defaultdict(set)
         self._java_bounds = {}
         self._java_parent_args = {}
         self._java_varargs = set()
@@ -145,7 +147,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._vraw_type[i] = _vattr(v, "raw_type", "") or ""
 
             if self._vlabel[i] == "class" and not self._vis_external[i] and _vattr(v, "language", "") == "java":
-                self._java_unit_types[self._vfile_path[i]].add(self._vname[i])
+                path = self._vfile_path[i]
+                package = _vattr(v, "java_package", None)
+                self._java_packages[path] = package
+                self._java_unit_types[path].add(self._vname[i])
+                if package is not None:
+                    self._java_package_types[package].add(self._vname[i])
+                    self._java_classes[_vattr(v, "java_declared_type", "")] = i
                 self._java_classes[self._vname[i]] = i
                 self._java_parent_args[self._vname[i]] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
             if self._vraw_type[i] == "Import" and _vattr(v, "language", "") == "java":
@@ -1980,20 +1988,34 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return None
         base = text.split("[", 1)[0]
         path = self._vfile_path[owner]
-        if "." in base or base in self._java_unit_types.get(path, ()):
+        if "." in base:
             return text
+        package = self._java_packages.get(path)
+        local = f"{package}.{text}" if package else text
+        if base in self._java_unit_types.get(path, ()):
+            return local
         imports = self._java_imports.get(path, {})
         explicit = [s for s in imports.get("single", ()) if s.rpartition(".")[2] == base]
         if explicit:
             return explicit[0] + text[len(base):] if len(explicit) == 1 else None
-        if base == "Serializable" and base not in self._java_classes:
-            packages = imports.get("wildcard", set())
-            if "java.io" in packages and not packages.difference({"java.io", "java.lang", "java.util"}):
-                return "java.io." + text
+        if package is not None and base in self._java_package_types.get(package, ()):
+            return local
+        if package is None and base in self._java_classes:
             return None
+        packages = imports.get("wildcard", set())
+        visible = {pkg for pkg in packages if base in self._java_package_types.get(pkg, ())}
+        if base == "Serializable":
+            if "java.io" in packages:
+                if packages.difference({"java.io", "java.lang", "java.util"}) - visible:
+                    return None
+                visible.add("java.io")
+            elif not visible:
+                return None
         if base in {"String", "Integer", "Long", "Float", "Double", "Number", "Object", "Boolean",
-                    "Character", "Byte", "Short", "CharSequence", "Cloneable"} and base not in self._java_classes:
-            return "java.lang." + text
+                    "Character", "Byte", "Short", "CharSequence", "Cloneable"}:
+            visible.add("java.lang")
+        if visible:
+            return next(iter(visible)) + "." + text if len(visible) == 1 else None
         return text
 
     def _java_exact_overload(self, graph, call, candidates):

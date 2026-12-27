@@ -125,6 +125,10 @@ class Normalizer:
         self._locals = {}
         self._capture = None
         self._statement_labels = {}
+        package = getattr(ast_nodes, "package", None)
+        self._package = (getattr(package, "name", None) if package is not None
+                         else "" if hasattr(ast_nodes, "package") else None)
+        file_node["attrs"]["java_package"] = self._package
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str, str]] = [(file_pos, NodeLabel.FILE.value, "<file>")]
 
@@ -531,6 +535,8 @@ class Normalizer:
             "attrs": {
                 "fullname": name,
                 "type": cls_type,
+                "java_package": self._package,
+                "java_declared_type": (f"{self._package}.{name}" if self._package else name),
                 "java_bounds": json.dumps(self._type_bounds(node)),
                 "java_parent_args": json.dumps([
                     self._type_text(a.type) for a in getattr(
