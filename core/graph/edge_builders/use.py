@@ -2044,7 +2044,14 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 return strict(src[:-2], dst[:-2])
             if src == "java.lang.String" and dst == "java.lang.CharSequence":
                 return True
-            return src in self._java_subtype_closure(dst) or dst in self._java_superclass_chain(src)
+            if src in self._java_subtype_closure(dst) or dst in self._java_superclass_chain(src):
+                return True
+            if dst.endswith("[]") or src in wrappers.values() or src == "java.lang.String":
+                return False
+            # 外部声明没有完整父类型证据，不能排除比 Object 更具体的候选。
+            if src not in self._java_classes and src not in ("java.lang.Object", "java.lang.Number"):
+                return None
+            return False
 
         def applicable(fn, loose, expand):
             params = [self._vjava_type[p] for p in parameters(fn)]
@@ -2062,6 +2069,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 names = self._java_bounds.get(self._java_classes.get(owner), {})
                 substitutions = dict(zip(names, self._java_parent_args.get(caller, ())))
             inferred = {}
+            uncertain = False
             types = []
             for arg, formal in zip(args, params):
                 actual = self._java_type_key(arg)
@@ -2077,7 +2085,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     target = actual
                 else:
                     target = self._java_type_key(substitutions.get(formal, formal))
-                    if not strict(actual, target):
+                    conversion = strict(actual, target)
+                    if conversion is None:
+                        uncertain = True
+                    elif not conversion:
                         converted = wrappers.get(actual) or unbox.get(actual)
                         if not loose or not strict(converted, target):
                             return None
@@ -2086,11 +2097,11 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if expand:
                 element = inferred.get(tail) if tail in bounds else substitutions.get(tail, tail)
                 types.append(self._java_type_key(element))
-            return types, bool(inferred)
+            return types, bool(inferred), uncertain
 
         def prefers(left, right):
-            a, generic_a = left
-            b, generic_b = right
+            a, generic_a, _ = left
+            b, generic_b, _ = right
             if a == b:
                 return generic_b and not generic_a
             return all(strict(x, y) for x, y in zip(a, b))
@@ -2100,6 +2111,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             choices = {fn: shape for fn in candidates
                        if (shape := applicable(fn, loose, expand)) is not None}
             if choices:
+                if any(shape[2] for shape in choices.values()):
+                    return None
                 winners = [fn for fn, shape in choices.items()
                            if all(fn == other or prefers(shape, alt) for other, alt in choices.items())]
                 return winners[0] if len(winners) == 1 else None

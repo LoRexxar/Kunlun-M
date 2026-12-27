@@ -538,8 +538,8 @@ class Normalizer:
 
         # CRG: extends
         extends = getattr(node, "extends", None)
-        if extends is not None:
-            ext_name = getattr(extends, "name", "")
+        for parent in extends if isinstance(extends, list) else [extends]:
+            ext_name = getattr(parent, "name", "")
             if ext_name:
                 parent_pos = add_node({
                     "label": NodeLabel.CLASS.value,
