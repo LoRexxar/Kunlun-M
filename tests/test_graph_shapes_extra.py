@@ -54,3 +54,12 @@ def test_P2(tmp_path,catch,op,line):
     ('UnicodeDecodeError()','TypeError',4)])
 def test_P3(tmp_path,expr,catch,line):
     _check_exit_lines(tmp_path, f'def pages():\n    try:\n        raise {expr}\n    except {catch}: a=3\n    except Exception: a=4\n    return a',[line])
+
+
+@pytest.mark.parametrize('op,label,line',[('break','outer',2),('continue','inner',3),('break','',3)])
+def test_J1(tmp_path,op,label,line):
+    g=java(tmp_path,'outer: for(;;){\ninner: for(;;){\n'+op+' '+label+';\n}}')
+    jump,=g.vs.select(raw_type_eq=op.capitalize()+'Statement')
+    target,=targets(g,jump,'use')
+    assert int(target['lineno'])==line and int(jump['lineno'])==4
+    assert target['statement_label']==(label or 'inner')
