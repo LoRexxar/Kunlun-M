@@ -154,14 +154,20 @@ class Normalizer:
         loop = kind in ("ForStatement", "WhileStatement", "DoStatement")
         boundary = kind in _FUNCTION_TYPES
         args = ast_node, add_node, add_edge, ctx_stack, file_path, depth
-        if not (loop or label or boundary or kind == "SwitchStatement"):
+        scoped = loop or kind in ("BlockStatement", "SwitchStatement")
+        if not (scoped or label or boundary):
             return self._walk_expression(*args)
+        if scoped:
+            saved = self._locals, getattr(self, "_local_var_types", {})
+            self._locals, self._local_var_types = map(dict, saved)
         pending = []
         self._jump_scopes.append((label, loop, kind, pending))
         try:
             pos = self._walk_expression(*args)
         finally:
             self._jump_scopes.pop()
+            if scoped:
+                self._locals, self._local_var_types = saved
         if pos is not None:
             if label:
                 self._statement_labels[pos] = label
@@ -2530,7 +2536,7 @@ class Normalizer:
             for idx, child in enumerate(stmt):
                 self._walk_node(child, add_node, add_edge, ctx_stack,
                                file_path, start_idx + idx)
-        elif hasattr(stmt, "statements") and not getattr(stmt, "label", None):
+        elif type(stmt).__name__ != "BlockStatement" and hasattr(stmt, "statements") and not getattr(stmt, "label", None):
             for idx, child in enumerate(stmt.statements or []):
                 self._walk_node(child, add_node, add_edge, ctx_stack,
                                file_path, start_idx + idx)
