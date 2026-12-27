@@ -121,7 +121,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_owners = {}
         self._java_final = set()
         self._java_abstract = set()
-        self._java_implementations = {}
+        self._java_override_declarations = {}
         self._java_dispatch_signatures = {}
         self._java_incomplete_bases = set()
         self._java_bases = defaultdict(set)
@@ -2092,16 +2092,18 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             wanted = tuple(self._java_type_argument(t, call, {}) for t in args)
             if not env or None in wanted or tuple(env.values()) != wanted:
                 return None
-        return self._java_effective_override(selected, child)
+        # 最近声明也可能是抽象重声明。它阻断祖先实现，但本身不能作为运行目标。
+        override = self._java_override_declaration(selected, child)
+        return None if override in self._java_abstract else override
 
-    def _java_effective_override(self, selected, child):
+    def _java_override_declaration(self, selected, child):
         key = (selected, child)
-        if key not in self._java_implementations:
-            self._java_implementations[key] = self._java_implementation(selected, child)
-        return self._java_implementations[key]
+        if key not in self._java_override_declarations:
+            self._java_override_declarations[key] = self._java_find_override_declaration(selected, child)
+        return self._java_override_declarations[key]
 
-    def _java_implementation(self, selected, child):
-        """接收类型必须满足子类型关系，提供方法的祖先不必直接实现接口。"""
+    def _java_find_override_declaration(self, selected, child):
+        """取最近合法覆写声明，包含抽象声明。只要求接收类满足接口关系。"""
         owner = self._java_owners.get(selected)
         if not owner or selected in self._java_final or self._vraw_type[selected] != "MethodDeclaration":
             return None
@@ -2131,9 +2133,6 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     return None
                 if candidate != signature:
                     continue
-                # 同签名抽象重声明会截断祖先实现。final 只限制继续重写，不限制继承。
-                if fn in self._java_abstract:
-                    return None
                 if access == "public" and visibility != "public":
                     return None
                 if access == "protected" and visibility not in ("protected", "public"):
@@ -2253,7 +2252,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 # 泛型祖先的源码形参可能与子类拼写不同。只在接收类型下
                 # 已证明合法覆写且该实现也可见时，才移除重复的祖先候选。
                 if signature not in hidden and not (
-                        depth and visible and self._java_effective_override(fn, root) in visible):
+                        depth and visible and self._java_override_declaration(fn, root) in visible):
                     visible.append(fn)
                 if all(signature):
                     local.add(signature)
