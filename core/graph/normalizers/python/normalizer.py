@@ -3030,14 +3030,25 @@ class Normalizer:
 _TRY_TYPES = (ast.Try, getattr(ast, "TryStar", ast.Try))
 
 
-def _match_literal(pat, subject, parts):
+def _match_literal(pat, subject, parts, discarded=None):
     """仅对原生常量及无展开的容器证明匹配结果，并记下子项来源。"""
     parts[pat] = subject
     if isinstance(pat, ast.MatchAs):
-        return pat.pattern is None or _match_literal(pat.pattern, subject, parts)
+        return pat.pattern is None or _match_literal(pat.pattern, subject, parts, discarded)
     if isinstance(pat, ast.MatchOr):
-        results = [_match_literal(item, subject, parts) for item in pat.patterns]
-        return True if True in results else None if None in results else False
+        # 保留所有子模式的语法与来源。流分析只合并可能首个命中的绑定。
+        outcome = False
+        for item in pat.patterns:
+            if discarded is not None and outcome is True:
+                discarded.update(ast.walk(item))
+                continue
+            matched = _match_literal(item, subject, parts, discarded)
+            if matched is False:
+                if discarded is not None:
+                    discarded.update(ast.walk(item))
+            elif outcome is not True:
+                outcome = matched
+        return outcome
     if isinstance(subject, ast.Constant):
         if isinstance(pat, ast.MatchValue) and isinstance(pat.value, ast.Constant):
             return pat.value.value == subject.value
@@ -3050,7 +3061,7 @@ def _match_literal(pat, subject, parts):
         delta = len(subject.elts) - len(pat.patterns)
         if (star is None and delta) or delta < -1:
             return False
-        results = [_match_literal(item, subject.elts[i + (delta if star is not None and i > star else 0)], parts)
+        results = [_match_literal(item, subject.elts[i + (delta if star is not None and i > star else 0)], parts, discarded)
                    for i, item in enumerate(pat.patterns) if i != star]
     elif isinstance(pat, ast.MatchMapping) and isinstance(subject, ast.Dict):
         if not all(isinstance(k, ast.Constant) for k in subject.keys + pat.keys):
@@ -3058,7 +3069,7 @@ def _match_literal(pat, subject, parts):
         mapping = {key.value: value for key, value in zip(subject.keys, subject.values)}
         if any(k.value not in mapping for k in pat.keys):
             return False
-        results = [_match_literal(item, mapping[k.value], parts) for k, item in zip(pat.keys, pat.patterns)]
+        results = [_match_literal(item, mapping[k.value], parts, discarded) for k, item in zip(pat.keys, pat.patterns)]
     else:
         return None
     return False if False in results else None if None in results else True
@@ -3133,12 +3144,15 @@ class _ExceptionFlow:
             result = {}
             for case in stmt.cases:
                 pat = case.pattern
-                certain = _match_literal(pat, stmt.subject, {})
+                discarded = set()
+                certain = _match_literal(pat, stmt.subject, {}, discarded)
                 if certain is False:
                     continue
                 bound = dict(state)
                 captures = {}
                 for part in ast.walk(pat):
+                    if part in discarded:
+                        continue
                     if isinstance(part, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
                         name = getattr(part, "name", None) or getattr(part, "rest", None)
                         if name:
