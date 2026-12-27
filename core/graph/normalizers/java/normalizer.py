@@ -1063,11 +1063,26 @@ class Normalizer:
                 ctrl_condition = self._expr_text(cond)
                 node_dict["attrs"]["condition"] = ctrl_condition
 
+                loop_ctx = ctx_stack + [(pos, NodeLabel.BRANCH.value)]
                 if init is not None:
-                    init_pos = self._walk_node(init, add_node, add_edge,
-                                                ctx_stack, file_path, 0)
-                    if init_pos is not None:
-                        self._ast_edge(add_edge, pos, init_pos, AstRole.LHS.value)
+                    from copy import copy
+                    if isinstance(init, list):
+                        items = init
+                    else:
+                        items = []
+                        for decl in init.declarators:
+                            item = copy(init)
+                            item.declarators = [decl]
+                            item._position = (getattr(decl, "position", None)
+                                              or getattr(init, "position", None)
+                                              or getattr(decl.initializer, "position", None)
+                                              or node.position)
+                            items.append(item)
+                    for i, item in enumerate(items):
+                        walk = self._walk_var_decl if type(item).__name__ == "VariableDeclaration" else self._walk_node
+                        init_pos = walk(item, add_node, add_edge, loop_ctx, file_path, i)
+                        if init_pos is not None:
+                            self._ast_edge(add_edge, pos, init_pos, "init", {"index": i})
 
                 if cond is not None:
                     cond_pos = self._walk_node(cond, add_node, add_edge,
@@ -1076,11 +1091,11 @@ class Normalizer:
                         self._ast_edge(add_edge, pos, cond_pos,
                                         AstRole.CONDITION.value)
 
-                for upd in update:
+                for i, upd in enumerate(update):
                     upd_pos = self._walk_node(upd, add_node, add_edge,
-                                               ctx_stack, file_path, 0)
+                                               loop_ctx, file_path, i)
                     if upd_pos is not None:
-                        self._ast_edge(add_edge, pos, upd_pos, AstRole.RHS.value)
+                        self._ast_edge(add_edge, pos, upd_pos, "update", {"index": i})
 
             elif ctrl_type == "EnhancedForControl":
                 var = getattr(control, "var", None)
