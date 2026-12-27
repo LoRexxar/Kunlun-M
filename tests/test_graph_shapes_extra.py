@@ -1160,3 +1160,31 @@ class Spare(Base):
 def pages(flag):
     """ + entry
     _python_pick(build(tmp_path, "python", "py", src), owners, "read")
+
+
+@pytest.mark.parametrize("reverse", [True,False])
+@pytest.mark.parametrize("access", ["protected","private","missing"])
+def test_R32_super_field(tmp_path, reverse, access):
+    units = ["package paper; public class Page {}",
+             "package paper; public class Cover {}",
+             "package stacks; public class Shelf <T> {public int pick(T x){return 3;}}",
+             "package desk; class Leaf extends stacks.Shelf<paper.Page> {public int pick(paper.Page x){return 8;}}",
+             "package desk; class Other extends stacks.Shelf<paper.Cover> {public int pick(paper.Cover x){return 6;}}",
+             """package desk; class Book extends stacks.Owner<paper.Page> {
+private stacks.Shelf<paper.Cover> s;
+int pages(paper.Page x, stacks.Shelf<paper.Cover> s){return super.s.pick(x);}
+}"""]
+    if access != "missing":
+        units.append("package stacks; public class Owner <A> {" + access + " Shelf<A> s;}")
+    g = _book_packages(tmp_path, units, reverse)
+    _assert_generic(g, "pages", ["stacks.Shelf","desk.Leaf"] if access=="protected" else [], "super.s.pick")
+
+
+def test_R32_parent_method(tmp_path):
+    src = """class Owner {public int pick(Object o){return 3;}}
+class Book extends Owner {
+public int pick(Object o){return 4;}
+int pages(Object x){return super.pick(x);}
+}"""
+    g = _book_packages(tmp_path, [src], False)
+    _assert_generic(g, "pages", ["Owner"], "super.pick")
