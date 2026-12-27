@@ -2177,3 +2177,27 @@ def test_R49Jump_aug(tmp_path,kind):
     py = 'side=c and (x:=22)\nx+=3'
     j = 'boolean side=c && (x=22)>0;x+=3;'
     assert _r48_reads(tmp_path,kind,py,j)[1] == [3,11,22]
+
+
+def _comparison_marks(tmp_path, kind, cond):
+    py = f'if {cond}:\n    mark=x\nelse:\n    mark=x'
+    j = 'int mark;if('+cond+'){mark=x;}else{mark=x;}'
+    return _r48_reads(tmp_path, kind, py, j)[0]
+
+
+@pytest.mark.parametrize('expr,want', [
+    ('c < 1 < (x:=24)', [[24],[11]]),
+    ('c < 1 and 1 < (x:=24)', [[24],[11]]),
+    ('d and 0 < (x:=24) < 39', [[24],[11]]),
+    ('d and 0 < (x:=24) and 24 < 39', [[24],[11]]),
+    ('d and 0 < (x:=24) <= (x:=35)', [[35],[11]]),
+    ('d and 0 < (x:=24) and 24 <= (x:=35)', [[35],[11]]),
+    ('3 > (x:=24) < (x:=35)', [[],[24]]),
+])
+def test_R50Chain(tmp_path,expr,want):
+    assert _comparison_marks(tmp_path,'python',expr) == want
+
+
+@pytest.mark.parametrize('suffix,want', [('',[11,24]), ('\nx=37',[37])])
+def test_R50Chain_assignment(tmp_path,suffix,want):
+    assert _r48_reads(tmp_path,'python','side=c < 1 < (x:=24)'+suffix,'')[1] == want
