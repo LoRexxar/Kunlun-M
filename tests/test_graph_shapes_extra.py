@@ -280,3 +280,15 @@ def test_R9_units(tmp_path):
     ('3','work()',[5,6,7])])
 def test_R10(tmp_path, subject, guard, lines):
     _check_exit_lines(tmp_path, f'def pages(work):\n    a=8\n    try:\n        match {subject}:\n            case _ if {guard}: a=3\n            case _: a=4\n    except ZeroDivisionError: a=5\n    return a', lines)
+
+
+@pytest.mark.parametrize('subject,pattern,value', [
+    ('[3,4]', '{"n":a} | [a,4]', '3'), ('{"n":3}', '[0,a] | {"n":a}', '3'),
+    ('[3,4]', '[-1,a] | [a,4]', '3'), ('[-1,4]', '[-1,a] | [a,4]', '4'),
+    ('[[3,4]]', '[[3,a] | [a,4]]', '4')])
+def test_R11(tmp_path, subject, pattern, value):
+    g=build(tmp_path,'python','py',f'def pages():\n    a=8\n    match {subject}:\n        case {pattern}: pass\n    return a')
+    read=child(g,g.vs.select(label_eq='return')[0],'value')
+    assert [child(g,w,'rhs')['name'] for w in g.vs if w['type']=='assign'
+            and read in targets(g,child(g,w,'lhs'),'dfg')]==[value]
+    assert len(g.vs.select(raw_type_eq='PatternBinding'))==2
