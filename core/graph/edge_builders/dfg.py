@@ -872,19 +872,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
     # -- 分析步骤 1：赋值传播 -------------------------------------------------
 
-    def _analyze_assignments(self) -> None:
-        """#1: 赋值传播 — 为每个 assign/aug_assign 创建 dfg 边。
-
-        规则：
-        - 找到 operator(type=assign) 的 RHS 子节点（ast[role=rhs]）
-        - 找到 operator(type=assign) 的 LHS 子节点（ast[role=lhs]）
-        - 若 RHS 是 identifier/operator → 创建 dfg(RHS → LHS)
-        - aug_assign 同理
-
-        变体：部分语言（JS）的 VariableDeclaration 用 rhs+value 结构
-        （rhs→declarator(identifier) → value→init），此时 rhs 子节点本身
-        就是 lhs（declarator identifier），value 是实际数据来源。
-        """
+    def _assignment_inputs(self):
         assign_types = {OperatorType.ASSIGN.value, OperatorType.AUG_ASSIGN.value}
 
         for v in self.graph.vs:
@@ -947,6 +935,41 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             self._add_dfg_edge(_src78, _lhs78,
                                                DfgType.FORWARD_SLICE.value)
 
+            if self._language == "java" and self._vraw_type[vid] == "LocalVariableDeclaration":
+                for lhs in lhs_nodes:
+                    for init in self._ast_role_from.get((lhs, "value"), ()):
+                        yield vid, [lhs], [init]
+            elif self._language == "python" and self._vraw_type[vid] == "Assign" and len(rhs_nodes) == 1:
+                rhs = rhs_nodes[0]
+                items = None
+                for edge in self.graph.es.select(_source=vid, label_eq="ast", role_eq="lhs"):
+                    mode = edge.attributes().get("binding")
+                    if mode == "item":
+                        if items is None:
+                            items = {int(e["index"]): e.target for e in self.graph.es.select(
+                                _source=rhs, label_eq="ast", role_eq="value")}
+                        item = items.get(int(edge["index"]))
+                        if item is not None:
+                            yield vid, [edge.target], [item]
+                    elif mode == "whole" or edge.target == lhs_nodes[0]:
+                        yield vid, [edge.target], rhs_nodes
+            else:
+                yield vid, lhs_nodes, rhs_nodes
+
+    def _analyze_assignments(self) -> None:
+        """#1: 赋值传播 — 为每个 assign/aug_assign 创建 dfg 边。
+
+        规则：
+        - 找到 operator(type=assign) 的 RHS 子节点（ast[role=rhs]）
+        - 找到 operator(type=assign) 的 LHS 子节点（ast[role=lhs]）
+        - 若 RHS 是 identifier/operator → 创建 dfg(RHS → LHS)
+        - aug_assign 同理
+
+        变体：部分语言（JS）的 VariableDeclaration 用 rhs+value 结构
+        （rhs→declarator(identifier) → value→init），此时 rhs 子节点本身
+        就是 lhs（declarator identifier），value 是实际数据来源。
+        """
+        for vid, lhs_nodes, rhs_nodes in self._assignment_inputs():
             # 变体：穿透 type_cast / subscript_expression
             # type_cast: TS as-expression, C cast 等 — identity
             # subscript: arr[key] — 取 object operand 作为真正的 rhs
@@ -1053,6 +1076,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 NodeLabel.OPERATOR.value,
             ):
                 self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
+                if (self._language == "java" and self._vraw_type[vid] == "Assignment"
+                        and any(self._elabel[i] == "ast" for i in self.graph.incident(vid, mode="in"))):
+                    self._add_dfg_edge(rhs_vid, vid, DfgType.FORWARD_SLICE.value)
                 # CVE-2026-62007 (Unlimited Elements ≤2.0.26): array-item
                 # write-back blind spot.  For `$arr['k'] = $tainted; return
                 # $arr;` the LHS node is the compound `$arr['k']` operator

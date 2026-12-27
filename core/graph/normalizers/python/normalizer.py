@@ -2167,12 +2167,19 @@ class Normalizer:
             _targets = [target]
             if isinstance(target, (ast.Tuple, ast.List)):
                 _targets = list(target.elts)
-            for _tgt in _targets:
+            unpack = isinstance(target, (ast.Tuple, ast.List))
+            exact = (unpack and isinstance(node.value, (ast.Tuple, ast.List))
+                     and len(_targets) == len(node.value.elts)
+                     and all(isinstance(t, ast.Name) for t in _targets)
+                     and not any(isinstance(e, ast.Starred) for e in node.value.elts))
+            for slot, _tgt in enumerate(_targets):
                 t_pos = self._walk_node(
                     _tgt, add_node, add_edge, ctx_stack, file_path, t_idx,
                 )
                 if t_pos is not None:
-                    self._ast_edge(add_edge, pos, t_pos, AstRole.LHS.value)
+                    attrs = {"target_group": t_idx, "index": slot,
+                             "binding": "item" if exact else "unpack" if unpack else "whole"}
+                    self._ast_edge(add_edge, pos, t_pos, AstRole.LHS.value, attrs)
 
         # value → RHS
         if node.value is None:
