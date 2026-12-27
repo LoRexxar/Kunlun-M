@@ -1095,15 +1095,16 @@ int covers(shelf.Shelf<Page> s,paper.Page x){return this.s.pick(x);}
 
 
 @pytest.mark.parametrize("parent", ["Missing", "Hidden", "Middle"])
-def test_R30_unavailable(tmp_path, parent):
+@pytest.mark.parametrize("prefix", ["", "this."])
+def test_R30_unavailable(tmp_path, parent, prefix):
     src = _GENERIC_BOOK + """class Owner {protected Shelf<Page> s;}
 class Hidden {private Shelf<Page> s;}
 class Middle extends Owner {private Shelf<Cover> s;}
 class Book extends """ + parent + """ {
-int pages(Page x){return this.s.pick(x);}
+int pages(Page x){return """ + prefix + """s.pick(x);}
 }"""
     g = _book_packages(tmp_path,[src],False)
-    _assert_generic(g, "pages", [], "this.s.pick")
+    _assert_generic(g, "pages", [], prefix+"s.pick")
 
 
 def test_R30_same_package(tmp_path):

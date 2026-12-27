@@ -135,6 +135,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         self._java_edge_args = defaultdict(set)
         self._java_environments = {}
         self._java_receiver_args = {}
+        self._java_fields = defaultdict(list)
         self._java_varargs = set()
         self._vjava_type: list[str] = [""] * n
         self._vdtype: list[str] = [""] * n
@@ -171,6 +172,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     self._java_package_types[package].add(self._vname[i])
                     self._java_classes[_vattr(v, "java_declared_type", "")] = i
                 self._java_parent_args[_vattr(v, "java_declared_type", self._vname[i])] = json.loads(_vattr(v, "java_parent_args", "") or "[]")
+            if self._vraw_type[i] == "FieldDeclaration" and language == "java":
+                self._java_fields[_vattr(v, "java_owner", ""), self._vname[i]].append(i)
             if self._vraw_type[i] == "MethodInvocation" and language == "java":
                 args = json.loads(_vattr(v, "java_receiver_args", "") or "[]")
                 if args:
@@ -387,6 +390,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if language == "java":
                 resolved_type = _vattr(v, "java_receiver_type", "") or resolved_type
                 caller = self._java_type_key(self._enclosing_class_name_ast(graph, vid), vid)
+                field = _vattr(v, "java_receiver_field", "")
+                if caller and field:
+                    declaration = self._java_field(graph, caller, field)
+                    if declaration is False or (declaration is None and op_name.startswith("this.")):
+                        continue
+                    if declaration is not None:
+                        resolved_type, actuals = declaration
+                        v["java_receiver_type"] = resolved_type
+                        v["java_receiver_args"] = json.dumps(actuals)
+                        if actuals:
+                            self._java_receiver_args[vid] = declaration
 
             # ── Fix 143a (CVE-2026-129448): super-call resolution ──
             # `super.execute(...)`, `super.characters(...)`,
@@ -2160,6 +2174,37 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             out.append(parent)
             cur = parent
         return out
+
+    def _java_field(self, graph, caller, name):
+        """沿类链取最近字段。False 表示已知遮蔽或不可访问，None 表示未找到字段。"""
+        chain = [caller] + self._java_superclass_chain(caller)
+        for depth, owner in enumerate(chain):
+            if owner not in self._java_classes:
+                # 未知父类可能声明该字段。不能通过简名回退绑定到无关同名方法。
+                unit = self._java_classes.get(caller)
+                if unit is not None and self._java_type_key(name, unit) not in self._java_classes:
+                    return False
+                break
+            fields = self._java_fields.get((owner, name))
+            if not fields:
+                continue
+            if len(fields) != 1:
+                return False
+            field = graph.vs[fields[0]]
+            access = _vattr(field, "java_access", "")
+            if depth and access not in ("public", "protected"):
+                if access != "package" or any(cls.rpartition(".")[0] != field["java_package"]
+                                              for cls in chain[:depth]):
+                    return False
+            # 声明中的简名必须在字段文件内解析，类型变量来自调用类到声明类的路径。
+            env = self._java_environments_for(caller).get(owner, {})
+            text = self._vjava_type[field.index]
+            receiver = env.get(text, self._java_type_key(text, field.index))
+            if not receiver:
+                return False
+            args = json.loads(_vattr(field, "java_field_args", "") or "[]")
+            return receiver, tuple(self._java_type_argument(t, field.index, env) for t in args)
+        return None
 
     def _java_accessible(self, fn, owner, path, caller, via_super):
         access, static = self._java_access[fn]

@@ -1583,16 +1583,19 @@ class Normalizer:
         lineno, _ = self._loc(node)
         qualifier = getattr(node, "qualifier", None)
         receiver, args = "", []
+        field = ""
         if isinstance(qualifier, str):
             if qualifier in self._locals:
                 local = self._locals[qualifier]
                 receiver, args = self._types.get(local, ""), self._type_arguments.get(local, [])
             else:
+                field = qualifier
                 receiver, args = self._fields.get(qualifier, ("", []))
         elif (type(qualifier).__name__ == "MemberReference"
               and type(qualifier.qualifier).__name__ == "This"
               and not qualifier.qualifier.qualifier and not qualifier.selectors):
-            receiver, args = self._fields.get(qualifier.member, ("", []))
+            field = qualifier.member
+            receiver, args = self._fields.get(field, ("", []))
 
         member = getattr(node, "member", "")
         arguments = getattr(node, "arguments", []) or []
@@ -1628,6 +1631,7 @@ class Normalizer:
             "attrs": {
                 "type": call_type,
                 "raw_type": "MethodInvocation",
+                "java_receiver_field": field,
                 "java_receiver_args": json.dumps(args),
                 "java_receiver_type": receiver,
             },
@@ -2407,12 +2411,19 @@ class Normalizer:
         lineno, _ = self._loc(node)
         declarators = getattr(node, "declarators", []) or []
         decl_type = self._type_text(getattr(node, "type", None))
+        owner = next((x[2] for x in reversed(ctx_stack) if x[1] == NodeLabel.CLASS.value), "")
+        modifiers = getattr(node, "modifiers", None) or ()
+        access = next((x for x in ("public", "protected", "private") if x in modifiers), "package")
 
         for decl in declarators:
             decl_name = getattr(decl, "name", "")
             initializer = getattr(decl, "initializer", None)
 
             id_attrs: dict = {
+                "java_owner": f"{self._package}.{owner}" if self._package else owner,
+                "java_package": self._package,
+                "java_access": access,
+                "java_field_args": json.dumps(self._explicit_arguments(node.type)),
                 "type": IdentifierType.FIELD.value,
                 "raw_type": "FieldDeclaration",
             }
