@@ -3151,6 +3151,11 @@ class _ExceptionFlow:
                     for end, written in self.handlers(node, None, values).items():
                         self.merge(result, self._pending_group(prior, end), written)
                 return result
+            if any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught):
+                invalid = {}
+                for values in pending.values():
+                    self.merge(invalid, TypeError, values)
+                return invalid
             matched = frozenset(cls for cls in remaining if issubclass(cls, caught))
             if not matched:
                 continue
@@ -3174,9 +3179,15 @@ class _ExceptionFlow:
         result = {}
         for handler in node.handlers:
             caught = self.frontend._caught_types(handler.type)
+            star = not isinstance(node, ast.Try)
+            if star and caught and any(issubclass(cls, builtins.BaseExceptionGroup) for cls in caught):
+                self.merge(result, TypeError, state)
+                return result
             if kind is not None and caught is not None and not issubclass(raised, caught):
                 continue
-            for exit_kind, values in self.block(handler.body, state, kind).items():
+            # 仅命中星号处理器时才包装单个异常，未捕获时保留原类型。
+            active = frozenset([kind]) if star and kind is not None else kind
+            for exit_kind, values in self.block(handler.body, state, active).items():
                 self.merge(result, exit_kind, values)
             if caught and (kind is not None or BaseException in caught):
                 return result
