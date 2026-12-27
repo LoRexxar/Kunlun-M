@@ -1311,3 +1311,62 @@ def test_R36_parameter_names(tmp_path):
     assert sorted(p["name"] for p in args)==["amount","count"]
     assert sorted(m.index for m in targets(graph,call,"use")) == sorted(
         e.source for p in args for e in p.in_edges() if e["label"]=="own")
+
+
+def _check_callable_pair(tmp_path, left, right, callback, keyword, expected):
+    args = "count=7,step=4" if keyword else "7,4"
+    src = """class Leaf:
+    def pick(self,count,step): return count+step
+class Tab:
+    @classmethod
+    def pick(cls,step,count): return step-count
+class Cover:
+    @staticmethod
+    def pick(step,count): return step*count
+def save(count,step): return 0
+def one(count,step): return count+step
+def two(step,count): return step-count
+"""
+    if callback:
+        src += f"def invoke(save): return save({args})\ndef pages(flag): return invoke({left}) if flag else invoke({right})"
+    else:
+        src += f"def pages(flag):\n    save={left} if flag else {right}\n    return save({args})"
+    graph = build(tmp_path,"python","py",src)
+    call, = graph.vs.select(label_eq="operator", name_eq="save")
+    caller, = graph.vs.select(label_eq="function", name_eq="invoke" if callback else "pages")
+    owners = {m.index:c["name"] for c in graph.vs.select(label_eq="class") for m in targets(graph,c,"own")}
+    wanted = sorted(m.index for m in graph.vs.select(label_eq="function")
+                    if owners.get(m.index,m["name"]) in expected)
+    assert len(wanted)==len(expected)
+    assert sorted(m.index for m in targets(graph,call,"use"))==wanted
+    assert sorted(m.index for m in targets(graph,caller,"cg") if m["name"] in ("pick","save","one","two"))==wanted
+    for index,value in enumerate(["7","4"]):
+        arg, = graph.vs.select(label_eq="const",name_eq=value)
+        params = []
+        for m in wanted:
+            explicit = [p for p in targets(graph,graph.vs[m],"own") if p["name"] in ("step","count")]
+            if keyword:
+                explicit.sort(key=lambda p:p["name"])
+            params.append(explicit[index].index)
+        assert sorted(p.index for p in targets(graph,arg,"dfg") if p["label"]=="parameter")==sorted(params)
+
+
+@pytest.mark.parametrize("callback", [True,False])
+@pytest.mark.parametrize("keyword", [True,False])
+@pytest.mark.parametrize("left,right,expected", [("two","two",["two"]),("two","one",["one","two"])])
+def test_R37_functions(tmp_path,left,right,expected,callback,keyword):
+    _check_callable_pair(tmp_path,left,right,callback,keyword,expected)
+
+
+def test_R37_nested(tmp_path):
+    src = """def pick(x): return 0
+def pages():
+    def pick(x): return x
+    f=pages
+    f=pick
+    return f(7)
+"""
+    graph = build(tmp_path,"python","py",src)
+    call, = graph.vs.select(label_eq="operator",name_eq="f")
+    inner = max(graph.vs.select(label_eq="function",name_eq="pick"),key=lambda m:m["lineno"])
+    assert targets(graph,call,"use")==[inner]
