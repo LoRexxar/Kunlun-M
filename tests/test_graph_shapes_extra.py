@@ -955,3 +955,27 @@ def test_R26_unproven(tmp_path, method):
     g = build(tmp_path, "python", "py", _PY_BOOKS + f"class Leaf(Page):\n    {method}\n")
     call, = g.vs.select(name_eq="pick", label_eq="operator")
     assert not call.attributes().get("receiver_targets")
+
+
+@pytest.mark.parametrize("method,override,expected", [
+    ("def make(book): return Page()", "pass", "Page"),
+    ("@staticmethod\n    def make(): return Page()", "pass", "Page"),
+    ("@classmethod\n    def make(cls): return cls()", "pass", "Shop"),
+    ("def make(book): return Page()", "def make(book): return Cover()", "Cover"),
+    ("def make(book): return Page()", "make=unknown", None),
+    ("def make(book): return factory()", "pass", None)])
+def test_R27_inherited_factory(tmp_path, method, override, expected):
+    src = _PY_BOOKS + f"""class Factory:
+    {method}
+class Mid(Factory): pass
+class Shop(Mid):
+    def pick(book,count): return count
+    {override}
+def pages(): return Shop().make().pick(7)
+"""
+    g = build(tmp_path, "python", "py", src)
+    if expected:
+        _python_pick(g, [expected])
+    else:
+        call, = g.vs.select(name_eq="pick", label_eq="operator")
+        assert not call.attributes().get("receiver_targets")
