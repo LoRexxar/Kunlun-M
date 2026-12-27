@@ -1985,8 +1985,8 @@ def test_R47Capture_source(tmp_path, decl, expr):
     code = ("class Book {int n=8; int value=1;int pages(){" + decl +
             "java.util.function.IntSupplier f=()->this.n+" + expr + ";return f.getAsInt();}}")
     g = build(tmp_path, "java", "java", code)
-    local = g.vs.find(raw_type="VariableDeclarator", name="n")
-    field = g.vs.find(raw_type="FieldDeclaration", name="n")
+    local, = g.vs.select(raw_type_eq="VariableDeclarator", name_eq="n")
+    field, = g.vs.select(raw_type_eq="FieldDeclaration", name_eq="n")
     closure = g.vs.find(raw_type="LambdaExpression")
     assert targets(g, closure, "use").count(local) == 1
     explicit = g.vs.find(raw_type="MemberReference", name="this.n")
