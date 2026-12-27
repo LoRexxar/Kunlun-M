@@ -364,3 +364,27 @@ def test_R14(tmp_path,subject,pattern,expected):
 @pytest.mark.parametrize('subject,guard',[('{-2:7}','True'), ('7','{-2:7}')])
 def test_R14_eval(tmp_path,subject,guard):
     _check_exit_lines(tmp_path,f'def pages():\n    try:\n        match {subject}:\n            case _ if {guard}: a=3\n    except ZeroDivisionError: a=5\n    return a',[4])
+
+
+@pytest.mark.parametrize('star,first,second,line,flags',[
+    ('*','ValueError','int',5,['always','never']),
+    ('*','ValueError','(int, KeyError)',5,['always','never']),
+    ('*','(ValueError, int)','TypeError',2,['never','never']),
+    ('*','int','ValueError',2,['never','never']),
+    ('*','ValueError','TypeError',8,['always','never']),
+    ('','ValueError','int',8,['always','never']),
+    ('','(ValueError, int)','ValueError',2,['never','never']),
+    ('','KeyError','int',2,['never','never'])])
+def test_R15(tmp_path,star,first,second,line,flags):
+    src=(f'def pages():\n    a=8\n    try:\n        try: raise ValueError()\n'
+         f'        except{star} {first}: a=1\n        except{star} {second}: a=2\n'
+         '    except TypeError: pass\n    else: a=3\n    return a')
+    _check_exit_lines(tmp_path,src,[line])
+    g=build(tmp_path,'python','py',src)
+    assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')][:2]==flags
+
+
+@pytest.mark.parametrize('name',['int','custom'])
+def test_R15_shadow(tmp_path,name):
+    src=f'def pages({name}):\n    a=8\n    try:\n        try: raise ValueError()\n        except* {name}: a=1\n    except TypeError: a=2\n    return a'
+    _check_exit_lines(tmp_path,src,[5,6])
