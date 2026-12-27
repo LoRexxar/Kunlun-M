@@ -153,3 +153,18 @@ def test_J4_void(tmp_path):
     fn,=g.vs.select(name_eq='<lambda>')
     assert child(g,fn,'expression_body')['raw_type']=='MethodInvocation'
     assert not [v for v in targets(g,fn,'own') if v['label']=='return']
+
+
+@pytest.mark.parametrize('pattern,values', [
+    ('[0,a] | [a,0]', ['3']), ('[a,_] | [_,a]', ['0']),
+    ('[a,0] | [0,a]', ['3']), ('[a,1] | [1,a]', ['8'])])
+def test_R1(tmp_path, pattern, values):
+    g = build(tmp_path,'python','py',f'def pages():\n    a=8\n    match [0,3]:\n        case {pattern} if a: pass\n    return a')
+    read = child(g,g.vs.select(label_eq='return')[0],'value')
+    def sources(v):
+        return [child(g,w,'rhs')['name'] for w in g.vs if w['type']=='assign'
+                and v in targets(g,child(g,w,'lhs'),'dfg')]
+    assert sources(read)==values
+    assert len(g.vs.select(raw_type_eq='PatternBinding'))==2
+    if values!=['8']:
+        assert sources(child(g,g.vs.select(raw_type_eq='match_case')[0],'guard'))==values
