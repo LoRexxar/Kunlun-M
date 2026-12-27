@@ -353,6 +353,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # Phase 2: 依赖 use 边的分析步骤（参数传递、返回值传播、fluent API）
         if phase == 1:
             self._analyze_operator_flows()
+            self._pending_local_receivers = {}
             self._analyze_method_receiver_flows()
             self._analyze_chained_call_returns()
             self._analyze_member_access_flows()
@@ -787,7 +788,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if _best is not None:
                 receiver_vid = _best[0]
 
-            self._add_dfg_edge(receiver_vid, vid, DfgType.FORWARD_SLICE.value)
+            if vid in self._java_receivers:
+                self._pending_local_receivers[vid] = receiver_vid
+            else:
+                self._add_dfg_edge(receiver_vid, vid, DfgType.FORWARD_SLICE.value)
 
     def _analyze_chained_call_returns(self) -> None:
         """#0c: Chained call returns — inner call → outer call DFG.
@@ -3429,6 +3433,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if slot not in declarations:
                 continue
             for scope, read in sites:
+                if read in self._reaching:
+                    for source in sorted(self._reaching[read]):
+                        self._add_dfg_edge(source, read, DfgType.FORWARD_SLICE.value)
+                    continue
                 # 右值中的读取早于本次写入。不同方法之间没有可证明的执行次序。
                 local = [(order, vid) for owner, vid in writes[slot] if owner == scope
                          and (order := self._java_field_writes[vid][0])[1] < read]
@@ -4026,6 +4034,174 @@ class DataFlowBuilder(BaseEdgeBuilder):
             exits[writes[-1][2]] = (block, prior)
         return exits
 
+    def _structured_sources(self, definitions, completion, augmented, scope_vars):
+        """按语句结构传递声明槽的可达定义。None 表示该出口不可达。"""
+        if self._language not in ("java", "python"):
+            return {}
+        controls = set()
+        for i, raw in enumerate(self._vraw_type):
+            if raw in ("If", "IfStatement", "While", "WhileStatement", "TryStatement"):
+                controls.add(self._get_scope_parent(i))
+        results = defaultdict(set)
+        fields = defaultdict(list)
+        entries = {}
+        for i, slot in self._java_fields.items():
+            if self._vraw_type[i] == "FieldDeclaration":
+                entries[slot] = i
+            else:
+                fields[self._get_scope_parent(i)].append(i)
+
+        def merge(*states):
+            live = [s for s in states if s is not None]
+            if not live:
+                return None
+            out = {}
+            for state in live:
+                for key, sources in state.items():
+                    out[key] = out.get(key, frozenset()) | sources
+            return out
+
+        receivers = defaultdict(list)
+        for call in self._pending_local_receivers:
+            receivers[self._get_scope_parent(call)].append(call)
+        for scope in controls:
+            if scope is None or self._vlabel[scope] != NodeLabel.FUNCTION.value:
+                continue
+            # 仅在有完整块结构时接管，异常筛选、模式和复杂循环沿用专用分析。
+            blocks = {scope}
+            pending = [scope]
+            children = {}
+            supported = True
+            while pending:
+                block = pending.pop()
+                body = sorted(set(self._edges_from(block, "own")))
+                if block == scope:
+                    # Java return 另有一条函数归属边，不重复执行。
+                    body = [i for i in body if self._vlabel[i] != NodeLabel.RETURN.value
+                            or all(p == scope for p in self._edges_to(i, "own"))]
+                alt = self._ast_role_from.get((block, "iffalse"), [])
+                children[block] = [i for i in body if i not in alt]
+                for i in body + list(alt):
+                    if self._vlabel[i] != NodeLabel.BRANCH.value:
+                        continue
+                    if self._vraw_type[i] not in ("If", "IfStatement", "Else", "Elif",
+                                                 "While", "WhileStatement", "TryStatement", "Finally"):
+                        supported = False
+                    if i not in blocks:
+                        blocks.add(i)
+                        pending.append(i)
+            if not supported:
+                continue
+
+            slots = {}
+            for name, ids in scope_vars.get((scope, NodeLabel.FUNCTION.value), {}).items():
+                if any(i in definitions and i not in completion and
+                       self._vlabel[i] != NodeLabel.PARAMETER.value for i in ids):
+                    continue
+                for i in ids:
+                    if self._language == "python":
+                        slots[i] = ("local", name)
+                    elif i in self._java_slots:
+                        slots[i] = ("local", self._java_slots[i])
+            for call in receivers[scope]:
+                slots[call] = ("local", self._java_receivers[call])
+            initial = {}
+            for i in fields[scope]:
+                slot = self._java_fields[i]
+                if slot in entries:
+                    key = slots[i] = ("field", slot)
+                    if key not in initial:
+                        initial[key] = frozenset([entries[slot]] + [
+                            w for w in self._java_field_writes if self._java_fields[w] == slot
+                            and self._get_scope_parent(w) != scope])
+
+            # 表达式中的读在写入生效前完成。沿 AST 回到所在语句，条件单独执行。
+            events = defaultdict(list)
+            active = set()
+            invalid = set()
+            for i, key in slots.items():
+                stmt = i
+                seen = set()
+                while stmt not in seen and stmt not in blocks:
+                    seen.add(stmt)
+                    # 显式成员还挂有 own，先沿表达式回到赋值或返回语句。
+                    parents = self._edges_to(stmt, "ast")
+                    if not parents and any(p in blocks for p in self._edges_to(stmt, "own")):
+                        break
+                    if not parents:
+                        invalid.add(key)
+                        break
+                    stmt = parents[0]
+                if i not in definitions or i in augmented:
+                    events[stmt].append(((i, 0, 0), i, False))
+                if i in definitions:
+                    order = completion.get(i, (0, i, -i))
+                    events[stmt].append(((order[1], 1, order[2]), i, True))
+                    active.add(key)
+            active -= invalid
+            if not active:
+                continue
+            for group in events.values():
+                group.sort()
+                for _, i, write in group:
+                    if not write and slots[i] in active:
+                        results.setdefault(i, set())  # 不可达读点也不能触发按名称回填。
+
+            def evaluate(stmt, state):
+                for _, i, write in events.get(stmt, ()):
+                    key = slots[i]
+                    if key not in active:
+                        continue
+                    if write:
+                        state[key] = frozenset((i,))
+                    else:
+                        results[i].update(state.get(key, ()))
+                return state
+
+            def sequence(body, state):
+                abrupt = None
+                for stmt in body:
+                    if state is None:
+                        break
+                    raw = self._vraw_type[stmt]
+                    if raw in ("While", "WhileStatement"):
+                        head = state
+                        while True:
+                            test = evaluate(stmt, head.copy())
+                            back, stop = sequence(children[stmt], test.copy())
+                            abrupt = merge(abrupt, stop)
+                            joined = merge(state, back)
+                            if joined == head:
+                                state = test
+                                break
+                            head = joined
+                        continue
+                    evaluate(stmt, state)
+                    if raw in ("If", "IfStatement", "Elif"):
+                        yes, a = sequence(children[stmt], state.copy())
+                        no, b = sequence(self._ast_role_from.get((stmt, "iffalse"), ()), state)
+                        state = merge(yes, no)
+                        abrupt = merge(abrupt, a, b)
+                    elif raw == "Else":
+                        state, stop = sequence(children[stmt], state)
+                        abrupt = merge(abrupt, stop)
+                    elif raw == "TryStatement":
+                        body_ids = children[stmt]
+                        normal = [s for s in body_ids if self._vraw_type[s] != "Finally"]
+                        state, stop = sequence(normal, state)
+                        for cleanup in body_ids:
+                            if self._vraw_type[cleanup] == "Finally":
+                                state, override = sequence(children[cleanup], state)
+                                leaving, replacement = sequence(children[cleanup], stop)
+                                stop = merge(override, leaving, replacement)
+                        abrupt = merge(abrupt, stop)
+                    elif self._vlabel[stmt] == NodeLabel.RETURN.value or raw in ("ThrowStatement", "Raise"):
+                        abrupt, state = merge(abrupt, state), None
+                return state, abrupt
+
+            sequence(children[scope], initial)
+        return results
+
     def _analyze_same_variables(self) -> None:
         """#4: 同名变量链接 — 在同一作用域内链接同名变量的「使用→定义」。
 
@@ -4201,6 +4377,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # pass runs AFTER this one, so the cond→var edge is not accumulated
         # yet.  The chain died at the loop var with zero out-edges.
         assign_lhs_vids |= foreach_header_vids
+        self._reaching = self._structured_sources(assign_lhs_vids, completion, aug_lhs_vids, scope_vars)
+        for call, fallback in self._pending_local_receivers.items():
+            for source in sorted(self._reaching.get(call, (fallback,))):
+                self._add_dfg_edge(source, call, DfgType.FORWARD_SLICE.value)
         for scope_key, name_groups in scope_vars.items():
             scope_vid, scope_label = scope_key
             # Skip file-level scope ONLY for identifiers inside functions.
@@ -4312,6 +4492,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             for token in direct:
                                 self._add_dfg_edge(local_writes[token], vid, DfgType.SAME.value)
                             continue
+                    if vid in self._reaching:
+                        for source in sorted(self._reaching[vid]):
+                            self._add_dfg_edge(source, vid, DfgType.SAME.value)
+                        continue
                     # Fix 103: AUG_ASSIGN 的 LHS 例外 — 它同时是旧值的读，
                     # 需要链接到前方最近同名定义（SAME 边，名字流）。
                     # 同语句自身 LHS 已被 vid_assign_op/lhs_owner 排除。

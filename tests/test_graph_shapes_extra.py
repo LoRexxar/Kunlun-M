@@ -2092,7 +2092,7 @@ def test_R48Finally(tmp_path,kind,py,j,values):
 
 
 def test_R48Extra_receiver(tmp_path):
-    g = java(tmp_path,'String word="start";if(check()){word="left";}else{word="right";}return word.length();')
+    g = java(tmp_path,'String word="start";if(System.nanoTime()>0){word="left";}else{word="right";}return word.length();')
     call, = [v for v in g.vs if v['raw_type']=='MethodInvocation' and v['name'].endswith('length')]
     sources = [g.vs[e.source] for e in g.es.select(_target=call.index,label_eq='dfg')
                if g.vs[e.source]['name']=='word']

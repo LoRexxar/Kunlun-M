@@ -1055,15 +1055,8 @@ class Normalizer:
 
         # else / elif
         if else_stmt is not None:
-            elif_node = else_stmt
-            # Check if it's an elif (else with IfStatement inside)
-            if isinstance(else_stmt, type(node)) and type(else_stmt).__name__ == "IfStatement":
-                # elif
-                ctx_stack.append((pos, NodeLabel.BRANCH.value))
-                self._walk_if(else_stmt, add_node, add_edge, ctx_stack,
-                              file_path, depth + 1)
-                ctx_stack.pop()
-            elif hasattr(else_stmt, "statements"):
+            # else if 也必须通过假分支进入，不能成为真分支的后继。
+            if hasattr(else_stmt, "statements"):
                 # else block
                 else_pos = add_node({
                     "label": NodeLabel.BRANCH.value,
