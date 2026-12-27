@@ -303,3 +303,31 @@ def test_R12(tmp_path,items,line):
     g=build(tmp_path,'python','py',src)
     assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')]==[
         'always' if n==line else 'never' for n in (4,5,6)]
+
+
+@pytest.mark.parametrize('reverse',[False,True])
+@pytest.mark.parametrize('typ,package,imp,want',[
+    ('Serializable','other','java.io.*','Serializable'),
+    ('Serializable','library','java.io.*','Object'),
+    ('Serializable','library','java.io.Serializable','Serializable'),
+    ('Cloneable','other','','Cloneable'),('Cloneable','library','','Object')])
+def test_R13(tmp_path,reverse,typ,package,imp,want):
+    from core.graph import graph_pipeline
+    files=[]
+    header='import '+imp+';' if imp else ''
+    for folder,cls,src in [
+        ('shelves','Book',f'package library; {header} class Book {{int pick({typ} x){{return 3;}} int pick(Object x){{return 8;}} int pages(){{int[] x={{1}};return pick(x);}}}}'),
+        ('books',typ,f'package {package}; public interface {typ} {{}}')]:
+        path=tmp_path/folder/(cls+'.java')
+        path.parent.mkdir()
+        path.write_text(src,encoding='utf8')
+        files.append(str(path))
+    if reverse:
+        files.reverse()
+    g=graph_pipeline.build_ast_graph(files=[('.java',{'list':files})],language=['java'],target_directory=str(tmp_path))
+    call,=g.vs.select(name_eq='.pick')
+    fn,=targets(g,call,'use')
+    assert fn['signature']==f'int pick({want} x)'
+    assert targets(g,g.vs.select(name_eq='pages')[0],'cg')==[fn]
+    assert [v for v in targets(g,child(g,call,'arg'),'dfg') if v['label']=='parameter']==[
+        v for v in targets(g,fn,'own') if v['label']=='parameter']
