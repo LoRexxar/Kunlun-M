@@ -2135,3 +2135,23 @@ def test_R49Short_eager(tmp_path,op):
 ])
 def test_R49Choice(tmp_path,kind,py,j,want):
     assert _r48_reads(tmp_path,kind,py,j)[1] == want
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,j,expected', [
+    ('for t in (1,):\n    side=t', 'for(int t:new int[]{1}){int side=t;}',[22,33]),
+    ('for t in items:\n    x=44', 'for(int t:new int[]{1}){x=44;}',[22,33,44]),
+    ('side=1 if d else 0', 'int side=d?1:0;', [22,33]),
+])
+def test_R49Side(tmp_path,kind,py,j,expected):
+    assert _r48_reads(tmp_path,kind,'if c: x=22\nelse: x=33\n'+py,
+                      'if(c)x=22;else x=33;'+j)[1] == expected
+
+
+def test_R49Side_shadow(tmp_path):
+    g = build(tmp_path,'java','java','class Lab {int x=11;int run(boolean c){int x=55;'
+              'if(c && (this.x=22)>0){} return this.x;}}')
+    r = child(g,g.vs.select(label_eq='return')[0],'value')
+    assert sorted(g.vs[a.source]['name'] for b in g.es.select(_target=r.index,label_eq='dfg')
+                  for a in g.es.select(_target=b.source,label_eq='dfg')
+                  if g.vs[a.source]['label']=='const') == ['11','22']
