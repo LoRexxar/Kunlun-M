@@ -248,3 +248,25 @@ def test_R8(tmp_path,exc,first,second,line,flags):
     _check_exit_lines(tmp_path,source,[line])
     g=build(tmp_path,'python','py',source)
     assert [v['reachable'] for v in g.vs.select(raw_type_eq='ExceptHandler')][:2]==flags
+
+
+@pytest.mark.parametrize('header,want', [
+    ('import java.io.Serializable;','Serializable'), ('import java.io.*;','Serializable'),
+    ('import java.io.*; interface Serializable {}','Object'),
+    ('interface Serializable {}','Object')])
+def test_R9(tmp_path,header,want):
+    _,_,actual=_expanded_pick(tmp_path,header+' class Book {int pick(Serializable x){return 3;} int pick(Object x){return 4;} int pages(){return pick("a");}}')
+    assert actual==['int pick('+want+' x)']
+
+
+def test_R9_units(tmp_path):
+    from core.graph import graph_pipeline
+    files=[]
+    for cls,header in [('Book','import java.io.Serializable;'),('Shelf','interface Serializable {}')]:
+        path=tmp_path/(cls+'.java')
+        path.write_text(header+' class '+cls+' {int pick(Serializable[] x){return 3;} int pick(Object x){return 4;} int pages(){String[] x={};return pick(x);}}',encoding='utf8')
+        files.append(str(path))
+    g=graph_pipeline.build_ast_graph(files=[('.java',{'list':files})],language=['java'],target_directory=str(tmp_path))
+    assert not graph_pipeline.graph_build_issue(g)
+    found={v['fullname']:[w['signature'] for w in targets(g,v,'cg')] for v in g.vs.select(name_eq='pages')}
+    assert found=={'Book.pages':['int pick(Serializable[] x)'],'Shelf.pages':['int pick(Object x)']}
