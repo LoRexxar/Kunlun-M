@@ -1027,3 +1027,47 @@ def pages(flag, factory): return Leaf().read() if flag else factory().read()
     g = build(tmp_path, "python", "py", src)
     call, = g.vs.select(name_eq="pick", label_eq="operator")
     assert not call.attributes().get("receiver_targets")
+
+
+@pytest.mark.parametrize("method,override,owners", [
+    ("def make(book, x): return Page()", "pass", ["Page"]),
+    ("def make(book, x): return Page()", "def make(book, x): return Cover()", ["Page", "Cover"]),
+    ("@staticmethod\n    def make(x): return Page()", "@staticmethod\n    def make(x): return Cover()", ["Page", "Cover"]),
+    ("@classmethod\n    def make(cls, x): return cls()", "pass", ["Shop", "Store"]),
+    ("def make(book, x): return Page()", "def make(book, x): return unknown()", None)])
+def test_R29_factories(tmp_path, method, override, owners):
+    src = _PY_BOOKS + f"""class Factory:
+    {method}
+class Shop(Factory):
+    def pick(b,count): return count
+class Store(Factory):
+    {override}
+    def pick(b,count): return count+1
+def pages(flag):
+    s=Shop() if flag else Store()
+    return s.make((s:=Extra())).pick(7)
+"""
+    g = build(tmp_path, "python", "py", src)
+    if owners:
+        _python_pick(g, owners)
+    else:
+        call, = g.vs.select(name_eq="pick", label_eq="operator")
+        assert not call.attributes().get("receiver_targets")
+
+
+def test_R29_effects(tmp_path):
+    src = _PY_BOOKS + """def pages(flag):
+    result=Extra()
+    class Shop:
+        def make(b):
+            nonlocal result
+            result=Page()
+    class Store:
+        def make(b):
+            nonlocal result
+            result=Cover()
+    s=Shop() if flag else Store()
+    s.make()
+    return result.pick(7)
+"""
+    _python_pick(build(tmp_path, "python", "py", src), ["Page", "Cover"])
