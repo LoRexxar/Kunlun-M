@@ -859,3 +859,24 @@ int covers(Cover x){return s.pick(x);}
                         "this.s.pick" if name == "explicit" else "s.pick")
     for name in ("covers", "shadow"):
         _assert_generic(g, name, ["Shelf", "Other"])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("arg,formal,selected", [
+    ("Page", "Paper", "T"), ("Page", "Cover", "T"),
+    ("Paper", "Paper", "Paper"), ("Page[]", "Paper[]", "T[]")])
+def test_R24_before_overload(tmp_path, reverse, arg, formal, selected):
+    suffix = "[]" if arg.endswith("[]") else ""
+    methods = ["int pick(T"+suffix+" x){return 3;}", "int pick("+formal+" x){return 8;}"]
+    src = ("class Page extends Paper {} class Paper {} class Cover {} "
+           "class Shelf<Z,T>{" + "".join(methods[::-1] if reverse else methods) + "}"
+           "class Mid<K,V> extends Shelf<V,K>{}"
+           "class Book {int pages(Mid<Page,Cover> s,"+arg+" x){return s.pick(x);}}")
+    g = _book_packages(tmp_path,[src],False)
+    fn, = [v for v in g.vs.select(name_eq="pick", label_eq="function")
+           if v["signature"] == "int pick("+selected+" x)"]
+    call, = g.vs.select(name_eq="s.pick",label_eq="operator")
+    pages, = g.vs.select(name_eq="pages",label_eq="function")
+    assert targets(g,call,"use") == targets(g,pages,"cg") == [fn]
+    assert [v for v in targets(g,child(g,call,"arg"),"dfg") if v["label"]=="parameter"] == [
+        v for v in targets(g,fn,"own") if v["label"]=="parameter"]
