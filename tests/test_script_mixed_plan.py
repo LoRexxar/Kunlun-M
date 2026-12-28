@@ -33,8 +33,7 @@ class MixedPlanTests(TestCase):
             set_execution_attempt(pk, start_task(pk).execution_attempt)
             self.addCleanup(clear_execution_attempt, pk)
             missing = repeats == 1 and mode == 'all'
-            with patch.object(workspace, 'WORKSPACE_ROOT', str(base / 'store')), \
-                    patch.object(scanner, 'RUNNING_PATH', str(base)):
+            with patch.object(workspace, 'WORKSPACE_ROOT', str(base / 'store')):
                 scanner.Running(str(pk)).status({'status': 'running'})
                 try:
                     cli.start(str(root), 'csv', str(base / f'结果{pk}.csv'), None, a_sid=str(pk),
