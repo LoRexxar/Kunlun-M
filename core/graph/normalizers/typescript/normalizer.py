@@ -51,7 +51,6 @@ _SKIP_TYPES = frozenset({
     "class", "new", "this", "super",
     "import", "export", "from", "as", "type",
     "async", "await", "yield",
-    "true", "false", "null", "undefined",
     "interface", "enum", "extends", "implements",
     "abstract", "declare", "readonly", "static", "public", "private",
     "protected", "get", "set",
@@ -264,6 +263,14 @@ class Normalizer:
         if ntype == "template_string":
             return self._walk_template_string(node, add_node, add_edge,
                                              ctx_stack, file_path, depth)
+
+        if ntype in ("undefined", "identifier") and self._text(node) == "undefined":
+            return add_node({
+                "label": NodeLabel.IDENTIFIER.value, "name": "undefined",
+                "lineno": self._lineno(node), "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value, "raw_type": "identifier",
+                          "undefined_origin": self._undefined_origin(node)},
+            })
 
         # Literals
         if ntype in _LITERAL_TYPES:
@@ -486,6 +493,24 @@ class Normalizer:
     # Function
     # ===================================================================
 
+    def _undefined_origin(self, node):
+        scope = node.parent
+        while scope is not None:
+            params = scope.child_by_field_name("parameters")
+            names = [scope.child_by_field_name("parameter")]
+            if params:
+                names.extend(p.child_by_field_name("pattern") for p in params.named_children)
+            if scope.type in ("program", "statement_block"):
+                for child in scope.named_children:
+                    if child.type in ("lexical_declaration", "variable_declaration"):
+                        names.extend(c.child_by_field_name("name") for c in child.named_children)
+                    elif child.type in ("function_declaration", "class_declaration"):
+                        names.append(child.child_by_field_name("name"))
+            if any(n and self._text(n) == "undefined" for n in names):
+                return "local"
+            scope = scope.parent
+        return "builtin"
+
     def _parameters(self, node, pos, add_node, add_edge, file_path, kind):
         group = node.child_by_field_name("parameters")
         single = node.child_by_field_name("parameter")
@@ -502,6 +527,11 @@ class Normalizer:
             })
             self._own_edge(add_edge, scope, target, index)
             self._ast_edge(add_edge, pos, target, AstRole.ARG.value, extra={"index": index})
+            default = param.child_by_field_name("value")
+            if default is not None:
+                value = self._walk_node(default, add_node, add_edge, scope, file_path, index)
+                if value is not None:
+                    self._ast_edge(add_edge, target, value, "default", extra={"index": index})
 
     def _arguments(self, node, pos, add_node, add_edge, ctx_stack, file_path):
         group = self._find_child_by_type(node, "arguments")

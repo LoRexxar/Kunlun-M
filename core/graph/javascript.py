@@ -72,7 +72,7 @@ def parameter_sources(g, parameter, arguments, call=None):
                     if g.vs[e.target]["label"] == "parameter")
     previous = {}
     for index, param in params:
-        arg = arguments[index] if index < len(arguments) else None
+        arg = arguments.get(index) if isinstance(arguments, dict) else (arguments[index] if index < len(arguments) else None)
         defaults = _children(g, param, "default")
         sources = () if arg is None else (arg,)
         mode = "missing" if arg is None else "argument"

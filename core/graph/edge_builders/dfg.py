@@ -1478,7 +1478,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             tail = max(param_map)
             param_map = {**param_map, **{i: param_map[tail] for i in arg_children if i > tail}}
 
-        if self._language == "javascript":
+        if self._language in ("javascript", "typescript"):
             from core.graph.javascript import parameter_sources
 
             supplied = arg_children.copy()
