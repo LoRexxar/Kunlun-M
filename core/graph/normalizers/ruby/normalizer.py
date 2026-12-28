@@ -514,20 +514,17 @@ class Normalizer:
 
         # Parameters
         params_node = self._find_child_by_type(node, "method_parameters")
+        params = []
         param_strs = []
         if params_node:
-            for c in params_node.children:
-                if c.type == "parameter":
-                    pname = ""
-                    for sub in c.children:
-                        if sub.type in ("identifier", "instance_variable"):
-                            pname = self._text(sub)
-                            break
-                    if pname:
-                        param_strs.append(pname)
-                elif c.type == "identifier":
-                    # Simple params: tree-sitter-ruby uses bare identifier
-                    param_strs.append(self._text(c))
+            for param in params_node.named_children:
+                if param.is_extra:
+                    continue
+                key = param if param.type == "identifier" else param.child_by_field_name("name")
+                pname = self._text(key)
+                params.append((param, pname))
+                if pname:
+                    param_strs.append(pname)
 
         # Build fullname (receiver.method)
         receiver = self._find_child_by_type(node, "receiver")
@@ -558,49 +555,26 @@ class Normalizer:
         # Push context
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
-        # Parameters
-        if params_node:
-            param_idx = 0
-            for c in params_node.children:
-                if c.type == "parameter":
-                    p_pos = self._walk_param(c, add_node, file_path)
-                    if p_pos is not None:
-                        add_edge({
-                            "label": EdgeLabel.OWN.value,
-                            "source": pos,
-                            "target": p_pos,
-                            "attrs": {"index": param_idx},
-                        })
-                        # Fix 31b: iterator data flow (see identifier branch)
-                        if receiver_pos is not None:
-                            add_edge({
-                                "label": EdgeLabel.DFG.value,
-                                "source": receiver_pos,
-                                "target": p_pos,
-                                "attrs": {},
-                            })
-                        param_idx += 1
-                elif c.type == "identifier":
-                    # Simple params: tree-sitter-ruby uses bare identifier
-                    pname = self._text(c)
-                    if pname:
-                        p_pos = add_node({
-                            "label": NodeLabel.PARAMETER.value,
-                            "name": pname,
-                            "lineno": self._lineno(c),
-                            "language": self.language,
-                            "attrs": {
-                                "type": IdentifierType.VARIABLE.value,
-                                "file_path": file_path,
-                            },
-                        })
-                        add_edge({
-                            "label": EdgeLabel.OWN.value,
-                            "source": pos,
-                            "target": p_pos,
-                            "attrs": {"index": param_idx},
-                        })
-                        param_idx += 1
+        # 默认表达式属于声明，是否取用由每次调用决定。
+        for index, (param, pname) in enumerate(params):
+            keyword = param.type == "keyword_parameter"
+            default = param.child_by_field_name("value")
+            kind = "keyword" if keyword else "positional"
+            if param.type not in ("identifier", "parameter", "optional_parameter", "keyword_parameter"):
+                kind = "unknown"
+            target = add_node({
+                "label": NodeLabel.PARAMETER.value, "name": pname,
+                "lineno": self._lineno(param), "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value, "file_path": file_path,
+                          "raw_type": param.type, "parameter_kind": kind,
+                          "supply": "optional" if default is not None else "required"},
+            })
+            add_edge({"label": EdgeLabel.OWN.value, "source": pos, "target": target,
+                      "attrs": {"index": index}})
+            if default is not None:
+                value = self._walk_node(default, add_node, add_edge, ctx_stack, file_path, index)
+                if value is not None:
+                    self._ast_edge(add_edge, target, value, "default")
 
         # Body
         body = self._find_child_by_type(node, "body_statement")
@@ -617,7 +591,9 @@ class Normalizer:
                     continue
                 ret = self._walk_node(child, add_node, add_edge, ctx_stack,
                                 file_path, idx)
-                if ret is not None and child.type not in ("return",):
+                if child.type == "return":
+                    last_expr = last_expr_pos = None
+                elif ret is not None:
                     last_expr = child
                     last_expr_pos = ret
 
@@ -1316,16 +1292,23 @@ class Normalizer:
         # Walk arguments
         args = self._find_child_by_type(node, "argument_list", "arguments")
         if args:
-            arg_idx = 0
-            for a in args.children:
-                if a.type in _SKIP_TYPES or a.type in ("(", ")", ",", "|"):
-                    continue
-                a_pos = self._walk_node(a, add_node, add_edge,
-                                         ctx_stack, file_path, arg_idx)
+            actuals = (a for a in args.named_children if not a.is_extra)
+            for arg_idx, arg in enumerate(actuals):
+                attrs = {"arg_index": str(arg_idx), "argument_kind": "positional"}
+                value = arg
+                if arg.type == "pair":
+                    key = arg.child_by_field_name("key")
+                    value = arg.child_by_field_name("value")
+                    if key is not None and key.type == "hash_key_symbol" and value is not None:
+                        attrs.update(argument_kind="keyword", keyword=self._text(key))
+                    else:
+                        attrs.update(argument_kind="unknown")
+                        value = arg
+                elif arg.type in ("splat_argument", "hash_splat_argument", "block_argument"):
+                    attrs.update(argument_kind=arg.type)
+                a_pos = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, arg_idx)
                 if a_pos is not None:
-                    self._ast_edge(add_edge, pos, a_pos, AstRole.ARG.value,
-                                   extra={"arg_index": str(arg_idx)})
-                arg_idx += 1
+                    self._ast_edge(add_edge, pos, a_pos, AstRole.ARG.value, extra=attrs)
 
         # Walk block (do...end / {})
         # Fix 31b: route blocks directly so the iterator receiver flows
@@ -1526,6 +1509,7 @@ class Normalizer:
                 "type": OperatorType.BINARY_OP.value,
                 "text": text,
                 "raw_type": "binary",
+                "operator": self._text(node.child_by_field_name("operator")),
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
@@ -1538,7 +1522,8 @@ class Normalizer:
             child_pos = self._walk_node(child, add_node, add_edge,
                                           ctx_stack, file_path, idx)
             if child_pos is not None:
-                self._ast_edge(add_edge, pos, child_pos, AstRole.OPERAND.value)
+                self._ast_edge(add_edge, pos, child_pos, AstRole.OPERAND.value,
+                               {"index": len(operand_positions)})
                 operand_positions.append(child_pos)
 
         # Fix 31g: Ruby "recv << arg" is the idiomatic in-place append

@@ -49,7 +49,7 @@ def test_trailing_required(tmp_path):
 def test_previous(tmp_path):
     g = build(tmp_path, "def bill(a=2,b=a+3,c=b*4)\n c\nend")
     for name in ("a", "b", "c"):
-        read = g.vs.find(label="identifier", name=name)
+        read, = g.vs.select(label="identifier", name=name)
         assert incoming(g, read.index) == [g.vs.find(label="parameter", name=name).index]
 
 
@@ -89,8 +89,25 @@ def test_exit(tmp_path, tail):
 
 def test_before_write(tmp_path):
     g = build(tmp_path, "def fee(z=7,s=z+5)\n z=4\n s+z\nend\ndef other(z=8)\n z\nend")
-    reads = g.vs.select(label="identifier", name="z")
-    assert len(reads) == 4
-    assert [g.vs[incoming(g, r.index)[0]]["label"] for r in reads] == [
-        "parameter", "const", "identifier", "parameter"]
-    assert incoming(g, reads[0].index) != incoming(g, reads[-1].index)
+    def only(node, role):
+        edge, = g.es.select(_source=node.index, label="ast", role=role)
+        return g.vs[edge.target]
+
+    first, second = g.vs.select(label="parameter", name="z")
+    default = only(g.vs.find(label="parameter", name="s"), "default")
+    prior, = [g.vs[e.target] for e in g.es.select(_source=default.index, label="ast")
+              if g.vs[e.target]["label"] == "identifier"]
+    assert incoming(g, prior.index) == [first.index]
+    write = only(g.vs.find(name="="), "lhs")
+    assert [g.vs[i]["name"] for i in incoming(g, write.index)] == ["4"]
+    later = [r for r in g.vs.select(label="identifier", name="z") if r not in (write, prior)]
+    assert sorted(incoming(g, r.index) for r in later) == sorted([[write.index], [second.index]])
+
+
+def test_local_isolation(tmp_path):
+    g = build(tmp_path, "def first(rate=15)\n rate\nend\ndef second()\n rate=23\n rate\nend")
+    local, = g.es.select(label="ast", role="lhs")
+    assert [g.vs[i]["name"] for i in incoming(g, local.target)] == ["23"]
+    param, = g.vs.select(label="parameter")
+    reads = [v for v in g.vs.select(label="identifier") if v.index != local.target]
+    assert sorted(incoming(g, r.index) for r in reads) == sorted([[local.target], [param.index]])

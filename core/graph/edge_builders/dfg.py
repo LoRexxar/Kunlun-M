@@ -1410,6 +1410,12 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # 尝试解析到真正的函数定义（占位节点无 own 子节点）
         selected_java = (self._language == "java" and self._vraw_type[vid] == "MethodInvocation"
                          and self._vraw_type[func_vid] == "MethodDeclaration")
+        if self._language == "ruby" and self._vraw_type[func_vid] == "method":
+            from core.graph.ruby import call_bindings
+            for slot in call_bindings(self.graph, vid):
+                if slot.value is not None:
+                    self._add_dfg_edge(slot.value, slot.parameter, DfgType.FORWARD_SLICE.value)
+            return
         if self._language == "kotlin" and _vattr(self.graph.vs[vid], "kt_target", ""):
             from core.graph.kotlin import call_bindings
             for _, param, _, value in call_bindings(self.graph, vid):
