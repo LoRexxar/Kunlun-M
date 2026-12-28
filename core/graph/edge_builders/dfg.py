@@ -1154,6 +1154,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # but its value does not become the result.
             if rhs_label == NodeLabel.BRANCH.value:
                 rhs_type = self._vtype[rhs_vid].lower()
+                if self._language == "rust" and self._vraw_type[rhs_vid] == "MatchExpression":
+                    self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
+                    continue
                 if self._language == "kotlin" and self._vraw_type[rhs_vid] in (
                     "IfExpression", "WhenExpression"
                 ):
