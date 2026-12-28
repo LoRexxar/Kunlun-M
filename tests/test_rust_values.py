@@ -81,3 +81,20 @@ def test_selected_value(tmp_path):
     g = graph(tmp_path, "let r=match p {0=>q,_=>p};r")
     decl = source(g, child(g, g.vs.find(label="return"), "value"))
     assert source(g, decl)["raw_type"] == "MatchExpression"
+
+
+def arms_of(g):
+    from core.graph.rust import match_arms
+    match = child(g, g.vs.find(label="return"), "value")
+    return list(match_arms(g, match.index))
+
+
+@pytest.mark.parametrize("choices", ["7|4", "7|4|9", "7|4|9|1|6"])
+def test_or_guard(tmp_path, choices):
+    g = graph(tmp_path, f"match p {{{choices} if q>1=>q,7=>p,_=>0}}")
+    first, second, last = arms_of(g)
+    assert [g.vs[i]["name"] for i in first.patterns] == choices.split("|")
+    assert g.vs[first.guard]["name"] == ">"
+    assert g.vs[first.value]["name"] == "q"
+    assert second.guard is None and g.vs[second.value]["name"] == "p"
+    assert last.default and not last.patterns
