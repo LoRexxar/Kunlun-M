@@ -44,7 +44,11 @@ def _register(pk, project, context, files, derived, graph_protocol):
                           document=json.dumps(doc, ensure_ascii=False, sort_keys=True)))
         if row.manifest_id != doc['manifest_id'] or json.loads(row.document) != doc:
             raise BatchConflict('本次输入清单已冻结')
-        if graph_protocol:
+        if graph_protocol and digest is None and not row.graph_plan and any(
+                item.get('reason') == 'unreadable' for item in doc['files'].values()):
+            # 无法签署输入摘要，只绑定本次执行以收集失败证据，不创建发布计划。
+            context.publication = (task.pk, attempt, row.manifest_id, task.project_id)
+        elif graph_protocol:
             from web.graph_publication import activate
             activate(row, task, context, digest)
         elif row.graph_plan:
@@ -93,6 +97,8 @@ def record_receipt(row, receipt, target, positions=(), *, verify_parts=False):
         current = TaskInputManifest.objects.select_for_update().get(pk=row.pk, execution_attempt=attempt)
         if current.manifest_id != row.manifest_id:
             raise BatchConflict('position.manifest_id')
+        if verify_parts and not current.graph_plan and receipt.get('code') == 1001:
+            raise BatchConflict('成功回执缺发布计划')
         if verify_parts and current.graph_plan and receipt.get('code') == 1001:
             shards = receipt['result']['coverage']['shards']
             required = {part['language'] for part in shards

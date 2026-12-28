@@ -1074,6 +1074,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         except Exception as e:
             logger.warning("[GraphPipeline] Failed to update SQLite index: %s", e)
 
+    # 原件不可读时仅保留本次内存中的逐文件覆盖证据。
+    if coverage_only and input_digest is None:
+        return graph
     # 保存图到 workspace/<scan_id>/
     if (graph.vcount() or structure_errors or manifest is not None) and scan_id:
         try:

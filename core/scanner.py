@@ -1054,7 +1054,7 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         from web.write_batches import BatchConflict
         managed = getattr(context, 'publication', None)
         failed = None
-        coverage_only = bool(managed and not graph_required)
+        coverage_only = bool(managed and (not graph_required or input_digest is None))
         if coverage_only:
             graph_source = 'memory'
         elif no_cache:
