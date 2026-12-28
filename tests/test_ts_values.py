@@ -56,3 +56,38 @@ def test_prior(tmp_path):
     g = build(tmp_path, "function pick(a=5,b=a){return b} pick();pick(11);pick(1,0)")
     assert [[g.vs[b.sources[0]]["name"] for b in call_bindings(g, c.index)]
             for c in g.vs.select(type="call")] == [["5", "5"], ["11", "11"], ["1", "0"]]
+
+
+@pytest.mark.parametrize("expr,delta,old", [("a++", 1, True), ("--a", -1, False),
+                                            ("a--", -1, True), ("++a", 1, False)])
+def test_update(tmp_path, expr, delta, old):
+    g = build(tmp_path, f"function pick(a:number){{return [{expr},a]}} pick(9)")
+    action, = g.vs.select(raw_type="update_expression")
+    from core.graph.typescript import update_parts
+    u = update_parts(g, action.index)
+    assert u.delta == delta and u.result == (u.operand if old else u.write)
+    assert len(g.es.select(label="dfg", _source=u.operand, _target=u.write)) == 1
+    assert len(g.es.select(label="dfg", _source=u.result, _target=action.index)) == 1
+    array, = g.vs.select(type="array")
+    first, last = g.es.select(_source=array.index, label="ast", role="item")
+    assert first.target == action.index
+    assert [e.source for e in g.es.select(label="dfg", _target=last.target)] == [u.write]
+
+
+@pytest.mark.parametrize("expr,count", [("a++,++a,a", 2), ("a.pages--,a.pages", 1),
+                                         ("a[i++]++,a[0],a[1],i", 2)])
+def test_after(tmp_path, expr, count):
+    g = build(tmp_path, f"function pick(a:any){{let i=0;return [{expr}]}}")
+    assert len(g.vs.select(raw_type="update_expression")) == count
+    from core.graph.typescript import update_parts
+    writes = [update_parts(g, n.index).write for n in g.vs.select(raw_type="update_expression")]
+    items = [e.target for e in g.es.select(label="ast", role="item")]
+    assert len(items) == len(expr.split(","))
+    assert g.es.select(label="dfg", _source_in=writes, _target=items[1])
+    if count == 2:
+        assert g.es.select(label="dfg", _source_in=writes, _target=items[-1])
+
+
+def test_jsx(tmp_path):
+    g = build(tmp_path, "const view=<span>{3}</span>", ".tsx")
+    assert len(g.vs.select(name="3")) == 1
