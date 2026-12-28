@@ -51,3 +51,47 @@ def test_alias(tmp_path):
 def test_plain(tmp_path):
     g = build(tmp_path, "int page(int n){return (n);}")
     assert not list(g.vs.select(raw_type="CastExpression"))
+
+
+@pytest.mark.parametrize("head,expected", [
+    ("#define SIZE 4", ["4"]),
+    ("#define SIZE (4 + 3)", ["(4 + 3)"]),
+    ("#if 0\n#define SIZE 4\n#else\n#define SIZE 8\n#endif", ["8"]),
+    ("#if defined(LARGE)\n#define SIZE 4\n#else\n#define SIZE 8\n#endif", ["4", "8"]),
+    ("#define SIZE COUNT\n#define COUNT 5", ["COUNT"]),
+])
+def test_macro(tmp_path, head, expected):
+    g = build(tmp_path, head + "\nint pages(void){return SIZE;}")
+    ref, = g.vs.select(raw_type="MacroReference")
+    from core.graph.c import macro_sources
+    mode, entries = macro_sources(g, ref.index)
+    assert sorted(g.vs[value]["name"] for _, value in entries) == expected
+    assert mode == ("certain" if len(expected) == 1 else "possible")
+    assert inputs(g, ref.index) == ([entries[0][1]] if mode == "certain" else [])
+
+
+@pytest.mark.parametrize("head", ["#define N 3\n#undef N", "#define N(x) (x)", ""])
+def test_parameter(tmp_path, head):
+    g = build(tmp_path, head + "\nint page(int N){return N;}")
+    read, = g.vs.select(raw_type="identifier", name="N")
+    param, = inputs(g, read.index)
+    assert g.vs[param]["label"] == "parameter"
+
+
+@pytest.mark.parametrize("order", [(11, 41), (41, 11)])
+def test_units(tmp_path, order):
+    g = build(tmp_path, *(f"#define SIZE {n}\nint page{i}(void){{return SIZE;}}"
+                          for i, n in enumerate(order)))
+    refs = g.vs.select(raw_type="MacroReference")
+    assert len(refs) == 2
+    for ref in refs:
+        value, = inputs(g, ref.index)
+        assert g.vs[value]["file_path"] == ref["file_path"]
+        assert ref["file_path"].endswith(f"shelf{order.index(int(g.vs[value]['name']))}.c")
+
+
+def test_redefine(tmp_path):
+    g = build(tmp_path, "#define N 3\nint a(void){return N;}\n#undef N\n"
+              "#define N 7\nint b(void){return N;}")
+    refs = g.vs.select(raw_type="MacroReference")
+    assert [[g.vs[i]["name"] for i in inputs(g, r.index)] for r in refs] == [["3"], ["7"]]
