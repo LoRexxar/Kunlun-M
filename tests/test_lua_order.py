@@ -20,3 +20,19 @@ def test_field_order(tmp_path, code, want):
     for e in g.es.select(label="ast", role="lhs"):
         if g.vs[e.target]["raw_type"] in ("dot_index_expression", "bracket_index_expression"):
             assert len(incoming(g, e.target)) == 1
+
+
+@pytest.mark.parametrize("suffix,want", [
+    ("size=17 save() return saved", [17]),
+    ("save() size=17 return saved", [6]),
+    ("local size=17 save() return saved", [6]),
+    ("size=17 do local size=29 save() end return saved", [17]),
+    ("size=17 return saved", [2]),
+    ("save() local a=saved size=17 save() local b=saved size=31 save() return a,b,saved",
+     [6, 17, 31]),
+    ("function change() size=42 end change() save() return saved", [42]),
+    ("function change() size=44 end save(change()) return saved", [44]),
+])
+def test_capture(tmp_path, suffix, want):
+    g = build(tmp_path, "local size=6 local saved=2 local function save() saved=size end " + suffix)
+    assert [origins(g, i) for i in returned(g)] == [[str(x)] for x in want]
