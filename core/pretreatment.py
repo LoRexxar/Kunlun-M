@@ -38,6 +38,13 @@ from collections.abc import Hashable
 could_ast_pase_lans = ["php", "chromeext", "javascript", "html", "java", "python", "go", "c", "typescript",
                        "rust", "ruby", "csharp", "kotlin", "lua", "cpp"]
 
+# HTML 经典脚本的 MIME 类型。模块仍交给解析器，不能把语法失败当成数据块。
+_SCRIPT_TYPES = {
+    '', 'module', 'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
+    'application/x-javascript', 'text/ecmascript', 'text/javascript', 'text/jscript', 'text/livescript',
+    'text/x-ecmascript', 'text/x-javascript', *(f'text/javascript1.{i}' for i in range(6)),
+}
+
 # 语言别名映射：用户输入的缩写 → 内部标准名称
 _LANGUAGE_ALIASES = {
     "js": "javascript",
@@ -256,6 +263,9 @@ class Pretreatment(object):
         for row in code.splitlines(True):
             offsets.append(offsets[-1] + len(row))
         for i, tag in enumerate(soup.find_all('script')):
+            script_type = tag.get('type', '').partition(';')[0].strip().lower()
+            if script_type not in _SCRIPT_TYPES:
+                continue
             if tag.has_attr('src'):
                 uri = urlsplit(tag['src'])
                 if uri.scheme or uri.netloc or not uri.path:
@@ -264,7 +274,7 @@ class Pretreatment(object):
                 base = context.logical_root if path.startswith('/') else os.path.dirname(origin)
                 path = self.get_path(os.path.join(base, path.lstrip('/')))
                 # 同一实体只解析一次，每个页面的每次引用都单独登记。
-                units.append(dict(kind='external', index=i, path=path))
+                units.append(dict(kind='external', index=i, path=path, type=script_type))
                 if path not in self._scripts_seen:
                     self._scripts_seen.add(path)
                     scripts.append(path)
@@ -284,6 +294,8 @@ class Pretreatment(object):
                 else:
                     line = None
             emit('script', i, text, line)
+            if text.strip():
+                units[-1]['type'] = script_type
             if origin.lower().endswith('.vue'):
                 props = _vue_props_from_script(text)
                 if props:
