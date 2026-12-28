@@ -32,3 +32,38 @@ def test_visible_table(tmp_path, code, want):
 def test_grouped_value(tmp_path, code, want):
     g = build(tmp_path, code)
     assert [origins(g, i) for i in returned(g)] == [[str(n)] for n in want]
+
+
+@pytest.mark.parametrize("body", [
+    "last=t.a", 'last=t["a"]', "local b=(t) local c=((b).a) last=c",
+])
+def test_call_read_identity(tmp_path, body):
+    g = build(tmp_path, f"local t={{a=19}} local function save() {body} end "
+              "save() local first=last t.a=19 save() local second=last "
+              "t={a=33} save() return first,second,last")
+    constants = [v.index for v in g.vs if v["label"] == "const" and v["type"] == "number"]
+    assert len(constants) == 3
+    reads = returned(g)
+    assert len(reads) == 3
+    for read, expected in zip(reads, constants):
+        seen, todo = set(), [read]
+        while todo:
+            i = todo.pop()
+            if i not in seen:
+                seen.add(i)
+                todo.extend(incoming(g, i))
+        assert seen.intersection(constants) == {expected}
+
+
+def test_alias_and_new_field(tmp_path):
+    g = build(tmp_path, "local book={} local count=12 local function publish() "
+              "local copy=((book)) copy.pages=count saved=((copy).pages) end "
+              "publish() local first=saved count=45 publish() return first,saved,book.pages")
+    assert [origins(g, i) for i in returned(g)] == [["12"], ["45"], ["45"]]
+
+
+def test_single_result_call(tmp_path):
+    g = build(tmp_path, "function pair() return 4,8 end return (pair())")
+    call, = g.vs.select(type="call")
+    assert call["single_result"]
+    assert origins(g, call.index) == ["4"]
