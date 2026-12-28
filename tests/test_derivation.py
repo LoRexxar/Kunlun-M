@@ -242,3 +242,29 @@ def test_A05_quality(tmp_path,language,ext,valid):
         if fact['reason']=='recovered':
             assert fact['diagnostics'][0]['range']
     assert gp.graph_build_issue(graph)=='parse_incomplete'
+
+
+def test_A04_distinct_calls(tmp_path):
+    from core.graph import graph_pipeline as gp
+    from concurrent.futures import ThreadPoolExecutor
+    for i, name in enumerate(('Page.vue', 'Title.html')):
+        (tmp_path/name).write_text('<script>function find(){return %d;}find();</script>' % (6+i))
+
+    def check(_):
+        files = Directory(str(tmp_path)).collect_files()[0]
+        pre = Pretreatment()
+        pre.init_pre(str(tmp_path), files)
+        pre.pre_ast_all(['javascript'])
+        graph = gp.build_ast_graph(files=files, language=['javascript'], target_directory=str(tmp_path),
+                                   parse_context=pre.parse_context)
+        relations = []
+        for edge in graph.es:
+            a, b = edge.source_vertex, edge.target_vertex
+            if edge['label'] in ('use', 'dfg'):
+                assert a['file_path'] == b['file_path']
+                relations.append((edge['label'], a['name'], b['name']))
+        assert sorted(relations) == [('dfg','6','find'), ('dfg','7','find'), ('use','find','find'), ('use','find','find')]
+        pre.close()
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(check, range(2)))
