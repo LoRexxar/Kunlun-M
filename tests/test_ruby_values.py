@@ -219,3 +219,28 @@ def test_statement_group(tmp_path, body, explicit):
     lhs, = g.es.select(label="ast", role="lhs")
     assert incoming(g, value.target) == [lhs.target]
     assert incoming(g, calls(g)[0]) == [value.target]
+
+
+@pytest.mark.parametrize("setup", ["", "tax=0\n "])
+def test_method_keyword(tmp_path, setup):
+    g = build(tmp_path, f"def run()\n {setup}bill(tax:)\nend\n"
+              "def tax(level=27)\n level\nend\ndef bill(tax: 2)\n tax\nend")
+    from core.graph.ruby import call_bindings
+    outer, = g.vs.select(raw_type="call", name="bill")
+    arg, = g.es.select(_source=outer.index, label="ast", role="arg")
+    slot, = call_bindings(g, outer.index)
+    assert (arg["keyword"], slot.mode, slot.value) == ("tax", "argument", arg.target)
+    assert incoming(g, slot.parameter) == [arg.target]
+    if setup:
+        assert calls(g) == [outer.index]
+        lhs, = g.es.select(label="ast", role="lhs")
+        assert incoming(g, arg.target) == [lhs.target]
+    else:
+        inner, = g.vs.select(raw_type="call", name="tax")
+        assert slot.value == inner.index
+        use, = g.es.select(label="use", _source=inner.index)
+        assert g.vs[use.target]["name"] == "tax"
+        default, = call_bindings(g, inner.index)
+        assert default.mode == "default" and g.vs[default.value]["name"] == "27"
+        read, = g.vs.select(label="identifier", name="level")
+        assert incoming(g, inner.index) == [read.index]
