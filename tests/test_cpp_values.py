@@ -188,3 +188,15 @@ def test_capture_reads_only(tmp_path, body, expected):
             assert g.vs[edge.source]["cpp_binding"] == "declaration"
             assert incoming(g, edge.source) == [edge.target]
     assert [mode for mode, _ in captures(g, closure.index)] == expected
+
+
+@pytest.mark.parametrize("body,local", [
+    ("auto find=[](){return 2;};return find();", True),
+    ("auto find=[](){return 2;};return ::find();", False),
+    ("{auto find=[](){return 2;};}return find();", False),
+])
+def test_callable_name_source(tmp_path, body, local):
+    g = build(tmp_path, "int find(int a=8){return a;} int f(){" + body + "}")
+    obj, = g.vs.select(cpp_binding="declaration", name="find")
+    ref, = [v for v in g.vs.select(label="identifier", name="find") if v.index != obj.index]
+    assert incoming(g, ref.index) == ([obj.index] if local else [])
