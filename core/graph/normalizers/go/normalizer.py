@@ -126,6 +126,9 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.structs = {}
+        _add_node.literals = {}
+        _add_node.projections = []
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
@@ -142,6 +145,7 @@ class Normalizer:
                     self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                    file_path, idx)
 
+        self._link_fields(nodes, _add_node, _add_edge)
         assert nodes[0] is file_node
         # 补齐所有节点缺失的 file_path
         for n in nodes[1:]:
@@ -382,7 +386,7 @@ class Normalizer:
 
         # ---- Composite literal (MyStruct{...}) -----------------------
         if ntype == "composite_literal":
-            return self._walk_children(node, add_node, add_edge, ctx_stack,
+            return self._walk_composite(node, add_node, add_edge, ctx_stack,
                                         file_path, depth)
 
         # ---- Func literal (anonymous function) -----------------------
@@ -545,7 +549,12 @@ class Normalizer:
 
     def _walk_type_decl(self, node, add_node, add_edge,
                          ctx_stack, file_path, depth) -> int:
-        spec = self._find_child_by_type(node, "type_spec")
+        specs = self._find_children_by_type(node, "type_spec")
+        if len(specs) > 1:
+            for index, spec in enumerate(specs):
+                last = self._walk_type_decl(spec, add_node, add_edge, ctx_stack, file_path, depth + index)
+            return last
+        spec = node if node.type == "type_spec" else next(iter(specs), None)
         if spec is None:
             return self._walk_children(node, add_node, add_edge, ctx_stack,
                                         file_path, depth)
@@ -585,10 +594,14 @@ class Normalizer:
                                                    "field_declaration_list")
             fields = (self._find_children_by_type(field_list,
                         "field_declaration") if field_list else [])
-            for f_idx, field in enumerate(fields):
-                fname = self._find_child_by_type(field, "field_identifier")
-                ftype = self._find_child_by_type(field, "type_identifier")
-                if fname is not None:
+            declared = {}
+            # 嵌入字段也占位置，未解析其提升规则时不提供精确投影。
+            if all(field.children_by_field_name("name") for field in fields):
+                add_node.structs.setdefault(name, []).append((pos, declared))
+            for field in fields:
+                ftype = field.child_by_field_name("type")
+                for fname in field.children_by_field_name("name"):
+                    f_idx = len(declared)
                     field_pos = add_node({
                         "label": NodeLabel.IDENTIFIER.value,
                         "name": self._text(fname),
@@ -600,6 +613,7 @@ class Normalizer:
                             "raw_type": "FieldDeclaration",
                         },
                     })
+                    declared[self._text(fname)] = field_pos
                     add_edge({
                         "label": EdgeLabel.OWN.value,
                         "source": pos,
@@ -1746,6 +1760,82 @@ class Normalizer:
     # Selector expression (a.b)
     # ===================================================================
 
+    def _walk_composite(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        kind = node.child_by_field_name("type")
+        body = node.child_by_field_name("body")
+        if kind is None or kind.type != "type_identifier" or body is None:
+            return self._walk_children(node, add_node, add_edge, ctx_stack, file_path, depth)
+        name = self._text(kind)
+        pos = add_node({
+            "label": NodeLabel.OPERATOR.value, "name": name,
+            "lineno": self._lineno(node), "language": self.language,
+            "attrs": {"type": "composite", "go_type": name, "raw_type": node.type},
+        })
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+        entries = []
+        for item in body.named_children:
+            if item.type == "comment":
+                continue
+            key = item.child_by_field_name("key")
+            value = item.child_by_field_name("value") if key else item
+            entry = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "field",
+                "lineno": self._lineno(item), "language": self.language,
+                "attrs": {"type": "initializer", "raw_type": item.type},
+            })
+            self._ast_edge(add_edge, pos, entry, "item", {"index": len(entries)})
+            if key:
+                key_pos = add_node({
+                    "label": NodeLabel.IDENTIFIER.value, "name": self._text(key),
+                    "lineno": self._lineno(key), "language": self.language,
+                    "attrs": {"type": IdentifierType.PROPERTY.value, "raw_type": "FieldIdentifier"},
+                })
+                self._ast_edge(add_edge, entry, key_pos, "key")
+            source = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, len(entries))
+            if source is not None:
+                self._ast_edge(add_edge, entry, source, "value")
+            entries.append((entry, self._text(key), source))
+        add_node.literals[pos] = (name, entries)
+        return pos
+
+    def _link_fields(self, nodes, add_node, add_edge):
+        # 等声明齐备后按对象分别建表。嵌套读取按接收者先于外层的顺序登记。
+        objects = {}
+        for obj, (name, entries) in add_node.literals.items():
+            types = add_node.structs.get(name, [])
+            if len(types) != 1:
+                continue
+            cls, fields = types[0]
+            self._ast_edge(add_edge, obj, cls, "struct_type")
+            values = {}
+            ordered = list(fields.values())
+            for index, (entry, key, value) in enumerate(entries):
+                field = fields.get(key) if key else (ordered[index] if index < len(ordered) else None)
+                if field is None or field in values or value is None:
+                    break
+                self._ast_edge(add_edge, entry, field, "field_decl")
+                values[field] = value
+            else:
+                objects[obj] = (fields, values)
+        for pos, receiver, key in add_node.projections:
+            if receiver not in objects:
+                continue
+            fields, values = objects[receiver]
+            field = fields.get(key)
+            if field is None:
+                continue
+            source = values.get(field)
+            if source is None and nodes[field]["attrs"]["go_type"] == "int":
+                source = self._emit_const(add_node, "0", nodes[pos]["lineno"], ConstType.NUMBER)
+                nodes[source]["attrs"]["raw_type"] = "zero_value"
+                values[field] = source
+            if source is not None:
+                self._ast_edge(add_edge, pos, field, "field_decl")
+                add_edge({"label": "dfg", "source": source, "target": pos,
+                          "attrs": {"type": "forward_slice"}})
+                if source in objects:
+                    objects[pos] = objects[source]
+
     def _walk_selector(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -1759,10 +1849,16 @@ class Normalizer:
             chained_call = self._find_child_by_type(
                 node, "call_expression", "selector_expression")
 
+        base = node.child_by_field_name("operand")
+        while base is not None and base.type == "selector_expression":
+            base = base.child_by_field_name("operand")
+        projection = base is not None and base.type == "composite_literal"
+        if projection:
+            chained_call = node.child_by_field_name("operand")
         obj_text = ""
         if obj is not None:
             obj_text = self._text(obj)
-        elif chained_call is not None:
+        elif chained_call is not None and not projection:
             obj_text = self._text(chained_call).split("(")[0]
         field_text = self._text(field) if field else ""
         full_name = f"{obj_text}.{field_text}" if obj_text and field_text else field_text
@@ -1773,7 +1869,7 @@ class Normalizer:
             "lineno": lineno,
             "language": self.language,
             "attrs": {
-                "type": OperatorType.METHOD_CALL.value,
+                "type": "field_read" if projection else OperatorType.METHOD_CALL.value,
                 "raw_type": "SelectorExpression",
             },
         })
@@ -1794,6 +1890,8 @@ class Normalizer:
             callee_pos = self._walk_node(
                 chained_call, add_node, add_edge, ctx_stack, file_path, 0)
             if callee_pos is not None:
+                if projection:
+                    add_node.projections.append((pos, callee_pos, field_text))
                 add_edge({
                     "label": EdgeLabel.AST.value,
                     "source": pos,
