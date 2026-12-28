@@ -908,11 +908,11 @@ class Normalizer:
             if self._is_skip(child):
                 continue
             outer_writes, add_node.writes = add_node.writes, {}
-        ctx_stack.append((pos, NodeLabel.FUNCTION.value))
+            ctx_stack.append((pos, NodeLabel.FUNCTION.value))
             self._walk_node(child, add_node, add_edge, ctx_stack,
                             file_path, 0)
             add_node.writes = outer_writes
-        ctx_stack.pop()
+            ctx_stack.pop()
             break  # Only walk first non-skip child as body
 
         return pos
