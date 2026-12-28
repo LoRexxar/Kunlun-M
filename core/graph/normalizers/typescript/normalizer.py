@@ -486,6 +486,35 @@ class Normalizer:
     # Function
     # ===================================================================
 
+    def _parameters(self, node, pos, add_node, add_edge, file_path, kind):
+        group = node.child_by_field_name("parameters")
+        single = node.child_by_field_name("parameter")
+        params = group.named_children if group else [single] if single else []
+        scope = [(pos, NodeLabel.FUNCTION.value)]
+        for index, param in enumerate(p for p in params if p.type != "comment"):
+            name = param if param == single else param.child_by_field_name("pattern")
+            if name is None or name.type != "identifier":
+                continue
+            target = add_node({
+                "label": NodeLabel.PARAMETER.value, "name": self._text(name),
+                "lineno": self._lineno(param), "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value, "raw_type": kind},
+            })
+            self._own_edge(add_edge, scope, target, index)
+            self._ast_edge(add_edge, pos, target, AstRole.ARG.value, extra={"index": index})
+
+    def _arguments(self, node, pos, add_node, add_edge, ctx_stack, file_path):
+        group = self._find_child_by_type(node, "arguments")
+        if group is None:
+            return
+        uncertain = False
+        for index, arg in enumerate(a for a in group.named_children if a.type != "comment"):
+            uncertain |= arg.type == "spread_element"
+            value = self._walk_node(arg, add_node, add_edge, ctx_stack, file_path, 0)
+            if value is not None:
+                role = "spread_tail" if uncertain else AstRole.ARG.value
+                self._ast_edge(add_edge, pos, value, role, extra={"index": index, "arg_index": index})
+
     def _walk_function(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -508,31 +537,7 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk parameters
-        param_list = self._find_child_by_type(node, "formal_parameters")
-        if param_list:
-            for idx, child in enumerate(param_list.children):
-                if child.type in ("required_parameter", "optional_parameter",
-                                  "rest_parameter", "parameter"):
-                    pname = ""
-                    for c in child.children:
-                        if c.type == "identifier":
-                            pname = self._text(c)
-                            break
-                    if pname:
-                        p_pos = add_node({
-                            "label": NodeLabel.PARAMETER.value,
-                            "name": pname,
-                            "lineno": self._lineno(child),
-                            "language": self.language,
-                            "attrs": {
-                                "type": IdentifierType.VARIABLE.value,
-                                "raw_type": "parameter",
-                            },
-                        })
-                        self._own_edge(add_edge, [(pos, NodeLabel.FUNCTION.value)], p_pos, idx)
-                        self._ast_edge(add_edge, pos, p_pos, AstRole.ARG.value,
-                                       extra={"index": idx})
+        self._parameters(node, pos, add_node, add_edge, file_path, "parameter")
 
         # Walk function body
         body = self._find_child_by_type(node, "statement_block")
@@ -569,46 +574,7 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk parameters
-        for child in node.children:
-            if child.type in ("identifier", "formal_parameters"):
-                if child.type == "identifier":
-                    p_pos = add_node({
-                        "label": NodeLabel.PARAMETER.value,
-                        "name": self._text(child),
-                        "lineno": self._lineno(child),
-                        "language": self.language,
-                        "attrs": {
-                            "type": IdentifierType.VARIABLE.value,
-                            "raw_type": "arrow_param",
-                        },
-                    })
-                    self._own_edge(add_edge, [(pos, NodeLabel.FUNCTION.value)], p_pos, 0)
-                    self._ast_edge(add_edge, pos, p_pos, AstRole.ARG.value,
-                                   extra={"index": 0})
-                elif child.type == "formal_parameters":
-                    for idx, pchild in enumerate(child.children):
-                        if pchild.type in ("required_parameter", "optional_parameter",
-                                           "rest_parameter", "parameter"):
-                            pname = ""
-                            for c in pchild.children:
-                                if c.type == "identifier":
-                                    pname = self._text(c)
-                                    break
-                            if pname:
-                                p_pos = add_node({
-                                    "label": NodeLabel.PARAMETER.value,
-                                    "name": pname,
-                                    "lineno": self._lineno(pchild),
-                                    "language": self.language,
-                                    "attrs": {
-                                        "type": IdentifierType.VARIABLE.value,
-                                        "raw_type": "arrow_param",
-                                    },
-                                })
-                                self._own_edge(add_edge, [(pos, NodeLabel.FUNCTION.value)], p_pos, idx)
-                                self._ast_edge(add_edge, pos, p_pos, AstRole.ARG.value,
-                                               extra={"index": idx})
+        self._parameters(node, pos, add_node, add_edge, file_path, "arrow_param")
 
         # Walk body (either statement_block or single expression)
         for child in node.children:
@@ -1537,17 +1503,7 @@ class Normalizer:
             if callee_pos is not None:
                 self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
-        # Walk arguments
-        arg_list = self._find_child_by_type(node, "arguments")
-        if arg_list:
-            for idx, arg in enumerate(arg_list.children):
-                if arg.type in ("(", ")", ","):
-                    continue
-                arg_pos = self._walk_node(arg, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
-                if arg_pos is not None:
-                    self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"index": idx})
+        self._arguments(node, pos, add_node, add_edge, ctx_stack, file_path)
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
@@ -1593,17 +1549,7 @@ class Normalizer:
             if obj_pos is not None:
                 self._ast_edge(add_edge, pos, obj_pos, AstRole.OPERAND.value)
 
-        # Walk arguments
-        arg_list = self._find_child_by_type(node, "arguments")
-        if arg_list:
-            for idx, arg in enumerate(arg_list.children):
-                if arg.type in ("(", ")", ","):
-                    continue
-                arg_pos = self._walk_node(arg, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
-                if arg_pos is not None:
-                    self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"index": idx})
+        self._arguments(node, pos, add_node, add_edge, ctx_stack, file_path)
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
@@ -1636,17 +1582,7 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk arguments
-        arg_list = self._find_child_by_type(node, "arguments")
-        if arg_list:
-            for idx, arg in enumerate(arg_list.children):
-                if arg.type in ("(", ")", ","):
-                    continue
-                arg_pos = self._walk_node(arg, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
-                if arg_pos is not None:
-                    self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"index": idx})
+        self._arguments(node, pos, add_node, add_edge, ctx_stack, file_path)
 
         return pos
 

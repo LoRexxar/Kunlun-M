@@ -22,8 +22,8 @@ def test_positions(tmp_path, callee):
     assert [(int(e["arg_index"]), g.vs[e.target]["name"]) for e in g.es.select(label="ast", role="arg")
             if g.vs[e.target]["label"] == "const"] == [(0, "9"), (1, "3")]
     if callee == "pick":
-        assert [(g.vs[e.source]["name"], g.vs[e.target]["name"]) for e in g.es.select(label="dfg")
-                if g.vs[e.target]["label"] == "parameter"] == [("9", "a"), ("3", "b")]
+        assert sorted((g.vs[e.source]["name"], g.vs[e.target]["name"]) for e in g.es.select(label="dfg")
+                if g.vs[e.target]["label"] == "parameter") == [("3", "b"), ("9", "a")]
 
 
 @pytest.mark.parametrize("params", ["a", "(a:number,/*x*/b:number)"])
