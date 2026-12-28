@@ -1300,6 +1300,18 @@ class Normalizer:
                 state[slot] = tuple(dict.fromkeys(w for path in exits for w in path[slot]))
             return True
 
+        def write(target, scopes, state, declare):
+            if target.type != "identifier":
+                return
+            name = self._text(target)
+            if name == "_":
+                bindings[target] = ("discard", ())
+                return
+            slot = scopes[-1].setdefault(name, target) if declare else lookup(scopes, name)
+            if slot is not None:
+                bindings[target] = ("declare" if slot == target else "write", ())
+                state[slot] = (target,)
+
         def visit(node, scopes, state):
             if node is None or node.type in ("func_literal", "function_declaration", "method_declaration"):
                 return True
@@ -1308,7 +1320,8 @@ class Normalizer:
             if kind == "identifier":
                 slot = lookup(scopes, self._text(node))
                 if slot is not None:
-                    bindings[node] = ("read", state[slot])
+                    previous = bindings.get(node, ("read", ()))[1]
+                    bindings[node] = ("read", tuple(dict.fromkeys(previous + state[slot])))
                 return True
             if kind == "block":
                 local = [*scopes, {}]
@@ -1336,23 +1349,39 @@ class Normalizer:
                 local = [*scopes, {}]
                 body = field("body")
                 header = self._loop_header(node)
-                for role in ("initializer", "condition", "range"):
-                    visit(header.get(role), local, state)
-                # 不假定执行次数。保留零次、体内退出及经过后置语句的可能来源。
-                path = state.copy()
-                exits = [state.copy()]
-                breaks.append(exits)
-                back = []
-                continues.append(back)
-                if visit(body, local, path):
-                    back.append(path)
-                continues.pop()
-                breaks.pop()
-                if back:
-                    path = state.copy()
-                    merge(path, back)
-                    visit(header.get("update"), local, path)
-                    exits.append(path)
+                head = state.copy()
+                visit(header.get("initializer"), local, head)
+                traversal = header.get("range")
+                if traversal is not None:
+                    visit(traversal.child_by_field_name("right"), local, head)
+                # 只在循环头累加已知写点。每轮在独立副本中执行覆盖，
+                # 语法节点有限，稳定后本轮出口已包含所有可达路径。
+                while True:
+                    visit(header.get("condition"), local, head)
+                    exits = [head] if "condition" in header or traversal is not None else []
+                    path = head.copy()
+                    if traversal is not None:
+                        left = traversal.child_by_field_name("left")
+                        declare = any(c.type == ":=" for c in traversal.children)
+                        if left is not None:
+                            for target in left.named_children:
+                                write(target, local, path, declare)
+                    back = []
+                    breaks.append(exits)
+                    continues.append(back)
+                    if visit(body, local, path):
+                        back.append(path)
+                    continues.pop()
+                    breaks.pop()
+                    if not back:
+                        break
+                    post = head.copy()
+                    merge(post, back)
+                    visit(header.get("update"), local, post)
+                    previous = head.copy()
+                    merge(head, (previous, post))
+                    if head == previous:
+                        break
                 return merge(state, exits)
             if kind in ("expression_switch_statement", "type_switch_statement", "select_statement"):
                 local = [*scopes, {}]
@@ -1391,20 +1420,7 @@ class Normalizer:
                         visit(target, scopes, state)
                 visit(right, scopes, state)
                 for target in targets:
-                    if target.type != "identifier":
-                        continue
-                    name = self._text(target)
-                    if name == "_":
-                        bindings[target] = ("discard", ())
-                        continue
-                    if kind == "assignment_statement":
-                        slot = lookup(scopes, name)
-                        if slot is None:
-                            continue
-                    else:
-                        slot = scopes[-1].setdefault(name, target)
-                    bindings[target] = ("declare" if slot == target else "write", ())
-                    state[slot] = (target,)
+                    write(target, scopes, state, kind != "assignment_statement")
                 return True
             for child in node.named_children:
                 if not visit(child, scopes, state):
