@@ -46,7 +46,6 @@ _SKIP_TYPES = frozenset({
     "if", "then", "else", "elseif", "end",
     "for", "in", "while", "do", "repeat", "until",
     "local", "function", "return", "break", "goto",
-    "true", "false", "nil",
     ".", ":", "::",
 })
 
@@ -1463,7 +1462,7 @@ class Normalizer:
     def _walk_table(self, node, add_node, add_edge, ctx_stack, file_path, depth):
         table = add_node({"label": "operator", "name": "{}", "language": self.language,
                           "lineno": self._lineno(node),
-                          "attrs": {"type": "new", "raw_type": node.type}})
+                          "attrs": {"type": "table", "raw_type": node.type}})
         for index, field in enumerate(self._find_children_by_type(node, "field")):
             key = field.child_by_field_name("name")
             value = field.child_by_field_name("value")
