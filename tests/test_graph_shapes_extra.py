@@ -2647,3 +2647,32 @@ def test_R58Local(tmp_path, kind, py, java, test, want):
     body = (py+'\nif '+test+':x=22\nelse:x=33' if kind=='python'
             else java+'if('+test+')X=22;else X=33;')
     assert _loop_writes(tmp_path, kind, body) == [want]
+
+
+@pytest.mark.parametrize('kind', ['python','local','field','explicit'])
+@pytest.mark.parametrize('py,java,want', [
+    ('if c:n=3\nelse:n=3','int n;if(c)n=3;else n=3;', [22]),
+    ('if c:n=3\nelse:n=4','int n;if(c)n=3;else n=4;', [22]),
+    ('if c:n=0\nelse:n=3','int n;if(c)n=0;else n=3;', [22,33]),
+    ('n=3\nn=c','int n=3;n=c?0:4;', [22,33]),
+    ('n=2\nif d:n=c','int n=2;if(d)n=Boolean.compare(c,false);', [22,33]),
+    ('n=3 if c else 0\nn=4','int n=c?3:0;n=4;', [22]),
+])
+def test_R58Merge(tmp_path, kind, py, java, want):
+    body = (py+'\nif n>0:x=22\nelse:x=33' if kind=='python'
+            else java+'if(n>0)X=22;else X=33;')
+    assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind,body,want', [
+    ('explicit','int n=3;out:{int x=0;if(n<0)break out;X=33;}', [33]),
+    ('local','{int n=3;X=n>0?22:33;}int n=0;if(n==0)X=44;', [44]),
+    ('local','if(c)X=22;else X=22;', [22,22]),
+    ('python','if c:x=22\nelse:x=22', [22,22]),
+    ('python','n=0\nif n:x=22', [11]),
+    ('python','n=1\nif n is True:x=22', [11]),
+    ('python','n=1\nif n==True:x=22', [22]),
+    ('python','n=c\nif n:\n    if n:x=22\n    else:x=33', [11,22,33]),
+])
+def test_R58Merge_limits(tmp_path, kind, body, want):
+    assert _loop_writes(tmp_path, kind, body) == want
