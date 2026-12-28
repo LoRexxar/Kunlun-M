@@ -356,7 +356,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if self._vtype[vid] not in _CALL_TYPES:
                 continue
             # 无参 Java 调用也可以是外层调用的接收表达式，须先解析其声明返回类型。
-            if (vid in callee_targets and vid not in callee_with_args
+            # 链中的调用即使没有实参也要绑定。调用结果再次被调用时，不能沿用
+            # 前一次的声明；返回函数的身份需要另外的证据。
+            chain_call = language == "javascript" and _vattr(v, "chain_call", "") in (True, "True")
+            if chain_call and any(role == "callee" and self._vraw_type[target] == "CallExpression"
+                                  for target, role in self._ast_src_from.get(vid, ())):
+                continue
+            if (vid in callee_targets and vid not in callee_with_args and not chain_call
                     and not (language == "java" and self._vraw_type[vid] == "MethodInvocation")):
                 continue
 
