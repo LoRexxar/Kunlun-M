@@ -1,0 +1,55 @@
+"""合成页面的发现、派生、准入与图范围。"""
+import os
+from pathlib import Path
+
+import django
+import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
+
+from core.detection import Detection
+from core.graph import graph_pipeline as gp
+from core.pretreatment import Pretreatment
+from utils.file import Directory
+
+
+def prepare(root, files=None):
+    files = files or Directory(str(root), []).collect_files()[0]
+    pre = Pretreatment()
+    pre.init_pre(str(root), files)
+    pre.pre_ast_all(['javascript', 'typescript'])
+    return pre
+
+
+@pytest.mark.parametrize('src', ['https://invalid.test/book.js', '//host/a.js', '#part', '?v=1', '', '  '])
+def test_nonlocal(tmp_path, src):
+    for name in ('a.HTML', 'b.vue'):
+        (tmp_path / name).write_text(f'<script src="{src}">let pages=3;</script>')
+    assert not Detection(str(tmp_path), Directory(str(tmp_path), []).collect_files()[0]).language
+    (tmp_path / 'Book.TS').write_text('let pages=71;')
+    assert Detection(str(tmp_path), Directory(str(tmp_path), []).collect_files()[0]).language == ['typescript']
+
+
+def test_mixed_page(tmp_path):
+    origin = tmp_path / 'book.html'
+    script = tmp_path / 'info page.js'
+    script.write_text('let size=77;')
+    origin.write_text('<script src="//host/book.js"></script>\n'
+                      '<script src="info%20page.js?v=2"></script>\n'
+                      '<script src="info%20page.js#top"></script>\n'
+                      '<script type="text/javascript; charset=utf-8">let total=42;</script>')
+    pre = prepare(tmp_path)
+    try:
+        ctx = pre.parse_context
+        a, b, c = ctx.script_units[str(origin)]
+        assert a['path'] == b['path'] == str(script)
+        assert [unit['index'] for unit in (a, b, c)] == [1, 2, 3]
+        assert ctx.derived[c['path']]['source_line'] == 4
+        assert set(pre.pre_result) == {str(script), c['path']}
+        graph = gp.build_ast_graph(files=pre.file_list, language=['javascript'],
+                                   target_directory=str(tmp_path), parse_context=ctx)
+        assert graph['scope_evidence']['success'] == 2
+        assert sorted(v['name'] for v in graph.vs if v['label'] == 'const') == ['42', '77']
+    finally:
+        pre.close()
