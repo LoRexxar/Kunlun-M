@@ -1023,7 +1023,7 @@ class Normalizer:
             pending = [c for c in reversed(self._items(pattern)) if c != guard]
             parts = []
             while pending:
-                option = pending.pop()
+                option = self._ungroup(pending.pop())
                 if option.type == "or_pattern":
                     pending.extend(reversed(self._items(option)))
                 else:
@@ -1048,8 +1048,13 @@ class Normalizer:
                                             self._lineno(part), ConstType.NUMBER)
                 elif part.type == "identifier" and subject is not None:
                     item = self._binding(part, subject, "pattern_binding", add_node, add_edge, ctx_stack)
-                else:
+                elif part.type in _LITERAL_TYPES:
                     item = walk(part)
+                else:
+                    # 真元组等复合模式不能由最后一个子项代表，保留语法种类，匹配未决。
+                    item = add_node({"label": NodeLabel.OPERATOR.value, "name": part.type,
+                                     "lineno": self._lineno(part), "language": self.language,
+                                     "attrs": {"type": "pattern", "raw_type": part.type}})
                 if item is not None:
                     self._ast_edge(add_edge, case, item, "pattern", {"index": slot})
             for role, child in (("guard", guard), ("value", arm.child_by_field_name("value"))):
