@@ -40,16 +40,16 @@ _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
     "javascript": 2,
-    "typescript": 1,
+    "typescript": 2,
     "python": 69,  # 按比较值与短路出口计算读点来源
-    "go": 2,
-    "c": 2,
-    "cpp": 2,
-    "ruby": 2,
-    "rust": 1,
-    "csharp": 3,
-    "kotlin": 4,
-    "lua": 1,
+    "go": 3,
+    "c": 3,
+    "cpp": 3,
+    "ruby": 3,
+    "rust": 2,
+    "csharp": 4,
+    "kotlin": 5,
+    "lua": 2,
 }
 _DEFAULT_GRAPH_BUILD_VERSION = 1
 # 跨语言的局部端点校验凭据，与语言输出语义版本分别演进。
@@ -426,6 +426,37 @@ def _report_parse_coverage(processed_ok: int, failures: dict[str, int], status_c
         processed_ok, total, 100.0 * processed_ok / total, label, detail)
 
 
+def _parser_version(language):
+    from importlib.metadata import PackageNotFoundError, version
+    modules = ('esprima',) if language == 'javascript' else ('tree_sitter', _TS_MODULE_MAP[language])
+    try:
+        return '/'.join(name + '@' + version(name) for name in modules)
+    except PackageNotFoundError:
+        return 'unverified'
+
+
+def _diagnostics(tree, language):
+    """保留可用语法树，另记错误和缺失节点的零基位置。"""
+    if language == 'javascript':
+        for item in getattr(tree, 'errors', ()) or ():
+            point = [item.get('lineNumber', 1)-1, item.get('column', 1)-1]
+            yield dict(kind='syntax', message=item.get('message',''), range=[point,point])
+        return
+    root = tree.root_node
+    stack = [root]
+    found = False
+    while stack:
+        node = stack.pop()
+        if node.is_missing or node.type == 'ERROR' or node.is_error:
+            found = True
+            yield dict(kind='missing' if node.is_missing else 'error', type=node.type,
+                       range=[list(node.start_point), list(node.end_point)],
+                       bytes=[node.start_byte, node.end_byte])
+        stack.extend(reversed(node.children))
+    if root.has_error and not found:
+        yield dict(kind='root_error', type=root.type, range=[list(root.start_point), list(root.end_point)])
+
+
 def _parse_tree_sitter(code: str, language: str):
     """Parse source with tree-sitter."""
     module_name = _TS_MODULE_MAP.get(language)
@@ -575,6 +606,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     file_only_count = 0
     errors = 0
     parse_failures = {}
+    parser_versions = {}
     delivery_failures = 0
     notes = []
 
@@ -697,6 +729,11 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     skipped_no_normalizer += 1
                     continue
                 try:
+                    quality = detected_lang in _TS_MODULE_MAP or detected_lang == 'javascript'
+                    if quality:
+                        if detected_lang not in parser_versions:
+                            parser_versions[detected_lang] = _parser_version(detected_lang)
+                        record.update(language=detected_lang, parser_version=parser_versions[detected_lang])
                     ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
                         record['reason'] = 'parse'
@@ -712,6 +749,12 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         errors += 1
                         continue
 
+                    if quality:
+                        diagnostics = list(_diagnostics(ast_nodes, detected_lang))
+                        if diagnostics:
+                            record.update(reason='recovered', diagnostics=diagnostics)
+                            parse_context.record('graph', abs_filepath, 'failed', 'recovered')
+                            parse_failures[detected_lang] = parse_failures.get(detected_lang, 0) + 1
                     normalizer = norm_cls()
                     result = normalizer.normalize(ast_nodes, abs_filepath, source.normalizer_text(detected_lang))
                     if result is None:
@@ -720,6 +763,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
                     if not append_file(abs_filepath, result):
                         record['reason'] = 'structure'
+                        errors += 1
+                        continue
+                    if record.get('diagnostics'):
                         errors += 1
                         continue
                     processed_count += 1
@@ -919,6 +965,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         )
         graph["edges_complete"] = True
     except Exception as e:
+        graph['edge_failure'] = type(e).__name__
+        for fact in records.values():
+            if fact.get('status') == 'success':
+                fact['edge_failure'] = type(e).__name__
         logger.warning("[GraphPipeline] Edge builders 失败，跳过: %s", e)
 
     _report_parse_coverage(processed_count, parse_failures, status_counts)

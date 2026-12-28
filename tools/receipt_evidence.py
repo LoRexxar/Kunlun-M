@@ -102,6 +102,8 @@ def scope_errors(scope, files):
         errors.append('scope_state')
     if counts['failed']:
         errors.append('failed_file')
+    if any(item.get('diagnostics') or item.get('edge_failure') for item in files.values()):
+        errors.append('file_quality')
     return errors
 
 

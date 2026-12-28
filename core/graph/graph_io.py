@@ -194,7 +194,7 @@ class AstGraphIO:
         for key in ('delivery_failed_files', 'php_incomplete_files'):
             if any(key in r for r in records):
                 merged[key] = sum(r.get(key, 0) for r in records)
-        for key in ('build_versions', 'parser_identity'):
+        for key in ('build_versions', 'parser_identity', 'archives'):
             if any(key in r for r in records):
                 merged[key] = {k: v for r in records for k, v in r.get(key, {}).items()}
         if all('scope_evidence' in r for r in records):
