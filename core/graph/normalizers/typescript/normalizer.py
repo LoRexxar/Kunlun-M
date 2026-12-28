@@ -257,7 +257,7 @@ class Normalizer:
     def _walk_node(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int | None:
         pos = self._dispatch(node, add_node, add_edge, ctx_stack, file_path, depth)
-        if pos is not None and node.type in ("identifier", "member_expression", "subscript_expression",
+        if pos is not None and node.type in ("identifier", "undefined", "member_expression", "subscript_expression",
                                              "augmented_assignment_expression"):
             add_node.positions[node] = pos
         return pos
