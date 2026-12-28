@@ -189,3 +189,23 @@ def test_declaration_order(tmp_path, decl):
         lhs, = g.es.select(_target=target, label="ast", role="lhs")
         rhs, = g.es.select(_source=lhs.source, label="ast", role="rhs")
         assert rhs.target == read.index
+
+
+@pytest.mark.parametrize("first,second,other", [
+    ("(Byte)", "*Ptr", "unsigned char *"),
+    ("*Ptr", "(Byte)", "unsigned char *"),
+    ("( /*书*/ Byte)", "*Ptr", "unsigned char *"),
+    ("Byte", "Ptr(int)", "unsigned char ( int )"),
+    ("Byte", "(*Ptr)(int)", "unsigned char ( * ) ( int )"),
+    ("Byte", "Ptr[4]", "unsigned char [ 4 ]"),
+])
+def test_alias_form(tmp_path, first, second, other):
+    from core.graph.c import cast_parts
+    g = build(tmp_path, f"typedef unsigned char {first}, {second}; int read(int n){{return (Byte)n;}}")
+    defs = g.vs.select(raw_type="TypeDefinition")
+    assert [(v["name"], v["underlying_type"]) for v in defs] == [
+        ("Byte", "unsigned char") if "Byte" in part else ("Ptr", other) for part in (first, second)]
+    cast, = g.vs.select(raw_type="CastExpression")
+    _, value, target = cast_parts(g, cast.index)
+    assert defs.select(name="Byte")[0].index == target
+    assert inputs(g, cast.index) == [value]
