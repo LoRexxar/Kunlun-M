@@ -288,7 +288,13 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
             dt = Detection(target_directory, files, ast_object.parse_context)
             detected_languages = dt.language
             main_framework = dt.framework
-            main_language = detected_languages  # 扫描所有 chiefly 语言
+            main_language = detected_languages
+            # 全量计划中，独立语种不能替页面承担未支持引用或缺件。
+            # 没有脚本语种时只增设一次页面覆盖归属，不参与 auto 排序。
+            if (main_language and not {'javascript', 'typescript'}.intersection(main_language)
+                    and any(not unit.language for units in ast_object.parse_context.page_inputs.values()
+                            for unit in units)):
+                main_language = [*main_language, 'javascript']
             logger.info('[CLI] [STATISTIC] All-mode detected languages: %s',
                         ','.join(detected_languages))
         elif not language or (language and str(language).lower() == 'auto'):
