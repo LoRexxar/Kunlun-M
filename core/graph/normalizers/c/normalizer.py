@@ -32,7 +32,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import type_tokens
+from core.graph.c import object_macros, type_tokens, undef_name
 
 __all__ = ["Normalizer"]
 
@@ -130,6 +130,8 @@ class Normalizer:
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
+        _add_node.macros = object_macros(root)
+        _add_node.definitions = {}
         if root is not None:
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
@@ -218,6 +220,46 @@ class Normalizer:
             return None
 
         ntype = node.type
+
+        if ntype == "preproc_def":
+            name = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            pos = add_node({"label": NodeLabel.CONST.value, "name": self._text(name),
+                            "lineno": self._lineno(node), "language": self.language,
+                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroDefinition"}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            replacement = self._emit_const(add_node, self._text(value).strip() if value else "",
+                                           self._lineno(node), ConstType.CONSTANT)
+            self._ast_edge(add_edge, pos, replacement, "replacement")
+            add_node.definitions[node] = pos, replacement
+            return pos
+
+        if ntype in ("preproc_function_def", "preproc_call"):
+            function = ntype == "preproc_function_def"
+            name = self._text(node.child_by_field_name("name")) if function else undef_name(node)
+            if name:
+                pos = add_node({"label": NodeLabel.CONST.value,
+                                "name": name if function else name.decode("utf8", "replace"),
+                                "lineno": self._lineno(node), "language": self.language,
+                                "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "FunctionMacro" if function else "MacroUndef"}})
+                self._own_edge(add_edge, ctx_stack, pos, depth)
+                return pos
+
+        if ntype == "identifier" and node in add_node.macros:
+            candidates = add_node.macros[node]
+            certain = len(candidates) == 1 and candidates[0] in add_node.definitions
+            ref = add_node({"label": NodeLabel.CONST.value, "name": self._text(node),
+                            "lineno": self._lineno(node), "language": self.language,
+                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroReference",
+                                      "macro_state": "certain" if certain else "possible"}})
+            for candidate in candidates:
+                if candidate in add_node.definitions:
+                    decl, value = add_node.definitions[candidate]
+                    add_edge({"label": "use", "source": ref, "target": decl, "attrs": {"role": "macro"}})
+                    if certain:
+                        add_edge({"label": "dfg", "source": value, "target": ref,
+                                  "attrs": {"type": "forward_slice"}})
+            return ref
 
         # ---- Include ---------------------------------------------------
         if ntype == "preproc_include":
