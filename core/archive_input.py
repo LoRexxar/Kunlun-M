@@ -2,10 +2,12 @@
 from collections import Counter
 import hashlib
 import io
+import lzma
 from pathlib import Path
 import subprocess
 import tempfile
 import zipfile
+import zlib
 
 import javalang
 
@@ -90,7 +92,15 @@ def _inventory(source, single):
             if name.lower().endswith(('.jar', '.war', '.zip')):
                 entries.append(dict(path=name, status='skipped', reason='nested_archive'))
             elif name.endswith('.class'):
-                entries.append(_entry(name, archive.read(info)))
+                # 中央目录可枚举时，读取故障只属于该条目。不可用的字节没有摘要。
+                try:
+                    data = archive.read(info)
+                except (zipfile.BadZipFile, EOFError, OSError, RuntimeError,
+                        zlib.error, lzma.LZMAError) as exc:
+                    entries.append(dict(path=name, status='failed', reason='member_read',
+                                        error=type(exc).__name__, detail=str(exc)))
+                else:
+                    entries.append(_entry(name, data))
     paths = Counter(e['path'] for e in entries)
     declarations = Counter(e['declaration'] for e in entries if e['status']=='pending')
     for entry in entries:
@@ -181,13 +191,14 @@ def decompile(context, origin, tool):
         package.parent.mkdir()
         if any(e['status']=='failed' for e in entries):
             # 不能让损坏项或冲突项在 CFR 展开时覆盖可独立验证的类。
-            admitted = [e['path'] for e in entries if e['status']=='pending']
+            admitted = {e['path'] for e in entries if e['status']=='pending'}
             if not admitted:
                 record['reason'] = 'class_delivery'
                 return ()
             with zipfile.ZipFile(io.BytesIO(source.raw)) as original, zipfile.ZipFile(package, 'w') as clean:
-                for path in admitted:
-                    clean.writestr(zipfile.ZipInfo(path), original.read(path))
+                for info in original.infolist():
+                    if info.filename in admitted:
+                        clean.writestr(zipfile.ZipInfo(info.filename), original.read(info))
         else:
             package.write_bytes(source.raw)
         binary = Path(tool).read_bytes()
