@@ -123,7 +123,16 @@ class Normalizer:
             nodes.append(nd)
             return pos
 
+        # 一个语法项可展开为多条直接包含边（例如并列声明及各自的初始化）。
+        # 原位置只作下界，各包含者独立预留下一位置，保留形参槽和已有空位。
+        next_index: dict[int, int] = {}
+
         def _add_edge(ed: dict[str, Any]) -> None:
+            if ed["label"] == EdgeLabel.OWN.value:
+                owner = ed["source"]
+                index = max(ed["attrs"]["index"], next_index.get(owner, 0))
+                ed["attrs"]["index"] = index
+                next_index[owner] = index + 1
             edges.append(ed)
 
         _add_node.aliases = {}
