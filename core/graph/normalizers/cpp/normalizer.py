@@ -24,6 +24,9 @@ import hashlib
 import os
 from typing import Any
 
+from core.graph.c import visible_bindings
+from ..c.normalizer import Normalizer as CNormalizer
+
 from core.graph.node_edge_schema import (
     NodeLabel,
     EdgeLabel,
@@ -135,6 +138,8 @@ class Normalizer:
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
+        _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
+        _add_node.aliases = {}
         if root is not None:
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
@@ -489,67 +494,7 @@ class Normalizer:
     # Type Definition (typedef)
     # ===================================================================
 
-    def _walk_type_def(self, node, add_node, add_edge,
-                       ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        # typedef struct { ... } Name;
-        # typedef ... Name;
-        type_id = self._find_child_by_type(node, "type_identifier")
-        name = self._text(type_id) if type_id else "<typedef>"
-
-        struct_node = self._find_child_by_type(node, "struct_specifier")
-        union_node = self._find_child_by_type(node, "union_specifier")
-        enum_node = self._find_child_by_type(node, "enum_specifier")
-
-        if struct_node:
-            cls_type = ClassType.STRUCT.value
-        elif union_node:
-            cls_type = ClassType.STRUCT.value
-        elif enum_node:
-            cls_type = ClassType.ENUM.value
-        else:
-            cls_type = ClassType.CLASS.value
-
-        pos = add_node({
-            "label": NodeLabel.CLASS.value,
-            "name": name,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "fullname": name,
-                "type": cls_type,
-                "raw_type": "TypeDefinition",
-            },
-        })
-        self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk struct/union/enum fields
-        for spec_node in (struct_node, union_node, enum_node):
-            if spec_node is not None:
-                fields = self._find_children_by_type(
-                    spec_node, "field_declaration")
-                for f_idx, field in enumerate(fields):
-                    fname = self._find_child_by_type(field, "field_identifier",
-                                                      "identifier")
-                    if fname:
-                        f_pos = add_node({
-                            "label": NodeLabel.IDENTIFIER.value,
-                            "name": self._text(fname),
-                            "lineno": self._lineno(field),
-                            "language": self.language,
-                            "attrs": {
-                                "type": IdentifierType.FIELD.value,
-                                "raw_type": "FieldDeclaration",
-                            },
-                        })
-                        add_edge({
-                            "label": EdgeLabel.OWN.value,
-                            "source": pos,
-                            "target": f_pos,
-                            "attrs": {"index": f_idx},
-                        })
-
-        return pos
+    _walk_type_def = CNormalizer._walk_type_def
 
     # ===================================================================
     # Struct specifier (standalone, not in typedef)
@@ -1570,35 +1515,7 @@ class Normalizer:
     # Cast expression
     # ===================================================================
 
-    def _walk_cast(self, node, add_node, add_edge,
-                   ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        type_node = self._find_child_by_type(node, "primitive_type",
-                                                "type_identifier")
-        cast_type = self._text(type_node) if type_node else ""
-
-        pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": f"({cast_type})",
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.TYPE_CAST.value,
-                "raw_type": "CastExpression",
-            },
-        })
-        self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk the expression being cast
-        children = [c for c in node.children
-                    if c.type not in _SKIP_TYPES and c != type_node]
-        for child in children:
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
-            if child_pos is not None:
-                self._ast_edge(add_edge, pos, child_pos, AstRole.VALUE.value)
-
-        return pos
+    _walk_cast = CNormalizer._walk_cast
 
     # ===================================================================
     # Sizeof expression
