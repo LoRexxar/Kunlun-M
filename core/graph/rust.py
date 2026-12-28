@@ -12,7 +12,10 @@ class Arm(NamedTuple):
 
 def _targets(graph, node, role):
     edges = graph.es.select(_source=node, label="ast", role=role)
-    return tuple(e.target for e in sorted(edges, key=lambda e: e["index"]))
+    # 守卫和结果只有一个端点，不需要序号。多项边的持久化序号是十进制字符串。
+    if len(edges) > 1:
+        edges = sorted(edges, key=lambda edge: int(edge["index"]))
+    return tuple(edge.target for edge in edges)
 
 
 def match_arms(graph, node):
