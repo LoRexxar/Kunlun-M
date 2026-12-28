@@ -98,3 +98,12 @@ def test_or_guard(tmp_path, choices):
     assert g.vs[first.value]["name"] == "q"
     assert second.guard is None and g.vs[second.value]["name"] == "p"
     assert last.default and not last.patterns
+
+
+@pytest.mark.parametrize("choices", ["8|3", "8|-8", "-8|3|-2"])
+def test_signed_options(tmp_path, choices):
+    g = graph(tmp_path, f"match p {{{choices}=>q,_=>p}}")
+    first, last = arms_of(g)
+    assert [g.vs[i]["name"] for i in first.patterns] == choices.split("|")
+    assert all(g.vs[i]["label"] == "const" for i in first.patterns)
+    assert last.default
