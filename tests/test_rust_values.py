@@ -145,3 +145,43 @@ def test_unknown_tuple(tmp_path):
     decl = source(g, child(g, g.vs.find(label="return"), "value"))
     assert projection(g, decl.index) == ((0,), None)
     assert not g.es.select(_target=decl.index, label="dfg")
+
+
+@pytest.mark.parametrize("pattern", ["-8|2|6", "(-8)|2|6", "((-8|2)|6)", "((-8)|((2|6)))"])
+def test_grouped_options(tmp_path, pattern):
+    g = graph(tmp_path, f"match p {{{pattern} if q>3=>q,-8=>p,_=>0}}")
+    first, fallback, last = arms_of(g)
+    assert [g.vs[i]["name"] for i in first.patterns] == ["-8", "2", "6"]
+    assert g.vs[first.guard]["name"] == ">" and g.vs[first.value]["name"] == "q"
+    assert [g.vs[i]["name"] for i in fallback.patterns] == ["-8"]
+    assert fallback.guard is None and last.default
+
+
+@pytest.mark.parametrize("pattern", ["leaf", "((/* 名字 */ leaf))"])
+def test_grouped_binding(tmp_path, pattern):
+    g = graph(tmp_path, f"match p {{{pattern} if leaf>q=>leaf,_=>q}}")
+    first, last = arms_of(g)
+    binding, = first.patterns
+    decl = g.vs[binding]
+    assert decl["raw_type"] == "pattern_binding"
+    match = child(g, g.vs.find(label="return"), "value")
+    assert source(g, decl) == child(g, match, "condition")
+    assert source(g, child(g, g.vs[first.guard], "lhs")) == decl
+    assert source(g, g.vs[first.value]) == decl
+    assert source(g, g.vs[last.value])["label"] == "parameter"
+
+
+@pytest.mark.parametrize("pattern", ["_", "((_))"])
+def test_grouped_wildcard(tmp_path, pattern):
+    g = graph(tmp_path, f"match p {{{pattern} if q>1=>p,_=>q}}")
+    first, last = arms_of(g)
+    assert first.default and not first.patterns and first.guard is not None
+    assert last.default and not last.patterns and last.guard is None
+
+
+def test_one_tuple_pattern(tmp_path):
+    g = graph(tmp_path, "match (p,) {((2,))=>p,_=>q}")
+    first, last = arms_of(g)
+    item, = first.patterns
+    assert not first.default and last.default
+    assert g.vs[item]["raw_type"] == "tuple_pattern"
