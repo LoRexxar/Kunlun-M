@@ -88,13 +88,11 @@ def visible_bindings(root):
         elif kind in ("compound_statement", "function_definition", "for_statement"):
             scopes.append(node)
             if kind == "function_definition":
-                fn = field("declarator")
-                params = fn.child_by_field_name("parameters") if fn else None
-                if params:
-                    for param in params.named_children:
-                        ident = declarator_name(param.child_by_field_name("declarator"))
-                        if ident is not None:
-                            declare(env, ident)
+                _, params = function_parts(node)
+                for param in params:
+                    ident = declarator_name(param.child_by_field_name("declarator"))
+                    if ident is not None:
+                        declare(env, ident)
             for child in node.named_children:
                 visit(child, env)
             scopes.pop()
@@ -147,10 +145,28 @@ def object_macros(root):
     return visible_bindings(root)[0]
 
 
-def declarator_name(node):
-    while node is not None and node.type not in ("type_identifier", "identifier"):
+def declarator_chain(node):
+    """仅沿声明符主链前进，不进入参数列表或初始化值。"""
+    while node is not None:
+        yield node
         if node.type == "parenthesized_declarator":
             node = next((c for c in node.named_children if c.type != "comment"), None)
         else:
             node = node.child_by_field_name("declarator")
-    return node
+
+
+def declarator_name(node):
+    return next((part for part in declarator_chain(node)
+                 if part.type in ("type_identifier", "identifier")), None)
+
+
+def function_parts(node):
+    """函数名最近的函数声明符决定定义的形参。"""
+    fn = name = None
+    for part in declarator_chain(node.child_by_field_name("declarator")):
+        if part.type == "function_declarator":
+            fn = part
+        elif part.type == "identifier":
+            name = part
+    params = fn.child_by_field_name("parameters") if fn else None
+    return name, [p for p in params.named_children if p.type == "parameter_declaration"] if params else []

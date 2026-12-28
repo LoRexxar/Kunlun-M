@@ -32,7 +32,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import declarator_name, type_tokens, undef_name, visible_bindings
+from core.graph.c import declarator_name, function_parts, type_tokens, undef_name, visible_bindings
 
 __all__ = ["Normalizer"]
 
@@ -610,37 +610,10 @@ class Normalizer:
         lineno = self._lineno(node)
         end_lineno = self._end_lineno(node)
 
-        # function_definition: type function_declarator compound_statement
-        func_decl = self._find_child_by_type(node, "function_declarator")
-        if not func_decl:
-            # 嵌套在 pointer_declarator 中（如 char *func()）
-            ptr_decl = self._find_child_by_type(node, "pointer_declarator")
-            if ptr_decl:
-                func_decl = self._find_child_by_type(ptr_decl, "function_declarator")
-        body = self._find_child_by_type(node, "compound_statement")
-
-        # Name
-        name = "<func>"
-        if func_decl:
-            name_node = self._find_child_by_type(func_decl, "identifier")
-            name = self._text(name_node) if name_node else "<func>"
-
-        # Return type: first child before function_declarator
-        ret_type = ""
-        for child in node.children:
-            if child == func_decl:
-                break
-            if child.type in ("primitive_type", "type_identifier"):
-                ret_type = self._text(child)
-                break
-
-        # Parameters
-        params = []
-        if func_decl:
-            param_list = self._find_child_by_type(func_decl, "parameter_list")
-            if param_list:
-                params = self._find_children_by_type(param_list,
-                                                      "parameter_declaration")
+        name_node, params = function_parts(node)
+        name = self._text(name_node) if name_node else "<func>"
+        body = node.child_by_field_name("body")
+        ret_type = self._text(node.child_by_field_name("type"))
 
         from ..c_declarator import parameter_shape
 
