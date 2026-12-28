@@ -87,8 +87,10 @@ def test_results(tmp_path, body, values, want):
     g = build(tmp_path, f"func pair({params})({types}){{return {values}}}\n"
               f"func view()(int,int){{{body}}}")
     call, = g.vs.select(name="pair", raw_type="CallExpression")
-    from core.graph.go import result_slots, ordered
     ret, final = g.vs.select(raw_type="ReturnStatement")
+    edges = g.es.select(label="ast", _source=ret.index, role="value")
+    assert sorted(str(e.attributes().get("index")) for e in edges) == (["0", "1", "2"] if triple else ["0", "1"])
+    from core.graph.go import result_slots, ordered
     slots = result_slots(g, call.index)
     assert len(slots) == (3 if triple else 2)
     assert [s.value for s in slots] == ordered(g, ret.index, "value")
