@@ -178,12 +178,19 @@ def _bind_names(root, context, add_node, add_edge):
         kind = node.type
         children = node.named_children
         if node in context.tables:
-            for child in children:
-                visit(child, names, definitions)
-            # 同一构造表达式每次执行产生新的表实体。
+            # 语法位置属于构造器，字段读点属于本次执行。动态键也要按序求值。
             table = constructors[node] = object()
-            for key, value in context.tables[node].items():
-                definitions.fields[table, key] = {value}
+            for key_expr, key, expr, syntax in context.tables[node]:
+                if key_expr is not None:
+                    visit(key_expr, names, definitions)
+                read = visit(expr, names, definitions)
+                if key is None:
+                    continue
+                if read is None and expr is not None:
+                    literal = _single(expr).type in ("number", "string", "true", "false", "nil")
+                    if literal or not frames or frames[-1] is None:
+                        read = syntax
+                definitions.fields[table, key] = {read} if read is not None else set()
             return
         if node in context.keys:
             slot = address(node, names, definitions)
@@ -1611,7 +1618,7 @@ class Normalizer:
                           "lineno": self._lineno(node),
                           "attrs": {"type": "table", "raw_type": node.type}})
         ctx_stack.positions[node] = table
-        ctx_stack.tables[node] = {}
+        ctx_stack.tables[node] = []
         for index, field in enumerate(self._find_children_by_type(node, "field")):
             key = field.child_by_field_name("name")
             value = field.child_by_field_name("value")
@@ -1631,8 +1638,7 @@ class Normalizer:
             v = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
             if v is not None:
                 self._ast_edge(add_edge, item, v, "value")
-                if name is not None:
-                    ctx_stack.tables[node][name] = v
+            ctx_stack.tables[node].append((None if named else key, name, value, v))
         return table
 
     def _walk_dot_index(self, node, add_node, add_edge, ctx_stack, file_path, depth,
