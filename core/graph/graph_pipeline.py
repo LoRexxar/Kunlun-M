@@ -39,8 +39,8 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 8,
-    "typescript": 4,
+    "javascript": 9,
+    "typescript": 5,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
     "c": 3,

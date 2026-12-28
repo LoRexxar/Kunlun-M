@@ -1,5 +1,6 @@
 """图入口的语言、文件归属与规则目录。后缀只参与分类，不改物理路径。"""
 import os
+import re
 
 _CODE_EXT_MAP = {
     "php": {".php", ".php3", ".php4", ".php5", ".php7", ".pht", ".phs", ".phtml", ".inc"},
@@ -101,9 +102,10 @@ SOURCE_LIMIT = 512 * 1024
 
 def script_skip(path, context):
     """只用显式排除名、容量和文本密度判定，不按行数排除。"""
-    name = path.replace('\\', '/').lower()
-    if (name.endswith(('.min.js', '.min.ts', '.min.tsx')) or
-            any(part in name for part in ('/node_modules/', '/bower_components/', 'jquery'))):
+    *directories, filename = path.replace('\\', '/').lower().split('/')
+    if (filename.endswith(('.min.js', '.min.ts', '.min.tsx'))
+            or {'node_modules', 'bower_components'}.intersection(directories)
+            or re.fullmatch(r'jquery(?:-[0-9]+(?:\.[0-9]+)*)?\.js', filename)):
         return 'special'
     source = context.admitted_snapshot(path, SOURCE_LIMIT)
     # 页面派生时每个定位行只补一个 ASCII 换行。保留正文自己的换行与原件摘要。
