@@ -20,7 +20,7 @@ def call_bindings(graph, call):
 
 
 def update_paths(graph, merge):
-    """返回选择节点及出口序号到写点的对应。if 真、假为 0、1，when 按段序，末尾可含未命中出口。"""
+    """返回选择节点及出口序号到写点的对应。if 按真假，switch 按段序（末尾可含未命中出口），case 按首个命中标签的序号。"""
     if graph.vs[merge]["type"] != "update_merge":
         return None
     edges = graph.es.select(_source=merge, label="ast")

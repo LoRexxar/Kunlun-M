@@ -1077,16 +1077,17 @@ class Normalizer:
         paths = []
         entries = self._find_children_by_type(node, "when_entry")
         for i, entry in enumerate(entries):
-            add_node.writes = start.copy()
-            if self._walk_when_entry(entry, add_node, add_edge, ctx_stack, file_path, i, pos):
-                paths.append((i, add_node.writes))
+            hit = self._walk_when_entry(entry, add_node, add_edge, ctx_stack, file_path, i, pos)
+            if hit is not None:
+                paths.append((i, hit))
         if not any(c.type == "else" for entry in entries for c in entry.children):
-            paths.append((len(entries), start))
+            paths.append((len(entries), add_node.writes))
         self._merge_writes(pos, start, paths, add_node, add_edge)
         ctx_stack.pop()
         return pos
 
-    def _walk_when_entry(self, node, add_node, add_edge, ctx_stack, file_path, idx, parent_pos) -> bool:
+    def _walk_when_entry(self, node, add_node, add_edge, ctx_stack, file_path, idx, parent_pos):
+        """返回命中且可达的段尾状态。未命中路径保留所有已测条件的写入。"""
         default = any(c.type == "else" for c in node.children)
         entry = add_node({
             "label": NodeLabel.BRANCH.value, "name": "else" if default else "case",
@@ -1096,22 +1097,33 @@ class Normalizer:
         })
         self._ast_edge(add_edge, parent_pos, entry, "entry", {"index": idx})
         ctx_stack.append((entry, NodeLabel.BRANCH.value))
+        start = add_node.writes.copy()
+        matches = []
+        hit = None
         result = False
-        reachable = True
         index = 0
         for child in node.children:
             if child.type == "->":
                 result = True
             elif child.is_named and not child.type.endswith("comment"):
                 if result:
-                    reachable = self._arm(child, entry, "value", add_node, add_edge, ctx_stack, file_path)
+                    # 命中任一标签即进入公共体，不再执行后续测试。
+                    missed = add_node.writes
+                    if len(matches) > 1:
+                        self._merge_writes(entry, start, matches, add_node, add_edge)
+                    else:
+                        add_node.writes = missed.copy()
+                    if self._arm(child, entry, "value", add_node, add_edge, ctx_stack, file_path):
+                        hit = add_node.writes
+                    add_node.writes = missed
                     break
                 label = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, index)
                 if label is not None:
                     self._ast_edge(add_edge, entry, label, "condition", {"index": index})
+                matches.append((index, add_node.writes.copy()))
                 index += 1
         ctx_stack.pop()
-        return reachable
+        return hit
 
     def _walk_for(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
