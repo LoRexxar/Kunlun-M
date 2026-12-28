@@ -64,15 +64,54 @@ class _Context(list):
     def __init__(self, file_pos):
         super().__init__([(file_pos, NodeLabel.FILE.value)])
         self.positions = {}
+        self.tables = {}
+        self.keys = {}
 
 
-def _bind_names(root, positions, add_edge):
+def _bind_names(root, context, add_edge):
     """名字指向声明槽，槽内保存当前定义。函数的外层写入仅在直接调用后生效。"""
     effects = {}
+    positions = context.positions
+    objects = {}
+
+    def table_of(expr, names, definitions):
+        if expr is None:
+            return None
+        if expr in context.tables:
+            return positions[expr]
+        if expr.type == "identifier":
+            defs = definitions.get(names.get(expr.text, expr.text), ())
+            if len(defs) == 1:
+                return objects.get(next(iter(defs)))
+        return None
+
+    def address(node, names, definitions):
+        receiver = node.child_by_field_name("table")
+        visit(receiver, names, definitions)
+        table = table_of(receiver, names, definitions)
+        if node.type == "bracket_index_expression":
+            visit(node.child_by_field_name("field"), names, definitions)
+        key = context.keys.get(node)
+        if table is not None and key is not None:
+            return table, key
 
     def visit(node, names, definitions):
+        if node is None:
+            return
         kind = node.type
         children = node.named_children
+        if node in context.tables:
+            for child in children:
+                visit(child, names, definitions)
+            for key, value in context.tables[node].items():
+                definitions[positions[node], key] = {value}
+            return
+        if node in context.keys:
+            slot = address(node, names, definitions)
+            for src in definitions.get(slot, ()):
+                add_edge({"label": "dfg", "source": src, "target": positions[node],
+                          "attrs": {"type": "forward_slice"}})
+            return
         if kind == "identifier":
             read = positions.get(node)
             if read is not None:
@@ -84,22 +123,31 @@ def _bind_names(root, positions, add_edge):
         if kind in ("variable_declaration", "assignment_statement"):
             local = kind == "variable_declaration"
             assignment = next((c for c in children if c.type == "assignment_statement"), node)
-            targets = []
+            targets, values = [], []
             for group in assignment.named_children:
                 if group.type == "variable_list":
                     for target in group.named_children:
                         if target.type == "identifier":
-                            targets.append(target)
+                            slot = positions.get(target) if local else names.get(target.text, target.text)
+                        elif target in context.keys:
+                            slot = address(target, names, definitions)
                         else:
-                            visit(target, names, definitions)
-                else:
-                    visit(group, names, definitions)
-            # 所有右值先看旧环境，随后才同时安装新声明。
-            for target in targets:
-                if target in positions:
+                            continue
+                        targets.append((target, slot))
+                elif group.type == "expression_list":
+                    for expr in group.named_children:
+                        visit(expr, names, definitions)
+                        if expr.type != "comment":
+                            values.append(table_of(expr, names, definitions))
+            # 地址与右值均使用写入前的环境，别名共享表身份。
+            for index, (target, slot) in enumerate(targets):
+                if slot is not None and target in positions:
                     if local:
-                        names[target.text] = positions[target]
-                    definitions[names.get(target.text, target.text)] = {positions[target]}
+                        names[target.text] = slot
+                    write = positions[target]
+                    definitions[slot] = {write}
+                    if index < len(values) and values[index] is not None:
+                        objects[write] = values[index]
             return
         if kind in ("function_declaration", "function_definition"):
             name = node.child_by_field_name("name")
@@ -215,7 +263,7 @@ class Normalizer:
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
 
-            _bind_names(root, ctx_stack.positions, _add_edge)
+            _bind_names(root, ctx_stack, _add_edge)
 
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
@@ -1463,6 +1511,8 @@ class Normalizer:
         table = add_node({"label": "operator", "name": "{}", "language": self.language,
                           "lineno": self._lineno(node),
                           "attrs": {"type": "table", "raw_type": node.type}})
+        ctx_stack.positions[node] = table
+        ctx_stack.tables[node] = {}
         for index, field in enumerate(self._find_children_by_type(node, "field")):
             key = field.child_by_field_name("name")
             value = field.child_by_field_name("value")
@@ -1482,6 +1532,8 @@ class Normalizer:
             v = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
             if v is not None:
                 self._ast_edge(add_edge, item, v, "value")
+                if name is not None:
+                    ctx_stack.tables[node][name] = v
         return table
 
     def _walk_dot_index(self, node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -1493,6 +1545,8 @@ class Normalizer:
             "attrs": {"type": IdentifierType.FIELD.value, "raw_type": node.type,
                       "full_text": self._text(node), "lua_key": self._text(field)},
         })
+        ctx_stack.positions[node] = pos
+        ctx_stack.keys[node] = self._text(field)
         self._own_edge(add_edge, ctx_stack, pos, depth)
         obj = self._walk_node(node.child_by_field_name("table"), add_node, add_edge,
                               ctx_stack, file_path, 0)
@@ -1519,6 +1573,8 @@ class Normalizer:
                 "lua_key": self._static_key(node.child_by_field_name("field")),
             },
         })
+        ctx_stack.positions[node] = pos
+        ctx_stack.keys[node] = self._static_key(node.child_by_field_name("field"))
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         for role in ("table", "field"):

@@ -370,9 +370,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # are already accumulated in _dfg_edges when same_variables checks
             # for DFG incoming edges on output param identifiers.
             self._analyze_builtin_and_summary(language)
-            if language == "lua":
-                self._lua_fields()
-            else:
+            if language != "lua":
                 self._analyze_same_variables()
             # Fix 116b (CVE-2026-126481): PHP `global $x;` write-through capture
             self._analyze_php_global_capture()
@@ -4770,29 +4768,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
             sequence(children[scope], initial)
         return results
-
-    def _lua_fields(self):
-        """沿接收者的唯一定义查找表构造器，只传播同键值。"""
-        sources = defaultdict(set)
-        for edge in self.graph.es.select(label="dfg"):
-            sources[edge.target].add(edge.source)
-        for src, dst, kind in self._dfg_edges:
-            sources[dst].add(src)
-        for (read, role), receivers in self._ast_role_from.items():
-            if role != "table" or len(receivers) != 1:
-                continue
-            key = self.graph.vs[read].attributes().get("lua_key")
-            if key is None:
-                continue
-            obj, = receivers
-            seen = set()
-            while obj not in seen and self._vlabel[obj] == "identifier" and len(sources[obj]) == 1:
-                seen.add(obj)
-                obj, = sources[obj]
-            for item in self._ast_role_from.get((obj, "item"), ()):
-                if self.graph.vs[item].attributes().get("lua_key") == key:
-                    for value in self._ast_role_from.get((item, "value"), ()):
-                        self._add_dfg_edge(value, read, DfgType.FORWARD_SLICE.value)
 
     def _analyze_same_variables(self) -> None:
         """#4: 同名变量链接 — 在同一作用域内链接同名变量的「使用→定义」。
