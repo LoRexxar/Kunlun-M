@@ -388,6 +388,37 @@ class Normalizer:
                           "attrs": {"type": "forward_slice"}})
             add_node.writes[node] = (write, delta, prefix)
             return action
+        if ntype == "object":
+            pos = add_node({"label": "operator", "name": "{}", "lineno": self._lineno(node),
+                            "language": self.language, "attrs": {"type": "object", "raw_type": ntype}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            for index, pair in enumerate(c for c in node.named_children if c.type != "comment"):
+                key = pair.child_by_field_name("key")
+                value = pair.child_by_field_name("value") if key else pair
+                static = None
+                if key and key.type == "property_identifier":
+                    static = self._text(key)
+                elif key and key.type == "string" and "\\" not in self._text(key):
+                    static = self._text(key)[1:-1]
+                elif pair.type == "shorthand_property_identifier":
+                    static = self._text(pair)
+                entry = add_node({"label": "operator", "name": ":", "language": self.language,
+                                  "lineno": self._lineno(pair),
+                                  "attrs": {"type": "property", "raw_type": pair.type}})
+                self._ast_edge(add_edge, pos, entry, "property", extra={"index": index})
+                if static is not None:
+                    k = self._emit_const(add_node, static, self._lineno(pair), ConstType.STRING)
+                    self._ast_edge(add_edge, entry, k, "key")
+                elif key:
+                    k = self._walk_node(key, add_node, add_edge, ctx_stack, file_path, index)
+                    if k is not None:
+                        self._ast_edge(add_edge, entry, k, "computed_key")
+                child = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, index)
+                if child is not None:
+                    self._ast_edge(add_edge, entry, child, "value")
+                    add_edge({"label": "dfg", "source": child, "target": pos,
+                              "attrs": {"type": "forward_slice"}})
+            return pos
         if ntype == "array":
             pos = add_node({"label": "operator", "name": "[]", "lineno": self._lineno(node),
                             "language": self.language, "attrs": {"type": "array", "raw_type": ntype}})

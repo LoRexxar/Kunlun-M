@@ -92,3 +92,15 @@ def link_updates(root, positions, writes, nodes, edges):
         return slot, numbers.get(node.text) if node.type == "identifier" else None
 
     walk(root, {}, {})
+
+
+def field_source(graph, root, key):
+    """读取一个对象构造中最后可证的静态字段值。后置展开或动态键可能覆盖它。"""
+    props = graph.es.select(_source=root, label="ast", role="property")
+    for edge in sorted(props, key=lambda e: int(e["index"]), reverse=True):
+        parts = {e["role"]: e.target for e in graph.es.select(_source=edge.target, label="ast")}
+        if "key" not in parts:
+            return None
+        if graph.vs[parts["key"]]["name"] == key:
+            return parts.get("value")
+    return None
