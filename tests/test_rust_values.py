@@ -119,3 +119,29 @@ def test_numeric_order(tmp_path, count):
     assert arms[-1].default
     h = graph(tmp_path, "match p {" + "|".join(options) + "=>p,_=>q}")
     assert [h.vs[i]["name"] for i in arms_of(h)[0].patterns] == options
+
+
+@pytest.mark.parametrize("pat,rhs,path", [
+    ("(x,)", "(q,)", (0,)),
+    ("((x,),_)", "((q,),p)", (0, 0)),
+    ("((x,_))", "(q,p)", (0,)),
+    ("(x,_)", "((q,p))", (0,)),
+    ("(((x,_)))", "(((q,p)))", (0,)),
+    ("(_,((x,)))", "(p,((q,)))", (1, 0)),
+])
+def test_grouped_tuple(tmp_path, pat, rhs, path):
+    from core.graph.rust import projection
+    g = graph(tmp_path, f"let {pat}={rhs};x")
+    decl = source(g, child(g, g.vs.find(label="return"), "value"))
+    item = source(g, decl)
+    assert projection(g, decl.index) == (path, item.index)
+    assert item["name"] == "q" and source(g, item)["label"] == "parameter"
+    assert len(g.vs.select(name="q", label="identifier")) == 1
+
+
+def test_unknown_tuple(tmp_path):
+    from core.graph.rust import projection
+    g = graph(tmp_path, "let (x,_)=pair(p,q);x")
+    decl = source(g, child(g, g.vs.find(label="return"), "value"))
+    assert projection(g, decl.index) == ((0,), None)
+    assert not g.es.select(_target=decl.index, label="dfg")
