@@ -30,3 +30,15 @@ def test_receiver(tmp_path):
     g = build(tmp_path, "function f(a:any){a.x++;{let a={x:5};a.x--}return a.x}")
     assert origins(g, g.vs.select(name="a")[-1].index) == [g.vs.select(label="parameter")[0].index]
     assert origins(g, g.vs.select(name="x")[-1].index) == [update_parts(g, g.vs.select(type="update")[0].index).write]
+
+
+@pytest.mark.parametrize("write,read,hit", [
+    ("a.x", "a['x']", True), ('a["x"]', "a.x", True), ("a['x']", 'a["x"]', True),
+    ("a.x", "a.x", True), ("a.x", "b.x", False), ("a.x", "a.y", False),
+    ("a[k]", "a[k]", False), ("a.x", r"a['\x78']", False),
+])
+def test_field_keys(tmp_path, write, read, hit):
+    g = build(tmp_path, f"function f(a:any,b:any,k:string){{{write}++;return {read}}}")
+    root, = g.es.select(label="ast", role="value")
+    update = update_parts(g, g.vs.select(type="update")[0].index)
+    assert (update.write in origins(g, root.target)) == hit
