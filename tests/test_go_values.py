@@ -339,6 +339,10 @@ def test_jump_values(tmp_path, jump, expected):
     g = build(tmp_path, "func read()int{n:=3;Shelf: /*书*/ for {for {n=5;" + jump +
               "};n=8;break Shelf};return n}")
     assert [int(g.vs[sources(g, w)[0]]["name"]) for w in sources(g, result(g))] == expected
+    # 跳转后即使赋值不可达，左值也不能被当作同名读取。
+    for assign in g.vs.select(raw_type="AssignmentStatement"):
+        lhs, = g.es.select(label="ast", role="lhs", _source=assign.index)
+        assert not list(g.es.select(label="dfg", type="same", _target=lhs.target))
 
 
 @pytest.mark.parametrize("jump,outer", [
