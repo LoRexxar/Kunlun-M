@@ -257,16 +257,18 @@ class ParseContext:
                 if manifest_id and not self._frozen_names.get(os.fspath(name)):
                     manifest_id = None
                 path = self.resolve(self.target, name)
-                key = self._identity(path)[0]
-                physical = self._canonical.get(key, path)
-                source = self._sources.get(self._identity(physical)[0])
+                try:
+                    key, physical = self._source_identity(path)
+                except ValueError:
+                    continue
+                source = self._sources.get(key)
                 if source is not None:
                     if evidence is not None:
                         fact = evidence.get(physical, {})
                         if fact.get('status') != 'success' or fact.get('digest') != source.raw_digest:
                             continue
                     names = (self._frozen_aliases.get(physical, ()) if getattr(self, "manifest_id", None)
-                             else aliases(name, path, physical, self._root, self.target))
+                             else aliases(name, path, physical, self.physical_root, self.target, self._root))
                     for alias in names:
                         if index.setdefault(alias, source) is not source:
                             index[alias] = None
@@ -309,7 +311,7 @@ class ParseContext:
         if key in self._sources or os.path.realpath(name) != name:
             raise ValueError('派生身份冲突')
         digest = hashlib.sha256(raw).hexdigest()
-        self._sources[key] = Snapshot(name, self._root, digest, hashlib.md5(raw).hexdigest(), len(raw), raw)
+        self._sources[key] = Snapshot(name, self.physical_root, digest, hashlib.md5(raw).hexdigest(), len(raw), raw)
         self._canonical[key] = name
         self.derived[name] = dict(source=origin, step=step, tool=tool, arguments=args, unit=unit,
                                   version=source.raw_digest, output=digest, source_line=line,
@@ -374,24 +376,24 @@ class ParseContext:
                                                     & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                                 continue
                             physical = os.path.join(parent, entry.name)
-                            self._check(physical, physical)
-                            self._canonical[names.pop(entry.name)] = physical
-                            self._canonical[os.path.normcase(physical)] = physical
-                            selected.add(physical)
+                            selected.add(self._bind(names.pop(entry.name), entry.path, physical))
                 except OSError:
                     pass
             for name in names:
                 selected.add(self.canonical(target, os.path.join(directory, name)))
         return selected
 
+    def _bind(self, key, absolute, physical):
+        """登记前先校验边界，批量或逐个发现的别名均使用首次登记的实体名。"""
+        self._check(absolute, physical)
+        selected = self._canonical.setdefault(os.path.normcase(physical), physical)
+        return self._canonical.setdefault(key, selected)
+
     def canonical(self, target, path):
         """固定首次选中的物理路径，同一文件的别名共用快照和图身份。"""
         key, absolute = self._identity(self.resolve(target, path))
         if key not in self._canonical:
-            selected = os.path.realpath(absolute)
-            self._check(absolute, selected)
-            self._canonical[key] = selected
-            self._canonical[os.path.normcase(selected)] = selected
+            return self._bind(key, absolute, os.path.realpath(absolute))
         return self._canonical[key]
 
     def _is_file(self, candidate):
@@ -406,10 +408,14 @@ class ParseContext:
             self._identities[name] = os.path.normcase(absolute), absolute
         return self._identities[name]
 
-    def snapshot(self, path, *, limit=None):
+    def _source_identity(self, path):
+        # 快照接口的相对名以构建起始目录为基准，清单相对名由调用者先 resolve。
         if self.closed:
             raise RuntimeError('构建已结束')
-        key, absolute = self._identity(path)
+        return self._identity(self.canonical(None, path))
+
+    def snapshot(self, path, *, limit=None):
+        key, absolute = self._source_identity(path)
         if key in self._oversize:
             if limit is not None:
                 return None
@@ -418,8 +424,6 @@ class ParseContext:
             raise OSError(self._failures[key], '原始快照不可用', path)
         if key not in self._sources:
             try:
-                if key not in self._canonical:
-                    self._check(absolute)
                 with open(absolute, 'rb') as stream:
                     raw = stream.read() if limit is None else stream.read(limit + 1)
                 if limit is not None and len(raw) > limit:
@@ -428,7 +432,7 @@ class ParseContext:
             except OSError as exc:
                 self._failures[key] = exc.errno
                 raise
-            self._sources[key] = Snapshot(absolute, self._root, hashlib.sha256(raw).hexdigest(),
+            self._sources[key] = Snapshot(absolute, self.physical_root, hashlib.sha256(raw).hexdigest(),
                                           hashlib.md5(raw).hexdigest(), len(raw), raw)
         return self._sources[key]
 
@@ -437,7 +441,7 @@ class ParseContext:
 
     def admitted_snapshot(self, path, limit):
         """先检查大小，超限只记标记。其余按实际读取的字节数决定准入。"""
-        key, absolute = self._identity(path)
+        key, absolute = self._source_identity(path)
         if key in self._sources and self._sources[key]._path in self.derived:
             return self.snapshot(absolute)
         if os.path.splitext(absolute)[1].lower() in ('.jar', '.class'):
@@ -464,15 +468,20 @@ class ParseContext:
             self.record(stage, path, 'delivery_failed', type(exc).__name__, artifact)
             return None
 
+    def _event_key(self, stage, path):
+        # 未获准读取的路径仍须记录失败，不能为记录事件再次准入。
+        key, absolute = self._identity(path)
+        return stage, os.path.normcase(self._canonical.get(key, absolute))
+
     def record(self, stage, path, status, reason=None, artifact=None):
-        key = (stage, self._identity(path)[0])
+        key = self._event_key(stage, path)
         self.events[key] = (status, reason)
         self._artifacts[key] = artifact
         return artifact
 
     def artifact(self, path, stage) -> ParseArtifact | None:
         """只读该阶段最近一次的解析记录，未取得文本或已经释放时返回空。"""
-        return self._artifacts.get((stage, self._identity(path)[0]))
+        return self._artifacts.get(self._event_key(stage, path))
 
     def counts(self, stage):
         return Counter(status for (name, _), (status, _) in self.events.items() if name == stage)
@@ -492,7 +501,7 @@ class ParseContext:
             raise ValueError('语言、方言、解析器或配置不兼容')
         if config.feature_version is not None and language != 'python':
             raise ValueError('该方言不支持 feature_version')
-        key = (self._identity(path)[0], source.raw_digest)
+        key = (self._identity(source._path)[0], source.raw_digest)
         records = self._records.setdefault(key, {})
         reason = None
         if skip:
