@@ -200,3 +200,18 @@ def test_callable_name_source(tmp_path, body, local):
     obj, = g.vs.select(cpp_binding="declaration", name="find")
     ref, = [v for v in g.vs.select(label="identifier", name="find") if v.index != obj.index]
     assert incoming(g, ref.index) == ([obj.index] if local else [])
+
+
+@pytest.mark.parametrize("body,value", [
+    ("int read(int y=42);return read();", "42"),
+    ("int read(int y=42);return ::read();", "18"),
+    ("{int read(int y=42);}return read();", "18"),
+    ("int read(int y=42);return read(25);", "25"),
+])
+def test_block_default(tmp_path, body, value):
+    from core.graph.cpp import call_bindings
+    g = build(tmp_path, "int read(int x=18){return x;} int f(){" + body + "}")
+    c, = g.vs.select(raw_type="CallExpression")
+    (_, param, _, v), = call_bindings(g, c.index)
+    assert g.vs[param]["name"] == "x" and g.vs[v]["name"] == value
+
