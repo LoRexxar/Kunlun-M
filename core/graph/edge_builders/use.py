@@ -322,10 +322,17 @@ class UseEdgeBuilder(BaseEdgeBuilder):
 
         # ── 收集 callee_targets set ──
         callee_targets: set[int] = set()
+        wrapped_callees = {}
         for src_vid, targets in self._ast_src_from.items():
             for tgt, role in targets:
                 if role == "callee":
                     callee_targets.add(tgt)
+                    if language == "javascript" and self._vraw_type[tgt] == "ChainExpression":
+                        # 包装只终止短路条件，绑定仍取实际表达式。
+                        for inner, kind in self._ast_src_from.get(tgt, ()):
+                            if kind == "expression":
+                                wrapped_callees[src_vid] = inner
+                                callee_targets.add(inner)
 
         # Identify callee_targets that have their own args
         callee_with_args: set[int] = set()
@@ -359,8 +366,9 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             # 链中的调用即使没有实参也要绑定。调用结果再次被调用时，不能沿用
             # 前一次的声明；返回函数的身份需要另外的证据。
             chain_call = language == "javascript" and _vattr(v, "chain_call", "") in (True, "True")
-            if chain_call and any(role == "callee" and self._vraw_type[target] == "CallExpression"
-                                  for target, role in self._ast_src_from.get(vid, ())):
+            if chain_call and any(
+                    role == "callee" and self._vraw_type[wrapped_callees.get(vid, target)] == "CallExpression"
+                    for target, role in self._ast_src_from.get(vid, ())):
                 continue
             if (vid in callee_targets and vid not in callee_with_args and not chain_call
                     and not (language == "java" and self._vraw_type[vid] == "MethodInvocation")):
@@ -384,7 +392,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 cg_call_type = CgCallType.DIRECT.value
 
             # Extract callee method name and call_type override from qualifier
-            callee_name = self._extract_callee_name(graph, vid, op_name)
+            actual = wrapped_callees.get(vid, vid)
+            callee_name = self._extract_callee_name(graph, actual, self._vname[actual])
             if not callee_name:
                 continue
 

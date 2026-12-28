@@ -86,6 +86,7 @@ class _Context(list):
     def __init__(self, file_pos):
         super().__init__([(file_pos, NodeLabel.FILE.value)])
         self.undefined_reads = {}
+        self.chain_calls = set()
 
 
 def _mark_undefined(root, reads, nodes):
@@ -1628,7 +1629,7 @@ class Normalizer:
 
         # 只沿被调表达式的接收者路径查找短路段。实参和计算键内的链不影响外层调用。
         cursor = callee
-        chain_call = bool(optional)
+        chain_call = bool(optional) or id(node) in ctx_stack.chain_calls
         while not chain_call and cursor is not None:
             if cursor.type == "ChainExpression" or getattr(cursor, "optional", False):
                 chain_call = True
@@ -1956,6 +1957,18 @@ class Normalizer:
     def _walk_chain(self, node, add_node, add_edge,
                     ctx_stack, file_path, depth) -> int:
         expression = getattr(node, "expression", None)
+        # 从链根向内补齐首次可选段之前的成员调用。裸函数提供初始接收者，
+        # 保留原调用节点，不占用链步骤。键和实参由各自的表达式单独处理。
+        cursor = expression
+        while cursor is not None:
+            if cursor.type == "MemberExpression":
+                cursor = cursor.object
+            elif cursor.type == "CallExpression":
+                if cursor.callee.type in ("MemberExpression", "CallExpression"):
+                    ctx_stack.chain_calls.add(id(cursor))
+                cursor = cursor.callee
+            else:
+                break
         pos = self._expression_node(node, "chain", add_node, add_edge, ctx_stack, depth)
         child = self._walk_node(expression, add_node, add_edge, ctx_stack, file_path, 0)
         if child is not None:
