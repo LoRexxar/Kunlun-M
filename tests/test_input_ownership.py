@@ -203,3 +203,37 @@ def test_R5_member_failure(tmp_path, classes, archive, compression):
         else:
             assert entry['status'] == 'success' and entry['output'] in row['outputs']
             assert entry['source_digest'] == hashlib.sha256(classes[entry['path']]).hexdigest()
+
+
+@pytest.mark.parametrize('first, second, local, expected', [
+    ('module', 'module', False, []), ('module', '', False, []),
+    ('', 'module', False, ['42']), ('', '', False, ['42']),
+    ('', 'module', True, ['56']),
+])
+def test_R6_scope(tmp_path, first, second, local, expected):
+    page = tmp_path/'index.html'
+    own = 'function countPages(){return 56;}\n' if local else ''
+    page.write_text(f'<script type="{first}">function countPages(){{return 42;}}</script>\n'
+                    f'<script type="{second}">{own}globalThis.number=countPages();</script>')
+    _, graph = build(tmp_path, 'javascript')
+    assert not gp.graph_build_issue(graph)
+    assert len([v for v in graph.vs if v['raw_type']=='CallExpression' and v['name']=='countPages']) == 1
+    uses = [e for e in graph.es if e['label']=='use' and e.source_vertex['name']=='countPages']
+    assert len(uses) == len(expected)
+    assert [e.source_vertex['name'] for e in graph.es if e['label']=='dfg'
+            and e.target_vertex['name']=='globalThis.number'] == expected
+
+
+def test_R6_per_load(tmp_path):
+    script = tmp_path/'shared.js'
+    script.write_text('function volume(){return 47;}\n')
+    for kind in ('module', 'classic'):
+        mode = 'module' if kind=='module' else 'text/javascript'
+        (tmp_path/(kind+'.html')).write_text(
+            f'<script src="shared.js" type="{mode}"></script>\n<script>globalThis.number=volume();</script>')
+    doc, graph = build(tmp_path, 'javascript')
+    pages = {v['physical']:Path(v['derived']['source']).name for v in doc['files'].values() if 'derived' in v}
+    assert len([v for v in graph.vs if v['raw_type']=='FunctionDeclaration']) == 1
+    assert [pages[e.source_vertex['file_path']] for e in graph.es if e['label']=='use'] == ['classic.html']
+    assert [(pages[e.target_vertex['file_path']], e.source_vertex['name']) for e in graph.es
+            if e['label']=='dfg' and e.target_vertex['name']=='globalThis.number'] == [('classic.html','47')]
