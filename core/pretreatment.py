@@ -35,8 +35,8 @@ import asyncio
 import subprocess
 from collections.abc import Hashable
 
-from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, _SCRIPT_TYPES,
-                             normalize_language, script_type as tag_type, ts_grammar, script_skip)
+from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, page_units,
+                             normalize_language, ts_grammar, script_skip)
 
 could_ast_pase_lans = [*_CODE_EXT_MAP, 'chromeext', 'html']
 ext_dict = {**ext_dict, **_CODE_EXT_MAP, 'html': DERIVED['javascript']}
@@ -220,7 +220,6 @@ class Pretreatment(object):
         return path if os.path.isfile(path) else None
 
     def _scripts(self, origin):
-        from urllib.parse import urlsplit, unquote
         import bs4
         context = self.parse_context
         code = context.snapshot(origin).source
@@ -245,15 +244,13 @@ class Pretreatment(object):
         offsets = [0]
         for row in code.splitlines(True):
             offsets.append(offsets[-1] + len(row))
-        for i, tag in enumerate(soup.find_all('script')):
-            script_type = tag_type(tag)
-            if script_type not in _SCRIPT_TYPES:
+        vue = origin.lower().endswith('.vue')
+        for i, tag, script_type, kind, text in page_units(soup, vue):
+            if kind == 'template':
+                emit(kind, i, '__vue_vhtml__.innerHTML = ' + text + ';', tag.sourceline)
                 continue
-            if tag.has_attr('src'):
-                uri = urlsplit(tag['src'])
-                if uri.scheme or uri.netloc or not uri.path:
-                    continue
-                path = unquote(uri.path)
+            if kind == 'external':
+                path = text
                 base = context.logical_root if path.startswith('/') else os.path.dirname(origin)
                 path = self.get_path(os.path.join(base, path.lstrip('/')))
                 # 同一实体只解析一次，每个页面的每次引用都单独登记。
@@ -262,7 +259,6 @@ class Pretreatment(object):
                     self._scripts_seen.add(path)
                     scripts.append(path)
                 continue
-            text = str(tag.string or '')
             line = tag.sourceline
             if line and text:
                 start = offsets[line-1] + tag.sourcepos
@@ -277,15 +273,11 @@ class Pretreatment(object):
                 else:
                     line = None
             emit('script', i, text, line)
-            if text.strip():
-                units[-1]['type'] = script_type
-            if origin.lower().endswith('.vue'):
+            units[-1]['type'] = script_type
+            if vue:
                 props = _vue_props_from_script(text)
                 if props:
                     emit('props', i, '__vue_props__(' + ', '.join(props) + ');', tag.sourceline)
-        if origin.lower().endswith('.vue'):
-            for i, tag in enumerate(soup.find_all(attrs={'v-html': True})):
-                emit('template', i, '__vue_vhtml__.innerHTML = ' + tag['v-html'] + ';', tag.sourceline)
         return scripts
 
     def _archive(self, path):

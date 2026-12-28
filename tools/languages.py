@@ -62,12 +62,34 @@ def script_type(tag):
     return tag.get('type', '').partition(';')[0].strip().lower()
 
 
+def page_units(page, vue):
+    """发现与派生复用候选，保留原标签顺序。外链只判断地址，不检查文件是否存在。"""
+    from urllib.parse import unquote, urlsplit
+
+    for index, tag in enumerate(page.find_all('script')):
+        mime = script_type(tag)
+        if mime not in _SCRIPT_TYPES:
+            continue
+        if tag.has_attr('src'):
+            try:
+                uri = urlsplit(tag['src'].strip())
+            except ValueError:
+                continue
+            if not uri.scheme and not uri.netloc and uri.path:
+                yield index, tag, mime, 'external', unquote(uri.path)
+        else:
+            body = str(tag.string or '')
+            if body.strip():
+                yield index, tag, mime, 'script', body
+    if vue:
+        for index, tag in enumerate(page.find_all(attrs={'v-html': True})):
+            if tag['v-html'].strip():
+                yield index, tag, '', 'template', tag['v-html']
+
+
 def has_script(code, vue):
     from bs4 import BeautifulSoup
-    page = BeautifulSoup(code, 'html.parser')
-    return (any(script_type(tag) in _SCRIPT_TYPES and
-                (tag.get('src') or str(tag.string or '').strip()) for tag in page.find_all('script'))
-            or (vue and page.find(attrs={'v-html': True}) is not None))
+    return next(page_units(BeautifulSoup(code, 'html.parser'), vue), None) is not None
 
 
 def ts_grammar(path):
