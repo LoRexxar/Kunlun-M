@@ -33,3 +33,34 @@ def test_before_optional(tmp_path, prefix):
     assert step.guards == (0,)
     assert g.vs[step.receiver]["raw_type"] == ("NewExpression" if prefix else "CallExpression")
     assert len(g.vs.select(raw_type="NewExpression")) == int(bool(prefix))
+
+
+@pytest.mark.parametrize("expr,expected", [
+    ("a.b?.c", [("b", ()), ("c", (1,))]),
+    ("a.b()?.c", [("b", ()), ([], ()), ("c", (2,))]),
+    ("a['b'](9)?.c", [("b", ()), (["9"], ()), ("c", (2,))]),
+    ("a.b(9)?.(8)", [("b", ()), (["9"], ()), (["8"], (2,))]),
+    ("getBook()?.b().c", [("b", (0,)), ([], (0,)), ("c", (0,))]),
+    ("(a?.b())().c", [("b", (0,)), ([], (0,)), ([], ()), ("c", ())]),
+    ("(a?.b)()", [("b", (0,)), ([], ())]),
+])
+def test_call_order(tmp_path, expr, expected):
+    g = build(tmp_path, f"function read(a){{return {expr}}}")
+    steps = chain_steps(g, result(g))
+    assert [(g.vs[s.key]["name"].strip("'") if s.key is not None else
+             [g.vs[i]["name"] for i in s.args], s.guards) for s in steps] == expected
+    calls = [s for s in steps if s.key is None]
+    for i, call in enumerate(calls):
+        edge, = g.es.select(_source=call.node, label="ast", role="callee")
+        assert edge.target == call.receiver
+        uses = g.es.select(_source=call.node, label="use")
+        assert len(uses) == int(i == 0)
+        assert all(g.vs[e.target]["name"] != "chain" for e in uses)
+    if calls:
+        assert not g.es.select(_source=steps[0].node, label="use")
+
+
+@pytest.mark.parametrize("expr", ["a.b(x?.y)", "a[x?.y]()"])
+def test_nested_chain_is_separate(tmp_path, expr):
+    g = build(tmp_path, f"function read(a,x){{return {expr}}}")
+    assert not any(s.guards for s in chain_steps(g, result(g)))
