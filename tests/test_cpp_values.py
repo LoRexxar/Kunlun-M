@@ -171,3 +171,20 @@ def test_lambda_defaults_separate(tmp_path):
     slots = [call_bindings(g, c.index)[0] for c in g.vs.select(raw_type="CallExpression")]
     assert len({s[1] for s in slots}) == 2
     assert sorted(g.vs[s[3]]["name"] for s in slots) == ["19", "23"]
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("int pages=61; return pages;", []),
+    ("{int pages=67; return pages;}", []),
+    ("int old=pages; {int pages=73; return old+pages;}", ["value"]),
+    ("int old=pages; return old;", ["value"]),
+])
+def test_capture_reads_only(tmp_path, body, expected):
+    from core.graph.cpp import captures
+    g = build(tmp_path, "int f(){int pages=31;return [=](){" + body + "}();}")
+    closure, = g.vs.select(raw_type="LambdaExpression")
+    for edge in g.es.select(label="ast", role="value"):
+        if g.vs[edge.source]["label"] == "identifier":
+            assert g.vs[edge.source]["cpp_binding"] == "declaration"
+            assert incoming(g, edge.source) == [edge.target]
+    assert [mode for mode, _ in captures(g, closure.index)] == expected
