@@ -283,3 +283,24 @@ def test_grouped_name(tmp_path, statement, local, mode):
         assert g.vs[decl]["cpp_binding"] == "declaration"
         source, = incoming(g, decl)
         assert g.vs[source]["name"] == ("pages" if mode else "52")
+
+
+@pytest.mark.parametrize("outer,body,modes", [
+    ("=", "return [=](){return pages;}();", ["value", "value"]),
+    ("&", "return [pages](){return pages;}();", ["reference", "value"]),
+    ("=", "return pages+[&](){return pages;}();", ["value", "reference"]),
+    ("=", "int pages=8;return [&](){return pages;}();", [None, "reference"]),
+    ("=", "return [=](){int pages=9;return pages;}();", [None, None]),
+    ("=", "return [&](){return [=](){return pages;}();}();", ["value", "reference", "value"]),
+])
+def test_nested_capture_identity(tmp_path, outer, body, modes):
+    from core.graph.cpp import captures
+    g = build(tmp_path, "int f(){int pages=6;return [" + outer + "](){" + body + "}();}")
+    closures = g.vs.select(raw_type="LambdaExpression")
+    assert len(closures) == len(modes)
+    declarations = g.vs.select(name="pages", cpp_binding="declaration")
+    for closure, mode in zip(closures, modes):
+        expected = [(mode, declarations[-1].index)] if mode else []
+        assert list(captures(g, closure.index)) == expected
+        edges = g.es.select(_source=closure.index, label="ast", role="capture")
+        assert [(e["mode"], e.target) for e in edges] == expected
