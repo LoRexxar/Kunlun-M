@@ -434,22 +434,72 @@ def test_admission_snapshot(tmp_path, monkeypatch, lang, supplied, large):
 
 
 @pytest.mark.parametrize('lang', ['python', 'php'])
-def test_relative_retarget(tmp_path, lang):
+def test_relative_retarget(tmp_path, lang, monkeypatch):
+    from core import parse_context
+    from tools.input_manifest import freeze
+
     prefix = 'title = ' if lang == 'python' else '<?php $title = '
     parent, _ = book(tmp_path, lang, prefix + '67;')
     root = tmp_path / 'shelf'
     root.mkdir()
     local = root / parent.name
     assert not local.exists()
+    good = root / ('other' + parent.suffix)
+    good.write_text(prefix + '41;')
     target = str(root)
-    files = [(parent.suffix, {'list': [parent.name]})]
+    files = [(parent.suffix, {'list': [parent.name, good.name]})]
+    reads = Counter()
+
+    def trace(path, *args, **kwargs):
+        reads[str(path)] += 1
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(parse_context, 'open', trace, raising=False)
+    old = prepare(root, files, lang)
+    assert old.pre_result[str(local)]['parse_status'] == 'read_error'
+    assert old.pre_result[str(local)]['ast_nodes'] == []
+    local.write_text(prefix + '91;')
+    after = pipeline.scan_input_digest(target, files)
+    assert after
+    for task in (904, 905):
+        batch = old if task == 904 else prepare(root, files, lang)
+        with batch.parse_context as ctx:
+            doc = freeze(ctx, files, 1, task, '当次', [lang])
+            actual = pipeline.scan_input_digest(target, files, ctx)
+            g = pipeline.build_ast_graph(files=files, language=[lang], target_directory=target,
+                                         parse_context=ctx, scan_id=task, input_digest=actual)
+            reasons = {r['path']:r['reason'] for r in doc['files'].values()}
+            assert reasons == {local.name:'unreadable' if task == 904 else None, good.name:None}
+            assert ctx.artifact(good, 'pre') is ctx.artifact(good, 'graph') is not None
+            values = sorted(v['name'] for v in g.vs if v['label']=='const')
+            assert reads[str(parent)] == 0
+            if task == 904:
+                assert reads[str(local)] == 2  # 旧任务一次，独立计算恢复后的摘要一次
+                assert actual is None and pipeline.graph_build_issue(g) == 'parse_incomplete'
+                assert values == ['41']
+                assert pipeline.load_cached_graph(target, lang, after)[0] is None
+            else:
+                assert actual == after and not pipeline.graph_build_issue(g)
+                assert values == ['41', '91']
+                assert ctx.artifact(local, 'pre') is ctx.artifact(local, 'graph') is not None
+                hot_twice(target, lang, after, task, g)
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_relative_in_root_replace(tmp_path, lang):
+    prefix = 'title = ' if lang == 'python' else '<?php $title = '
+    root = tmp_path / 'shelf'
+    root.mkdir()
+    local, _ = book(root, lang, prefix + '67;')
+    target = str(root)
+    files = [(local.suffix, {'list': [local.name]})]
     before = pipeline.scan_input_digest(target, files)
     old = prepare(root, files, lang)
-    assert list(old.pre_result) == [str(parent)]
+    assert list(old.pre_result) == [str(local)]
     local.write_bytes((prefix + '91;').encode())
     after = pipeline.scan_input_digest(target, files)
     assert before != after
-    for batch, path, value, expected, task in [(old, parent, '67', before, 904),
+    for batch, path, value, expected, task in [(old, local, '67', before, 904),
                                                (prepare(root, files, lang), local, '91', after, 905)]:
         with batch.parse_context as ctx:
             actual = pipeline.scan_input_digest(target, files, ctx)
