@@ -144,3 +144,19 @@ def test_literal_container(tmp_path, body, values):
         elements.append(edge.target)
     assert len(set(elements)) == len(values)
     assert [g.vs[i]["name"] for i in elements] == values
+
+
+@pytest.mark.parametrize("expr,value", [
+    ("(Page{top:9}).top", "9"),
+    ("((Page{})).top", "0"),
+    ("(Shelf{p:Page{top:9},top:4}.p).top", "9"),
+    ("Shelf{p:Page{top:9},top:4}.top", "4"),
+])
+def test_projection_group(tmp_path, expr, value):
+    from core.graph.go import field_source
+    g = build(tmp_path, "type Page struct{top int}\ntype Shelf struct{p Page;top int}\n"
+              "func read() int{return " + expr + "}")
+    obj, decl, source = field_source(g, result(g))
+    assert g.vs[source]["name"] == value
+    assert g.vs[decl]["name"] == "top"
+    assert g.vs[obj]["go_type"] == ("Shelf" if value == "4" else "Page")
