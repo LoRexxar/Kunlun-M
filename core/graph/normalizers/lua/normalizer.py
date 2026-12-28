@@ -73,6 +73,32 @@ class _Context(list):
         self.keys = {}
 
 
+class _Bindings(dict):
+    """声明槽到定义、声明槽到表实体、表实体与键到写点分别维护。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent or {})
+        self.tables = {} if parent is None else parent.tables.copy()
+        self.fields = {} if parent is None else parent.fields.copy()
+
+    def copy(self):
+        return _Bindings(self)
+
+    def writeback(self, state):
+        for slot, sources in state.items():
+            if isinstance(slot, bytes) or slot in self:
+                self[slot] = sources
+                if slot in state.tables:
+                    self.tables[slot] = state.tables[slot]
+                else:
+                    self.tables.pop(slot, None)
+        # 先提交外层槽的替换，再按仍可见的引用传播字段（包括新增键）。
+        visible = set(self.tables.values())
+        for (table, key), sources in state.fields.items():
+            if table in visible:
+                self.fields[table, key] = sources
+
+
 def _bind_names(root, context, add_node, add_edge):
     """名字指向声明槽，槽内保存当前定义。函数的外层写入仅在直接调用后生效。"""
     closures = {}
@@ -81,17 +107,15 @@ def _bind_names(root, context, add_node, add_edge):
     frames = []
     pending = []
     positions = context.positions
-    objects = {}
+    constructors = {}
 
     def table_of(expr, names, definitions):
         if expr is None:
             return None
         if expr in context.tables:
-            return positions[expr]
+            return constructors.get(expr)
         if expr.type == "identifier":
-            defs = definitions.get(names.get(expr.text, expr.text), ())
-            if len(defs) == 1:
-                return objects.get(next(iter(defs)))
+            return definitions.tables.get(names.get(expr.text, expr.text))
         return None
 
     def address(node, names, definitions):
@@ -118,9 +142,7 @@ def _bind_names(root, context, add_node, add_edge):
         visit(block, captured.copy(), state)
         frames.pop()
         active.remove(fn)
-        for slot, sources in state.items():
-            if isinstance(slot, bytes) or slot in definitions:
-                definitions[slot] = sources
+        definitions.writeback(state)
 
     def instance(node, role):
         # 共用函数体只保留首个执行上下文。后续调用用独立的读写节点，
@@ -144,12 +166,14 @@ def _bind_names(root, context, add_node, add_edge):
         if node in context.tables:
             for child in children:
                 visit(child, names, definitions)
+            # 同一构造表达式每次执行产生新的表实体。
+            table = constructors[node] = object()
             for key, value in context.tables[node].items():
-                definitions[positions[node], key] = {value}
+                definitions.fields[table, key] = {value}
             return
         if node in context.keys:
             slot = address(node, names, definitions)
-            for src in definitions.get(slot, ()):
+            for src in definitions.fields.get(slot, ()):
                 add_edge({"label": "dfg", "source": src, "target": positions[node],
                           "attrs": {"type": "forward_slice"}})
             return
@@ -191,9 +215,14 @@ def _bind_names(root, context, add_node, add_edge):
                         write = instance(target, "write")
                         add_edge({"label": "dfg", "source": inputs[index], "target": write,
                                   "attrs": {"type": "forward_slice"}})
+                    if target in context.keys:
+                        definitions.fields[slot] = {write}
+                        continue
                     definitions[slot] = {write}
                     if index < len(values) and values[index] is not None:
-                        objects[write] = values[index]
+                        definitions.tables[slot] = values[index]
+                    else:
+                        definitions.tables.pop(slot, None)
             return
         if kind in ("function_declaration", "function_definition"):
             name = node.child_by_field_name("name")
@@ -238,11 +267,15 @@ def _bind_names(root, context, add_node, add_edge):
                 visit(child, names.copy(), state)
                 for slot, sources in state.items():
                     definitions[slot] = definitions.get(slot, set()) | sources
+                    if definitions.tables.get(slot) is not state.tables.get(slot):
+                        definitions.tables.pop(slot, None)
+                for field, sources in state.fields.items():
+                    definitions.fields[field] = definitions.fields.get(field, set()) | sources
             return
         for child in children:
             visit(child, names, definitions)
 
-    visit(root, {}, {})
+    visit(root, {}, _Bindings())
     # 未调用函数仍保留内部定义关系，分析结果不写回实际调用环境。
     for fn, isolated in pending:
         if fn not in executed:
