@@ -300,3 +300,31 @@ def test_loop_header(tmp_path, head, roles):
             read = operand.target
         param, = g.vs.select(label="parameter")
         assert sources(g, read) == [param.index]
+
+
+@pytest.mark.parametrize("body,want", [
+    ("for {n=7;break}", [7]),
+    ("for ;; {if flag {n=7;break};n=8;break}", [7, 8]),
+    ("for flag {n=7;break}", [3, 7]),
+    ("for {switch flag {case true:break};n=8;break}", [8]),
+])
+def test_loop_exit(tmp_path, body, want):
+    g = build(tmp_path, "func count(flag bool)int{n:=3;" + body + ";return n}")
+    assert sorted(int(g.vs[sources(g, write)[0]]["name"]) for write in sources(g, result(g))) == want
+
+
+@pytest.mark.parametrize("tail,want", [
+    ("", [3, 7]), ("continue", [3, 7]), ("break", [3]),
+])
+def test_back_edge(tmp_path, tail, want):
+    from core.graph.go import ordered
+    g = build(tmp_path, "func read()(int,int){n:=3;old:=n;copy:=n\n"
+              "for i:=0;i<2;i++{copy=n;n=7;" + tail + "}\nreturn old,copy}")
+    for assign in g.vs.select(raw_type="AssignmentStatement"):
+        lhs, = ordered(g, assign.index, "lhs")
+        if g.vs[lhs]["name"] == "copy":
+            inside, = ordered(g, assign.index, "rhs")
+    old, = g.vs.select(name="old", go_binding="declare")
+    before, = sources(g, old.index)
+    for read, expected in [(inside, want), (before, [3])]:
+        assert sorted(int(g.vs[sources(g, w)[0]]["name"]) for w in sources(g, read)) == expected
