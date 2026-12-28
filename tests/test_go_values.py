@@ -45,3 +45,30 @@ def test_slice(tmp_path, expr, roles):
 def test_plain_return(tmp_path):
     g = build(tmp_path, "func part(s []int) []int{return s}")
     assert g.vs[result(g)]["name"] == "s"
+
+
+@pytest.mark.parametrize("expr,value,zero", [
+    ("Page{top:13}.top", "13", False), ("Page{next:13}.top", "0", True),
+    ("Page{top:0,next:13}.top", "0", False), ("Page{5,13}.top", "5", False),
+    ("Page{next:13,top:5}.top", "5", False), ("Shelf{p:Page{next:13},top:5}.p.top", "0", True),
+    ("Page{top:5,next:5}.next", "5", False),
+])
+def test_projection(tmp_path, expr, value, zero):
+    g = build(tmp_path, "type Page struct{top,next int}\ntype Shelf struct{p Page;top int}\n"
+              "func read() int{return " + expr + "}")
+    read = result(g)
+    assert len(g.vs.select(raw_type="FieldDeclaration")) == 4
+    from core.graph.go import field_source
+    obj, decl, source = field_source(g, read)
+    assert g.vs[obj]["go_type"] == "Page"
+    assert g.vs[decl]["name"] == expr.split(".")[-1]
+    assert g.vs[source]["name"] == value
+    assert (g.vs[source]["raw_type"] == "zero_value") == zero
+    assert sources(g, read) == [source]
+    if ".next" in expr:
+        assert source == g.vs.select(name="5")[-1].index
+
+
+def test_unknown_struct(tmp_path):
+    g = build(tmp_path, "func read() int{return Unknown{other:3}.count}")
+    assert not sources(g, result(g))
