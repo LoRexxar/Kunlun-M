@@ -4067,7 +4067,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     controls.add(self._get_scope_parent(i))
             if i in operands or raw in ("If", "IfStatement", "While", "WhileStatement",
                                         "For", "ForStatement", "DoStatement",
-                                        "TryStatement", "IfExp", "TernaryExpression"):
+                                        "BlockStatement", "TryStatement", "IfExp", "TernaryExpression"):
                 controls.add(self._get_scope_parent(i))
         results = defaultdict(set)
         fields = defaultdict(list)
@@ -4151,7 +4151,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         continue
                     if self._vraw_type[i] not in ("If", "IfStatement", "Else", "Elif",
                                                  "For", "ForStatement", "While", "WhileStatement",
-                                                 "DoStatement", "TryStatement", "Try", "Finally"):
+                                                 "BlockStatement", "DoStatement", "TryStatement", "Try", "Finally"):
                         opaque.add(i)
                     if i not in blocks:
                         blocks.add(i)
@@ -4647,8 +4647,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         state = merge(yes, no)
                         collect(a)
                         collect(b)
-                    elif raw == "Else":
+                    elif raw in ("Else", "BlockStatement"):
                         state, stop = sequence(children[stmt], state)
+                        if raw == "BlockStatement":
+                            # 标签块只消费指向自身的跳出，其余跳转继续向外传递。
+                            state = merge(state, stop.pop(("break", stmt), None))
                         collect(stop)
                     elif raw in ("TryStatement", "Try") and stmt not in opaque:
                         body_ids = children[stmt]
