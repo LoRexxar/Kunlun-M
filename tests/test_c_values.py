@@ -152,3 +152,22 @@ def test_no_visible_name(tmp_path):
               "int page(void){return N;}")
     ref, = g.vs.select(raw_type="MacroReference")
     assert not list(g.es.select(_source=ref.index, label="use", role="ordinary_candidate"))
+
+
+@pytest.mark.parametrize("stars,params,names", [
+    ("", "int slot", ["slot"]),
+    ("*", "int slot", ["slot"]),
+    ("**", "int slot", ["slot"]),
+    ("**", "int (*cb)(int slot), int row", ["cb", "row"]),
+])
+def test_function_chain(tmp_path, stars, params, names):
+    from core.graph.c import ordinary_candidates
+    g = build(tmp_path, f"int {stars}read({params}){{\n#if defined(BIG)\n#define slot 4\n"
+              "#endif\nreturn 0+slot;}")
+    fn, = g.vs.select(name="read", label="function")
+    owned = [e.target for e in g.es.select(label="own", _source=fn.index)
+             if g.vs[e.target]["label"] == "parameter"]
+    assert [g.vs[i]["name"] for i in owned] == names
+    ref, = g.vs.select(raw_type="MacroReference")
+    assert ordinary_candidates(g, ref.index) == (owned if names == ["slot"] else [])
+    assert not inputs(g, ref.index)
