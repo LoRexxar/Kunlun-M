@@ -2590,3 +2590,23 @@ def test_R57Block(tmp_path, kind, body, want):
 
 def test_R57Block_shadow(tmp_path):
     assert _loop_writes(tmp_path, 'explicit', 'out:{int x=55;if(c){X=22;break out;}X=33;}') == [22,33]
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('init,test,want', [
+    ('int i=0', '++i<1', [11]),
+    ('int i=0', '1>i++', [22]),
+    ('int i=1', '--i<1', [22]),
+    ('int i=1', 'i--<1', [11]),
+    ('int i=-1', 'i<0', [22]),
+    ('int i=1', '-i<0', [22]),
+    ('long i=+1L', 'i++<i', [22]),
+    ('int i=0', 'i==++i', [11]),
+    ('int i=0', 'i++<++i', [22]),
+    ('int i=2147483647', '++i<0', [22]),
+    ('long i=9223372036854775807L', '++i<0', [22]),
+    ('long i=-9223372036854775808L', '-i<0', [22]),
+    ('int i=c?0:2', 'i++<1', [11,22]),
+])
+def test_R57Entry(tmp_path, kind, init, test, want):
+    assert _loop_writes(tmp_path, kind, f'for({init};{test};i++){{X=22;break;}}') == want
