@@ -1842,8 +1842,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 # 不能以目录里的最后一个同名声明替代页面实际加载的脚本。
                 targets = set()
                 for units, last in scopes:
+                    # 类型属于本次装载。同一文件在另一页面可作为经典脚本运行。
+                    if units[last].get('type') == 'module' and caller_file in choices:
+                        targets.add(choices[caller_file])
+                        continue
                     visible = {choices[unit['path']] for unit in units[:last+1]
-                               if unit['path'] in choices}
+                               if unit.get('type') != 'module' and unit['path'] in choices}
                     if len(visible) != 1:
                         return None
                     targets.update(visible)
