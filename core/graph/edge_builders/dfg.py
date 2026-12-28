@@ -1154,6 +1154,12 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # but its value does not become the result.
             if rhs_label == NodeLabel.BRANCH.value:
                 rhs_type = self._vtype[rhs_vid].lower()
+                if self._language == "kotlin" and self._vraw_type[rhs_vid] in (
+                    "IfExpression", "WhenExpression"
+                ):
+                    # 分支节点交付选中出口的值。保留选择关系，不把条件或各路值平铺给左值。
+                    self._add_dfg_edge(rhs_vid, lhs_vid, DfgType.FORWARD_SLICE.value)
+                    continue
                 # Fix 50-9: TS normalizer 的 ternary emit 为 type='if' +
                 # raw_type='ternary_expression'(BranchType 无 ternary 枚举)。
                 # 按 raw_type 兼容识别。
