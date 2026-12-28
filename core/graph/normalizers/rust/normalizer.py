@@ -1285,9 +1285,18 @@ class Normalizer:
     # Let declaration
     # ===================================================================
 
+    def _ungroup(self, node):
+        # 模式中的 (x) 与 (x,) 同为 tuple_pattern，逗号只看本层。
+        while node is not None and node.type in ("parenthesized_expression", "tuple_pattern"):
+            items = self._items(node)
+            if len(items) != 1 or any(c.type == "," for c in node.children):
+                break
+            node = items[0]
+        return node
+
     def _walk_let(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
-        pattern = node.child_by_field_name("pattern")
+        pattern = self._ungroup(node.child_by_field_name("pattern"))
         value = node.child_by_field_name("value")
         if pattern is None or pattern.type not in ("identifier", "tuple_pattern"):
             return self._walk_children(node, add_node, add_edge, ctx_stack, file_path, depth)
@@ -1303,6 +1312,7 @@ class Normalizer:
         slots = {}
 
         def evaluate(expr, path):
+            expr = self._ungroup(expr)
             if expr.type == "tuple_expression":
                 result = container("tuple_expression", "tuple", expr)
                 for i, part in enumerate(self._items(expr)):
@@ -1321,6 +1331,7 @@ class Normalizer:
                 self._ast_edge(add_edge, root, rhs, "rhs")
 
             def bind(part, path):
+                part = self._ungroup(part)
                 if part.type == "tuple_pattern":
                     for i, sub in enumerate(self._items(part)):
                         if sub.type == "remaining_field_pattern":
