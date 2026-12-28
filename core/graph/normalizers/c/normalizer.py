@@ -32,6 +32,8 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
+from core.graph.c import type_tokens
+
 __all__ = ["Normalizer"]
 
 # ---------------------------------------------------------------------------
@@ -123,6 +125,7 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.aliases = {}
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
@@ -442,7 +445,7 @@ class Normalizer:
         lineno = self._lineno(node)
         # typedef struct { ... } Name;
         # typedef ... Name;
-        type_id = self._find_child_by_type(node, "type_identifier")
+        type_id = node.child_by_field_name("declarator")
         name = self._text(type_id) if type_id else "<typedef>"
 
         struct_node = self._find_child_by_type(node, "struct_specifier")
@@ -467,9 +470,14 @@ class Normalizer:
                 "fullname": name,
                 "type": cls_type,
                 "raw_type": "TypeDefinition",
+                "underlying_type": " ".join(t for part in node.named_children
+                                           if part != type_id for t in type_tokens(part)),
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        if type_id is not None and type_id.type == "type_identifier":
+            add_node.aliases[node.parent, name] = pos
 
         # Walk struct/union/enum fields
         for spec_node in (struct_node, union_node, enum_node):
@@ -1607,9 +1615,8 @@ class Normalizer:
     def _walk_cast(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
-        type_node = self._find_child_by_type(node, "primitive_type",
-                                                "type_identifier")
-        cast_type = self._text(type_node) if type_node else ""
+        descriptor = node.child_by_field_name("type")
+        cast_type = " ".join(type_tokens(descriptor))
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
@@ -1619,16 +1626,25 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.TYPE_CAST.value,
                 "raw_type": "CastExpression",
+                "cast_type": cast_type,
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk the expression being cast
-        children = [c for c in node.children
-                    if c.type not in _SKIP_TYPES and c != type_node]
-        for child in children:
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
+        base = descriptor.child_by_field_name("type") if descriptor else None
+        if base is not None and base.type == "type_identifier":
+            scope = node.parent
+            while scope is not None:
+                decl = add_node.aliases.get((scope, self._text(base)))
+                if decl is not None:
+                    add_edge({"label": "use", "source": pos, "target": decl,
+                              "attrs": {"role": "typedef"}})
+                    break
+                scope = scope.parent
+
+        value = node.child_by_field_name("value")
+        if value is not None:
+            child_pos = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
             if child_pos is not None:
                 self._ast_edge(add_edge, pos, child_pos, AstRole.VALUE.value)
 
