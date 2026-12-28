@@ -64,3 +64,31 @@ def test_call_order(tmp_path, expr, expected):
 def test_nested_chain_is_separate(tmp_path, expr):
     g = build(tmp_path, f"function read(a,x){{return {expr}}}")
     assert not any(s.guards for s in chain_steps(g, result(g)))
+
+
+@pytest.mark.parametrize("body,modes", [
+    ("function read({title:undefined}){pick(undefined)}", ["possible"]),
+    ("function read({undefined:other}){pick(undefined)}", ["default"]),
+    ("function read({x:{y:undefined=3}}){pick(undefined)}", ["possible"]),
+    ("const {title:undefined}=book; pick(undefined)", ["possible"]),
+    ("class Shelf{read(undefined){pick(undefined)}}", ["possible"]),
+    ("class Shelf{static read(undefined){pick(undefined)}}", ["possible"]),
+    ("const Shelf=class undefined {read(){pick(undefined)}}", ["possible"]),
+    ("const shelf={read(undefined){pick(undefined)}}", ["possible"]),
+    ("function read(undefined){return ()=>pick(undefined)}", ["possible"]),
+    ("switch(pick(undefined)){case 7:let undefined=1;pick(undefined)}",
+     ["default", "possible"]),
+    ("switch(1){case 1:pick(undefined);break;case 2:let undefined=1}", ["possible"]),
+])
+def test_visible_binding(tmp_path, body, modes):
+    g = build(tmp_path, "function pick(a=7){return a} {" + body + ";} pick(undefined)")
+    calls = g.vs.select(type="call", name="pick")
+    for call, expected in zip(calls, modes + ["default"], strict=True):
+        binding, = call_bindings(g, call.index)
+        arg, = g.es.select(_source=call.index, label="ast", role="arg")
+        default, = g.es.select(_source=call.index, label="ast", role="default_argument")
+        assert binding.mode == default["condition"] == expected
+        local = expected == "possible"
+        assert g.vs[arg.target]["undefined_origin"] == ("local" if local else "builtin")
+        assert len(g.es.select(_source=arg.target, _target=binding.parameter, label="dfg")) == int(local)
+        assert (arg.target in binding.sources) == local
