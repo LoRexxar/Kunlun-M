@@ -245,3 +245,12 @@ def test_closure_lookup(tmp_path, body, value):
     assert incoming(g, origin) == [target.target]
     assert [g.vs[i]["name"] for i in incoming(g, c.index)] == [value]
 
+
+
+@pytest.mark.parametrize("name,count", [("::get", 0), ("get", 1)])
+def test_qualified_capture(tmp_path, name, count):
+    from core.graph.cpp import captures
+    g = build(tmp_path, "int get(){return 3;} int f(){auto get=[](){return 32;};"
+              "return [=](){return " + name + "();}();}")
+    assert sum(len(captures(g, x.index)) for x in g.vs.select(raw_type="LambdaExpression")) == count
+
