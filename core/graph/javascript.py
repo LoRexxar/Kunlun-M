@@ -111,14 +111,20 @@ class ArrayItem(NamedTuple):
 
 def array_items(g, node, bindings=None):
     """展开已知数组一层。未知展开保留操作数，后续元素只有语法顺序。"""
+    return _array_items(g, node, bindings or {}, set())
+
+
+def _array_items(g, node, bindings, active):
+    # 只限制当前展开路径。相邻两次展开同一个数组仍应各自产生元素。
+    active.add(node)
     items = []
     index = 0
     for child in _children(g, node, "item"):
         if g.vs[child]["type"] == "spread":
             source, = _children(g, child, "operand")
-            array = (bindings or {}).get(source, source)
-            if g.vs[array]["type"] == "array":
-                for item in array_items(g, array):
+            array = bindings.get(source, source)
+            if array not in active and g.vs[array]["type"] == "array":
+                for item in _array_items(g, array, bindings, active):
                     items.append(ArrayItem(child, item.source, index, item.spread))
                     index = None if item.spread or index is None else index + 1
             else:
@@ -128,4 +134,5 @@ def array_items(g, node, bindings=None):
             items.append(ArrayItem(child, child, index, False))
             if index is not None:
                 index += 1
+    active.remove(node)
     return items
