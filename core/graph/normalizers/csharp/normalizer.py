@@ -911,7 +911,8 @@ class Normalizer:
             if len(getters) != 1:
                 continue
             parent = expr.parent
-            if parent.child_by_field_name("function") == expr or parent.child_by_field_name("left") == expr and parent.type == "assignment_expression":
+            if (parent.child_by_field_name("function") == expr or
+                    (parent.type == "assignment_expression" and parent.child_by_field_name("left") == expr)):
                 continue
             if expr.type == "identifier" and self._shadowed(expr, expr.text):
                 continue
@@ -1722,11 +1723,13 @@ class Normalizer:
             if value is not None:
                 add_edge({"label": "ast", "source": pos, "target": value, "attrs": attrs})
         if callee is not None:
-            receiver, name = self._member_owner(callee, ctx_stack, add_node)
+            receiver, name = self._member_owner(callee, ctx_stack)
+            if callee.type == "identifier" and self._shadowed(callee, callee.text):
+                receiver = None
             add_node.calls.append((pos, receiver, name, arguments))
         return pos
 
-    def _member_owner(self, expr, ctx_stack, add_node):
+    def _member_owner(self, expr, ctx_stack):
         owner = next((i for i, kind in reversed(ctx_stack) if kind == NodeLabel.CLASS.value), None)
         if expr.type == "member_access_expression":
             receiver = expr.child_by_field_name("expression")
@@ -2082,7 +2085,7 @@ class Normalizer:
             obj = self._walk_node(receiver, add_node, add_edge, ctx_stack, file_path, 0)
             if obj is not None:
                 self._ast_edge(add_edge, pos, obj, AstRole.OPERAND.value)
-        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack, add_node)))
+        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack)))
         return pos
 
     # ===================================================================
@@ -2260,7 +2263,7 @@ class Normalizer:
         lineno = self._lineno(node)
         pos = self._emit_identifier(add_node, name, lineno, IdentifierType.VARIABLE)
         add_node.positions[node] = pos
-        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack, add_node)))
+        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack)))
         return pos
 
     # ===================================================================

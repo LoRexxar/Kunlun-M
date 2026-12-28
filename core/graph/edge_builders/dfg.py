@@ -1969,8 +1969,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             seen.add(x)
             if x != resolved_vid and self._vlabel[x] == NodeLabel.RETURN.value:
                 result.append(x)
-            # C++ 闭包有独立返回域，捕获关系也不能跨过函数边界。
-            if (self._language == "cpp" and x != resolved_vid
+            # C++ 捕获和 C# 属性读取可指向另一个函数，返回值不能越过该边界。
+            if (self._language in ("cpp", "csharp") and x != resolved_vid
                     and self._vlabel[x] == NodeLabel.FUNCTION.value):
                 continue
             # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its own
