@@ -735,6 +735,7 @@ class Normalizer:
             for id_node in idents:
                 id_pos = self._walk_identifier(id_node, add_node, file_path)
                 if id_pos is not None:
+                    add_node.nodes[id_pos]["attrs"]["cpp_binding"] = "declaration"
                     self._own_edge(add_edge, ctx_stack, id_pos, depth)
                     last_pos = id_pos
             return last_pos
@@ -753,6 +754,7 @@ class Normalizer:
             if name_node:
                 id_pos = self._walk_identifier(name_node, add_node, file_path)
                 if id_pos is not None:
+                    add_node.nodes[id_pos]["attrs"]["cpp_binding"] = "declaration"
                     self._own_edge(add_edge, ctx_stack, id_pos, depth)
                     last_pos = id_pos
 
@@ -767,6 +769,8 @@ class Normalizer:
                     val_pos = self._walk_node(child, add_node, add_edge,
                                                ctx_stack, file_path, 0)
                     if val_pos is not None and id_pos is not None:
+                        add_edge({"label": "dfg", "source": val_pos, "target": id_pos,
+                                  "attrs": {"type": "forward_slice"}})
                         self._ast_edge(add_edge, id_pos, val_pos,
                                        AstRole.VALUE.value)
                     break
@@ -1256,14 +1260,11 @@ class Normalizer:
     def _walk_call(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
-        func_node = self._find_child_by_type(
-            node, "identifier", "field_expression", "member_expression",
-            "subscript_expression", "parenthesized_expression",
-            "call_expression", "pointer_expression",
-            "cast_expression", "qualified_identifier")
+        func_node = node.child_by_field_name("function")
+        immediate = func_node is not None and func_node.type == "lambda_expression"
         arg_list = self._find_child_by_type(node, "argument_list")
 
-        callee_text = self._text(func_node) if func_node else "<call>"
+        callee_text = "<lambda>" if immediate else self._text(func_node) if func_node else "<call>"
         callee_text = callee_text.split("(")[0].strip() if "(" in callee_text else callee_text
 
         if func_node and func_node.type in ("field_expression",
@@ -1290,8 +1291,8 @@ class Normalizer:
             if callee_pos is not None:
                 self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
+        arg_idx = 0
         if arg_list:
-            arg_idx = 0
             for child in arg_list.children:
                 if child.type in _SKIP_TYPES:
                     continue
@@ -1302,7 +1303,10 @@ class Normalizer:
                                    extra={"arg_index": arg_idx})
                 arg_idx += 1
 
-        self._direct_call(func_node, arg_idx if arg_list else 0, pos, add_node, add_edge)
+        if immediate:
+            self._bind_target(pos, callee_pos, add_node, add_edge)
+        else:
+            self._direct_call(func_node, arg_idx, pos, add_node, add_edge)
         return pos
 
     # ===================================================================
@@ -1803,45 +1807,98 @@ class Normalizer:
     # C++-specific: lambda expression
     # ===================================================================
 
-    def _walk_lambda(self, node, add_node, add_edge,
-                     ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        end_lineno = self._end_lineno(node)
-
-        # Lambda capture
-        capture = ""
-        for child in node.children:
-            if child.type == "lambda_capture":
-                capture = child.text.decode(errors="replace").strip()
-                break
+    def _walk_lambda(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        from ..c_declarator import parameter_shape
 
         pos = add_node({
-            "label": NodeLabel.FUNCTION.value,
-            "name": f"<lambda{capture}>",
-            "lineno": lineno,
-            "end_lineno": end_lineno,
+            "label": NodeLabel.FUNCTION.value, "name": "<lambda>",
+            "lineno": self._lineno(node), "end_lineno": self._end_lineno(node),
             "language": self.language,
-            "attrs": {
-                "fullname": f"<lambda{capture}>",
-                "type": FunctionType.LAMBDA.value,
-                "signature": f"<lambda{capture}>",
-                "file_path": file_path,
-                "raw_type": "LambdaExpression",
-            },
+            "attrs": {"fullname": "<lambda>", "type": FunctionType.LAMBDA.value,
+                      "signature": "<lambda>", "file_path": file_path, "raw_type": "LambdaExpression"},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Body
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
-        body = self._find_child_by_type(node, "compound_statement")
+        decl = node.child_by_field_name("declarator")
+        args = decl.child_by_field_name("parameters") if decl else None
+        params = [parameter_shape(p, self._text) for p in args.named_children
+                  if p.type in ("parameter_declaration", "optional_parameter_declaration")] if args else []
+        self._parameters(params, pos, add_node, add_edge, ctx_stack, file_path)
+        body = node.child_by_field_name("body")
         if body:
-            for child_idx, child in enumerate(body.children):
-                if self._is_skip(child):
-                    continue
-                self._walk_node(child, add_node, add_edge, ctx_stack,
-                               file_path, child_idx)
+            for idx, child in enumerate(body.named_children, len(params)):
+                self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+            self._link_captures(node, body, pos, add_node, add_edge)
         ctx_stack.pop()
         return pos
+
+    def _link_captures(self, node, body, pos, add_node, add_edge):
+        spec = node.child_by_field_name("captures")
+        default = None
+        explicit = {}
+        reference = False
+        for part in spec.children if spec else ():
+            if part.type == "lambda_default_capture":
+                default = "reference" if part.text == b"&" else "value"
+            elif part.type == "&":
+                reference = True
+            elif part.type == "identifier":
+                explicit[part.text] = "reference" if reference else "value"
+                reference = False
+
+        linked = set()
+
+        def capture(name, origin):
+            mode = explicit.get(name, default)
+            if mode and origin not in linked:
+                self._ast_edge(add_edge, pos, origin, "capture", {"mode": mode})
+                linked.add(origin)
+            return mode
+
+        for name in explicit:
+            origin, _ = self._visible_value(node, name, add_node)
+            if origin is not None:
+                capture(name, origin)
+
+        def visit(part):
+            if part.type == "lambda_expression":
+                return
+            if part.type == "identifier" and part in add_node.identifiers:
+                target = add_node.identifiers[part]
+                origin, owner = self._visible_value(part, part.text, add_node)
+                if origin is not None and origin != target:
+                    local = owner == node or (body.start_byte <= owner.start_byte and owner.end_byte <= body.end_byte)
+                    if local or capture(part.text, origin):
+                        add_node.nodes[target]["attrs"]["cpp_binding"] = "read"
+                        add_edge({"label": "dfg", "source": origin, "target": target, "attrs": {"type": "same"}})
+            for child in part.named_children:
+                visit(child)
+        visit(body)
+
+    @staticmethod
+    def _visible_value(node, name, add_node):
+        """从读点向外查找所在块之前的声明和最近函数形参。"""
+        scope = node.parent
+        while scope:
+            if scope.type == "compound_statement":
+                for stmt in reversed(scope.named_children):
+                    if stmt.type != "declaration" or stmt.start_byte >= node.start_byte:
+                        continue
+                    for item in reversed(stmt.children_by_field_name("declarator")):
+                        ident = declarator_name(item)
+                        if ident and ident.text == name and ident.start_byte < node.start_byte:
+                            return add_node.identifiers.get(ident), scope
+            if scope.type in ("function_definition", "lambda_expression"):
+                fn = scope.child_by_field_name("declarator")
+                args = fn.child_by_field_name("parameters") if fn else None
+                for param in args.named_children if args else ():
+                    ident = declarator_name(param.child_by_field_name("declarator"))
+                    if ident and ident.text == name:
+                        return add_node.identifiers.get(ident), scope
+                if scope.type == "function_definition":
+                    break
+            scope = scope.parent
+        return None, None
 
     # ===================================================================
     # C++-specific: range-based for

@@ -17,3 +17,8 @@ def call_bindings(graph, call):
             mode = "argument" if edge["role"] == "arg" else "default"
             result.append((index, params[index], mode, edge.target))
     return sorted(result)
+
+
+def captures(graph, closure):
+    """读取该闭包已证的捕获方式及外部声明。"""
+    return [(e["mode"], e.target) for e in graph.es.select(_source=closure, label="ast", role="capture")]
