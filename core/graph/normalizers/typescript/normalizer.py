@@ -33,6 +33,8 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
+from core.graph.typescript import link_updates, runtime_parameters
+
 __all__ = ["Normalizer"]
 
 # ---------------------------------------------------------------------------
@@ -176,7 +178,6 @@ class Normalizer:
                                 file_path, idx)
 
         if root is not None:
-            from core.graph.typescript import link_updates
             link_updates(root, _add_node.bindings, _add_node.positions, _add_node.writes, nodes, edges)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
@@ -602,12 +603,8 @@ class Normalizer:
                     declare(scope, field("name"))
                 function = scope = node
                 scopes[node] = {}
-                declare(scope, field("parameter"))
-                # 仅登记当前运行函数直属的形参，类型签名中的同形节点不产生运行槽。
-                group = field("parameters")
-                if group:
-                    for param in group.named_children:
-                        declare(scope, param.child_by_field_name("pattern"))
+                for _, pattern in runtime_parameters(node):
+                    declare(scope, pattern)
             elif kind in ("program", "statement_block", "catch_clause", "for_statement",
                           "for_in_statement"):
                 scope = node
@@ -638,16 +635,9 @@ class Normalizer:
         return bindings
 
     def _parameters(self, node, pos, add_node, add_edge, file_path, kind):
-        group = node.child_by_field_name("parameters")
-        single = node.child_by_field_name("parameter")
-        params = group.named_children if group else [single] if single else []
         scope = [(pos, NodeLabel.FUNCTION.value)]
-        # this 在转译时擦除，未展开的解构和剩余形参仍占用运行位置。
-        patterns = ((p, p if p == single else p.child_by_field_name("pattern"))
-                    for p in params if p.type != "comment")
-        runtime = ((p, n) for p, n in patterns if n is None or n.type != "this")
-        for index, (param, name) in enumerate(runtime):
-            if name is None or name.type != "identifier":
+        for index, (param, name) in enumerate(runtime_parameters(node)):
+            if name is None or name.type not in ("identifier", "undefined"):
                 continue
             target = add_node({
                 "label": NodeLabel.PARAMETER.value, "name": self._text(name),

@@ -2,6 +2,22 @@
 from typing import NamedTuple
 
 
+def runtime_parameters(node):
+    """只枚举实际函数的直属形参。擦除 this，解构和剩余参数仍占位。"""
+    group = node.child_by_field_name("parameters")
+    if group is None:
+        single = node.child_by_field_name("parameter")
+        if single is not None:
+            yield single, single
+        return
+    for param in group.named_children:
+        if param.type == "comment":
+            continue
+        pattern = param.child_by_field_name("pattern")
+        if pattern is None or pattern.type != "this":
+            yield param, pattern
+
+
 class Update(NamedTuple):
     operand: int
     write: int
@@ -39,9 +55,7 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             body = field("body")
             if body:
                 # 仅在函数入口提供形参的初始定义。证明失效后由常规数据流接管。
-                group = field("parameters")
-                params = ([p.child_by_field_name("pattern") for p in group.named_children]
-                          if group else [field("parameter")])
+                params = (pattern for _, pattern in runtime_parameters(node))
                 initial = {(identity(p),): positions[p] for p in params if p in positions}
                 walk(body, initial, {})
             return
@@ -105,7 +119,7 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             else:
                 state.clear()
             return new if prefix else old
-        if kind in ("identifier", "member_expression", "subscript_expression"):
+        if kind in ("identifier", "undefined", "member_expression", "subscript_expression"):
             return read(node, state, numbers)[1]
         for child in node.named_children:
             walk(child, state, numbers)
@@ -114,7 +128,7 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             numbers.clear()
 
     def read(node, state, numbers):
-        if node.type == "identifier":
+        if node.type in ("identifier", "undefined"):
             slot = (identity(node),)
         elif node.type in ("member_expression", "subscript_expression"):
             obj = node.child_by_field_name("object")
