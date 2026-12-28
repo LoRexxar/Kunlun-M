@@ -603,6 +603,11 @@ class Normalizer:
                 function = scope = node
                 scopes[node] = {}
                 declare(scope, field("parameter"))
+                # 仅登记当前运行函数直属的形参，类型签名中的同形节点不产生运行槽。
+                group = field("parameters")
+                if group:
+                    for param in group.named_children:
+                        declare(scope, param.child_by_field_name("pattern"))
             elif kind in ("program", "statement_block", "catch_clause", "for_statement",
                           "for_in_statement"):
                 scope = node
@@ -614,8 +619,6 @@ class Normalizer:
                     keyword = next((c.type for c in node.children if c.type in ("let", "const", "var")), None)
                     if keyword:
                         declare(function if keyword == "var" else scope, field("left"))
-            elif kind in ("required_parameter", "optional_parameter"):
-                declare(function, field("pattern"))
             elif kind == "variable_declarator":
                 declare(function if node.parent.type == "variable_declaration" else scope, field("name"))
             elif kind in ("identifier", "undefined"):
