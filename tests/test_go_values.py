@@ -72,3 +72,51 @@ def test_projection(tmp_path, expr, value, zero):
 def test_unknown_struct(tmp_path):
     g = build(tmp_path, "func read() int{return Unknown{other:3}.count}")
     assert not sources(g, result(g))
+
+
+@pytest.mark.parametrize("body,values,want", [
+    ("l,r:=pair(4,8); return l,r", "x, /*页*/ y", ["x", "y"]),
+    ("var l,r int; l,r=pair(4,8); return r,l", "y,x", ["x", "y"]),
+    ("l, /*忽略*/ _,r:=pair(4,8,6);return l,r", "z,x,y", ["z", "y"]),
+    ("var l,r=pair(4,8);return r,l", "17,17", ["17", "17"]),
+])
+def test_results(tmp_path, body, values, want):
+    triple = "z" in values
+    params = "x,y,z int" if triple else "x,y int"
+    types = "int,int,int" if triple else "int,int"
+    g = build(tmp_path, f"func pair({params})({types}){{return {values}}}\n"
+              f"func view()(int,int){{{body}}}")
+    call, = g.vs.select(name="pair", raw_type="CallExpression")
+    from core.graph.go import result_slots, ordered
+    ret, final = g.vs.select(raw_type="ReturnStatement")
+    slots = result_slots(g, call.index)
+    assert len(slots) == (3 if triple else 2)
+    assert [s.value for s in slots] == ordered(g, ret.index, "value")
+    assert len(set(s.value for s in slots)) == len(slots)
+    reads = ordered(g, final.index, "value")
+    actual = []
+    for read in reads:
+        target, = sources(g, read)
+        value, = sources(g, target)
+        assert (target, value) in [(s.target, s.value) for s in slots]
+        actual.append(g.vs[value]["name"])
+    assert actual == want
+    for slot in slots:
+        if g.vs[slot.target]["name"] == "_":
+            assert not sources(g, slot.target)
+    if values == "17,17":
+        assert sources(g, slots[1].target) == [slots[1].value]
+
+
+def test_unknown_call(tmp_path):
+    g = build(tmp_path, "func read()(int,int){a,b:=unknown();return a,b}")
+    call, = g.vs.select(raw_type="CallExpression")
+    from core.graph.go import result_slots
+    assert not result_slots(g, call.index)
+
+
+def test_single_call(tmp_path):
+    g = build(tmp_path, "func book(a int)int{return a}\nfunc read()int{x:=book(3);return x}")
+    target, = sources(g, result(g))
+    assert g.vs[target]["name"] == "x"
+    assert any(g.vs[i]["name"] == "a" for i in sources(g, target))
