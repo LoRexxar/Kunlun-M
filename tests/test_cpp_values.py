@@ -230,3 +230,18 @@ def test_parenthesized_integer(tmp_path, statement, decl):
     g = build(tmp_path, "int f(int pages){return [=](){" + statement + "return pages;}();}")
     assert bool(g.vs.select(name="pages", cpp_binding="declaration")) == decl
 
+
+
+@pytest.mark.parametrize("body,value", [
+    ("{auto get=[](){return 71;};}return get();", "32"),
+    ("{auto get=[](){return 71;};return get();}", "71"),
+])
+def test_closure_lookup(tmp_path, body, value):
+    g = build(tmp_path, "int f(){auto get=[](){return 32;};" + body + "}")
+    c, = g.vs.select(raw_type="CallExpression")
+    ref, = g.es.select(_source=c.index, role="callee")
+    target, = g.es.select(_source=c.index, label="use")
+    origin, = incoming(g, ref.target)
+    assert incoming(g, origin) == [target.target]
+    assert [g.vs[i]["name"] for i in incoming(g, c.index)] == [value]
+
