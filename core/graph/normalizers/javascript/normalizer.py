@@ -1549,7 +1549,7 @@ class Normalizer:
 
         # For MemberExpression callees, _walk_member already creates the
         # operator node.  Reuse it instead of creating a duplicate.
-        if callee is not None and hasattr(callee, "type") and callee.type == "MemberExpression":
+        if not optional and getattr(callee, "type", None) == "MemberExpression":
             callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if callee_pos is not None:
@@ -1617,7 +1617,7 @@ class Normalizer:
 
         # For MemberExpression callees, _walk_member already creates the
         # operator node.  Reuse it instead of creating a duplicate.
-        if callee is not None and hasattr(callee, "type") and callee.type == "MemberExpression":
+        if not optional and getattr(callee, "type", None) == "MemberExpression":
             callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if callee_pos is not None:
@@ -1826,14 +1826,20 @@ class Normalizer:
     def _walk_sequence(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:
         expressions = getattr(node, "expressions", []) or []
-        # Walk all expressions, return the last position
-        last_pos = None
-        for expr in expressions:
-            pos = self._walk_node(expr, add_node, add_edge, ctx_stack,
-                                 file_path, depth)
-            if pos is not None:
-                last_pos = pos
-        return last_pos
+        pos = self._expression_node(node, "sequence", add_node, add_edge, ctx_stack, depth)
+        for index, expr in enumerate(expressions):
+            child = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, index)
+            if child is not None:
+                self._ast_edge(add_edge, pos, child, "expression", {"index": index})
+        return pos
+
+    def _expression_node(self, node, kind, add_node, add_edge, ctx_stack, depth):
+        line, end = self._loc(node)
+        pos = add_node({"label": NodeLabel.OPERATOR.value, "name": kind,
+                        "language": self.language, "lineno": line, "end_lineno": end,
+                        "attrs": {"type": kind, "raw_type": node.type}})
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+        return pos
 
     # ===================================================================
     # Operator: SpreadElement
@@ -1854,10 +1860,13 @@ class Normalizer:
     def _walk_chain(self, node, add_node, add_edge,
                     ctx_stack, file_path, depth) -> int:
         expression = getattr(node, "expression", None)
-        if expression is not None:
-            return self._walk_node(expression, add_node, add_edge, ctx_stack,
-                                    file_path, depth)
-        return None
+        pos = self._expression_node(node, "chain", add_node, add_edge, ctx_stack, depth)
+        child = self._walk_node(expression, add_node, add_edge, ctx_stack, file_path, 0)
+        if child is not None:
+            self._ast_edge(add_edge, pos, child, "expression")
+            add_edge({"label": "dfg", "source": child, "target": pos,
+                      "attrs": {"type": "forward_slice", "condition": "non_nullish"}})
+        return pos
 
     # ===================================================================
     # Member Access: StaticMemberExpression / ComputedMemberExpression
@@ -1889,6 +1898,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.METHOD_CALL.value,
                 "raw_type": node.type,
+                "optional": bool(getattr(node, "optional", False)),
                 "computed": computed,
             },
         })
