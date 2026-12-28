@@ -20,6 +20,11 @@ def test_type_parameter(tmp_path, signature, local):
     for call, shadow in zip(calls, [local, False]):
         arg, = g.es.select(_source=call.index, label="ast", role="arg")
         assert g.vs[arg.target]["undefined_origin"] == ("local" if shadow else "builtin")
+        if shadow:
+            declaration, = g.vs.select(raw_type="variable_declarator", name="undefined")
+            assert origins(g, arg.target) == [declaration.index]
+        else:
+            assert not origins(g, arg.target)
         binding, = call_bindings(g, call.index)
         default, = g.es.select(_source=call.index, label="ast", role="default_argument")
         assert default["condition"] == binding.mode == ("possible" if shadow else "default")
