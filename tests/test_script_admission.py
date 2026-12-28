@@ -53,3 +53,52 @@ def test_mixed_page(tmp_path):
         assert sorted(v['name'] for v in graph.vs if v['label'] == 'const') == ['42', '77']
     finally:
         pre.close()
+
+
+@pytest.mark.parametrize('ext', ['html', 'vue'])
+@pytest.mark.parametrize('offset', [0, 20])
+def test_placement(tmp_path, ext, offset):
+    origin = tmp_path / ('book.' + ext)
+    dense = 'let pages=0;' + 'pages++;' * 90
+    # 第二段的换行是正文的一部分，不能当成宿主定位补行。
+    origin.write_bytes(('\n' * offset + '<script>' + dense + '</script>\n'
+                        '<script>\n\n' + dense + '</script>').encode())
+    pre = prepare(tmp_path)
+    try:
+        ctx = pre.parse_context
+        first, second = [u['path'] for u in ctx.script_units[str(origin)]]
+        assert pre.pre_result[first].get('skip_reason') == 'compact'
+        assert pre.pre_result[second]['ast_nodes']
+        assert ctx.snapshot(second).text == '\n' * (offset + 3) + dense
+        graph = gp.build_ast_graph(files=pre.file_list, language=['javascript'],
+                                   target_directory=str(tmp_path), parse_context=ctx)
+        scope = graph['scope_evidence']
+        assert (scope['success'], scope['skipped']) == (1, 1)
+        assert scope['files'][first]['reason'] == 'compact'
+        assert scope['files'][second]['status'] == 'success'
+        assert ctx.derived[second]['generated_start'] == offset + 2
+        assert [v['lineno'] for v in graph.vs if v['label'] == 'const'] == [offset + 4]
+    finally:
+        pre.close()
+
+
+@pytest.mark.parametrize('extra', [0, 1])
+def test_utf8_limit(tmp_path, extra):
+    from tools.languages import SOURCE_LIMIT
+    text = 'const title="书";'
+    body = text + '\n' * (SOURCE_LIMIT - len(text.encode()) + extra)
+    origin = tmp_path / 'item.html'
+    origin.write_bytes(('\n' * 35 + '<script>' + body + '</script>').encode())
+    pre = prepare(tmp_path)
+    try:
+        ctx = pre.parse_context
+        path, = ctx.derived
+        reason = 'oversize' if extra else None
+        assert ctx.snapshot(path).raw == ('\n' * 35 + body).encode()
+        assert pre.pre_result[path].get('skip_reason') == reason
+        graph = gp.build_ast_graph(files=pre.file_list, language=['javascript'],
+                                   target_directory=str(tmp_path), parse_context=ctx)
+        assert graph['scope_evidence']['files'][path]['reason'] == reason
+        assert graph['scope_evidence']['success'] == 1 - extra
+    finally:
+        pre.close()
