@@ -147,15 +147,14 @@ class Normalizer:
                     self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                    file_path, idx)
 
-        for node, (role, source) in _add_node.bindings.items():
+        for node, (role, sources) in _add_node.bindings.items():
             target = _add_node.positions.get(node)
             if target is None:
                 continue
-            if role == "read":
-                if source not in _add_node.positions:
-                    continue
-                _add_edge({"label": "dfg", "source": _add_node.positions[source],
-                           "target": target, "attrs": {"type": "same"}})
+            for source in sources:
+                if source in _add_node.positions:
+                    _add_edge({"label": "dfg", "source": _add_node.positions[source],
+                               "target": target, "attrs": {"type": "same"}})
             nodes[target]["attrs"]["go_binding"] = role
         self._link_fields(nodes, _add_node, _add_edge)
         assert nodes[0] is file_node
@@ -823,50 +822,9 @@ class Normalizer:
                  ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # Go if structure: if init; condition { ... } else { ... }
-        # init is optional (short_var_declaration)
-        # condition is between "if" and "{"
-        cond_text = ""
-        cond_node = None
-        children = node.children
-
-        # Skip "if" keyword, find condition
-        found_if = False
-        init_node = None
-        for child in children:
-            if child.type == "if":
-                found_if = True
-                continue
-            if found_if and child.type == "block":
-                break
-            if found_if:
-                # Could be init statement or condition
-                if child.type in ("short_var_declaration", "expression_statement"):
-                    if cond_node is None and init_node is None:
-                        # Might be init, check if there's another expression before block
-                        # Actually, try to determine: if there's a binary_expression
-                        # child next, this is init; otherwise this is the condition
-                        # Simple heuristic: if child has a binary_expression child,
-                        # it's likely the condition wrapper
-                        inner_expr = self._find_child_by_type(
-                            child, "binary_expression", "unary_expression",
-                            "call_expression", "selector_expression")
-                        if inner_expr:
-                            cond_node = inner_expr
-                            cond_text = self._text(child)
-                        else:
-                            init_node = child
-                    elif cond_node is None:
-                        cond_node = child
-                        cond_text = self._text(child)
-                elif child.type in ("binary_expression", "unary_expression",
-                                    "call_expression", "selector_expression",
-                                    "identifier", "parenthesized_expression"):
-                    cond_node = child
-                    cond_text = self._text(child)
-
-        if not cond_text:
-            cond_text = "<if>"
+        init_node = node.child_by_field_name("initializer")
+        cond_node = node.child_by_field_name("condition")
+        cond_text = self._text(cond_node) or "<if>"
 
         pos = add_node({
             "label": NodeLabel.BRANCH.value,
@@ -897,7 +855,7 @@ class Normalizer:
                 self._ast_edge(add_edge, pos, cond_pos, AstRole.CONDITION.value)
 
         # then block
-        then_block = self._find_child_by_type(node, "block")
+        then_block = node.child_by_field_name("consequence")
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
         if then_block is not None:
             stmt_list = self._find_child_by_type(then_block, "statement_list")
@@ -909,42 +867,37 @@ class Normalizer:
                                    file_path, idx)
 
         # else
-        else_clause = self._find_child_by_type(node, "else_clause")
-        if else_clause is not None:
-            # Check for "else if"
-            elif_if = self._find_child_by_type(else_clause, "if_statement")
-            if elif_if is not None:
-                self._walk_if(elif_if, add_node, add_edge, ctx_stack,
-                              file_path, depth + 1)
+        alternative = node.child_by_field_name("alternative")
+        if alternative is not None:
+            if alternative.type == "if_statement":
+                self._walk_if(alternative, add_node, add_edge, ctx_stack, file_path, depth + 1)
             else:
-                else_block = self._find_child_by_type(else_clause, "block")
-                if else_block is not None:
-                    else_pos = add_node({
-                        "label": NodeLabel.BRANCH.value,
-                        "name": "<else>",
-                        "lineno": self._lineno(else_clause),
-                        "language": self.language,
-                        "attrs": {
-                            "type": BranchType.ELSE.value,
-                            "condition": "",
-                            "raw_type": "Else",
-                        },
-                    })
-                    add_edge({
-                        "label": EdgeLabel.AST.value,
-                        "source": pos,
-                        "target": else_pos,
-                        "attrs": {"role": AstRole.IFFALSE.value},
-                    })
-                    stmt_list = self._find_child_by_type(else_block, "statement_list")
-                    ctx_stack.pop()
-                    ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
-                    if stmt_list:
-                        for idx, child in enumerate(stmt_list.children):
-                            if child.type in _SKIP_TYPES:
-                                continue
-                            self._walk_node(child, add_node, add_edge,
-                                           ctx_stack, file_path, idx)
+                else_pos = add_node({
+                    "label": NodeLabel.BRANCH.value,
+                    "name": "<else>",
+                    "lineno": self._lineno(alternative),
+                    "language": self.language,
+                    "attrs": {
+                        "type": BranchType.ELSE.value,
+                        "condition": "",
+                        "raw_type": "Else",
+                    },
+                })
+                add_edge({
+                    "label": EdgeLabel.AST.value,
+                    "source": pos,
+                    "target": else_pos,
+                    "attrs": {"role": AstRole.IFFALSE.value},
+                })
+                stmt_list = self._find_child_by_type(alternative, "statement_list")
+                ctx_stack.pop()
+                ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
+                if stmt_list:
+                    for idx, child in enumerate(stmt_list.children):
+                        if child.type in _SKIP_TYPES:
+                            continue
+                        self._walk_node(child, add_node, add_edge,
+                                       ctx_stack, file_path, idx)
 
         ctx_stack.pop()
         return pos
@@ -1365,51 +1318,138 @@ class Normalizer:
     # ===================================================================
 
     def _local_bindings(self, root):
-        """按词法块记录直线语句的读点与最近写点，右侧先于整组写入。"""
+        """名字映射到声明节点，声明映射到此刻可达的写点元组。"""
         bindings = {}
+        breaks = []
+        continues = []
 
-        def visit(node, scopes):
+        def lookup(scopes, name):
+            return next((scope[name] for scope in reversed(scopes) if name in scope), None)
+
+        def merge(state, exits):
+            # 只带回入口已有的槽，块内新声明不逸出。读点持有不可变快照。
+            if not exits:
+                return False
+            for slot in state:
+                state[slot] = tuple(dict.fromkeys(w for path in exits for w in path[slot]))
+            return True
+
+        def visit(node, scopes, state):
+            if node is None or node.type in ("func_literal", "function_declaration", "method_declaration"):
+                return True
             kind = node.type
-            if kind in ("func_literal", "function_declaration", "method_declaration"):
-                return
-            if kind == "block":
-                scopes = [*scopes, {}]
+            field = node.child_by_field_name
             if kind == "identifier":
-                name = self._text(node)
-                for scope in reversed(scopes):
-                    if name in scope:
-                        bindings[node] = ("read", scope[name])
-                        break
-                return
+                slot = lookup(scopes, self._text(node))
+                if slot is not None:
+                    bindings[node] = ("read", state[slot])
+                return True
+            if kind == "block":
+                local = [*scopes, {}]
+                live = all(visit(child, local, state) for child in node.named_children)
+                for slot in local[-1].values():
+                    state.pop(slot, None)
+                return live
+            if kind == "break_statement" and breaks:
+                breaks[-1].append(state.copy())
+                return False
+            if kind == "continue_statement" and continues:
+                continues[-1].append(state.copy())
+                return False
+            if kind == "if_statement":
+                local = [*scopes, {}]
+                visit(field("initializer"), local, state)
+                visit(field("condition"), local, state)
+                exits = []
+                for branch in (field("consequence"), field("alternative")):
+                    path = state.copy()
+                    if visit(branch, local, path):
+                        exits.append(path)
+                return merge(state, exits)
+            if kind == "for_statement":
+                local = [*scopes, {}]
+                body = field("body")
+                clause = self._find_child_by_type(node, "for_clause")
+                if clause is not None:
+                    visit(clause.child_by_field_name("initializer"), local, state)
+                    visit(clause.child_by_field_name("condition"), local, state)
+                else:
+                    for child in node.named_children:
+                        if child != body:
+                            visit(child, local, state)
+                # 不假定执行次数。保留零次、体内退出及经过后置语句的可能来源。
+                path = state.copy()
+                exits = [state.copy()]
+                breaks.append(exits)
+                back = []
+                continues.append(back)
+                if visit(body, local, path):
+                    back.append(path)
+                continues.pop()
+                breaks.pop()
+                if back:
+                    path = state.copy()
+                    merge(path, back)
+                    if clause is not None:
+                        visit(clause.child_by_field_name("update"), local, path)
+                    exits.append(path)
+                return merge(state, exits)
+            if kind in ("expression_switch_statement", "type_switch_statement", "select_statement"):
+                local = [*scopes, {}]
+                exits = []
+                default = False
+                breaks.append(exits)
+                for child in node.named_children:
+                    if child.type not in ("expression_case", "type_case", "default_case", "communication_case"):
+                        visit(child, local, state)
+                        continue
+                    default |= child.type == "default_case"
+                    path = state.copy()
+                    if visit(child, [*local, {}], path):
+                        exits.append(path)
+                breaks.pop()
+                if not default:
+                    exits.append(state.copy())
+                return merge(state, exits)
+            if kind in ("inc_statement", "dec_statement"):
+                operand = next((c for c in node.named_children if c.type != "comment"), None)
+                visit(operand, scopes, state)
+                if operand is not None and operand.type == "identifier":
+                    slot = lookup(scopes, self._text(operand))
+                    if slot is not None:
+                        state[slot] = (node,)
+                return True
             if kind in ("short_var_declaration", "assignment_statement", "var_spec"):
                 if kind == "var_spec":
                     targets = node.children_by_field_name("name")
-                    right = node.child_by_field_name("value")
+                    right = field("value")
                 else:
-                    targets = node.child_by_field_name("left").named_children
-                    right = node.child_by_field_name("right")
+                    targets = field("left").named_children
+                    right = field("right")
                 for target in targets:
                     if target.type != "identifier":
-                        visit(target, scopes)
-                if right is not None:
-                    visit(right, scopes)
+                        visit(target, scopes, state)
+                visit(right, scopes, state)
                 for target in targets:
                     if target.type != "identifier":
                         continue
                     name = self._text(target)
                     if name == "_":
-                        bindings[target] = ("discard", None)
+                        bindings[target] = ("discard", ())
                         continue
-                    scope = scopes[-1]
                     if kind == "assignment_statement":
-                        scope = next((s for s in reversed(scopes) if name in s), None)
-                        if scope is None:
+                        slot = lookup(scopes, name)
+                        if slot is None:
                             continue
-                    bindings[target] = ("write" if name in scope else "declare", None)
-                    scope[name] = target
-                return
+                    else:
+                        slot = scopes[-1].setdefault(name, target)
+                    bindings[target] = ("declare" if slot == target else "write", ())
+                    state[slot] = (target,)
+                return True
             for child in node.named_children:
-                visit(child, scopes)
+                if not visit(child, scopes, state):
+                    return False
+            return kind != "return_statement"
 
         for fn in root.named_children:
             if fn.type not in ("function_declaration", "method_declaration"):
@@ -1417,25 +1457,15 @@ class Normalizer:
             body = fn.child_by_field_name("body")
             if body is None:
                 continue
-            # 分支合流和循环需要控制流判据，不按语法出现次序推断最后一次写入。
-            pending = [body]
-            while pending:
-                current = pending.pop()
-                if current.type in ("if_statement", "for_statement", "expression_switch_statement",
-                                    "type_switch_statement", "select_statement", "goto_statement",
-                                    "inc_statement", "dec_statement"):
-                    break
-                if current.type != "func_literal":
-                    pending.extend(current.named_children)
-            else:
-                scope = {}
-                for params in fn.children_by_field_name("parameters"):
-                    for param in params.named_children:
-                        for name in param.children_by_field_name("name"):
-                            if self._text(name) != "_":
-                                scope[self._text(name)] = name
-                for child in body.named_children:
-                    visit(child, [scope])
+            scope = {}
+            for params in fn.children_by_field_name("parameters"):
+                for param in params.named_children:
+                    for name in param.children_by_field_name("name"):
+                        if self._text(name) != "_":
+                            scope[self._text(name)] = name
+            state = {slot: (slot,) for slot in scope.values()}
+            for child in body.named_children:
+                visit(child, [scope], state)
         return bindings
 
     def _walk_var_decl(self, node, add_node, add_edge,
@@ -1596,7 +1626,7 @@ class Normalizer:
     def _walk_inc_dec(self, node, add_node, add_edge,
                      ctx_stack, file_path, depth, op="++") -> int:
         lineno = self._lineno(node)
-        children = [c for c in node.children if c.type not in _SKIP_TYPES]
+        children = [c for c in node.named_children if c.type != "comment"]
         name = self._text(children[0]) if children else op
 
         pos = add_node({
@@ -1613,9 +1643,13 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
+        add_node.positions[node] = pos
         if children:
-            self._walk_node(children[0], add_node, add_edge, ctx_stack,
-                           file_path, 0)
+            operand = self._walk_node(children[0], add_node, add_edge, ctx_stack, file_path, 0)
+            if operand is not None:
+                self._ast_edge(add_edge, pos, operand, "operand")
+                add_edge({"label": "dfg", "source": operand, "target": pos,
+                          "attrs": {"type": "forward_slice"}})
 
         return pos
 
