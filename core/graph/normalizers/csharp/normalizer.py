@@ -155,6 +155,9 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.properties = {}
+        _add_node.reads = []
+        _add_node.returns = {}
         _add_node.classes = {}
         _add_node.methods = {}
         _add_node.calls = []
@@ -172,6 +175,7 @@ class Normalizer:
                                 file_path, idx)
 
         self._bind_calls(_add_node, _add_edge)
+        self._bind_properties(_add_node, _add_edge)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -492,7 +496,7 @@ class Normalizer:
 
         # ---- Identifiers ----------------------------------------------
         if ntype in _IDENTIFIER_TYPES:
-            return self._walk_identifier(node, add_node, file_path)
+            return self._walk_identifier(node, add_node, ctx_stack)
 
         # ---- Qualified name (namespace.member) -------------------------
         if ntype == "qualified_name":
@@ -824,8 +828,8 @@ class Normalizer:
     def _walk_property(self, node, add_node, add_edge,
                        ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
-        name_node = self._find_child_by_type(node, "identifier")
-        name = self._text(name_node) if name_node else "<property>"
+        name = self._text(node.child_by_field_name("name"))
+        kind = self._text(node.child_by_field_name("type"))
 
         pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
@@ -834,20 +838,88 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": IdentifierType.PROPERTY.value,
-                "raw_type": "property_declaration",
+                "raw_type": "property_declaration", "csharp_type": kind, "cs_binding": "property",
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk accessor body (get/set)
-        accessor_list = self._find_child_by_type(node, "accessor_list")
-        if accessor_list:
-            ctx_stack.append((pos, NodeLabel.IDENTIFIER.value))
-            self._walk_children(accessor_list, add_node, add_edge,
-                               ctx_stack, file_path, 0)
-            ctx_stack.pop()
+        owner = ctx_stack[-1][0]
+        accessors = node.child_by_field_name("accessors")
+        entries = []
+        if accessors:
+            for item in self._find_children_by_type(accessors, "accessor_declaration"):
+                keyword = next((x.type for x in item.children if x.type in ("get", "set", "init")), None)
+                if keyword:
+                    entries.append((keyword, item, item.child_by_field_name("body")))
+        else:
+            expr = node.child_by_field_name("value")
+            if expr and expr.type == "arrow_expression_clause":
+                entries.append(("get", expr, expr))
 
+        ctx_stack.append((pos, NodeLabel.IDENTIFIER.value))
+        for index, (keyword, item, body) in enumerate(entries):
+            accessor = add_node({
+                "label": NodeLabel.FUNCTION.value, "name": keyword,
+                "lineno": self._lineno(item), "language": self.language,
+                "attrs": {"type": FunctionType.METHOD.value, "raw_type": item.type},
+            })
+            self._own_edge(add_edge, ctx_stack, accessor, index)
+            ctx_stack.append((accessor, NodeLabel.FUNCTION.value))
+            if body is None:
+                self._ast_edge(add_edge, accessor, pos, "storage")
+                add_node.returns[accessor] = [pos]
+            elif body.type == "block":
+                self._walk_block(body, add_node, add_edge, ctx_stack, file_path, 0)
+            else:
+                value = self._walk_children(body, add_node, add_edge, ctx_stack, file_path, 0)
+                if value is not None:
+                    self._ast_edge(add_edge, accessor, value, AstRole.VALUE.value)
+                    add_node.returns[accessor] = [value]
+            ctx_stack.pop()
+            if keyword == "get":
+                add_node.properties.setdefault((owner, name), []).append(accessor)
+        ctx_stack.pop()
         return pos
+
+    @staticmethod
+    def _shadowed(expr, name):
+        scope = expr.parent
+        while scope and scope.type != "class_declaration":
+            params = scope.child_by_field_name("parameters")
+            if params:
+                for param in params.named_children:
+                    ident = param.child_by_field_name("name")
+                    if ident and ident.text == name:
+                        return True
+            if scope.type == "block":
+                for stmt in scope.named_children:
+                    if stmt.start_byte > expr.start_byte:
+                        break
+                    if stmt.type == "local_declaration_statement":
+                        for group in stmt.named_children:
+                            for decl in group.named_children:
+                                ident = decl.child_by_field_name("name")
+                                if ident and ident.text == name:
+                                    return True
+            scope = scope.parent
+        return False
+
+    def _bind_properties(self, add_node, add_edge):
+        for expr, read, receiver, name in add_node.reads:
+            owner = self._resolve_owner(receiver, add_node)
+            getters = add_node.properties.get((owner, name), ())
+            if len(getters) != 1:
+                continue
+            parent = expr.parent
+            if parent.child_by_field_name("function") == expr or parent.child_by_field_name("left") == expr and parent.type == "assignment_expression":
+                continue
+            if expr.type == "identifier" and self._shadowed(expr, expr.text):
+                continue
+            getter, = getters
+            add_node.nodes[read]["attrs"]["cs_binding"] = "getter"
+            self._ast_edge(add_edge, read, getter, "getter")
+            for value in add_node.returns.get(getter, ()):
+                add_edge({"label": "dfg", "source": value, "target": read, "attrs": {"type": "forward_slice"}})
 
     # ===================================================================
     # Field declaration
@@ -1454,6 +1526,8 @@ class Normalizer:
             ret_pos = self._walk_node(child, add_node, add_edge,
                                        ctx_stack, file_path, 0)
             if ret_pos is not None:
+                fn = next((i for i, label in reversed(ctx_stack) if label == NodeLabel.FUNCTION.value), None)
+                add_node.returns.setdefault(fn, []).append(ret_pos)
                 self._ast_edge(add_edge, pos, ret_pos, AstRole.VALUE.value)
             break
 
@@ -1657,7 +1731,8 @@ class Normalizer:
         if expr.type == "member_access_expression":
             receiver = expr.child_by_field_name("expression")
             if receiver and receiver.type != "this":
-                owner = self._text(receiver) if receiver.type == "identifier" else None
+                owner = (self._text(receiver) if receiver.type == "identifier"
+                         and not self._shadowed(expr, receiver.text) else None)
             expr = expr.child_by_field_name("name")
         return owner, self._text(expr)
 
@@ -2002,30 +2077,12 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk object (left side, skip the member identifier)
-        first_obj = True
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if first_obj and child.type in ("identifier", "generic_name"):
-                # This might be the member name (right side), skip it
-                # But actually for member_access, the first child before '.' is the object
-                # and after '.' is the member. Let me reconsider.
-                # In C# tree-sitter: member_access_expression has children like
-                # expression . identifier_name or expression . generic_name
-                # The first non-punctuation child is usually the object if it comes before '.'
-                pass
-            first_obj = False
-            if child.type == ".":
-                continue
-            if child.type in ("identifier", "generic_name"):
-                continue
-            obj_pos = self._walk_node(child, add_node, add_edge,
-                                       ctx_stack, file_path, 0)
-            if obj_pos is not None:
-                self._ast_edge(add_edge, pos, obj_pos, AstRole.OPERAND.value)
-            break
-
+        receiver = node.child_by_field_name("expression")
+        if receiver is not None:
+            obj = self._walk_node(receiver, add_node, add_edge, ctx_stack, file_path, 0)
+            if obj is not None:
+                self._ast_edge(add_edge, pos, obj, AstRole.OPERAND.value)
+        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack, add_node)))
         return pos
 
     # ===================================================================
@@ -2198,11 +2255,12 @@ class Normalizer:
     # Identifier
     # ===================================================================
 
-    def _walk_identifier(self, node, add_node, file_path) -> int:
+    def _walk_identifier(self, node, add_node, ctx_stack) -> int:
         name = self._text(node)
         lineno = self._lineno(node)
         pos = self._emit_identifier(add_node, name, lineno, IdentifierType.VARIABLE)
         add_node.positions[node] = pos
+        add_node.reads.append((node, pos, *self._member_owner(node, ctx_stack, add_node)))
         return pos
 
     # ===================================================================
