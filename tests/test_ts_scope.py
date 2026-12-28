@@ -60,3 +60,11 @@ def test_loop_binding(tmp_path, body, mode):
               + body + "} pick(undefined)")
     calls = g.vs.select(type="call", name="pick")
     assert [call_bindings(g, c.index)[0].mode for c in calls] == [mode, "default"]
+
+
+@pytest.mark.parametrize("gap", ["", "other();"])
+def test_assignment_survives_call(tmp_path, gap):
+    g = build(tmp_path, f"function f(a:number){{a=3;{gap}return a}}")
+    written, = g.es.select(label="ast", role="lhs")
+    returned, = g.es.select(label="ast", role="value")
+    assert origins(g, returned.target) == [written.target]
