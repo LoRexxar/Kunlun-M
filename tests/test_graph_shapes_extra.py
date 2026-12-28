@@ -2553,3 +2553,12 @@ def test_R56Cleanup(tmp_path, body, want):
 ])
 def test_R56For(tmp_path, kind, body, want):
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('body,want', [
+    ('do{if(c){X=22;break;}X=33;}while(false);', [22,33]),
+    ('do{if(c){X=22;break;}X=33;continue;}while((X=44)<0);', [22,44]),
+])
+def test_R56Do(tmp_path, kind, body, want):
+    assert _loop_writes(tmp_path, kind, body) == want
