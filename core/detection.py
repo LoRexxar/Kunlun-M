@@ -24,7 +24,8 @@ except ImportError:  # for pip <= 9.0.3
     from pip.req import parse_requirements
 
 class Detection(object):
-    def __init__(self, target_directory, files):
+    def __init__(self, target_directory, files, context=None):
+        self.context = context
         """
 
         :param target_directory:
@@ -42,63 +43,33 @@ class Detection(object):
 
     @property
     def language(self):
-        """Detection main language"""
-        self.lang = []
-        language_extensions = {}
-        xml_languages = self._read_xml('languages.xml')
-        if xml_languages is None:
-            logger.error('languages read failed!!!')
-            return self.lang
-        for language in xml_languages:
-            l_name = language.get('name').lower()
-            l_chiefly = 'false'
-            if language.get('chiefly') is not None:
-                l_chiefly = language.get('chiefly')
+        """按实际候选数排序，平票时使用注册表顺序，与创建次序无关。"""
+        from collections import Counter
+        from contextlib import nullcontext
+        from core.parse_context import ParseContext
+        from tools.languages import DERIVED, DIRECT, _CODE_EXT_MAP, UNSUPPORTED, has_script
 
-            language_extensions[l_name] = {
-                'chiefly': l_chiefly,
-                'extensions': []
-            }
-            for lang in language:
-                l_ext = lang.get('value').lower()
-                language_extensions[l_name]['extensions'].append(l_ext)
-
-        languages = language_extensions
-
-        tmp_language = None
-        lang_count = {}  # language -> total file count
-        for ext, ext_info in self.files:
-            logger.debug("[DETECTION] [LANGUAGE] {ext} {count}".format(ext=ext, count=ext_info['count']))
-            for language, language_info in languages.items():
-                if ext in language_info['extensions']:
-                    if 'chiefly' in language_info and language_info['chiefly'].lower() == 'true':
-                        logger.debug(
-                            '[DETECTION] [LANGUAGE] found the chiefly language({language}), maybe have largest, continue...'.format(
-                                language=language))
-
-                        # special deal for chrome ext
-                        if language == 'chromeext':
-                            if 'javascript' not in self.lang:
-                                self.lang.append('javascript')
-                            lang_count['javascript'] = lang_count.get('javascript', 0) + ext_info['count']
-                        else:
-                            if language not in self.lang:
-                                self.lang.append(language)
-                            lang_count[language] = lang_count.get(language, 0) + ext_info['count']
-                    else:
-                        logger.debug('[DETECTION] [LANGUAGE] not chiefly, continue...'.format(language=language))
-                        tmp_language = language
-        # fallback: only if no chiefly language was found at all
-        if not self.lang and tmp_language is not None:
-            logger.debug(
-                '[DETECTION] [LANGUAGE] not found chiefly language, use the largest language(language) replace'.format(
-                    language=tmp_language))
-            self.lang.append(tmp_language)
-        # sort by file count descending (primary language first)
-        self.lang.sort(key=lambda l: lang_count.get(l, 0), reverse=True)
-        logger.debug('[DETECTION] [LANGUAGE] main languages ({main_language}), tmp language({tmp_language})'.format(
-            tmp_language=tmp_language,
-            main_language=",".join(self.lang)))
+        counts = Counter()
+        target = self.target_directory
+        with nullcontext(self.context) if self.context else ParseContext(target) as context:
+            for suffix, group in self.files:
+                ext = suffix.lower()
+                if ext in DERIVED['javascript']:
+                    for name in group['list']:
+                        try:
+                            source = context.snapshot(context.canonical(target, name))
+                        except OSError:
+                            logger.warning('[DETECTION] 页面不可读 %s', name)
+                            continue
+                        if has_script(source.source, ext == '.vue'):
+                            counts['javascript'] += 1
+                elif ext in DERIVED['java']:
+                    counts['java'] += len(group['list'])
+                elif ext in DIRECT:
+                    counts[DIRECT[ext]] += len(group['list'])
+                elif ext in UNSUPPORTED:
+                    logger.warning('[DETECTION] 无可用图语法 %s', ext)
+        self.lang = sorted((k for k in _CODE_EXT_MAP if counts[k]), key=lambda k: -counts[k])
         return self.lang
 
     @property

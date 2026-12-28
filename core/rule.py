@@ -52,6 +52,9 @@ def block(index):
             return default_index
 
 
+from tools.languages import normalize_language, rule_directories
+
+
 class Rule(object):
     def __init__(self, lans=None):
         if lans is None:
@@ -61,49 +64,26 @@ class Rule(object):
         else:
             lans = list(lans)
 
-        # Fix 78b (CVE-2026-41478): CLI accepts `-lan js` but the rules
-        # directory is rules/javascript/ — without this alias a 'js' scan
-        # silently loaded ONLY the 3 base rules (Saltcorn mini task 5600:
-        # 0 SQLi findings because CVI_3104 never entered the rule set).
-        _lan_norm = {"js": "javascript", "node": "javascript"}
-        lans = [_lan_norm.get(l, l) for l in lans]
-
-        self.lans = list(lans)
-        origin_lans = ["base"]
-        origin_lans.extend(self.lans)
-
-        # 语言别名映射：javascript 同时扫描 rules/nodejs/ 目录
-        _lan_aliases = {
-            "javascript": ["nodejs"],
-        }
-
+        self.lans = normalize_language(lans)
         self.rule_dict = {}
 
         # 逐个处理每一种lan
-        for lan in origin_lans:
-            # 主目录
-            dirs_to_scan = [lan]
-            # 别名目录
-            dirs_to_scan.extend(_lan_aliases.get(lan, []))
+        for dir_name in rule_directories(self.lans):
+            self.rules_path = RULES_PATH + "/" + dir_name
+            if not os.path.exists(self.rules_path):
+                logger.error("[INIT][RULE] language {} can't found rules".format(self.rules_path))
+                continue
 
-            for dir_name in dirs_to_scan:
-                self.rules_path = RULES_PATH + "/" + dir_name
-                if not os.path.exists(self.rules_path):
-                    if dir_name == lan:
-                        logger.error("[INIT][RULE] language {} can't found rules".format(self.rules_path))
-                        os.mkdir(self.rules_path)
-                    continue
+            self.rule_list = self.list_parse()
 
-                self.rule_list = self.list_parse()
+            for rule in self.rule_list:
+                rulename = rule.split('.')[0]
+                rulefile = "rules." + dir_name + "." + rulename
 
-                for rule in self.rule_list:
-                    rulename = rule.split('.')[0]
-                    rulefile = "rules." + dir_name + "." + rulename
-
-                    try:
-                        self.rule_dict[rulename] = __import__(rulefile, fromlist=rulename)
-                    except Exception as e:
-                        logger.error("[INIT][RULE] Failed to load rule {}: {}".format(rulename, e))
+                try:
+                    self.rule_dict[rulename] = __import__(rulefile, fromlist=rulename)
+                except Exception as e:
+                    logger.error("[INIT][RULE] Failed to load rule {}: {}".format(rulename, e))
 
         self.vulnerabilities = self.vul_init()
 
@@ -125,56 +105,39 @@ class Rule(object):
             print(f"已重新加载 {count} 条规则")
         """
         # 语言别名映射：javascript 同时扫描 rules/nodejs/ 目录
-        _lan_aliases = {
-            "javascript": ["nodejs"],
-        }
-
-        # Fix 78b: same js→javascript alias as __init__ (see there).
-        _lan_norm = {"js": "javascript", "node": "javascript"}
-        self.lans = [_lan_norm.get(l, l) for l in self.lans]
-
-        origin_lans = ["base"]
-        origin_lans.extend(self.lans)
-
+        self.lans = normalize_language(self.lans)
         old_rule_dict = self.rule_dict
         self.rule_dict = {}
         count = 0
 
-        for lan in origin_lans:
-            # 主目录
-            dirs_to_scan = [lan]
-            # 别名目录
-            dirs_to_scan.extend(_lan_aliases.get(lan, []))
+        for dir_name in rule_directories(self.lans):
+            self.rules_path = RULES_PATH + "/" + dir_name
+            if not os.path.exists(self.rules_path):
+                logger.error("[RELOAD][RULE] language {} can't found rules".format(self.rules_path))
+                continue
 
-            for dir_name in dirs_to_scan:
-                self.rules_path = RULES_PATH + "/" + dir_name
-                if not os.path.exists(self.rules_path):
-                    if dir_name == lan:
-                        logger.error("[RELOAD][RULE] language {} can't found rules".format(self.rules_path))
-                    continue
+            self.rule_list = self.list_parse()
 
-                self.rule_list = self.list_parse()
+            for rule in self.rule_list:
+                rulename = rule.split('.')[0]
+                rulefile = "rules." + dir_name + "." + rulename
 
-                for rule in self.rule_list:
-                    rulename = rule.split('.')[0]
-                    rulefile = "rules." + dir_name + "." + rulename
+                try:
+                    # 对已导入的模块执行 reload，新模块直接 import
+                    if rulename in old_rule_dict:
+                        module = old_rule_dict[rulename]
+                        module = importlib.reload(module)
+                        self.rule_dict[rulename] = module
+                    else:
+                        self.rule_dict[rulename] = __import__(rulefile, fromlist=rulename)
 
-                    try:
-                        # 对已导入的模块执行 reload，新模块直接 import
-                        if rulename in old_rule_dict:
-                            module = old_rule_dict[rulename]
-                            module = importlib.reload(module)
-                            self.rule_dict[rulename] = module
-                        else:
-                            self.rule_dict[rulename] = __import__(rulefile, fromlist=rulename)
-
-                        count += 1
-                    except Exception as e:
-                        logger.error("[RELOAD][RULE] Failed to load rule {}: {}".format(rulename, e))
-                        # 如果 reload 失败，尝试保留旧版本
-                        if rulename in old_rule_dict:
-                            self.rule_dict[rulename] = old_rule_dict[rulename]
-                            logger.warning("[RELOAD][RULE] Keeping previous version of rule {}".format(rulename))
+                    count += 1
+                except Exception as e:
+                    logger.error("[RELOAD][RULE] Failed to load rule {}: {}".format(rulename, e))
+                    # 如果 reload 失败，尝试保留旧版本
+                    if rulename in old_rule_dict:
+                        self.rule_dict[rulename] = old_rule_dict[rulename]
+                        logger.warning("[RELOAD][RULE] Keeping previous version of rule {}".format(rulename))
 
         self.vulnerabilities = self.vul_init()
         logger.info("[RELOAD][RULE] Reloaded {} rules, total {} rules loaded".format(count, len(self.rule_dict)))

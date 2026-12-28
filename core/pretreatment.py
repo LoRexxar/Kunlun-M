@@ -35,36 +35,11 @@ import asyncio
 import subprocess
 from collections.abc import Hashable
 
-could_ast_pase_lans = ["php", "chromeext", "javascript", "html", "java", "python", "go", "c", "typescript",
-                       "rust", "ruby", "csharp", "kotlin", "lua", "cpp"]
+from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, _SCRIPT_TYPES,
+                             normalize_language, script_type as tag_type)
 
-# HTML 经典脚本的 MIME 类型。模块仍交给解析器，不能把语法失败当成数据块。
-_SCRIPT_TYPES = {
-    '', 'module', 'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
-    'application/x-javascript', 'text/ecmascript', 'text/javascript', 'text/jscript', 'text/livescript',
-    'text/x-ecmascript', 'text/x-javascript', *(f'text/javascript1.{i}' for i in range(6)),
-}
-
-# 语言别名映射：用户输入的缩写 → 内部标准名称
-_LANGUAGE_ALIASES = {
-    "js": "javascript",
-    "ts": "typescript",
-    "py": "python",
-    "rb": "ruby",
-    "cs": "csharp",
-    "kt": "kotlin",
-    "c++": "cpp",
-}
-
-
-def normalize_language(lan_list):
-    """将语言别名归一化为内部标准名称。"""
-    result = []
-    for lang in lan_list:
-        normalized = _LANGUAGE_ALIASES.get(lang.lower(), lang.lower())
-        if normalized not in result:
-            result.append(normalized)
-    return result
+could_ast_pase_lans = [*_CODE_EXT_MAP, 'chromeext', 'html']
+ext_dict = {**ext_dict, **_CODE_EXT_MAP, 'html': DERIVED['javascript']}
 
 
 def _vue_props_from_script(script_text):
@@ -271,7 +246,7 @@ class Pretreatment(object):
         for row in code.splitlines(True):
             offsets.append(offsets[-1] + len(row))
         for i, tag in enumerate(soup.find_all('script')):
-            script_type = tag.get('type', '').partition(';')[0].strip().lower()
+            script_type = tag_type(tag)
             if script_type not in _SCRIPT_TYPES:
                 continue
             if tag.has_attr('src'):
@@ -432,7 +407,8 @@ class Pretreatment(object):
 
         while not self.target_queue.empty():
 
-            fileext = self.target_queue.get()
+            ext, group = self.target_queue.get()
+            fileext = (ext.lower(), group)
 
             if not self.lan:
                 break
@@ -620,7 +596,7 @@ class Pretreatment(object):
                         logger.warning('[AST] something error, {}'.format(traceback.format_exc()))
                         continue
 
-            elif fileext[0].lower() in ('.jar', '.class') and 'java' in self.lan:
+            elif fileext[0].lower() in DERIVED['java'] and 'java' in self.lan:
                 for filepath in fileext[1]['list']:
                     self._archive(self.get_path(filepath))
 
@@ -703,13 +679,13 @@ class Pretreatment(object):
                         logger.warning("[AST] something error, {}".format(traceback.format_exc()))
                         continue
 
-            elif fileext[0] in ext_dict["c"] and ("c" in self.lan or "c++" in self.lan or "cpp" in self.lan):
+            elif DIRECT.get(fileext[0]) in ('c', 'cpp') and DIRECT[fileext[0]] in self.lan:
                 # 针对 C/C++ 的预处理
                 # 使用 tree-sitter 解析 C/C++ 源文件，生成 AST
                 for filepath in fileext[1]["list"]:
                     filepath = self.get_path(filepath)
                     self.pre_result[filepath] = {}
-                    self.pre_result[filepath]["language"] = "c"
+                    self.pre_result[filepath]["language"] = DIRECT[fileext[0]]
                     self.pre_result[filepath]["ast_nodes"] = []
 
                     try:
@@ -719,7 +695,10 @@ class Pretreatment(object):
 
                         if not self.is_unprecom:
                             try:
-                                import tree_sitter_c as tsc
+                                if DIRECT[fileext[0]] == "cpp":
+                                    import tree_sitter_cpp as tsc
+                                else:
+                                    import tree_sitter_c as tsc
                                 from tree_sitter import Language, Parser
                                 C_LANG = Language(tsc.language())
                                 ts_parser = Parser(C_LANG)

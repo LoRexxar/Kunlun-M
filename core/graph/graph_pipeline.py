@@ -105,7 +105,7 @@ def _try_get_normalizer(language: str):
 # 含 CVE-2026-111215 的 exec sink interfaces.inc:3379）、phpMyAdmin libraries 等
 # 都用它；不在扩展集内 = 文件发现层静默丢弃整个库。但 .inc 也被模板系统用作
 # HTML 片段（phplist ui/*/footer.inc），故配套内容甄别（见 _INC_PHP_OPEN_RE）。
-from tools.input_manifest import _CODE_EXT_MAP, _LANG_ALIASES
+from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language
 
 # Fix 120: .inc 内容甄别——仅 PHP 开标签（<?php / <?= / <?，容忍 BOM 与前导空白）
 # 开头的 .inc 才按 PHP 收录；HTML 模板片段 .inc 跳过（skipped_special）。
@@ -641,12 +641,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     if files is not None and language:
         # ── New path: iterate files directly, bypass pretreatment ──
         logger.debug("[GraphPipeline] New path: files=%d entries, language=%s", len(files), language)
-        # Normalize language aliases
-        normalized_lans = []
-        for lan in language:
-            norm = _LANG_ALIASES.get(lan.lower(), lan.lower())
-            if norm not in normalized_lans:
-                normalized_lans.append(norm)
+        normalized_lans = normalize_language(language)
+        scan_languages = normalized_lans
 
         # Build extension → language mapping for quick lookup
         code_ext_to_lang: dict[str, str] = {}

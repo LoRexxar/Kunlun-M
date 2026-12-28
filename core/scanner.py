@@ -846,6 +846,8 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
          extension_count=0, files=None, tamper_name=None, is_unconfirm=False, no_cache=False, auto_yes=False, input_digest=None,
          php_entry_file=None, parse_context=None):
     """Graph-based scan — AST 图扫描引擎入口"""
+    from tools.languages import normalize_language, language_key
+    language = normalize_language(language or [])
     r = Rule(language)
     rules = r.rules(special_rules)
     find_vulnerabilities = []
@@ -997,7 +999,9 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         rule = rule_cls()
         if rule.status is False and len(rules) != 1:
             continue
-        lang = rule.language.lower() if rule.language else 'unknown'
+        lang = language_key(rule.language) if rule.language else 'unknown'
+        if lang == 'c' and languages == ['cpp']:
+            lang = 'cpp'
         if lang not in lang_rules:
             lang_rules[lang] = []
         lang_rules[lang].append(rule)

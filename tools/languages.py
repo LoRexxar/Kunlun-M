@@ -1,0 +1,70 @@
+"""图入口的语言、文件归属与规则目录。后缀只参与分类，不改物理路径。"""
+import os
+
+_CODE_EXT_MAP = {
+    "php": {".php", ".php3", ".php4", ".php5", ".php7", ".pht", ".phs", ".phtml", ".inc"},
+    "java": {".java"},
+    "javascript": {".js"},
+    "typescript": {".ts", ".tsx"},
+    "python": {".py"},
+    "go": {".go"},
+    "c": {".c", ".h"},
+    "cpp": {".cpp", ".cc", ".cxx", ".hpp"},
+    "ruby": {".rb"},
+    "rust": {".rs"},
+    "csharp": {".cs"},
+    "kotlin": {".kt", ".kts"},
+    "lua": {".lua"},
+}
+
+# Language aliases: user-facing name → internal normalizer name
+_LANG_ALIASES = {
+    "c++": "cpp", "c#": "csharp", "node": "javascript", "nodejs": "javascript",
+    "js": "javascript",
+    "ts": "typescript",
+    "py": "python",
+    "rb": "ruby",
+    "cs": "csharp",
+    "kt": "kotlin",
+}
+
+def language_key(name):
+    key = name.strip().casefold()
+    return _LANG_ALIASES.get(key, key)
+
+
+# HTML 经典脚本的 MIME 类型。模块仍交给解析器，不能把语法失败当成数据块。
+_SCRIPT_TYPES = {
+    '', 'module', 'application/ecmascript', 'application/javascript', 'application/x-ecmascript',
+    'application/x-javascript', 'text/ecmascript', 'text/javascript', 'text/jscript', 'text/livescript',
+    'text/x-ecmascript', 'text/x-javascript', *(f'text/javascript1.{i}' for i in range(6)),
+}
+
+
+DERIVED = {'java': {'.jar', '.class'}, 'javascript': {'.html', '.vue'}}
+DIRECT = {ext: key for key, extensions in _CODE_EXT_MAP.items() for ext in extensions}
+RULES = {'cpp': ('c',), 'javascript': ('javascript', 'nodejs')}
+UNSUPPORTED = {'.sol', '.jsx', '.mjs', '.cjs'}
+
+
+def normalize_language(names):
+    if isinstance(names, str):
+        names = names.split(',')
+    return list(dict.fromkeys(language_key(name) for name in names if name.strip()))
+
+
+def rule_directories(names):
+    return list(dict.fromkeys(['base'] + [directory for key in names
+                                         for directory in RULES.get(key, (key,))]))
+
+
+def script_type(tag):
+    return tag.get('type', '').partition(';')[0].strip().lower()
+
+
+def has_script(code, vue):
+    from bs4 import BeautifulSoup
+    page = BeautifulSoup(code, 'html.parser')
+    return (any(script_type(tag) in _SCRIPT_TYPES and
+                (tag.get('src') or str(tag.string or '').strip()) for tag in page.find_all('script'))
+            or (vue and page.find(attrs={'v-html': True}) is not None))

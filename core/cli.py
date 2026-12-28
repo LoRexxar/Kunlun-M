@@ -281,16 +281,18 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
         project_id = get_and_check_scantask_project_id(task_id)
         Vendors(task_id, project_id, target_directory, files)
 
+        from tools.languages import normalize_language, _CODE_EXT_MAP
+        ast_object.init_pre(target_directory, files)
         # detection main language and framework
         if language and str(language).strip().lower() == 'all':
-            dt = Detection(target_directory, files)
+            dt = Detection(target_directory, files, ast_object.parse_context)
             detected_languages = dt.language
             main_framework = dt.framework
             main_language = detected_languages  # 扫描所有 chiefly 语言
             logger.info('[CLI] [STATISTIC] All-mode detected languages: %s',
                         ','.join(detected_languages))
         elif not language or (language and str(language).lower() == 'auto'):
-            dt = Detection(target_directory, files)
+            dt = Detection(target_directory, files, ast_object.parse_context)
             detected_languages = dt.language
             main_framework = dt.framework
             # auto 模式：只以主语言（文件数最多的 chiefly 语言）为主扫描
@@ -298,7 +300,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
             logger.info('[CLI] [STATISTIC] Auto-detected languages: %s, primary: %s',
                         ','.join(detected_languages), main_language[0] if main_language else 'none')
         else:
-            main_language = pa.language
+            main_language = normalize_language(pa.language)
             # Fix 67: explicit-language mode previously echoed the language
             # as the "framework" (always ['php'] for -lan php) — run the
             # real Detection so the STATISTIC line matches what the engine's
@@ -309,7 +311,12 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                 logger.debug('[CLI] framework detection failed: %s', _det_e)
                 main_framework = pa.language
 
-        _scan_langs = main_language if isinstance(main_language, (list, tuple)) else [main_language]
+        _scan_langs = main_language
+        if not _scan_langs:
+            raise ValueError('没有可用语言输入')
+        unsupported = set(_scan_langs) - _CODE_EXT_MAP.keys() - {'chromeext'}
+        if unsupported:
+            raise ValueError('无对应图语法 ' + ','.join(sorted(unsupported)))
         if a_sid:
             freeze_roster(a_sid, _scan_langs)
         else:
@@ -324,7 +331,6 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
             logger.info('[CLI] [SPECIAL-RULE] only scan used by {r}'.format(r=','.join(pa.special_rules)))
 
         # Pretreatment ast object
-        ast_object.init_pre(target_directory, files)
         if a_sid and current_execution_attempt(task_id):
             # 预处理也会逐项请求物理路径。在同一上下文中先批量核实已有成员，
             # 后续新增的派生输入仍由登记按最终清单核验。
@@ -392,7 +398,7 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                           auto_yes=auto_yes, input_digest=input_digest, php_entry_file=php_entry_file,
                           parse_context=ast_object.parse_context)
                 if ok is False:
-                    error = '扫描返回失败'
+                    error = '没有可用规则或扫描失败'
             except BatchConflict:
                 raise
             except Exception as exc:

@@ -30,6 +30,9 @@ except ImportError:
     from urllib.parse import quote
 
 
+from tools.languages import _CODE_EXT_MAP, language_key
+
+ext_dict = {**ext_dict, **_CODE_EXT_MAP}
 ext_list = []
 for e in ext_dict:
     ext_list += ext_dict[e]
@@ -42,12 +45,14 @@ def file_list_parse(filelist, language=None):
     if not filelist:
         return result
 
+    if isinstance(language, str):
+        language = language_key(language)
     if language is not None and language in ext_dict:
         self_ext_list = ext_dict[language]
 
     for file in filelist:
         # * for base
-        if file[0] in self_ext_list or '*' in self_ext_list:
+        if file[0].lower() in self_ext_list or '*' in self_ext_list:
             # if file[0] in ['.crx'] and language == "javascript":
             #     for filepath in file[1]['list']:
             #         result.extend(ast_object.get_child_files(filepath))
