@@ -153,3 +153,29 @@ def test_conditional_exit(tmp_path):
     values = [g.vs[e.target]["name"] for v in g.vs.select(label="return")
               for e in g.es.select(_source=v.index, label="ast", role="value")]
     assert sorted(values) == ["22", "31"]
+
+@pytest.mark.parametrize("params,setup,source", [
+    ("cost", "", "parameter"),
+    ("", "cost=6\n cost=false\n", "false"),
+    ("", "cost=nil\n", "nil"),
+    ("", "", None),
+])
+def test_short_keyword(tmp_path, params, setup, source):
+    g = build(tmp_path, f"def bill(cost: 17)\n cost\nend\ndef run({params})\n {setup}bill(cost:)\nend")
+    from core.graph.ruby import call_bindings
+    call, = calls(g)
+    arg, = g.es.select(_source=call, label="ast", role="arg")
+    slot, = call_bindings(g, call)
+    if source is None:
+        assert slot.mode == "unknown" and not incoming(g, slot.parameter)
+        return
+    assert arg["argument_kind"] == "keyword" and arg["keyword"] == "cost"
+    assert slot.mode == "argument" and slot.value == arg.target
+    assert incoming(g, slot.parameter) == [arg.target]
+    assert g.vs[arg.target]["label"] == "identifier"
+    origin, = incoming(g, arg.target)
+    if source == "parameter":
+        assert origin == g.vs.select(label="parameter", name="cost")[-1].index
+    else:
+        value, = incoming(g, origin)
+        assert g.vs[value]["name"] == source
