@@ -209,3 +209,41 @@ def test_alias_form(tmp_path, first, second, other):
     _, value, target = cast_parts(g, cast.index)
     assert defs.select(name="Byte")[0].index == target
     assert inputs(g, cast.index) == [value]
+
+
+@pytest.mark.parametrize("body", [
+    "int left=a, right=b;",
+    "int left=a; int right=b;",
+    "int left=a, /* 分列 */\n right=b;",
+    "if(a){int left=a, right=b; right=a; return right;}",
+])
+def test_own_order(tmp_path, body):
+    branch = body.startswith("if")
+    tail = "return a;" if branch else "right=a; return right;"
+    g = build(tmp_path, f"int pick(int a,int b){{{body}{tail}}} int other(int n){{return n;}}")
+    for func, names in [("pick", ["a", "b"]), ("other", ["n"])]:
+        owner = g.vs.find(name=func, label="function").index
+        slots = {g.vs[e.target]["name"]: int(e["index"]) for e in g.es.select(
+            _source=owner, label="own") if g.vs[e.target]["label"] == "parameter"}
+        assert slots == dict(zip(names, range(len(names))))
+    owner = g.vs.find(label="branch" if branch else "function").index
+    positions = {e.target: int(e["index"]) for e in g.es.select(_source=owner, label="own")}
+
+    def operand(i, role):
+        edge, = g.es.select(_source=i, label="ast", role=role)
+        return edge.target
+
+    ops = {}
+    for i in positions:
+        if g.vs[i]["name"] == "=":
+            left, right = operand(i, "lhs"), operand(i, "rhs")
+            ops[g.vs[left]["name"], g.vs[right]["name"]] = (left, i)
+    ret, = [i for i in positions if g.vs[i]["label"] == "return"]
+    sequence = [*ops["left", "a"], *ops["right", "b"], ops["right", "a"][1], ret]
+    assert all(positions[x] < positions[y] for x, y in zip(sequence, sequence[1:]))
+
+
+def test_own_order_single_return(tmp_path):
+    g = build(tmp_path, "int pick(int arg){return arg;}")
+    own = g.es.select(label="own", _source=g.vs.find(label="function").index)
+    assert {g.vs[e.target]["label"]: int(e["index"]) for e in own} == {"parameter": 0, "return": 2}
