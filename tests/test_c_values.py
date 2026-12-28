@@ -95,3 +95,19 @@ def test_redefine(tmp_path):
               "#define N 7\nint b(void){return N;}")
     refs = g.vs.select(raw_type="MacroReference")
     assert [[g.vs[i]["name"] for i in inputs(g, r.index)] for r in refs] == [["3"], ["7"]]
+
+
+@pytest.mark.parametrize("decl", ["Page", "Page, Other", "Other, Page",
+                                  "*const Ref, Page", "Page, *const Ref", "*Page"])
+def test_declarators(tmp_path, decl):
+    from core.graph.c import cast_parts
+    g = build(tmp_path, f"typedef unsigned short {decl}; int read(int n){{return (Page)n;}}")
+    defs = g.vs.select(raw_type="TypeDefinition")
+    assert [d["name"] for d in defs] == [part.split()[-1].strip("*") for part in decl.split(",")]
+    for d in defs:
+        suffix = " * const" if d["name"] == "Ref" else " *" if decl == "*Page" else ""
+        assert d["underlying_type"] == "unsigned short" + suffix
+    cast, = g.vs.select(raw_type="CastExpression")
+    _, value, target = cast_parts(g, cast.index)
+    assert target == defs.select(name="Page")[0].index
+    assert inputs(g, cast.index) == [value]
