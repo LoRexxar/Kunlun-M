@@ -82,6 +82,77 @@ _MEMBER_ACCESS_TYPES = {
 # Normalizer
 # ---------------------------------------------------------------------------
 
+class _Context(list):
+    def __init__(self, file_pos):
+        super().__init__([(file_pos, NodeLabel.FILE.value)])
+        self.undefined_reads = {}
+
+
+def _mark_undefined(root, reads, nodes):
+    """在单个原生树上确定 undefined 的词法归属，声明晚于读取也会遮蔽内建值。"""
+    if not reads:
+        return
+    declared = set()
+    uses = {}
+
+    def declare(pattern, scope):
+        kind = getattr(pattern, "type", None)
+        if kind == "Identifier" and pattern.name == "undefined":
+            declared.add(scope)
+        elif kind == "AssignmentPattern":
+            declare(pattern.left, scope)
+        elif kind == "RestElement":
+            declare(pattern.argument, scope)
+        elif kind == "ArrayPattern":
+            for item in pattern.elements:
+                declare(item, scope)
+        elif kind == "ObjectPattern":
+            for item in pattern.properties:
+                declare(item.value if item.type == "Property" else item, scope)
+
+    def visit(node, scopes, var_scope):
+        kind = getattr(node, "type", None)
+        if not kind:
+            return
+        if kind == "Identifier":
+            if id(node) in reads:
+                uses[reads[id(node)]] = scopes
+            return
+        if kind in ("FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"):
+            if kind == "FunctionDeclaration":
+                declare(node.id, scopes[-1])
+            params = id(node)
+            declare(node.id, params)
+            for param in node.params:
+                declare(param, params)
+                visit(param, scopes + (params,), params)
+            visit(node.body, scopes + (params,), id(node.body))
+            return
+        if kind in ("BlockStatement", "CatchClause", "ForStatement", "ForOfStatement",
+                    "ForInStatement", "SwitchStatement", "WithStatement"):
+            scopes += (id(node),)
+            if kind == "CatchClause":
+                declare(node.param, scopes[-1])
+            elif kind == "WithStatement":
+                declared.add(scopes[-1])
+        if kind == "VariableDeclaration":
+            for item in node.declarations:
+                declare(item.id, var_scope if node.kind == "var" else scopes[-1])
+        elif kind == "ClassDeclaration":
+            declare(node.id, scopes[-1])
+        elif kind == "ImportDeclaration":
+            for item in node.specifiers:
+                declare(item.local, scopes[-1])
+        for value in vars(node).values():
+            for child in value if isinstance(value, list) else (value,):
+                if getattr(child, "type", None):
+                    visit(child, scopes, var_scope)
+
+    visit(root, (id(root),), id(root))
+    for pos, scopes in uses.items():
+        nodes[pos]["attrs"]["undefined_origin"] = "local" if declared.intersection(scopes) else "builtin"
+
+
 class Normalizer:
     """Converts esprima AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -149,7 +220,7 @@ class Normalizer:
         file_pos = _add_node(file_node)
 
         # Context stack: (node_position, node_label)
-        ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
+        ctx_stack = _Context(file_pos)
 
         # Extract .body as top-level statements
         top_stmts = ast_nodes.body if hasattr(ast_nodes, "body") else []
@@ -165,6 +236,7 @@ class Normalizer:
             )
             top_idx += 1
 
+        _mark_undefined(ast_nodes, ctx_stack.undefined_reads, nodes)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -2397,8 +2469,11 @@ class Normalizer:
         name = getattr(node, "name", "")
         lineno, _ = self._loc(node)
 
-        return self._emit_identifier(add_node, name=name, lineno=lineno,
-                                      id_type=IdentifierType.VARIABLE)
+        pos = self._emit_identifier(add_node, name=name, lineno=lineno,
+                                    id_type=IdentifierType.VARIABLE)
+        if name == "undefined":
+            ctx_stack.undefined_reads[id(node)] = pos
+        return pos
 
     def _walk_literal(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:

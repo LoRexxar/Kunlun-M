@@ -5993,6 +5993,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """累积一条 dfg 边（set 自动去重）。"""
         if src == tgt:
             return
+        # 内建读取不能接收已退出作用域的同名定义，仍保留它作为实参的求值边。
+        if (self._language == "javascript" and dfg_type == DfgType.SAME.value
+                and self._vname[tgt] == "undefined"
+                and _vattr(self.graph.vs[tgt], "undefined_origin", "") == "builtin"):
+            return
         if (self._language == "java" and dfg_type == DfgType.SAME.value
                 and self._vname[src] == self._vname[tgt] and not self._same_java_slot(src, tgt)):
             return

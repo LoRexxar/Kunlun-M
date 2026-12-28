@@ -60,12 +60,8 @@ def _argument_kind(g, arg):
     v = g.vs[arg]
     if v["label"] == "const" or v["type"] in ("array", "object"):
         return "present"
-    if v["label"] == "identifier" and v["name"] == "undefined":
-        if not g.es.select(_target=arg, label="dfg") and not any(
-                n["label"] in ("parameter", "function") or
-                n.attributes().get("raw_type") == "VariableDeclarator"
-                for n in g.vs.select(name="undefined")):
-            return "missing"
+    if v.attributes().get("undefined_origin") == "builtin":
+        return "missing"
     return "unknown"
 
 
