@@ -35,3 +35,45 @@ def test_guarded_argument(tmp_path):
     assert [int(all(values[i] for i in call.guards)) for values in ([False], [True])] == [0, 1]
     assert len(g.es.select(_source=call.node, label="use")) == 1
     assert not g.es.select(_source=member.node, label="use")
+
+
+@pytest.mark.parametrize("decl", [
+    "", "function extra(undefined){return undefined}", "function extra(){const undefined=7}",
+    "{let undefined=2}", "function extra(){function undefined(){}}",
+])
+def test_builtin_after_scope(tmp_path, decl):
+    g = build(tmp_path, f"function pick(p=31){{return p}} {decl} pick(undefined);pick(undefined)")
+    calls = g.vs.select(type="call", name="pick")
+    assert len(calls) == 2
+    for call in calls:
+        edge, = g.es.select(_source=call.index, label="ast", role="arg")
+        assert not g.es.select(_target=edge.target, label="dfg")
+        binding, = call_bindings(g, call.index)
+        assert binding.mode == "default" and g.vs[binding.sources[0]]["name"] == "31"
+        assert not g.es.select(_source=edge.target, _target=binding.parameter, label="dfg")
+        selected, = g.es.select(_source=call.index, label="ast", role="default_argument")
+        assert selected["condition"] == "default"
+
+
+@pytest.mark.parametrize("body", [
+    "return pick(undefined)", "function inner(){return pick(undefined)} return inner()",
+])
+def test_captured_shadow(tmp_path, body):
+    g = build(tmp_path, f"function pick(p=5){{return p}} function read(undefined){{{body}}} pick(undefined)")
+    calls = g.vs.select(type="call", name="pick")
+    for call, mode in zip(calls, ["possible", "default"], strict=True):
+        binding, = call_bindings(g, call.index)
+        edge, = g.es.select(_source=call.index, label="ast", role="default_argument")
+        assert binding.mode == edge["condition"] == mode
+
+
+def test_other_file(tmp_path):
+    from core.graph import graph_pipeline as pipeline
+    paths = [tmp_path / "extra.js", tmp_path / "books.js"]
+    paths[0].write_text("function read(undefined){return undefined}", encoding="utf8")
+    paths[1].write_text("function pick(a=6){return a} pick(undefined)", encoding="utf8")
+    g = pipeline.build_ast_graph(files=[(".js", dict(list=list(map(str, paths)), count=2))],
+                                 language=["javascript"], target_directory=str(tmp_path))
+    assert not pipeline.graph_build_issue(g)
+    call, = g.vs.select(type="call", name="pick")
+    assert call_bindings(g, call.index)[0].mode == "default"
