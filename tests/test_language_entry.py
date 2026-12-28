@@ -114,3 +114,48 @@ def test_invalid(tmp_path, suffix):
     (tmp_path / ('book.' + suffix)).write_text('function broken(\n {\n return\n ;\n}')
     graph = gp.build_ast_graph(files=collect(tmp_path), language=['ts'], target_directory=str(tmp_path))
     assert gp.graph_build_issue(graph)
+
+@pytest.mark.parametrize('ext,lang', [('js','javascript'), ('ts','typescript'), ('tsx','typescript')])
+@pytest.mark.parametrize('lines', [1, 4, 5])
+def test_short(tmp_path, ext, lang, lines):
+    source = ['function pages()', '{', 'return 37;', '}', 'pages();']
+    code = '\n'.join(source[:lines-1] + [' '.join(source[lines-1:])])
+    path = tmp_path / ('book.' + ext)
+    path.write_text(code)
+    files = collect(tmp_path)
+    pre = Pretreatment()
+    pre.init_pre(str(tmp_path), files)
+    try:
+        pre.pre_ast_all([lang])
+        assert pre.pre_result[str(path)]['ast_nodes']
+        graph = gp.build_ast_graph(files=files, language=[lang], target_directory=str(tmp_path),
+                                   parse_context=pre.parse_context)
+        assert graph['scope_evidence']['success'] == 1
+        assert [v['name'] for v in graph.vs if v['label'] == 'const'] == ['37']
+    finally:
+        pre.close()
+
+
+@pytest.mark.parametrize('ext', ['js', 'ts', 'tsx'])
+def test_script_policy(tmp_path, ext):
+    lang = 'javascript' if ext == 'js' else 'typescript'
+    samples = {'normal': ('let pages=17;', None), 'bundle.min': ('let pages=7;', 'special'),
+               'dense': ('let pages=0;' + 'pages++;'*100, 'compact'),
+               'large': (' '*530000, 'oversize')}
+    for name, (code, _) in samples.items():
+        (tmp_path / (name + '.' + ext)).write_text(code)
+    files = collect(tmp_path)
+    pre = Pretreatment()
+    pre.init_pre(str(tmp_path), files)
+    try:
+        pre.pre_ast_all([lang])
+        graph = gp.build_ast_graph(files=files, language=[lang], target_directory=str(tmp_path),
+                                   parse_context=pre.parse_context)
+        scope = graph['scope_evidence']
+        assert (scope['success'], scope['skipped'], scope['selected']) == (1, 3, 1)
+        for name, (_, reason) in samples.items():
+            path = str(tmp_path / (name + '.' + ext))
+            assert scope['files'][path]['reason'] == reason
+            assert pre.pre_result[path].get('skip_reason') == reason
+    finally:
+        pre.close()
