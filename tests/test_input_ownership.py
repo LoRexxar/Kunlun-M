@@ -143,3 +143,30 @@ def test_R3_references(tmp_path, order):
     assert sorted(uses)==sorted((a,b) for a,b,_ in expected)
     assert sorted(returns)==sorted(expected)
     assert len([v for v in graph.vs if v['label']=='function'])==2
+
+
+@pytest.mark.parametrize('mime', [' application/JSON ', 'Application/LD+JSON', 'text/plain'])
+@pytest.mark.parametrize('bad', [False, True])
+def test_R4_data(tmp_path, mime, bad):
+    root = tmp_path/'输入'
+    root.mkdir()
+    body = ('<script type="'+mime+'">{"pages":17}</script>\n<script></script>\n'
+            '<script type=" Text/JavaScript ">function sheet(){return 67;}</script>\n'
+            '<script>sheet();</script>')
+    if bad:
+        body += '\n<script>function {</script>'
+    (root/'reader.html').write_text(body, encoding='utf8')
+    doc, graph = build(root, 'javascript')
+    scripts = [r['derived'] for r in doc['files'].values() if 'derived' in r]
+    assert sorted(s['source_line'] for s in scripts) == ([3,4,5] if bad else [3,4])
+    assert graph['scope_evidence']['success'] == 2
+    assert graph['incomplete_files'] == int(bad)
+    assert [e.source_vertex['name'] for e in graph.es if e['label']=='dfg'] == ['67']
+    assert gp.graph_build_issue(graph) == ('parse_incomplete' if bad else None)
+
+
+def test_R4_module_visible(tmp_path):
+    (tmp_path/'entry.html').write_text('<script type="module">export const page=4;</script>')
+    doc, graph = build(tmp_path, 'javascript')
+    assert any(r.get('derived') for r in doc['files'].values())
+    assert graph['scope_evidence']['selected'] == 1
