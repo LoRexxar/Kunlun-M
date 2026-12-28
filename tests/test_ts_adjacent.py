@@ -12,3 +12,25 @@ def test_runtime_slots(tmp_path, prefix, slot):
             if g.vs[e.target]["label"] == "parameter"] == [("a", slot), ("b", slot + 1)]
     assert [g.vs[b.sources[0]]["name"] for b in call_bindings(g, call.index)] == (
         ["3", "7"] if slot else ["9", "3"])
+
+
+@pytest.mark.parametrize("arg,mode", [("", "default"), ("undefined", "default"),
+                                     ("{x:9,y:undefined}", "argument"), ("{y:9,x:9}", "argument")])
+def test_field_root(tmp_path, arg, mode):
+    g = build(tmp_path, f"function pick(t={{x:7,y:2}}){{return [t.x++,t.x,t.y]}}pick({arg})")
+    b, = call_bindings(g, g.vs.select(type="call")[0].index)
+    root, = b.sources
+    assert b.mode == mode and g.vs[root]["type"] == "object"
+    from core.graph.typescript import field_source, update_parts
+    x, y = (field_source(g, root, k) for k in "xy")
+    assert x != y and g.vs[x]["name"] == ("9" if mode == "argument" else "7")
+    write = update_parts(g, g.vs.select(type="update")[0].index).write
+    assert [g.vs[e.target]["name"] for e in g.es.select(label="dfg", _source=write)] == ["x"]
+
+
+def test_field_identity(tmp_path):
+    g = build(tmp_path, "function pick(t:any){return t.x} pick({x:2,x:4});pick({x:8});pick({x:3,[k]:5})")
+    from core.graph.typescript import field_source
+    roots = [call_bindings(g, c.index)[0].sources[0] for c in g.vs.select(type="call")]
+    assert [g.vs[field_source(g, r, "x")]["name"] for r in roots[:2]] == ["4", "8"]
+    assert field_source(g, roots[2], "x") is None
