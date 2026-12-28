@@ -111,3 +111,17 @@ def test_declarators(tmp_path, decl):
     _, value, target = cast_parts(g, cast.index)
     assert target == defs.select(name="Page")[0].index
     assert inputs(g, cast.index) == [value]
+
+
+@pytest.mark.parametrize("condition,want", [
+    ("1", "unsigned char"), ("0", "signed char"), ("defined(WIDE)", None),
+])
+def test_alias_branch(tmp_path, condition, want):
+    from core.graph.c import cast_parts
+    g = build(tmp_path, "typedef signed char Tag;\nint pick(int n){int a=(Tag)n;{\n"
+              f"#if {condition}\ntypedef unsigned char Tag;\n#endif\n"
+              "a=(Tag)n;}return (Tag)n;}")
+    decls = [cast_parts(g, cast.index)[2] for cast in g.vs.select(raw_type="CastExpression")]
+    assert [g.vs[i]["underlying_type"] if i is not None else None for i in decls] == [
+        "signed char", want, "signed char"]
+    assert decls[0] == decls[-1]
