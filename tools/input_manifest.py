@@ -125,6 +125,9 @@ def freeze(context, files, project, task, attempt, plan, derived=None):
     index = dict(protocol=1, project=project, task=task, attempt=attempt, root=root,
                  plan=sorted(plan), plan_digest=fingerprint('plan', sorted(plan)),
                  files=records, rejected=sorted(rejected), policy='source-v1')
+    if context.archives:
+        from copy import deepcopy
+        index['archives'] = deepcopy(context.archives)
     return dict(index, manifest_id=fingerprint('manifest', index))
 
 

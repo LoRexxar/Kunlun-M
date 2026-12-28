@@ -64,6 +64,10 @@ def record_receipt(row, receipt, target, positions=(), *, verify_parts=False):
     doc = json.loads(row.document)
     aliases = alias_index(doc)
     for part in receipt['result']['coverage']['shards']:
+        if part['language'] == 'java':
+            from tools.receipt_evidence import archive_errors
+            if archive_errors(doc, part['coverage'].get('archives', {})):
+                raise BatchConflict('归档凭据不符')
         files = part.get('scope_files')
         if part.get('complete') and isinstance(files, dict):
             members = {aliases.get(name) for name in files}

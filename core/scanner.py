@@ -4204,6 +4204,14 @@ def scan(target_directory, a_sid=None, s_sid=None, special_rules=None, language=
         # 是否需要图分析不改变文件实际处理范围，执行退出仍依据原 complete。
         if complete and coverage['scope']['state'] in ('partial', 'skipped'):
             coverage.update(complete=False, execution_complete=True)
+    if 'archives' in attrs:
+        archives = coverage['archives'] = graph['archives']
+        if 'archive_missing_output' in attrs or any(row['status']=='failed' for row in archives.values()):
+            complete = False
+            graph_issue = 'archive_incomplete'
+            coverage.update(complete=False, graph_issue=graph_issue)
+        elif complete and any(row['status']=='partial' for row in archives.values()):
+            coverage.update(complete=False, execution_complete=True)
     if 'semantic_unknowns' in attrs:
         coverage['semantic_unknowns'] = graph['semantic_unknowns']
     if 'parse_notes' in attrs:

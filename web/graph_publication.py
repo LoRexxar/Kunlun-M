@@ -643,6 +643,10 @@ def prepare(pk, attempt):
     for part in top['shards']:
         lang = language_key(part['language'])
         cov = part['coverage']
+        if part['language'] == 'java':
+            from tools.receipt_evidence import archive_errors
+            if archive_errors(doc, part['coverage'].get('archives', {})):
+                raise BatchConflict('归档凭据不符')
         state, failures, issues = assess_shard(cov, part['scope_files'], part['declarations'], managed=True)
         if state not in ('complete', 'partial') or part['coverage_state'] != state:
             raise BatchConflict(str(failures + issues))
@@ -673,6 +677,9 @@ def prepare(pk, attempt):
         ref.update(statistics={k:v for k,v in graph['scope_evidence'].items() if k!='files'},
                    versions=graph['build_versions'] if 'build_versions' in graph.attributes() else {},
                    parsers=graph['parser_identity'] if 'parser_identity' in graph.attributes() else {})
+        if lang == 'java' and cov.get('archives', {}) != (
+                graph['archives'] if 'archives' in graph.attributes() else {}):
+            raise BatchConflict('图与归档交付不符')
         facts = graph['scope_evidence']
         declared = scope_members(doc, part['scope_files'])
         versions = {entry['physical']:entry['version'] for entry in doc['files'].values()}

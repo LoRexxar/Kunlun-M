@@ -134,6 +134,26 @@ def declaration_errors(layers, scope, partial, *, aggregate_part=False):
     return errors
 
 
+def archive_errors(doc, archives):
+    """以冻结的原件与派生清单为准，不能用源码计数替代归档交付。"""
+    if not isinstance(archives, dict) or archives != doc.get('archives', {}):
+        return ['archive_inventory']
+    files = {r['physical']:r for r in doc['files'].values()}
+    expected = {path for path in files if path.lower().endswith(('.jar','.class'))}
+    if expected != set(archives):
+        return ['archive_members']
+    for path, row in archives.items():
+        if not isinstance(row, dict) or row.get('version') != files[path]['version']:
+            return ['archive_version']
+        outputs = {name:r for name,r in files.items() if r.get('derived',{}).get('source') == path}
+        if set(row['outputs']) != set(outputs):
+            return ['archive_outputs']
+        for entry in row['entries']:
+            if entry['status']=='success' and entry['digest'] != outputs.get(entry['output'],{}).get('version'):
+                return ['archive_digest']
+    return []
+
+
 def assess_shard(raw, files, declared, *, managed=False):
     """聚合与离线回读共用原始证据，仅对有逐文件依据的策略跳过承认部分覆盖。"""
     coverage = raw if isinstance(raw, dict) else {}
@@ -141,6 +161,12 @@ def assess_shard(raw, files, declared, *, managed=False):
     failed, conflicts = signals(**layers)
     scope = coverage.get('scope')
     limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
+    archives = coverage.get('archives', {})
+    if not isinstance(archives, dict) or any(not isinstance(v, dict) or v.get('status') not in
+                                             ('success','empty','partial') for v in archives.values()):
+        failed.append('archive_incomplete')
+    elif any(v['status']=='partial' for v in archives.values()):
+        limited = True
     partial = limited and coverage.get('execution_complete') is True and coverage.get('complete') is False
     conflicts.extend(declaration_errors(layers, scope, partial))
     if managed or scope is not None or files is not None:
@@ -199,6 +225,10 @@ def audit(task):
         cov = part['coverage']
         lang = part.get('language')
         names.append(lang)
+        if lang == 'java' and len(top['shards']) == 1 and top.get('archives') != cov.get('archives'):
+            errors.append('archive_aggregate')
+        if lang == 'java' and task.get('manifest'):
+            errors.extend(archive_errors(task['manifest'], cov.get('archives',{})))
         errors.extend(faults(shard=part))
         state, failed, reasons = assess_shard(cov, part.get('scope_files'),
                                              part.get('declarations', {}), managed=True)

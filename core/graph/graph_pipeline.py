@@ -203,7 +203,11 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
             step = parse_context.derived[path]
             checksum = fingerprint("derived", {k:v for k,v in step.items() if k not in ("text", "source")})
         if ext in ('.jar', '.class') and parse_context:
-            checksum = 'archive-v1:' + parse_context.snapshot(path).raw_digest
+            from tools.input_manifest import fingerprint
+            archive = parse_context.archives.get(path, {})
+            checksum = fingerprint("archive-v1", [parse_context.snapshot(path).raw_digest,
+                                                   archive.get("status"), archive.get("tool"),
+                                                   archive.get("reason"), archive.get("entries")])
         catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
     return InputDigest(digest.hexdigest(), catalog)
@@ -859,6 +863,14 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         graph['scope_evidence'] = dict(candidate=len(records), selected=applicable, skipped=skipped,
             success=completed, failed=applicable-completed, directory=len(manifest)-len(records),
             files=records)
+    if manifest is not None and "java" in normalized_lans:
+        archives = {path: parse_context.archives.get(path, dict(status="failed", reason="not_prepared"))
+                    for path in manifest if path.lower().endswith((".jar", ".class"))}
+        if archives:
+            graph["archives"] = archives
+            for row in archives.values():
+                if any(name not in records for name in row.get("outputs", ())):
+                    graph["archive_missing_output"] = True
     graph["applicable_files"] = applicable
     graph["incomplete_files"] = applicable - completed
     if delivery_failures:
@@ -1103,6 +1115,9 @@ def graph_build_issue(graph, *, details=None):
         return "structure_invalid"
     if "delivery_failed_files" in attrs and graph["delivery_failed_files"]:
         return "delivery_failed"
+    if "archive_missing_output" in attrs or (
+            "archives" in attrs and any(row['status']=='failed' for row in graph['archives'].values())):
+        return "archive_incomplete"
     if graph["incomplete_files"]:
         return "parse_incomplete"
     if "edges_complete" not in attrs or graph["edges_complete"] is not True:
