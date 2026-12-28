@@ -196,3 +196,34 @@ def test_missed_when(tmp_path, subject, first, last):
     writes = [children(g, children(g, case, "value")[0], "writeback")[0] for case in (a, b)]
     writes.append(children(g, update(b), "writeback")[0])
     assert update_paths(g, merge.index) == (switch.index, dict(enumerate(w.index for w in writes)))
+
+
+@pytest.mark.parametrize("labels", ["k++, k++", "1, 2"])
+def test_label_short_circuit(tmp_path, labels):
+    from core.graph.kotlin import update_paths
+    g = build(tmp_path, f"""fun value(i:Int):Int {{
+ var k=6
+ val answer=when(i){{
+  {labels} -> k
+  else -> k+2
+ }}
+ return answer+k
+}}""")
+    switch, = g.vs.select(type="switch")
+    entry, fallback = children(g, switch, "entry")
+    first, second = children(g, entry, "condition")
+    body, = children(g, entry, "value")
+    other, = children(g, children(g, fallback, "value")[0], "lhs")
+    result, = children(g, children(g, g.vs.find(label="return"), "value")[0], "rhs")
+    if labels == "1, 2":
+        for read in (body, other, result):
+            assert sources(g, read) == [g.vs.find(name="k", type="property")]
+        return
+    w1, = children(g, first, "writeback")
+    w2, = children(g, second, "writeback")
+    assert sources(g, children(g, second, "operand")[0]) == [w1]
+    selected, = sources(g, body)
+    assert update_paths(g, selected.index) == (entry.index, {0: w1.index, 1: w2.index})
+    assert sources(g, other) == [w2]
+    merged, = sources(g, result)
+    assert update_paths(g, merged.index) == (switch.index, {0: selected.index, 1: w2.index})
