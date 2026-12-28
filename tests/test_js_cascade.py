@@ -27,7 +27,12 @@ def verify(tmp_path, expression, argument):
         assert not g.es.select(label="use", _source=call.index)
         assert not call_bindings(g, call.index)
         callee, = g.es.select(label="ast", _source=call.index, role="callee")
-        assert len(g.es.select(label="dfg", _source=callee.target, _target=call.index)) == 1
+        source = callee.target
+        if g.vs[source]["raw_type"] == "ChainExpression":
+            inner, = g.es.select(label="ast", role="expression", _source=source)
+            assert len(g.es.select(label="dfg", _source=inner.target, _target=source)) == 1
+            source = inner.target
+        assert len(g.es.select(label="dfg", _source=source, _target=call.index)) == 1
         for edge in g.es.select(label="ast", _source=call.index, role="arg"):
             assert int(edge["arg_index"]) == 0
             assert len(g.es.select(label="dfg", _source=edge.target, _target=call.index)) == 1
