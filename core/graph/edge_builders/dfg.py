@@ -4534,35 +4534,71 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 return None
 
             def initial_test(stmt):
-                # 只用无副作用的整数声明和直接比较证明首次入口。更新后
-                # 计数器的值不再由初始化式确定，不能将首次判断套到回边。
+                # 仅在独立的局部整数表上推演首次比较。实际读写仍由 condition
+                # 处理，既不重放表达式，也不把初值证明带入后续回边。
                 test = role(stmt, "condition")
                 if len(test) != 1 or operators.get(test[0]) not in relations:
                     return None
-                initial_values = {}
+                counters = {}
+
+                def operand(node, allow_slot, negated=False):
+                    if self._vlabel[node] == NodeLabel.CONST.value:
+                        text = self._vname[node]
+                        wide = text.endswith(("L", "l"))
+                        digits = text[:-1] if wide else text
+                        if (not digits.isascii() or not digits.isdecimal() or len(digits) > 19
+                                or (len(digits) > 1 and digits.startswith("0"))):
+                            return None
+                        sign = 1 << (63 if wide else 31)
+                        value = int(digits)
+                        # 最小负数的正幅度只允许紧跟一元负号。
+                        return (value, sign) if value < sign or (negated and value == sign) else None
+                    if allow_slot and node in self._java_slots:
+                        return counters.get(self._java_slots[node])
+                    args = role(node, "operand")
+                    if len(args) != 1:
+                        return None
+                    child = args[0]
+                    op = operators.get(node)
+                    if op in ("+", "-"):
+                        item = operand(child, allow_slot, op == "-")
+                        if item is None or op == "+":
+                            return item
+                        number, sign = item
+                        return (-number + sign) % (2 * sign) - sign, sign
+                    if not allow_slot or op not in ("++", "--") or list(role(node, "lhs")) != [child]:
+                        return None
+                    slot = self._java_slots.get(child)
+                    version = _vattr(self.graph.vs[node], "result_version", "")
+                    if slot not in counters or version not in ("old", "new"):
+                        return None
+                    value, sign = old = counters[slot]
+                    value += 1 if op == "++" else -1
+                    counters[slot] = ((value + sign) % (2 * sign) - sign, sign)
+                    return old if version == "old" else counters[slot]
+
                 for init in role(stmt, "init"):
                     if self._vraw_type[init] != "LocalVariableDeclaration":
                         return None
                     for decl in role(init, "lhs"):
                         value = role(decl, "value")
-                        number = integer_literal(value[0]) if len(value) == 1 else None
-                        if number is None:
-                            return None
+                        item = operand(value[0], False) if len(value) == 1 else None
                         declared = _vattr(self.graph.vs[decl], "java_type", "")
-                        if decl in self._java_slots and declared in ("int", "long"):
-                            initial_values[self._java_slots[decl]] = number
-                if not initial_values:
+                        if item is None or decl not in self._java_slots or declared not in ("int", "long"):
+                            return None
+                        sign = 1 << (63 if declared == "long" else 31)
+                        if item[1] > sign:
+                            return None
+                        counters[self._java_slots[decl]] = (item[0], sign)
+                if not counters:
                     return None
                 args = []
                 for side in ("left", "right"):
                     nodes = role(test[0], side)
-                    if len(nodes) != 1:
+                    item = operand(nodes[0], True) if len(nodes) == 1 else None
+                    if item is None:
                         return None
-                    node = nodes[0]
-                    number = initial_values.get(self._java_slots.get(node), integer_literal(node))
-                    if number is None:
-                        return None
-                    args.append(number)
+                    args.append(item[0])
                 return relations[operators[test[0]]](*args)
 
             def observe(node, state):
