@@ -35,3 +35,28 @@ def test_update(tmp_path, expr):
     write, = children(g, op, "writeback")
     assert sources(g, write) == [old] and sources(g, read) == [write]
     assert children(g, op, "result") == ([old] if expr.startswith("n") else [write])
+
+
+@pytest.mark.parametrize("body", [
+    "= if(a>b) a else b",
+    "{return if(a>b) {a} else {b}}",
+    "{if(a>b) {return a} else {return b}}",
+    "{return a+b}",
+])
+def test_branch(tmp_path, body):
+    g = build(tmp_path, f"fun pages(a:Int,b:Int):Int {body}")
+    returns = g.vs.select(label="return")
+    if "+" in body:
+        assert children(g, returns[0], "value")[0]["name"] == "+"
+        return
+    branch, = g.vs.select(raw_type="IfExpression")
+    condition, = children(g, branch, "condition")
+    assert condition["name"] == ">"
+    for role, name in [("iftrue", "a"), ("iffalse", "b")]:
+        arm, = children(g, branch, role)
+        if len(returns) == 2:
+            assert arm["label"] == "return"
+            arm, = children(g, arm, "value")
+        else:
+            assert children(g, returns[0], "value") == [branch]
+        assert arm["name"] == name
