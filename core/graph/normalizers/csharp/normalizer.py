@@ -845,16 +845,15 @@ class Normalizer:
 
         owner = ctx_stack[-1][0]
         accessors = node.child_by_field_name("accessors")
+        expr = node.child_by_field_name("value")
         entries = []
         if accessors:
             for item in self._find_children_by_type(accessors, "accessor_declaration"):
                 keyword = next((x.type for x in item.children if x.type in ("get", "set", "init")), None)
                 if keyword:
                     entries.append((keyword, item, item.child_by_field_name("body")))
-        else:
-            expr = node.child_by_field_name("value")
-            if expr and expr.type == "arrow_expression_clause":
-                entries.append(("get", expr, expr))
+        elif expr and expr.type == "arrow_expression_clause":
+            entries.append(("get", expr, expr))
 
         ctx_stack.append((pos, NodeLabel.IDENTIFIER.value))
         for index, (keyword, item, body) in enumerate(entries):
@@ -878,6 +877,13 @@ class Normalizer:
             ctx_stack.pop()
             if keyword == "get":
                 add_node.properties.setdefault((owner, name), []).append(accessor)
+        # 声明初值只求值一次，读点仍经自动取值器访问属性存储。
+        if accessors and expr is not None:
+            initial = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, len(entries))
+            if initial is not None:
+                self._ast_edge(add_edge, pos, initial, "initializer")
+                add_edge({"label": "dfg", "source": initial, "target": pos,
+                          "attrs": {"type": "forward_slice"}})
         ctx_stack.pop()
         return pos
 
