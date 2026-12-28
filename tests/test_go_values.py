@@ -206,3 +206,27 @@ def test_block_assignment(tmp_path, body, expected):
         arg = ordered(g, call, "arg")[ordered(g, fn.target, "param").index(param)]
         actual.append(g.vs[arg]["name"])
     assert actual == expected
+
+
+@pytest.mark.parametrize("sep", [";", "\n"])
+@pytest.mark.parametrize("start", ["var a,b int", "a,b:=pair(15,27)"])
+def test_read_before_write(tmp_path, sep, start):
+    from core.graph.go import ordered
+    body = sep.join([start, "prev:=a", "a,b=pair(36,48)", "_=a", "return prev,b"])
+    g = build(tmp_path, "func pair(x,y int)(int,int){return y,x}\nfunc read()(int,int){" + body + "}")
+    ret = g.vs.select(raw_type="ReturnStatement")[-1]
+    prev, last = ordered(g, ret.index, "value")
+    var, = sources(g, prev)
+    read, = sources(g, var)
+    earlier, = sources(g, read)
+    before, after = g.vs.select(raw_type="CallExpression")[0], g.vs.select(raw_type="CallExpression")[-1]
+    from core.graph.go import result_slots
+    written = result_slots(g, after.index)
+    assert sources(g, last) == [written[1].target]
+    if start.startswith("var"):
+        assert not sources(g, earlier)
+        for decl in g.es.select(label="own", _source=g.vs.select(name="read", raw_type="function_declaration")[0].index):
+            if g.vs[decl.target]["name"] in ("a", "b"):
+                assert not sources(g, decl.target)
+    else:
+        assert earlier == result_slots(g, before.index)[0].target
