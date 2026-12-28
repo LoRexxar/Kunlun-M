@@ -275,3 +275,28 @@ def test_prior_read_survives_control(tmp_path, extra):
     target, = sources(g, current)
     value, = sources(g, target)
     assert g.vs[value]["name"] == "8"
+
+
+@pytest.mark.parametrize("head,roles", [
+    ("arranged", ["condition"]),
+    ("/* range */ arranged", ["condition"]),
+    ("(!arranged)", ["condition"]),
+    (";arranged;", ["condition"]),
+    ("i:=0;i<2;i++", ["initializer", "condition", "update"]),
+    ("i:=0;;i++", ["initializer", "update"]),
+    ("range []int{1,2}", ["range"]),
+    ("", []),
+])
+def test_loop_header(tmp_path, head, roles):
+    g = build(tmp_path, "func pages(arranged bool)int{for " + head + "{break};return 1}")
+    loop, = g.vs.select(raw_type="ForRangeStatement" if "range" in roles else "ForStatement")
+    edges = g.es.select(label="ast", _source=loop.index)
+    assert sorted(e["role"] for e in edges) == sorted(roles)
+    if "arranged" in head:
+        read = edges[0].target
+        if "!" in head:
+            assert g.vs[read]["operator"] == "!"
+            operand, = g.es.select(label="ast", _source=read, role="value")
+            read = operand.target
+        param, = g.vs.select(label="parameter")
+        assert sources(g, read) == [param.index]
