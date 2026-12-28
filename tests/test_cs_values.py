@@ -45,3 +45,42 @@ def test_switch(tmp_path, part):
     else:
         read, = [x for r in g.vs.select(label="return") for x in children(g, r, "value") if x["name"] == "y"]
         assert sorted(z["name"] for x in sources(g, read) for z in sources(g, x)) == ["14", "8"]
+
+
+@pytest.mark.parametrize("expr,expected", [
+    ("take(second:6)", ["8", "6"]), ("take(second:4,first:3)", ["3", "4"]),
+    ("take(2,7)", ["2", "7"]), ("take()", ["8", "1"]),
+])
+def test_binding(tmp_path, expr, expected):
+    g = build(tmp_path, "class C{int take(int first=8,int second=1){return first+second;}"
+              "int use(){return " + expr + ";}}")
+    call, = g.vs.select(raw_type="invocation_expression")
+    args = g.es.select(_source=call.index, label="ast", role_in=["arg", "default_argument"])
+    assert [g.vs[e.target]["name"] for e in sorted(args, key=lambda e: int(e["arg_index"]))] == expected
+    from core.graph.csharp import call_bindings
+    slots = call_bindings(g, call.index)
+    assert [g.vs[v]["name"] for _, _, _, v in slots] == expected
+    for _, param, _, value in slots:
+        assert [x.index for x in sources(g, g.vs[param])] == [value]
+
+
+def test_binding_owner(tmp_path):
+    g = build(tmp_path, "class A{public static int f(int x=3){return x;}}"
+              "class B{int f(int y=5){return y;}int use(){return A.f()+f();}}")
+    for call in g.vs.select(raw_type="invocation_expression"):
+        edge, = g.es.select(_source=call.index, label="use")
+        parent, = g.es.select(_target=edge.target, label="own")
+        assert g.vs[parent.source]["name"] == ("A" if "." in call["name"] else "B")
+
+
+def test_binding_required(tmp_path):
+    g = build(tmp_path, "class C{int f(int x){return x;}int use(){return f(2);}}")
+    x, = g.vs.select(label="parameter")
+    assert [v["name"] for v in sources(g, x)] == ["2"]
+
+
+def test_binding_ambiguous(tmp_path):
+    g = build(tmp_path, "class C{int f(int x=7){return x;}int f(long x=4){return 5;}int use(){return f();}}")
+    call, = g.vs.select(raw_type="invocation_expression")
+    assert not g.es.select(_source=call.index, label="use")
+    assert not children(g, call, "default_argument")
