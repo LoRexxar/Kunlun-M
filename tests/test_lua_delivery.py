@@ -90,3 +90,38 @@ def test_field(tmp_path, body, expr, expected):
     g = build(tmp_path, f"function pick(k) {body} return {expr} end")
     read, = returned(g)
     assert [g.vs[i]["name"] for i in incoming(g, read)] == expected
+
+
+def origins(g, vid):
+    seen = set()
+    work = [vid]
+    while work:
+        node = work.pop()
+        if node not in seen:
+            seen.add(node)
+            work.extend(incoming(g, node))
+    return sorted(g.vs[i]["name"] for i in seen if g.vs[i]["label"] == "const")
+
+
+@pytest.mark.parametrize("outer,inner,expected", [
+    ("", "local ", ["1", "0"]), ("", "", ["1", "1"]),
+    ("local ", "local ", ["1", "0"]), ("local ", "", ["1", "1"]),
+])
+def test_writeback(tmp_path, outer, inner, expected):
+    code = f"{outer}a=0\nfunction pick()\n {inner}a=1\n return a\nend\npick()\nreturn a"
+    g = build(tmp_path, code)
+    assert [origins(g, v) for v in returned(g)] == [[n] for n in expected]
+    assert all(len(incoming(g, v)) == 1 for v in returned(g))
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("local book=17 do local book=book saved=book end return saved,book", ["17", "17"]),
+    ("local x=3 do local x=5 do x=9 end saved=x end return saved,x", ["9", "3"]),
+    ("local shelf=7 do shelf=21 end return shelf", ["21"]),
+    ("local a,b=3,9 local a,b=b,a return a,b", ["9", "3"]),
+    ("local size=12 function set() size=44 end return size", ["12"]),
+    ("local n=8 function set() n=17 end do local n=4 set() saved=n end return saved,n", ["4", "17"]),
+])
+def test_bindings(tmp_path, body, expected):
+    g = build(tmp_path, body)
+    assert [origins(g, v) for v in returned(g)] == [[n] for n in expected]
