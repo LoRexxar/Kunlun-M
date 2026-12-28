@@ -1003,24 +1003,61 @@ class Normalizer:
                 role = "iffalse"
             elif child.is_named and child != cond and not child.type.endswith("comment"):
                 add_node.writes = start.copy()
-                self._arm(child, pos, role, add_node, add_edge, ctx_stack, file_path)
-                paths.append(add_node.writes)
-        add_node.writes = {k: v for k, v in start.items() if all(p.get(k) == v for p in paths)}
+                if self._arm(child, pos, role, add_node, add_edge, ctx_stack, file_path):
+                    paths.append((0 if role == "iftrue" else 1, add_node.writes))
+        if role == "iftrue":
+            paths.append((1, start))
+        self._merge_writes(pos, start, paths, add_node, add_edge)
         ctx_stack.pop()
         return pos
+
+    def _merge_writes(self, branch, start, paths, add_node, add_edge):
+        """出口编号对应 if 的真假或 when 的段序。相同写点只建一条数据边。"""
+        add_node.writes = {}
+        for name, initial in start.items():
+            incoming = [(index, state.get(name, initial)) for index, state in paths]
+            sources = dict.fromkeys(source for _, source in incoming)
+            if not sources:
+                continue
+            if len(sources) == 1:
+                add_node.writes[name] = next(iter(sources))
+                continue
+            merge = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "phi",
+                "lineno": add_node.nodes[branch]["lineno"], "language": self.language,
+                "attrs": {"type": "update_merge"},
+            })
+            self._ast_edge(add_edge, merge, branch, "selector")
+            for index, source in incoming:
+                self._ast_edge(add_edge, merge, source, "incoming", {"index": index})
+            for source in sources:
+                add_edge({"label": "dfg", "source": source, "target": merge,
+                          "attrs": {"type": "forward_slice"}})
+            add_node.writes[name] = merge
 
     def _arm(self, node, owner, role, add_node, add_edge, ctx_stack, file_path):
         # 显式返回终止当前路径，普通块只交付末项。
         items = node.named_children if node.type == "block" else [node]
         value = None
+        shadowed = {}
+        reachable = True
         for i, item in enumerate(items):
             if item.type.endswith("comment"):
                 continue
+            if item.type == "property_declaration":
+                decl = self._find_child_by_type(item, "variable_declaration")
+                ident = self._find_child_by_type(decl, "identifier") if decl else None
+                if ident and self._text(ident) in add_node.writes:
+                    name = self._text(ident)
+                    shadowed[name] = add_node.writes[name]
             value = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, i)
-            if item.type == "return_expression":
+            if item.type in ("return_expression", "throw_expression"):
+                reachable = False
                 break
+        add_node.writes.update(shadowed)
         if value is not None:
             self._ast_edge(add_edge, owner, value, role)
+        return reachable
 
     def _walk_when(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
@@ -1037,18 +1074,19 @@ class Normalizer:
         if subject is not None:
             self._arm(subject, pos, "condition", add_node, add_edge, ctx_stack, file_path)
         start = add_node.writes.copy()
-        stable = start.copy()
-        for i, entry in enumerate(self._find_children_by_type(node, "when_entry")):
+        paths = []
+        entries = self._find_children_by_type(node, "when_entry")
+        for i, entry in enumerate(entries):
             add_node.writes = start.copy()
-            self._walk_when_entry(entry, add_node, add_edge, ctx_stack, file_path, i, pos)
-            for key in list(stable):
-                if add_node.writes.get(key) != start[key]:
-                    stable.pop(key)
-        add_node.writes = stable
+            if self._walk_when_entry(entry, add_node, add_edge, ctx_stack, file_path, i, pos):
+                paths.append((i, add_node.writes))
+        if not any(c.type == "else" for entry in entries for c in entry.children):
+            paths.append((len(entries), start))
+        self._merge_writes(pos, start, paths, add_node, add_edge)
         ctx_stack.pop()
         return pos
 
-    def _walk_when_entry(self, node, add_node, add_edge, ctx_stack, file_path, idx, parent_pos):
+    def _walk_when_entry(self, node, add_node, add_edge, ctx_stack, file_path, idx, parent_pos) -> bool:
         default = any(c.type == "else" for c in node.children)
         entry = add_node({
             "label": NodeLabel.BRANCH.value, "name": "else" if default else "case",
@@ -1059,20 +1097,21 @@ class Normalizer:
         self._ast_edge(add_edge, parent_pos, entry, "entry", {"index": idx})
         ctx_stack.append((entry, NodeLabel.BRANCH.value))
         result = False
+        reachable = True
         index = 0
         for child in node.children:
             if child.type == "->":
                 result = True
             elif child.is_named and not child.type.endswith("comment"):
                 if result:
-                    self._arm(child, entry, "value", add_node, add_edge, ctx_stack, file_path)
+                    reachable = self._arm(child, entry, "value", add_node, add_edge, ctx_stack, file_path)
                     break
                 label = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, index)
                 if label is not None:
                     self._ast_edge(add_edge, entry, label, "condition", {"index": index})
                 index += 1
         ctx_stack.pop()
-        return entry
+        return reachable
 
     def _walk_for(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
@@ -1494,7 +1533,8 @@ class Normalizer:
                 self._ast_edge(add_edge, pos, rhs_pos, AstRole.RHS.value)
 
         if left_node is not None and left_node.type == "identifier":
-            add_node.writes.pop(self._text(left_node), None)
+            if lhs_pos is not None and self._text(left_node) in add_node.writes:
+                add_node.writes[self._text(left_node)] = lhs_pos
         return pos
 
     # ===================================================================
@@ -1640,7 +1680,8 @@ class Normalizer:
                 found_init = True
             break
 
-        add_node.writes.pop(name, None)
+        if var_decl and name_node and any(label == NodeLabel.FUNCTION.value for _, label in ctx_stack):
+            add_node.writes[name] = pos
         return pos
 
     # ===================================================================

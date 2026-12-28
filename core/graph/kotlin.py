@@ -17,3 +17,12 @@ def call_bindings(graph, call):
             mode = "argument" if edge["role"] == "arg" else "default"
             result.append((index, params[index], mode, edge.target))
     return sorted(result)
+
+
+def update_paths(graph, merge):
+    """返回选择节点及出口序号到写点的对应。if 真、假为 0、1，when 按段序，末尾可含未命中出口。"""
+    if graph.vs[merge]["type"] != "update_merge":
+        return None
+    edges = graph.es.select(_source=merge, label="ast")
+    selector, = [edge.target for edge in edges if edge["role"] == "selector"]
+    return selector, {int(edge["index"]): edge.target for edge in edges if edge["role"] == "incoming"}

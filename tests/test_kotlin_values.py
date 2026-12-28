@@ -148,4 +148,19 @@ def test_branch_updates(tmp_path, control, before, other, after):
     paths = sorted((int(e["index"]), g.vs[e.target]) for e in g.es.select(
         _source=result.index, label="ast", role="incoming"))
     assert paths == list(enumerate(expected))
+    from core.graph.kotlin import update_paths
+    assert update_paths(g, result.index) == (branch.index, {i: v.index for i, v in paths})
     assert sorted(v.index for v in sources(g, result)) == sorted(v.index for v in expected)
+
+
+def test_reachable_arm(tmp_path):
+    g = build(tmp_path, "fun read(flag:Int):Int {\n var size=2\n"
+                        " if(flag>0) { var size=9; size++; return size } else ++size\n"
+                        " return size\n}")
+    assert not g.vs.select(type="update_merge")
+    fn, = g.vs.select(label="function")
+    ret, = [g.vs[e.target] for e in g.es.select(_source=fn.index, label="own")
+            if g.vs[e.target]["label"] == "return"]
+    write, = sources(g, children(g, ret, "value")[0])
+    branch, = g.vs.select(type="if")
+    assert children(g, children(g, branch, "iffalse")[0], "writeback") == [write]
