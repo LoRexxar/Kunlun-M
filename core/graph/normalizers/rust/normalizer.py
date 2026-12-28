@@ -1040,7 +1040,13 @@ class Normalizer:
             for slot, part in enumerate(parts):
                 if part.type == "_":
                     continue
-                if part.type == "identifier" and subject is not None:
+                if part.type == "negative_literal":
+                    number = self._find_child_by_type(part, "integer_literal", "float_literal")
+                    if number is None:
+                        continue
+                    item = self._emit_const(add_node, "-" + self._text(number),
+                                            self._lineno(part), ConstType.NUMBER)
+                elif part.type == "identifier" and subject is not None:
                     item = self._binding(part, subject, "pattern_binding", add_node, add_edge, ctx_stack)
                 else:
                     item = walk(part)
