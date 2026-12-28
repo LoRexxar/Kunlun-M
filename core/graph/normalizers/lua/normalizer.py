@@ -68,9 +68,13 @@ class _Context(list):
         self.keys = {}
 
 
-def _bind_names(root, context, add_edge):
+def _bind_names(root, context, add_node, add_edge):
     """名字指向声明槽，槽内保存当前定义。函数的外层写入仅在直接调用后生效。"""
-    effects = {}
+    closures = {}
+    active = set()
+    executed = set()
+    frames = []
+    pending = []
     positions = context.positions
     objects = {}
 
@@ -95,6 +99,38 @@ def _bind_names(root, context, add_edge):
         if table is not None and key is not None:
             return table, key
 
+    def invoke(fn, definitions, call=None):
+        # 声明只捕获槽。调用前的实参副作用已经提交到 definitions。
+        if fn in active or fn not in closures:
+            return
+        block, captured, params = closures[fn]
+        state = definitions.copy()
+        for slot in params:
+            state[slot] = {slot}
+        active.add(fn)
+        frames.append(call if fn in executed else None)
+        executed.add(fn)
+        visit(block, captured.copy(), state)
+        frames.pop()
+        active.remove(fn)
+        for slot, sources in state.items():
+            if isinstance(slot, bytes) or slot in definitions:
+                definitions[slot] = sources
+
+    def instance(node, role):
+        # 共用函数体只保留首个执行上下文。后续调用用独立的读写节点，
+        # 避免多个调用经同一条函数体定义边互相污染。
+        pos = positions[node]
+        if not frames or frames[-1] is None:
+            return pos
+        copy = add_node({"label": "identifier", "language": "lua",
+                         "name": node.text.decode("utf8", "replace"),
+                         "lineno": node.start_point[0] + 1,
+                         "attrs": {"type": "variable", "raw_type": "call_" + role}})
+        for src, dst, kind in ((frames[-1], copy, role), (copy, pos, "origin")):
+            add_edge({"label": "ast", "source": src, "target": dst, "attrs": {"role": kind}})
+        return copy
+
     def visit(node, names, definitions):
         if node is None:
             return
@@ -113,17 +149,18 @@ def _bind_names(root, context, add_edge):
                           "attrs": {"type": "forward_slice"}})
             return
         if kind == "identifier":
-            read = positions.get(node)
-            if read is not None:
+            if node in positions:
+                read = instance(node, "read")
                 for src in definitions.get(names.get(node.text, node.text), ()):
                     if src != read:
                         add_edge({"label": "dfg", "source": src, "target": read,
                                   "attrs": {"type": "same"}})
+                return read
             return
         if kind in ("variable_declaration", "assignment_statement"):
             local = kind == "variable_declaration"
             assignment = next((c for c in children if c.type == "assignment_statement"), node)
-            targets, values = [], []
+            targets, values, inputs = [], [], []
             for group in assignment.named_children:
                 if group.type == "variable_list":
                     for target in group.named_children:
@@ -136,8 +173,9 @@ def _bind_names(root, context, add_edge):
                         targets.append((target, slot))
                 elif group.type == "expression_list":
                     for expr in group.named_children:
-                        visit(expr, names, definitions)
+                        read = visit(expr, names, definitions)
                         if expr.type != "comment":
+                            inputs.append(read)
                             values.append(table_of(expr, names, definitions))
             # 地址与右值均使用写入前的环境，别名共享表身份。
             for index, (target, slot) in enumerate(targets):
@@ -145,6 +183,10 @@ def _bind_names(root, context, add_edge):
                     if local:
                         names[target.text] = slot
                     write = positions[target]
+                    if index < len(inputs) and inputs[index] is not None and frames and frames[-1] is not None:
+                        write = instance(target, "write")
+                        add_edge({"label": "dfg", "source": inputs[index], "target": write,
+                                  "attrs": {"type": "forward_slice"}})
                     definitions[slot] = {write}
                     if index < len(values) and values[index] is not None:
                         objects[write] = values[index]
@@ -156,18 +198,22 @@ def _bind_names(root, context, add_edge):
                 if node.children[0].type == "local":
                     names[name.text] = fn
                 definitions[names.get(name.text, name.text)] = {fn}
-            inner, state = names.copy(), definitions.copy()
+            inner = names.copy()
+            parameters = []
             params = node.child_by_field_name("parameters")
             for param in params.named_children if params else ():
                 if param in positions:
-                    slot = inner[param.text] = positions[param]
-                    state[slot] = {slot}
+                    inner[param.text] = positions[param]
+                    parameters.append(positions[param])
             block = node.child_by_field_name("body")
-            if block:
+            if fn is None:
+                state = definitions.copy()
+                for slot in parameters:
+                    state[slot] = {slot}
                 visit(block, inner, state)
-            if fn is not None:
-                effects[fn] = {k: v for k, v in state.items()
-                               if (isinstance(k, bytes) or k in definitions) and definitions.get(k) != v}
+            else:
+                closures[fn] = block, inner, parameters
+                pending.append((fn, definitions.copy()))
             return
         if kind == "function_call":
             callee = node.child_by_field_name("name")
@@ -177,7 +223,7 @@ def _bind_names(root, context, add_edge):
             for child in children:
                 visit(child, names, definitions)
             if len(targets) == 1:
-                definitions.update(effects.get(next(iter(targets)), {}))
+                invoke(next(iter(targets)), definitions, positions.get(node))
             return
         if kind == "block":
             names = names.copy()
@@ -193,6 +239,10 @@ def _bind_names(root, context, add_edge):
             visit(child, names, definitions)
 
     visit(root, {}, {})
+    # 未调用函数仍保留内部定义关系，分析结果不写回实际调用环境。
+    for fn, isolated in pending:
+        if fn not in executed:
+            invoke(fn, isolated)
 
 
 class Normalizer:
@@ -263,7 +313,7 @@ class Normalizer:
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
 
-            _bind_names(root, ctx_stack, _add_edge)
+            _bind_names(root, ctx_stack, _add_node, _add_edge)
 
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
@@ -1194,6 +1244,7 @@ class Normalizer:
                 "raw_type": "function_call",
             },
         })
+        ctx_stack.positions[node] = pos
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         arg_idx = 0
