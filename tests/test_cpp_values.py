@@ -254,3 +254,15 @@ def test_qualified_capture(tmp_path, name, count):
               "return [=](){return " + name + "();}();}")
     assert sum(len(captures(g, x.index)) for x in g.vs.select(raw_type="LambdaExpression")) == count
 
+
+
+@pytest.mark.parametrize("body,values", [
+    ("auto idle=[](){return 98;};return 22;", ["22"]),
+    ("if(flag){return 7;}return 22;", ["22", "7"]),
+    ("return [](){return 22;}();", ["<lambda>"]),
+])
+def test_only_own_returns(tmp_path, body, values):
+    g = build(tmp_path, "int f(int flag){" + body + "} int run(){return f(1);}")
+    c, = g.vs.select(raw_type="CallExpression", name="f")
+    assert sorted(g.vs[i]["name"] for i in incoming(g, c.index)) == sorted(["1", *values])
+
