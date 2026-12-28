@@ -2712,3 +2712,25 @@ def test_R58Update(tmp_path, kind, body, want):
 def test_R59Mixed(tmp_path, kind, expr, want):
     body = 'int n=-2147483648;long l=n;long m=' + expr + ';if(m>0)X=22;else X=33;'
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('expr,test', [
+    ('-(true?n:1L)', 'm>0'), ('-(false?1L:n)', 'm>0'),
+    ('-(true?n:(b=7L))', 'm>0 && b==1'),
+    ('-(true?n:b++)', 'm>0 && b==1'),
+    ('-(true?n++:1L)', 'm>0 && n==-2147483647'),
+    ('-(true?n:1)', 'm<0'),
+])
+def test_R59Static(tmp_path, expr, test):
+    body = 'int n=-2147483648;long b=1;long m=' + expr + ';if(' + test + ')X=22;else X=33;'
+    assert _loop_writes(tmp_path, 'local', body) == [22]
+
+
+def test_R59Static_parameter(tmp_path):
+    graph = build(tmp_path, 'java', 'java', (
+        'class Book {int b; int read(long b){int n=-2147483648;long m=-(true?n:b);'
+        'int x;if(m>0)x=22;else x=33;return x;}}'))
+    read = child(graph, graph.vs.select(label_eq='return')[0], 'value')
+    write, = graph.es.select(_target=read.index, label_eq='dfg')
+    value, = graph.es.select(_target=write.source, label_eq='dfg')
+    assert graph.vs[value.source]['name'] == '22'
