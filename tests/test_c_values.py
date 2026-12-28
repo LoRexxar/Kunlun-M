@@ -125,3 +125,30 @@ def test_alias_branch(tmp_path, condition, want):
     assert [g.vs[i]["underlying_type"] if i is not None else None for i in decls] == [
         "signed char", want, "signed char"]
     assert decls[0] == decls[-1]
+
+
+@pytest.mark.parametrize("prefix,other,source", [
+    ("", "", "parameter"),
+    ("int COST=6;", "", "identifier"),
+    ("{int COST=9;}", "", "parameter"),
+    ("", "#else\n#define COST 23", None),
+    ("", "#else\n#undef COST", "parameter"),
+])
+def test_absent_path(tmp_path, prefix, other, source):
+    g = build(tmp_path, "int other(int COST){return COST;}\nint page(int COST){{" + prefix +
+              "\n#if defined(LARGE)\n#define COST 71\n" + other + "\n#endif\nreturn COST;}}")
+    ref, = g.vs.select(raw_type="MacroReference")
+    assert not inputs(g, ref.index)
+    targets = [e.target for e in g.es.select(_source=ref.index, label="use", role="ordinary_candidate")]
+    assert [g.vs[j]["label"] for j in targets] == ([] if source is None else [source])
+    if source == "parameter":
+        assert targets == [g.vs.select(label="parameter")[-1].index]
+    from core.graph.c import ordinary_candidates
+    assert ordinary_candidates(g, ref.index) == targets
+
+
+def test_no_visible_name(tmp_path):
+    g = build(tmp_path, "int other(int N){return N;}\n#if defined(W)\n#define N 5\n#endif\n"
+              "int page(void){return N;}")
+    ref, = g.vs.select(raw_type="MacroReference")
+    assert not list(g.es.select(_source=ref.index, label="use", role="ordinary_candidate"))
