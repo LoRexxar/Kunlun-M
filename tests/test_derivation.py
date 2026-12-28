@@ -168,3 +168,43 @@ def test_A03_archive(tmp_path, cfr, monkeypatch, fault):
     assert not archive_errors(doc,doc['archives'])
     if row['status']=='failed':
         assert row['reason']
+
+@pytest.mark.parametrize('ext',['.html','.vue'])
+def test_A04_scripts(tmp_path,ext):
+    from core.graph import graph_pipeline as gp
+    existing=tmp_path/'tmp.js'
+    existing.write_bytes(b'// user file')
+    stamp=existing.stat().st_mtime_ns
+    source=tmp_path/('Book'+ext)
+    for n in (11,22,22):
+        source.write_text('<script>function page(){return %d;}</script>\n<script></script>'%n)
+        pre,files=prepare(source,'javascript')
+        ctx=pre.parse_context
+        assert existing.read_bytes()==b'// user file' and existing.stat().st_mtime_ns==stamp
+        unit,=ctx.derived
+        graph=gp.build_ast_graph(files=files,language=['javascript'],target_directory=str(source),parse_context=ctx)
+        assert [v['name'] for v in graph.vs if v['label']=='const']==[str(n)]
+        assert pre.get_content(unit)==ctx.snapshot(unit).text
+        pre.close()
+
+
+def test_A04_multiple(tmp_path):
+    from core.graph import graph_pipeline as gp
+    ext=tmp_path/'external.js'
+    ext.write_text('function other(){\nreturn 4;\n}\nother();\n')
+    for name in ('A.vue','B.html'):
+        (tmp_path/name).write_text('<script src="./external.js"></script>\n<script>function page(){return 7;}</script>\n'
+                                   '<script>function next(){return 8;}</script>\n<div v-html="name"></div>')
+    files=Directory(str(tmp_path)).collect_files()[0]
+    pre=Pretreatment()
+    pre.init_pre(str(tmp_path),files)
+    pre.pre_ast_all(['javascript'])
+    ctx=pre.parse_context
+    assert sorted(x['source_line'] for x in ctx.derived.values())==[2,2,3,3,4]
+    assert sum(ctx.canonical(str(tmp_path),n)==str(ext) for _,group in files for n in group['list'])==1
+    graph=gp.build_ast_graph(files=files,language=['javascript'],target_directory=str(tmp_path),parse_context=ctx)
+    assert sorted(v['lineno'] for v in graph.vs if v['label']=='function' and v['name']=='page')==[2,2]
+    doc=freeze(ctx,files,1,1,'a',['javascript'])
+    pre.close()
+    assert not list(tmp_path.glob('*.pretty'))
+    assert len([r for r in doc['files'].values() if r.get('derived',{}).get('text')])==5
