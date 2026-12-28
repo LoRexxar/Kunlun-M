@@ -213,3 +213,32 @@ def test_A04_multiple(tmp_path):
         point=derived_position(doc, name+':'+str(unit['source_line']))
         assert point['path']==Path(unit['source']).name
         assert point['line']==unit['source_line'] and point['original']
+
+@pytest.mark.parametrize('language,ext,valid',[
+    ('typescript','ts','function price(n:number){return n;}'),
+    ('go','go','package book\nfunc cost() int {return 2}'),
+    ('c','c','int price(){return 3;}'),('cpp','cpp','int price(){return 3;}'),
+    ('csharp','cs','class Book { int Cost(){return 3;} }'),
+    ('ruby','rb','def cost\n 3\nend'),('lua','lua','function cost() return 3 end'),
+    ('rust','rs','fn cost()->i32 {3}'),('kotlin','kt','fun price():Int {return 3}'),
+    ('javascript','js','function price(){return 3;}'),
+])
+def test_A05_quality(tmp_path,language,ext,valid):
+    from core.graph import graph_pipeline as gp
+    sources=[valid,valid+'\n} ))','( + )','function (']
+    names=[]
+    for i,source in enumerate(sources):
+        path=tmp_path/f'page{i}.{ext}'
+        path.write_text(source+'\n'*5,encoding='utf8')
+        names.append(str(path))
+    graph=gp.build_ast_graph(files=[('.'+ext,dict(list=names))], language=[language],
+                             target_directory=str(tmp_path))
+    scope=graph['scope_evidence']
+    assert (scope['success'],scope['failed'],graph['incomplete_files'])==(1,3,3)
+    assert scope['files'][names[0]]['status']=='success'
+    for name in names[1:]:
+        fact=scope['files'][name]
+        assert fact['reason'] in ('parse','recovered') and fact['parser_version']
+        if fact['reason']=='recovered':
+            assert fact['diagnostics'][0]['range']
+    assert gp.graph_build_issue(graph)=='parse_incomplete'
