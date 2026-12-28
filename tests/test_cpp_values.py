@@ -91,3 +91,41 @@ def test_per_call(tmp_path):
     from core.graph.cpp import call_bindings
     assert sorted([[g.vs[v]["name"] for _, _, _, v in call_bindings(g, c.index)]
                    for c in g.vs.select(raw_type="CallExpression")]) == [["1", "8"], ["2", "3"]]
+
+
+@pytest.mark.parametrize("capture,name,mode", [
+    ("=", "a", "value"), ("=", "b", "value"), ("a", "a", "value"), ("&a", "a", "reference")
+])
+def test_capture(tmp_path, capture, name, mode):
+    g = build(tmp_path, f"int f(int a,int b){{return [{capture}](){{return {name};}}();}}")
+    call, = g.vs.select(raw_type="CallExpression")
+    closure, = g.vs.select(raw_type="LambdaExpression")
+    assert [e.target for e in g.es.select(_source=call.index, label="use")] == [closure.index]
+    from core.graph.cpp import captures
+    read, = g.vs.select(label="identifier", name=name)
+    source = g.vs.find(label="parameter", name=name).index
+    assert captures(g, closure.index) == [(mode, source)]
+    assert incoming(g, read.index) == [source]
+    assert incoming(g, call.index) == [read.index]
+
+
+def test_shadow(tmp_path):
+    g = build(tmp_path, "int f(int n){{int n=41;return [=](){return n;}();}}")
+    ref, = g.vs.select(raw_type="LambdaExpression")
+    from core.graph.cpp import captures
+    (_, src), = captures(g, ref.index)
+    assert g.vs[src]["label"] == "identifier"
+    assert [g.vs[i]["name"] for i in incoming(g, src)] == ["41"]
+
+
+def test_separate(tmp_path):
+    g = build(tmp_path, "int f(int n){return [](int n){return n;}(53)+[](int n){return n;}(27);}")
+    from core.graph.cpp import call_bindings, captures
+    targets = set()
+    for call in g.vs.select(raw_type="CallExpression"):
+        use, = g.es.select(_source=call.index, label="use")
+        assert not captures(g, use.target)
+        (_, param, _, arg), = call_bindings(g, call.index)
+        assert incoming(g, param) == [arg]
+        targets.add(param)
+    assert len(targets) == 2
