@@ -906,76 +906,42 @@ class Normalizer:
     # Branch: ForStatement
     # ===================================================================
 
+    @staticmethod
+    def _loop_header(node):
+        """仅以原生语法角色识别循环头，不把注释或循环体当判断。"""
+        body = node.child_by_field_name("body")
+        head = next((c for c in node.named_children if c != body and c.type != "comment"), None)
+        if head is None:
+            return {}
+        if head.type == "for_clause":
+            return {role: part for role in ("initializer", "condition", "update")
+                    if (part := head.child_by_field_name(role)) is not None}
+        if head.type == "range_clause":
+            return {"range": head}
+        return {"condition": head}
+
     def _walk_for(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-
-        # Go for has 3 forms:
-        # 1. for init; cond; post { }
-        # 2. for cond { }
-        # 3. for range_var := range iterable { } (for_range)
-        for_clause = self._find_child_by_type(node, "for_clause")
-        range_clause = self._find_child_by_type(node, "for_range_clause")  # doesn't exist in TS-Go
-        block = self._find_child_by_type(node, "block")
-
-        # Detect range for: for _, v := range arr { }
-        children = node.children
-        is_range = False
-        range_text = ""
-        for child in children:
-            if child.type in ("for_clause", "block", "for"):
-                continue
-            txt = self._text(child)
-            if "range" in txt:
-                is_range = True
-                range_text = txt
-
-        if is_range:
-            node_dict = {
-                "label": NodeLabel.BRANCH.value,
-                "name": "<for-range>",
-                "lineno": lineno,
-                "language": self.language,
-                "attrs": {
-                    "type": BranchType.FOREACH.value,
-                    "condition": range_text,
-                    "raw_type": "ForRangeStatement",
-                },
-            }
-            pos = add_node(node_dict)
-        else:
-            cond_text = "<for>"
-            if for_clause:
-                # Get condition (between init and post)
-                exprs = self._find_children_by_type(
-                    for_clause, "binary_expression", "unary_expression",
-                    "identifier", "call_expression")
-                if exprs:
-                    cond_text = self._text(exprs[-1]) if len(exprs) > 1 else self._text(exprs[0])
-
-            pos = add_node({
-                "label": NodeLabel.BRANCH.value,
-                "name": cond_text,
-                "lineno": lineno,
-                "language": self.language,
-                "attrs": {
-                    "type": BranchType.FOR.value,
-                    "condition": cond_text if cond_text != "<for>" else "",
-                    "raw_type": "ForStatement",
-                },
-            })
-
+        header = self._loop_header(node)
+        block = node.child_by_field_name("body")
+        is_range = "range" in header
+        condition = header.get("range" if is_range else "condition")
+        pos = add_node({
+            "label": NodeLabel.BRANCH.value,
+            "name": "<for-range>" if is_range else "<for>",
+            "lineno": self._lineno(node),
+            "language": self.language,
+            "attrs": {
+                "type": BranchType.FOREACH.value if is_range else BranchType.FOR.value,
+                "condition": self._text(condition),
+                "raw_type": "ForRangeStatement" if is_range else "ForStatement",
+            },
+        })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk for_clause children
-        if for_clause and not is_range:
-            for child in for_clause.children:
-                if child.type in _SKIP_TYPES:
-                    continue
-                child_pos = self._walk_node(child, add_node, add_edge,
-                                              ctx_stack, file_path, 0)
-                if child_pos is not None:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.CONDITION.value)
+        for role, part in header.items():
+            child_pos = self._walk_node(part, add_node, add_edge, ctx_stack, file_path, 0)
+            if child_pos is not None:
+                self._ast_edge(add_edge, pos, child_pos, role)
 
         # Body
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
@@ -1369,14 +1335,9 @@ class Normalizer:
             if kind == "for_statement":
                 local = [*scopes, {}]
                 body = field("body")
-                clause = self._find_child_by_type(node, "for_clause")
-                if clause is not None:
-                    visit(clause.child_by_field_name("initializer"), local, state)
-                    visit(clause.child_by_field_name("condition"), local, state)
-                else:
-                    for child in node.named_children:
-                        if child != body:
-                            visit(child, local, state)
+                header = self._loop_header(node)
+                for role in ("initializer", "condition", "range"):
+                    visit(header.get(role), local, state)
                 # 不假定执行次数。保留零次、体内退出及经过后置语句的可能来源。
                 path = state.copy()
                 exits = [state.copy()]
@@ -1390,8 +1351,7 @@ class Normalizer:
                 if back:
                     path = state.copy()
                     merge(path, back)
-                    if clause is not None:
-                        visit(clause.child_by_field_name("update"), local, path)
+                    visit(header.get("update"), local, path)
                     exits.append(path)
                 return merge(state, exits)
             if kind in ("expression_switch_statement", "type_switch_statement", "select_statement"):
