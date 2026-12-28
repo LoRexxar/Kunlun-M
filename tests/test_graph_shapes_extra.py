@@ -2573,3 +2573,20 @@ def test_R56Do(tmp_path, kind, body, want):
 def test_R56For_entry(tmp_path, kind, init, condition, want):
     body = f'for({init};{condition};i++){{X=22;}}'
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('body,want', [
+    ('out:{if(c){X=22;break out;}X=33;}', [22,33]),
+    ('out:{X=22;break out;}', [22]),
+    ('out:{in:{if(c){X=22;break out;}break in;}X=44;}', [22,44]),
+    ('out:{while(c){X=22;break;}X=44;}', [44]),
+    ('out:{try{if(c){X=22;break out;}X=33;}finally{if(d)X=44;}}', [22,33,44]),
+    ('outer:for(;c;c=false){out:{if(d){X=22;continue outer;}X=33;}X=44;}', [11,22,44]),
+])
+def test_R57Block(tmp_path, kind, body, want):
+    assert _loop_writes(tmp_path, kind, body) == want
+
+
+def test_R57Block_shadow(tmp_path):
+    assert _loop_writes(tmp_path, 'explicit', 'out:{int x=55;if(c){X=22;break out;}X=33;}') == [22,33]
