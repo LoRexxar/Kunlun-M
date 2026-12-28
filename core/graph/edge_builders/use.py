@@ -362,6 +362,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 continue
             if self._vtype[vid] not in _CALL_TYPES:
                 continue
+            if language == "cpp" and _vattr(v, "cpp_target", ""):
+                continue
             if language == "javascript":
                 # 实际调用即使无参也有独立声明。作为被调方的成员读取由调用节点绑定。
                 if vid in callee_targets and self._vraw_type[vid] != "CallExpression":

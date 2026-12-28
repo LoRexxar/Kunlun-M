@@ -139,6 +139,9 @@ class Normalizer:
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
+        _add_node.functions = {}
+        _add_node.namespace = ()
+        _add_node.nodes = nodes
         _add_node.aliases = {}
         _add_node.definitions = {}
         _add_node.identifiers = {}
@@ -235,6 +238,13 @@ class Normalizer:
             result = self._walk_macro(node, add_node, add_edge, ctx_stack, depth)
             if result is not None:
                 return result
+
+        if ntype == "namespace_definition":
+            outer = add_node.namespace
+            add_node.namespace = (*outer, self._text(node.child_by_field_name("name")))
+            self._walk_node(node.child_by_field_name("body"), add_node, add_edge, ctx_stack, file_path, depth)
+            add_node.namespace = outer
+            return None
 
         # ---- Include ---------------------------------------------------
         if ntype == "preproc_include":
@@ -595,7 +605,7 @@ class Normalizer:
             param_list = self._find_child_by_type(func_decl, "parameter_list")
             if param_list:
                 params = self._find_children_by_type(param_list,
-                                                      "parameter_declaration")
+                                                      "parameter_declaration", "optional_parameter_declaration")
 
         from ..c_declarator import parameter_shape
 
@@ -627,7 +637,7 @@ class Normalizer:
             "end_lineno": end_lineno,
             "language": self.language,
             "attrs": {
-                "fullname": name,
+                "fullname": "::".join((*add_node.namespace, name)),
                 "type": func_type,
                 "signature": signature,
                 "file_path": file_path,
@@ -640,18 +650,7 @@ class Normalizer:
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
         # Parameters
-        for idx, param in enumerate(params):
-            p_pos = self._walk_parameter(param, add_node, file_path)
-            if p_pos is not None:
-                ident = declarator_name(param[0].child_by_field_name("declarator"))
-                if ident is not None:
-                    add_node.identifiers[ident] = p_pos
-                add_edge({
-                    "label": EdgeLabel.OWN.value,
-                    "source": pos,
-                    "target": p_pos,
-                    "attrs": {"index": idx},
-                })
+        self._register(node, name, pos, params, add_node, add_edge, ctx_stack, file_path)
 
         # Body
         if body is not None:
@@ -703,6 +702,13 @@ class Normalizer:
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
+        from ..c_declarator import parameter_shape
+        args = func_decl.child_by_field_name("parameters") if func_decl else None
+        params = [parameter_shape(p, self._text) for p in args.named_children
+                  if p.type in ("parameter_declaration", "optional_parameter_declaration")] if args else []
+        ctx_stack.append((pos, NodeLabel.FUNCTION.value))
+        self._register(node, name, pos, params, add_node, add_edge, ctx_stack, file_path)
+        ctx_stack.pop()
         return pos
 
     # ===================================================================
@@ -1182,6 +1188,71 @@ class Normalizer:
     # Call expression
     # ===================================================================
 
+    def _parameters(self, params, pos, add_node, add_edge, ctx_stack, file_path):
+        defaults = {}
+        for idx, param in enumerate(params):
+            p_pos = self._walk_parameter(param, add_node, file_path)
+            if p_pos is None:
+                continue
+            ident = declarator_name(param[0].child_by_field_name("declarator"))
+            if ident is not None:
+                add_node.identifiers[ident] = p_pos
+            self._own_edge(add_edge, ctx_stack, p_pos, idx)
+            default = param[0].child_by_field_name("default_value")
+            if default is not None:
+                value = self._walk_node(default, add_node, add_edge, ctx_stack, file_path, len(params) + idx)
+                if value is not None:
+                    self._ast_edge(add_edge, p_pos, value, "default")
+                    defaults[idx] = value
+        return defaults
+
+    def _register(self, node, name, pos, params, add_node, add_edge, ctx_stack, file_path):
+        defaults = self._parameters(params, pos, add_node, add_edge, ctx_stack, file_path)
+        if node.parent.type not in ("translation_unit", "declaration_list"):
+            return
+        key = (*add_node.namespace, name)
+        signatures = add_node.functions.setdefault(key, {})
+        kinds = tuple(kind for _, _, kind in params)
+        target, prior = signatures.get(kinds, (pos, {}))
+        if node.type == "function_definition":
+            target = pos
+        signatures[kinds] = target, {**prior, **defaults}
+
+    def _direct_call(self, func, count, pos, add_node, add_edge):
+        if func is None or func.type not in ("identifier", "qualified_identifier"):
+            return
+        scope = add_node.namespace
+        names = []
+        while func is not None and func.type == "qualified_identifier":
+            qualifier = func.child_by_field_name("scope")
+            if qualifier is None:
+                scope = ()
+            else:
+                names.append(self._text(qualifier))
+            func = func.child_by_field_name("name")
+        names.append(self._text(func))
+        for depth in range(len(scope), -1, -1):
+            candidates = add_node.functions.get((*scope[:depth], *names))
+            if candidates:
+                break
+        if not candidates:
+            return
+        # 无类型依据时只按实参数量排除不可能的声明，歧义不交给短名回退。
+        choices = [(target, defaults, len(types)) for types, (target, defaults) in candidates.items()
+                   if count <= len(types) and all(i in defaults for i in range(count, len(types)))]
+        if len(choices) != 1:
+            add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
+            return
+        target, defaults, size = choices[0]
+        self._bind_target(pos, target, add_node, add_edge)
+        for i in range(count, size):
+            self._ast_edge(add_edge, pos, defaults[i], "default_argument", {"arg_index": i})
+
+    def _bind_target(self, pos, target, add_node, add_edge):
+        add_node.nodes[pos]["attrs"]["cpp_target"] = "direct"
+        add_edge({"source": pos, "target": target, "label": "use",
+                  "attrs": {"call_type": "direct", "lineno": add_node.nodes[pos]["lineno"]}})
+
     def _walk_call(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -1231,8 +1302,7 @@ class Normalizer:
                                    extra={"arg_index": arg_idx})
                 arg_idx += 1
 
-        # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
-
+        self._direct_call(func_node, arg_idx if arg_list else 0, pos, add_node, add_edge)
         return pos
 
     # ===================================================================
@@ -1565,8 +1635,6 @@ class Normalizer:
 
     def _walk_parameter(self, param_node, add_node, file_path) -> int | None:
         declaration, name, c_type = param_node
-        if not name:
-            return None
         lineno = self._lineno(declaration)
 
         pos = add_node({
@@ -1596,7 +1664,7 @@ class Normalizer:
         elif node.type == "field_identifier":
             id_type = IdentifierType.FIELD.value
 
-        return add_node({
+        pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
             "name": name,
             "lineno": lineno,
@@ -1606,6 +1674,8 @@ class Normalizer:
                 "raw_type": node.type,
             },
         })
+        add_node.identifiers[node] = pos
+        return pos
 
     # ===================================================================
     # Literal
@@ -1727,7 +1797,6 @@ class Normalizer:
             child_depth += 1
         ctx_stack.pop()
 
-        add_node.identifiers[node] = pos
         return pos
 
     # ===================================================================
