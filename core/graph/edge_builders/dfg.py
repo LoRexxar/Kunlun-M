@@ -188,6 +188,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """
         self.graph = graph
         self._dfg_edges = set()
+        self._js_defaults = {}
         self._dfg_tgt_set = set()
 
         if self.graph.vcount() == 0:
@@ -476,6 +477,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # 批量写入
         self._apply_dfg_edges()
 
+        for (call, value, index), mode in self._js_defaults.items():
+            graph.add_edge(call, value, label="ast", role="default_argument",
+                           index=str(index), condition=mode)
         return len(self._dfg_edges)
 
     # -- 分析步骤 0：表达式操作符数据流 -----------------------------------------
@@ -1473,6 +1477,20 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if selected_java and param_map and _vattr(self.graph.vs[resolved_vid], "java_varargs", "") == "True":
             tail = max(param_map)
             param_map = {**param_map, **{i: param_map[tail] for i in arg_children if i > tail}}
+
+        if self._language == "javascript":
+            from core.graph.javascript import parameter_sources
+
+            supplied = arg_children.copy()
+            for index, param in param_map.items():
+                defaults = self._get_ast_children(param, role="default")
+                if not defaults:
+                    continue
+                binding = parameter_sources(self.graph, param, supplied, vid)
+                if binding.mode in ("default", "possible"):
+                    self._js_defaults[vid, defaults[0], index] = binding.mode
+                if binding.mode == "default":
+                    arg_children.pop(index, None)
 
         # 匹配 arg_index → parameter own index
         for arg_idx, arg_vid in arg_children.items():

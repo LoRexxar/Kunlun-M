@@ -650,6 +650,11 @@ class Normalizer:
                     "attrs": {"index": idx},
                 })
 
+                if param.type == "AssignmentPattern":
+                    value = self._walk_node(param.right, add_node, add_edge, ctx_stack, file_path, idx)
+                    if value is not None:
+                        self._ast_edge(add_edge, p_pos, value, "default", {"index": idx})
+
         # Body
         body_offset = len(params)
         if body is not None:
@@ -2364,7 +2369,16 @@ class Normalizer:
         raw = getattr(node, "raw", "")
 
         # Determine const type
-        if node_type == "StringLiteral":
+        if node_type == "StringLiteral" and isinstance(value, bool):
+            const_type = ConstType.BOOLEAN
+            name = str(value).lower()
+        elif node_type == "StringLiteral" and isinstance(value, (int, float)):
+            const_type = ConstType.NUMBER
+            name = str(value)
+        elif node_type == "StringLiteral" and value is None and raw == "null":
+            const_type = ConstType.NULL
+            name = "null"
+        elif node_type == "StringLiteral":
             const_type = ConstType.STRING
             name = raw or repr(value)
         elif node_type == "NumericLiteral":

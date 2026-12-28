@@ -45,3 +45,63 @@ def chain_steps(g, node):
 
     walk(node)
     return steps
+
+
+class Binding(NamedTuple):
+    call: int | None
+    parameter: int
+    mode: str
+    sources: tuple
+
+
+def _argument_kind(g, arg):
+    if arg is None:
+        return "missing"
+    v = g.vs[arg]
+    if v["label"] == "const" or v["type"] in ("array", "object"):
+        return "present"
+    if v["label"] == "identifier" and v["name"] == "undefined":
+        if not g.es.select(_target=arg, label="dfg") and not any(
+                n["label"] in ("parameter", "function") or
+                n.attributes().get("raw_type") == "VariableDeclarator"
+                for n in g.vs.select(name="undefined")):
+            return "missing"
+    return "unknown"
+
+
+def parameter_sources(g, parameter, arguments, call=None):
+    """按声明顺序在本次实参中选择默认值，不遍历其他调用通向共享形参的边。"""
+    owner, = (e.source for e in g.es.select(_target=parameter, label="own"))
+    params = sorted((int(e["index"]), e.target) for e in g.es.select(_source=owner, label="own")
+                    if g.vs[e.target]["label"] == "parameter")
+    previous = {}
+    for index, param in params:
+        arg = arguments.get(index) if isinstance(arguments, dict) else (
+            arguments[index] if index < len(arguments) else None)
+        defaults = _children(g, param, "default")
+        sources = () if arg is None else (arg,)
+        mode = "missing" if arg is None else "argument"
+        if defaults:
+            kind = _argument_kind(g, arg)
+            if kind != "present":
+                value, = defaults
+                name = g.vs[value]["name"]
+                default = previous.get(name, (value,)) if g.vs[value]["label"] == "identifier" else (value,)
+                if kind == "missing":
+                    mode, sources = "default", default
+                else:
+                    mode, sources = "possible", sources + default
+        if param == parameter:
+            return Binding(call, param, mode, sources)
+        previous[g.vs[param]["name"]] = sources
+
+
+def call_bindings(g, call):
+    """只读取已唯一解析的调用。"""
+    targets = [e.target for e in g.es.select(_source=call, label="use")]
+    if len(targets) != 1:
+        return ()
+    args = _children(g, call, "arg")
+    params = sorted((int(e["index"]), e.target) for e in g.es.select(_source=targets[0], label="own")
+                    if g.vs[e.target]["label"] == "parameter")
+    return tuple(parameter_sources(g, param, args, call) for _, param in params)
