@@ -67,3 +67,14 @@ def test_single_result_call(tmp_path):
     call, = g.vs.select(type="call")
     assert call["single_result"]
     assert origins(g, call.index) == ["4"]
+
+
+@pytest.mark.parametrize("expr,child", [
+    ("(a+b)*2", "+"), ("a-(a-b)", "-"), ("(function() return a end)()", "<lambda>"),
+])
+def test_grouped_operator_position(tmp_path, expr, child):
+    g = build(tmp_path, f"function pick(a,b) return {expr} end")
+    # 原有子树的归属序号保留左括号位置，不能因表身份解析而挪动。
+    indices = [int(e["index"]) for e in g.es.select(label="own")
+               if g.vs[e.target]["name"] == child]
+    assert 1 in indices
