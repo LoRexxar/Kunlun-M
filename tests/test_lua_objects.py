@@ -18,3 +18,17 @@ from tests.test_lua_delivery import build, incoming, origins, returned
 def test_visible_table(tmp_path, code, want):
     g = build(tmp_path, code)
     assert [origins(g, i) for i in returned(g)] == [[] if n is None else [str(n)] for n in want]
+
+
+@pytest.mark.parametrize("code,want", [
+    ("local t={a=13} return ((t)).a", [13]),
+    ("local t=(({a=15})) return (t.a)", [15]),
+    ("local t={a=14}; (t).a=17 return t.a", [17]),
+    ('local t={a=14} local u=((t)) u.a=18 return t.a,((u))["a"]', [18, 18]),
+    ("local n=4 function save() old=((n)) end save() local first=old "
+     "n=7 save() return first,old", [4, 7]),
+    ("local t={a=9} local u=t return (u.a)", [9]),
+])
+def test_grouped_value(tmp_path, code, want):
+    g = build(tmp_path, code)
+    assert [origins(g, i) for i in returned(g)] == [[str(n)] for n in want]
