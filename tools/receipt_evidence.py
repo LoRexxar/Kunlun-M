@@ -136,6 +136,11 @@ def declaration_errors(layers, scope, partial, *, aggregate_part=False):
     return errors
 
 
+def archive_binding(row, item):
+    return fingerprint('class-entry', [row['version'], row['tool'], item['path'],
+                       item['source_digest'], item['declaration'], item['digest']])
+
+
 def archive_delivered(row):
     """只接受可从类条目逐一复核的完成、空包或受限覆盖。"""
     if not isinstance(row, dict) or not row.get('version') or row.get('errors') != []:
@@ -145,7 +150,7 @@ def archive_delivered(row):
         return False
     if not entries:
         return not outputs and row.get('status') == 'empty' and row.get('reason') == 'no_classes'
-    seen, delivered, partial = set(), set(), False
+    seen, classes, delivered, partial = set(), set(), set(), False
     for item in entries:
         if not isinstance(item, dict) or not isinstance(item.get('path'), str) or item['path'] in seen:
             return False
@@ -154,6 +159,16 @@ def archive_delivered(row):
             partial = True
         elif (item.get('status') == 'success' and isinstance(item.get('output'), str)
               and item.get('digest') and row.get('code') == 0 and row.get('tool')):
+            name = item.get('declaration')
+            if (not isinstance(name, str) or not name or name in classes
+                    or not item.get('source_digest') or item.get('binding') != archive_binding(row, item)):
+                return False
+            if row.get('single'):
+                if len(entries) != 1 or item['source_digest'] != row['version']:
+                    return False
+            elif item['path'].removeprefix('BOOT-INF/classes/') != name+'.class':
+                return False
+            classes.add(name)
             delivered.add(item['output'])
         else:
             return False
@@ -179,8 +194,13 @@ def archive_errors(doc, archives):
         if set(row['outputs']) != set(outputs):
             return ['archive_outputs']
         for entry in row['entries']:
-            if entry['status']=='success' and entry['digest'] != outputs.get(entry['output'],{}).get('version'):
+            if entry['status'] != 'success':
+                continue
+            unit = outputs.get(entry['output'], {})
+            if entry['digest'] != unit.get('version'):
                 return ['archive_digest']
+            if unit.get('derived', {}).get('classes', {}).get(entry['declaration']) != entry['binding']:
+                return ['archive_binding']
     return []
 
 
