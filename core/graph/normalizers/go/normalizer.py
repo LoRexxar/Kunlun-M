@@ -1624,8 +1624,6 @@ class Normalizer:
             operand = self._walk_node(children[0], add_node, add_edge, ctx_stack, file_path, 0)
             if operand is not None:
                 self._ast_edge(add_edge, pos, operand, "operand")
-                add_edge({"label": "dfg", "source": operand, "target": pos,
-                          "attrs": {"type": "forward_slice"}})
 
         return pos
 
