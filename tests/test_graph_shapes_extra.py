@@ -2747,3 +2747,26 @@ def test_R59Static_parameter(tmp_path):
 def test_R60Cast(tmp_path, kind, expr, test):
     body = f'int n=-2147483648;long l=n;long m={expr};if({test})X=22;else X=33;'
     assert _loop_writes(tmp_path, kind, body) == [22]
+
+
+def _numeric_writes(tmp_path, members, expr, setup='', check='m>0'):
+    source = ('class Book {' + members + ' int read(boolean c){int f;int n=-2147483648;' +
+              setup + 'long m=' + expr + ';if(' + check + ')f=22;else f=33;return f;}}')
+    graph = build(tmp_path, 'java', 'java', source)
+    point = child(graph, graph.vs.select(label_eq='return')[-1], 'value')
+    writes = graph.es.select(_target=point.index, label_eq='dfg')
+    values = []
+    for write in writes:
+        edge, = graph.es.select(_target=write.source, label_eq='dfg')
+        values.append(int(graph.vs[edge.source]['name']))
+    return sorted(values)
+
+
+@pytest.mark.parametrize('expr,want', [
+    ('-(true?n:size(1))', [33]), ('-(true?n:size(1L))', [22]),
+    ('-(true?n:size(missing()))', [22,33]), ('-(true?n:Other.size())', [22,33]),
+    ('-(c?n:size(1))', [22,33]), ('-(true?n:count())', [22]),
+])
+def test_R60Method(tmp_path, expr, want):
+    members = 'long size(long a){return 1L;}int size(int a){return 1;}long count(){return 1;}'
+    assert _numeric_writes(tmp_path, members, expr) == want
