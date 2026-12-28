@@ -118,3 +118,34 @@ def test_branch_assignment(tmp_path, lhs, expr):
         assert [children(g, rhs, r)[0]["name"] for r in ("iftrue", "iffalse")] == ["17", "23"]
     if rhs["type"] == "switch":
         assert [children(g, p, "value")[0]["name"] for p in children(g, rhs, "entry")] == ["17", "23"]
+
+
+@pytest.mark.parametrize("control", ["if", "when"])
+@pytest.mark.parametrize("before,other,after", [
+    ("", "--count", ""),
+    ("", "18", ""),
+    ("count++", "18", ""),
+    ("count++", "--count", ""),
+    ("", "--count", "count=3"),
+])
+def test_branch_updates(tmp_path, control, before, other, after):
+    expr = ("if(tag>0) count++ else " + other if control == "if" else
+            "when(tag){\n1 -> count++\nelse -> " + other + "\n}")
+    g = build(tmp_path, f"fun books(tag:Int):Int {{\n var count=5\n {before}\n {expr}\n {after}\n return count\n}}")
+    read, = children(g, g.vs.find(label="return"), "value")
+    result, = sources(g, read)
+    if after:
+        assert sources(g, result) == [g.vs.find(name="3")]
+        return
+    assert result["type"] == "update_merge"
+    branch, = children(g, result, "selector")
+    arms = ([children(g, branch, role)[0] for role in ("iftrue", "iffalse")] if control == "if"
+            else [children(g, case, "value")[0] for case in children(g, branch, "entry")])
+    old, = children(g, arms[0], "operand")
+    initial, = sources(g, old)
+    assert initial["type"] == ("update_write" if before else "property")
+    expected = [children(g, a, "writeback")[0] if a["type"] == "unary_op" else initial for a in arms]
+    paths = sorted((int(e["index"]), g.vs[e.target]) for e in g.es.select(
+        _source=result.index, label="ast", role="incoming"))
+    assert paths == list(enumerate(expected))
+    assert sorted(v.index for v in sources(g, result)) == sorted(v.index for v in expected)
