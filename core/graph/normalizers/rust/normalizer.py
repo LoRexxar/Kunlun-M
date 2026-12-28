@@ -1019,7 +1019,15 @@ class Normalizer:
         for index, arm in enumerate(self._find_children_by_type(body, "match_arm")):
             pattern = arm.child_by_field_name("pattern")
             guard = pattern.child_by_field_name("condition")
-            parts = self._items(pattern)
+            # 或模式为左嵌套树。只展开选项，守卫和结果仍属于整个分支。
+            pending = [c for c in reversed(self._items(pattern)) if c != guard]
+            parts = []
+            while pending:
+                option = pending.pop()
+                if option.type == "or_pattern":
+                    pending.extend(reversed(self._items(option)))
+                else:
+                    parts.append(option)
             default = any(part.type == "_" for part in parts)
             case = add_node({"label": NodeLabel.BRANCH.value, "name": "_" if default else "case",
                              "lineno": self._lineno(arm), "language": self.language,
@@ -1029,10 +1037,8 @@ class Normalizer:
             ctx_stack.append((case, NodeLabel.BRANCH.value))
             outer = ctx_stack.bindings
             ctx_stack.bindings = outer.copy()
-            if parts and parts[0].type == "or_pattern":
-                parts = self._items(parts[0])
             for slot, part in enumerate(parts):
-                if part == guard or part.type == "_":
+                if part.type == "_":
                     continue
                 if part.type == "identifier" and subject is not None:
                     item = self._binding(part, subject, "pattern_binding", add_node, add_edge, ctx_stack)
