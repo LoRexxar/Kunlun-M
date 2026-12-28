@@ -140,6 +140,7 @@ class Normalizer:
         root = getattr(ast_nodes, "root_node", ast_nodes)
         _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
         _add_node.functions = {}
+        _add_node.local_closures = {}
         _add_node.namespace = ()
         _add_node.nodes = nodes
         _add_node.aliases = {}
@@ -769,6 +770,8 @@ class Normalizer:
                     val_pos = self._walk_node(child, add_node, add_edge,
                                                ctx_stack, file_path, 0)
                     if val_pos is not None and id_pos is not None:
+                        if child.type == "lambda_expression":
+                            add_node.local_closures[id_pos] = val_pos
                         add_edge({"label": "dfg", "source": val_pos, "target": id_pos,
                                   "attrs": {"type": "forward_slice"}})
                         self._ast_edge(add_edge, id_pos, val_pos,
@@ -1225,6 +1228,15 @@ class Normalizer:
     def _direct_call(self, func, count, pos, add_node, add_edge):
         if func is None or func.type not in ("identifier", "qualified_identifier"):
             return
+        if func.type == "identifier":
+            origin, _ = self._visible_value(func, func.text, add_node)
+            if origin is not None:
+                closure = add_node.local_closures.get(origin)
+                if closure is not None:
+                    self._bind_target(pos, closure, add_node, add_edge)
+                else:
+                    add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
+                return
         scope = add_node.namespace
         names = []
         while func is not None and func.type == "qualified_identifier":
@@ -1315,6 +1327,10 @@ class Normalizer:
 
     def _walk_assignment(self, node, add_node, add_edge,
                          ctx_stack, file_path, depth) -> int:
+        left = node.child_by_field_name("left")
+        if left and left.type == "identifier":
+            origin, _ = self._visible_value(left, left.text, add_node)
+            add_node.local_closures.pop(origin, None)
         lineno = self._lineno(node)
 
         # assignment_expression: left = right
