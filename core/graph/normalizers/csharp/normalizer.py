@@ -155,6 +155,9 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.classes = {}
+        _add_node.methods = {}
+        _add_node.calls = []
         _add_node.positions = {}
         _add_node.nodes = nodes
         file_pos = _add_node(file_node)
@@ -168,6 +171,7 @@ class Normalizer:
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
 
+        self._bind_calls(_add_node, _add_edge)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -648,7 +652,7 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk body (declaration_list)
+        add_node.classes.setdefault(name, []).append(pos)
         ctx_stack.append((pos, NodeLabel.CLASS.value))
         body = self._find_child_by_type(node, "declaration_list")
         if body:
@@ -736,8 +740,11 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
+        owner = ctx_stack[-1][0]
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
-        self._emit_parameters(params, add_node, add_edge, ctx_stack)
+        slots = self._emit_parameters(params, add_node, add_edge, ctx_stack, file_path)
+        if node.type == "method_declaration":
+            add_node.methods.setdefault(name, []).append((owner, pos, slots))
 
         # Walk body
         body = self._find_child_by_type(node, "block", "arrow_expression_clause")
@@ -763,7 +770,8 @@ class Normalizer:
 
     def _walk_parameter_list(self, node, add_node, add_edge,
                               ctx_stack, file_path, depth) -> int | None:
-        return self._emit_parameters(self._parameters(node), add_node, add_edge, ctx_stack)
+        slots = self._emit_parameters(self._parameters(node), add_node, add_edge, ctx_stack, file_path)
+        return slots[-1][1] if slots else None
 
     def _parameters(self, node):
         result = []
@@ -786,8 +794,8 @@ class Normalizer:
             result.append((name or child, self._text(name) or "<param>", kind))
         return result
 
-    def _emit_parameters(self, params, add_node, add_edge, ctx_stack):
-        last_pos = None
+    def _emit_parameters(self, params, add_node, add_edge, ctx_stack, file_path):
+        slots = []
         for idx, (child, name, kind) in enumerate(params):
             last_pos = add_node({
                 "label": NodeLabel.PARAMETER.value,
@@ -798,7 +806,16 @@ class Normalizer:
                           "raw_type": "parameter", "csharp_type": kind},
             })
             self._own_edge(add_edge, ctx_stack, last_pos, idx)
-        return last_pos
+            default = None
+            param = child.parent
+            if param.type == "parameter" and any(c.type == "=" for c in param.children):
+                expr = next((c for c in param.named_children
+                             if c.start_byte >= child.end_byte and c.type != "comment"), None)
+                default = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, idx)
+                if default is not None:
+                    self._ast_edge(add_edge, last_pos, default, AstRole.DEFAULT.value)
+            slots.append((name, last_pos, default))
+        return slots
 
     # ===================================================================
     # Property declaration
@@ -1616,21 +1633,80 @@ class Normalizer:
             if callee_pos is not None:
                 self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
-        # Walk arguments
-        arg_list = self._find_child_by_type(node, "argument_list")
-        if arg_list:
-            for idx, arg in enumerate(arg_list.children):
-                if arg.type in _SKIP_TYPES:
-                    continue
-                arg_pos = self._walk_node(arg, add_node, add_edge,
-                                            ctx_stack, file_path, 0)
-                if arg_pos is not None:
-                    self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"index": idx})
-
-        # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
-
+        arguments = []
+        arg_list = node.child_by_field_name("arguments")
+        for arg in arg_list.named_children if arg_list else ():
+            if arg.type != "argument":
+                continue
+            name = arg.child_by_field_name("name")
+            expr = next((c for c in arg.named_children if c != name and c.type != "comment"), None)
+            value = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+            attrs = {"role": "arg", "index": len(arguments), "arg_index": len(arguments)}
+            if name:
+                attrs["arg_name"] = self._text(name)
+            arguments.append(attrs)
+            if value is not None:
+                add_edge({"label": "ast", "source": pos, "target": value, "attrs": attrs})
+        if callee is not None:
+            receiver, name = self._member_owner(callee, ctx_stack, add_node)
+            add_node.calls.append((pos, receiver, name, arguments))
         return pos
+
+    def _member_owner(self, expr, ctx_stack, add_node):
+        owner = next((i for i, kind in reversed(ctx_stack) if kind == NodeLabel.CLASS.value), None)
+        if expr.type == "member_access_expression":
+            receiver = expr.child_by_field_name("expression")
+            if receiver and receiver.type != "this":
+                owner = self._text(receiver) if receiver.type == "identifier" else None
+            expr = expr.child_by_field_name("name")
+        return owner, self._text(expr)
+
+    @staticmethod
+    def _resolve_owner(owner, add_node):
+        if isinstance(owner, str):
+            classes = add_node.classes.get(owner, ())
+            return classes[0] if len(classes) == 1 else None
+        return owner
+
+    @staticmethod
+    def _argument_slots(slots, args):
+        names = {name: i for i, (name, _, _) in enumerate(slots)}
+        assigned = {}
+        for arg in args:
+            index = names.get(arg["arg_name"]) if "arg_name" in arg else arg["index"]
+            if index is None or index >= len(slots) or index in assigned:
+                return None
+            assigned[index] = arg
+        if any(i not in assigned and default is None for i, (_, _, default) in enumerate(slots)):
+            return None
+        return assigned
+
+    def _bind_calls(self, add_node, add_edge):
+        # 类成员可后置声明。先按所有者和可用参数槽筛选，无法唯一选择时保留未决。
+        for pos, receiver, name, args in add_node.calls:
+            if name not in add_node.methods:
+                continue
+            owner = self._resolve_owner(receiver, add_node)
+            candidates = []
+            for cls, target, slots in add_node.methods[name]:
+                if owner == cls:
+                    assigned = self._argument_slots(slots, args)
+                    if assigned is not None:
+                        candidates.append((target, slots, assigned))
+            node = add_node.nodes[pos]
+            node["attrs"]["cs_target"] = "unresolved"
+            if len(candidates) != 1:
+                continue
+            target, slots, assigned = candidates[0]
+            node["attrs"]["cs_target"] = "direct"
+            add_edge({"source": pos, "target": target, "label": "use",
+                      "attrs": {"call_type": "direct", "lineno": node["lineno"]}})
+            for i, (_, _, default) in enumerate(slots):
+                if i in assigned:
+                    assigned[i]["arg_index"] = i
+                else:
+                    self._ast_edge(add_edge, pos, default, "default_argument", {"arg_index": i})
+
 
     # ===================================================================
     # Object creation expression (new)

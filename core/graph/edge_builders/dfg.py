@@ -1398,6 +1398,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # 尝试解析到真正的函数定义（占位节点无 own 子节点）
         selected_java = (self._language == "java" and self._vraw_type[vid] == "MethodInvocation"
                          and self._vraw_type[func_vid] == "MethodDeclaration")
+        if self._language == "csharp" and _vattr(self.graph.vs[vid], "cs_target", "") == "direct":
+            from core.graph.csharp import call_bindings
+            for _, param, _, value in call_bindings(self.graph, vid):
+                self._add_dfg_edge(value, param, DfgType.FORWARD_SLICE.value)
+            return
         resolved_vid = func_vid if selected_java else self._resolve_function(func_vid)
 
         # Fix 203d (CVE-2026-129841): java NEW ops select their ctor
