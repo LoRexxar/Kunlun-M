@@ -230,3 +230,47 @@ def test_read_before_write(tmp_path, sep, start):
                 assert not sources(g, decl.target)
     else:
         assert earlier == result_slots(g, before.index)[0].target
+
+
+@pytest.mark.parametrize("branch,expected", [
+    ("if flag {x,y:=pair(31,43);_=x;_=y}", [[19], [11]]),
+    ("if flag {x,y=pair(31,43)}", [[19, 43], [11, 31]]),
+    ("if flag {x,_=pair(31,43)}", [[19, 43], [11]]),
+    ("if flag {x,y=pair(31,43)} else {x,y=pair(53,67)}", [[43, 67], [31, 53]]),
+    ("if flag {x,y=pair(31,43);return x,y}", [[19], [11]]),
+    ("if flag {x,y=pair(31,43)};x,y=pair(53,67)", [[67], [53]]),
+    ("for flag {x,y=pair(31,43);break}", [[19, 43], [11, 31]]),
+    ("switch flag {case true:x,y=pair(31,43)}", [[19, 43], [11, 31]]),
+])
+def test_block_exits(tmp_path, branch, expected):
+    from core.graph.go import ordered, result_slots
+    g = build(tmp_path, "func pair(a,b int)(int,int){return b,a}\n"
+              "func pages(flag bool)(int,int){x,y:=pair(11,19)\n" + branch + "\nreturn x,y}")
+    fn, = g.vs.select(name="pages", raw_type="function_declaration")
+    ret, = [e.target for e in g.es.select(_source=fn.index, label="own")
+            if g.vs[e.target]["raw_type"] == "ReturnStatement"]
+    origins = {}
+    for call in g.vs.select(raw_type="CallExpression"):
+        for slot in result_slots(g, call.index):
+            param, = sources(g, slot.value)
+            pos = ordered(g, slot.function, "param").index(param)
+            arg = ordered(g, call.index, "arg")[pos]
+            origins[slot.target] = int(g.vs[arg]["name"])
+    assert [sorted(origins[i] for i in sources(g, read))
+            for read in ordered(g, ret, "value")] == expected
+
+
+@pytest.mark.parametrize("extra", ["n++", "if n>0 {n--}", "for n<0 {break}", "_=n"])
+def test_prior_read_survives_control(tmp_path, extra):
+    from core.graph.go import ordered
+    g = build(tmp_path, "func view(n int)(int,int){var pages int\nold:=pages\npages=8\n"
+              "{pages:=17;_=pages}\n" + extra + "\nreturn old,pages}")
+    ret, = g.vs.select(raw_type="ReturnStatement")
+    old, current = ordered(g, ret.index, "value")
+    saved, = sources(g, old)
+    read, = sources(g, saved)
+    decl, = sources(g, read)
+    assert not sources(g, decl)
+    target, = sources(g, current)
+    value, = sources(g, target)
+    assert g.vs[value]["name"] == "8"
