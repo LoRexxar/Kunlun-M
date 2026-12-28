@@ -1260,6 +1260,9 @@ class Normalizer:
         if len(choices) != 1:
             add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
             return
+        # 已解析为函数的末段名字不能再从退出块或被限定名绕过的对象取值。
+        if func in add_node.identifiers:
+            add_node.nodes[add_node.identifiers[func]]["attrs"]["cpp_binding"] = "function"
         target, defaults, size = choices[0]
         self._bind_target(pos, target, count, add_node, add_edge, (size, defaults))
 
