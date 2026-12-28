@@ -215,3 +215,18 @@ def test_block_default(tmp_path, body, value):
     (_, param, _, v), = call_bindings(g, c.index)
     assert g.vs[param]["name"] == "x" and g.vs[v]["name"] == value
 
+
+
+@pytest.mark.parametrize("expr", ["([](int x=45){return x;})", "(([](int x=45){return x;}))"])
+def test_parenthesized_object(tmp_path, expr):
+    from core.graph.cpp import call_bindings
+    g = build(tmp_path, "int f(){auto item=" + expr + ";return item();}")
+    c, = g.vs.select(raw_type="CallExpression")
+    assert g.vs[call_bindings(g, c.index)[0][3]]["name"] == "45"
+
+
+@pytest.mark.parametrize("statement,decl", [("int (pages)=65;", True), ("int(pages);", False)])
+def test_parenthesized_integer(tmp_path, statement, decl):
+    g = build(tmp_path, "int f(int pages){return [=](){" + statement + "return pages;}();}")
+    assert bool(g.vs.select(name="pages", cpp_binding="declaration")) == decl
+
