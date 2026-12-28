@@ -109,7 +109,7 @@ def _mark_undefined(root, reads, nodes):
                 declare(item, scope)
         elif kind == "ObjectPattern":
             for item in pattern.properties:
-                declare(item.value if item.type == "Property" else item, scope)
+                declare(item.value if item.type in ("Property", "ObjectProperty") else item, scope)
 
     def visit(node, scopes, var_scope):
         kind = getattr(node, "type", None)
@@ -119,18 +119,31 @@ def _mark_undefined(root, reads, nodes):
             if id(node) in reads:
                 uses[reads[id(node)]] = scopes
             return
-        if kind in ("FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"):
+        if kind == "SwitchStatement":
+            # 判别式先在外层求值，所有 case 共用一个新的词法环境。
+            visit(node.discriminant, scopes, var_scope)
+            case_scopes = scopes + (id(node),)
+            for case in node.cases:
+                visit(case, case_scopes, var_scope)
+            return
+        if kind == "ClassExpression":
+            scopes += (id(node),)
+            declare(node.id, scopes[-1])
+        if kind in ("FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression",
+                    "ClassMethod", "ObjectMethod"):
+            if kind in ("ClassMethod", "ObjectMethod") and node.computed:
+                visit(node.key, scopes, var_scope)
             if kind == "FunctionDeclaration":
                 declare(node.id, scopes[-1])
             params = id(node)
-            declare(node.id, params)
+            declare(getattr(node, "id", None), params)
             for param in node.params:
                 declare(param, params)
                 visit(param, scopes + (params,), params)
             visit(node.body, scopes + (params,), id(node.body))
             return
         if kind in ("BlockStatement", "CatchClause", "ForStatement", "ForOfStatement",
-                    "ForInStatement", "SwitchStatement", "WithStatement"):
+                    "ForInStatement", "WithStatement"):
             scopes += (id(node),)
             if kind == "CatchClause":
                 declare(node.param, scopes[-1])
