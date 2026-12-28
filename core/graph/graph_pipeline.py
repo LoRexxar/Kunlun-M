@@ -40,7 +40,7 @@ _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
     "javascript": 20,
-    "typescript": 23,
+    "typescript": 24,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
     "c": 3,
@@ -516,6 +516,9 @@ def _parse_tree_sitter(code: str, language: str, filepath=""):
                      if language == 'typescript' else ts_mod.language)
         ts_lang = Language(lang_func())
         ts_parser = Parser(ts_lang)
+        if language == "typescript":
+            from core.graph.typescript import parse_typescript
+            return parse_typescript(ts_parser, code.encode("utf8"))
         return ts_parser.parse(bytes(code, "utf8"))
     except ImportError:
         logger.debug("[GraphPipeline] tree-sitter for %s not installed", language)

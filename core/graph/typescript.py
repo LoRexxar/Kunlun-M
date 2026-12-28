@@ -2,6 +2,76 @@
 from typing import NamedTuple
 
 
+def parse_typescript(parser, source):
+    """仅恢复已绑定的 undefined 被拆成二元运算和错误等号的情形。"""
+    tree = parser.parse(source)
+    root = tree.root_node
+    if not root.has_error:
+        return tree
+
+    pending = [root]
+    edits = []
+    while pending:
+        error = pending.pop()
+        if error.is_missing:
+            return tree
+        if not error.is_error:
+            pending.extend(c for c in error.children if c.has_error)
+            continue
+        expr = error.parent
+        if not expr or expr.type != "binary_expression" or error.text != b"=":
+            return tree
+        left = expr.child_by_field_name("left")
+        op = expr.child_by_field_name("operator")
+        right = expr.child_by_field_name("right")
+        if (not left or left.type != "undefined" or not right or right.is_missing
+                or not op or op.end_byte != error.start_byte
+                or op.type not in ("+", "-", "*", "/", "%", "**", "<<", ">>", ">>>",
+                                   "&", "|", "^", "&&", "||", "??")):
+            return tree
+        edits.append((left, op, right))
+    if not edits:
+        return tree
+
+    from core.graph.normalizers.typescript.normalizer import Normalizer
+    normalizer = Normalizer()
+    bindings, _ = normalizer._bindings(root)
+    for left, _, _ in edits:
+        declaration = bindings.get(left)
+        if declaration is None or declaration.parent.type not in (
+                "required_parameter", "optional_parameter", "variable_declarator", "arrow_function"):
+            return tree
+
+    # tree-sitter 的节点文本回读输入缓冲区。只在同步解析期间借用等长名字，
+    # 返回前还原原始字节，再用真实名字和声明位置复核每一个左值。
+    serial = 0
+    while (alias := f"${serial:08x}".encode("ascii")) in source:
+        serial += 1
+    buffer = bytearray(source)
+    for left, _, _ in edits:
+        buffer[left.start_byte:left.end_byte] = alias
+    repaired = parser.parse(buffer)
+    buffer[:] = source
+    new_root = repaired.root_node
+    if new_root.has_error:
+        return tree
+    resolved, _ = normalizer._bindings(new_root)
+    for left, op, right in edits:
+        target = new_root.descendant_for_byte_range(left.start_byte, left.end_byte)
+        expr = target.parent
+        if (target.text != left.text or not expr or expr.type != "augmented_assignment_expression"
+                or expr.child_by_field_name("left") != target or target not in resolved
+                or resolved[target].byte_range != bindings[left].byte_range):
+            return tree
+        operator = expr.child_by_field_name("operator")
+        value = expr.child_by_field_name("right")
+        if (not operator or operator.byte_range != (op.start_byte, op.end_byte + 1)
+                or operator.text != op.text + b"=" or not value
+                or value.start_byte != right.start_byte or value.end_byte < right.end_byte):
+            return tree
+    return repaired
+
+
 def runtime_parameters(node):
     """只枚举实际函数的直属形参。擦除 this，解构和剩余参数仍占位。"""
     group = node.child_by_field_name("parameters")

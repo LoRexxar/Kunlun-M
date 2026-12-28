@@ -743,7 +743,8 @@ class Pretreatment(object):
                                 from tree_sitter import Language, Parser
                                 TS_LANG = Language(getattr(tsts, 'language_' + grammar)())
                                 ts_parser = Parser(TS_LANG)
-                                tree = ts_parser.parse(bytes(code_content, 'utf8'))
+                                from core.graph.typescript import parse_typescript
+                                tree = parse_typescript(ts_parser, code_content.encode('utf8'))
                                 self.pre_result[filepath]['ast_nodes'] = tree
                             except (ImportError, AttributeError):
                                 self.pre_result[filepath]["parse_status"] = "grammar_unavailable"
