@@ -2783,3 +2783,40 @@ def test_R60Field(tmp_path, setup, arm, want):
     check = 'm>0 && b==0' if '++' in arm else 'm>0'
     assert _numeric_writes(tmp_path, 'long w;int z;', '-(true?n:' + arm + ')',
                            setup, check) == want
+
+
+def _direct_sources(graph, point):
+    return sorted(e.source for e in graph.es.select(_target=point, label_eq='dfg'))
+
+
+@pytest.mark.parametrize('kind', ['int', 'long'])
+@pytest.mark.parametrize('field', [False, True])
+@pytest.mark.parametrize('op,version', [('++','old'), ('--','old'), ('++','new'), ('--','new')])
+def test_R61Argument(tmp_path, kind, field, op, version):
+    target = 'this.pages' if field else 'pages'
+    arg = target + op if version == 'old' else op + target
+    decl = kind + ' pages=3;'
+    src = ('class Book {' + (decl if field else '') +
+           'long pick(long n){return n;} int pick(int i){return i;} long read(){' +
+           ('' if field else decl) + 'long m=pick(' + arg + ');return m*100+' + target + ';}}')
+    g = build(tmp_path, 'java', 'java', src)
+    call, = g.vs.select(raw_type_eq='MethodInvocation')
+    update = child(g, call, 'arg')
+    assert update['result_version'] == version
+    assert child(g, update, 'operand').index == child(g, update, 'lhs').index
+    dest, = [v for v in g.vs if v['name']=='pick' and v['return_type']==kind]
+    caller, = [v for v in g.vs if v['name']=='read' and v['label']=='function']
+    def targets(i, label):
+        return [e.target for e in g.es.select(_source=i, label_eq=label)]
+    assert targets(call.index, 'use') == targets(caller.index, 'cg') == [dest.index]
+    param, = [v for v in g.vs if v['label']=='parameter' and v['java_type']==kind]
+    assert _direct_sources(g, param.index) == [update.index]
+    result, = [v for v in g.vs if v['name']=='m' and v['raw_type']=='VariableDeclarator']
+    assert _direct_sources(g, result.index) == [call.index]
+
+
+@pytest.mark.parametrize('expr,want', [('i++',[33]), ('++b',[22])])
+def test_R61Argument_skipped(tmp_path, expr, want):
+    members = 'int pick(int a){return a;}long pick(long a){return a;}'
+    assert _numeric_writes(tmp_path, members, '-(true?n:pick(' + expr + '))',
+                           'long b=1;int i=0;', 'm>0 && i==0 && b==1') == want
