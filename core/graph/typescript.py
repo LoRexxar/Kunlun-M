@@ -22,6 +22,13 @@ def update_parts(graph, action):
 
 def link_updates(root, bindings, positions, writes, nodes, edges):
     """按原生语法顺序跟踪直线片段。遇到分支和未知调用停止沿用确定写点。"""
+    # 调用可使数值或字段证明失效，但后续同名回溯仍须辨别本文件的声明槽。
+    slots = {}
+    for node, pos in positions.items():
+        declaration = bindings.get(node)
+        if declaration is not None:
+            nodes[pos]["attrs"]["ts_slot"] = slots.setdefault(declaration, len(slots) + 1)
+
     def identity(node):
         return bindings.get(node, node.text)
 

@@ -5031,6 +5031,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             break
                         _defs78 = self._closure_defs_in_scope(
                             _scope78, name, assign_lhs_vids)
+                        if self._language == "typescript":
+                            _defs78 = [d for d in _defs78 if self._same_variable_slot(d, vid)]
                         if _defs78:
                             if os.environ.get("KM_NO_98B"):
                                 _best78 = max(
@@ -5130,7 +5132,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     elem_write_seen = False
                     for j in range(i - 1, -1, -1):
                         cand = vids_sorted[j]
-                        if cand not in assign_lhs_vids or not self._same_java_slot(cand, vid):
+                        if cand not in assign_lhs_vids or not self._same_variable_slot(cand, vid):
                             continue
                         if (vid_assign_op is not None and lhs_owner.get(cand) == vid_assign_op
                                 and not (self._language == "java" and self._vraw_type[cand] == "VariableDeclarator")):
@@ -5300,6 +5302,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 break
                             _defs78 = self._closure_defs_in_scope(
                                 _scope78, name, assign_lhs_vids)
+                            if self._language == "typescript":
+                                _defs78 = [d for d in _defs78 if self._same_variable_slot(d, vid)]
                             if _defs78:
                                 if os.environ.get("KM_NO_98B"):
                                     _best78 = max(
@@ -5520,7 +5524,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 for ident_vid in self._name_label_idx.get((pname, NodeLabel.IDENTIFIER.value), []):
                     # 跳过 parameter 自身
                     if self._language == "java" and (self._vtype[ident_vid] == "property"
-                            or not self._same_java_slot(param_vids[0], ident_vid)):
+                            or not self._same_variable_slot(param_vids[0], ident_vid)):
                         continue
                     if ident_vid in param_vids:
                         continue
@@ -5983,7 +5987,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
     # -- 辅助方法：边写入 -----------------------------------------------------
 
-    def _same_java_slot(self, src, tgt):
+    def _same_variable_slot(self, src, tgt):
+        if self._language == "typescript":
+            return _vattr(self.graph.vs[src], "ts_slot", None) == _vattr(self.graph.vs[tgt], "ts_slot", None)
         if self._language != "java":
             return True
         return self._java_slots.get(src) == self._java_slots.get(tgt) and (
@@ -6001,8 +6007,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 and self._vname[tgt] == "undefined"
                 and _vattr(self.graph.vs[tgt], "undefined_origin", "") == "builtin"):
             return
-        if (self._language == "java" and dfg_type == DfgType.SAME.value
-                and self._vname[src] == self._vname[tgt] and not self._same_java_slot(src, tgt)):
+        if (self._language in ("java", "typescript") and dfg_type == DfgType.SAME.value
+                and self._vname[src] == self._vname[tgt] and not self._same_variable_slot(src, tgt)):
             return
         edge = (src, tgt, dfg_type)
         if edge not in self._dfg_edges:
