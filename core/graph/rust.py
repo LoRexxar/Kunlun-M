@@ -1,4 +1,5 @@
-﻿"""从持久化关系读取 Rust 的有序选择和解构。"""
+"""从持久化关系读取 Rust 的有序选择和解构。"""
+import json
 from typing import NamedTuple
 
 
@@ -20,3 +21,12 @@ def match_arms(graph, node):
         yield Arm(_targets(graph, case, "pattern"), graph.vs[case]["type"] == "default",
                   next(iter(_targets(graph, case, "guard")), None),
                   next(iter(_targets(graph, case, "value")), None))
+
+
+def projection(graph, declaration):
+    """返回解构路径和对应的唯一值节点，未知来源返回空值。"""
+    for edge in graph.es.select(_target=declaration, label="ast", role="lhs"):
+        if graph.vs[edge.source]["raw_type"] == "tuple_pattern":
+            sources = graph.es.select(_target=declaration, label="dfg", type="assign")
+            return tuple(json.loads(edge["path"])), sources[0].source if len(sources) == 1 else None
+    return None

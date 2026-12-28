@@ -1275,60 +1275,67 @@ class Normalizer:
 
     def _walk_let(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
+        pattern = node.child_by_field_name("pattern")
+        value = node.child_by_field_name("value")
+        if pattern is None or pattern.type not in ("identifier", "tuple_pattern"):
+            return self._walk_children(node, add_node, add_edge, ctx_stack, file_path, depth)
 
-        # Extract variable name from pattern
-        name = ""
-        for child in node.children:
-            if child.type == "identifier":
-                name = self._text(child)
-                break
+        def container(kind, name, syntax, raw=None):
+            pos = add_node({"label": NodeLabel.OPERATOR.value, "name": name,
+                            "lineno": self._lineno(syntax), "language": self.language,
+                            "attrs": {"raw_type": raw or kind, "type": kind}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            return pos
 
-        pos = add_node({
-            "label": NodeLabel.IDENTIFIER.value,
-            "name": name or "<let>",
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": IdentifierType.VARIABLE.value,
-                "raw_type": "let_declaration",
-            },
-        })
+        # 先完整求右侧，再按路径引入新声明。未知形状不分配元素。
+        slots = {}
+
+        def evaluate(expr, path):
+            if expr.type == "tuple_expression":
+                result = container("tuple_expression", "tuple", expr)
+                for i, part in enumerate(self._items(expr)):
+                    item = evaluate(part, path + (i,))
+                    if item is not None:
+                        self._ast_edge(add_edge, result, item, "item", {"index": i})
+            else:
+                result = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, depth)
+            slots[path] = result
+            return result
+
+        rhs = evaluate(value, ()) if value is not None else None
+        if pattern.type == "tuple_pattern":
+            root = container("tuple_pattern", "let", pattern)
+            if rhs is not None:
+                self._ast_edge(add_edge, root, rhs, "rhs")
+
+            def bind(part, path):
+                if part.type == "tuple_pattern":
+                    for i, sub in enumerate(self._items(part)):
+                        if sub.type == "remaining_field_pattern":
+                            break
+                        bind(sub, path + (i,))
+                elif part.type == "identifier":
+                    decl = self._binding(part, slots.get(path), "let_declaration",
+                                         add_node, add_edge, ctx_stack)
+                    self._own_edge(add_edge, ctx_stack, decl, depth)
+                    self._ast_edge(add_edge, root, decl, "lhs", {"path": list(path)})
+
+            bind(pattern, ())
+            return root
+
+        pos = add_node({"label": "identifier", "name": self._text(pattern),
+                        "lineno": self._lineno(pattern), "language": self.language,
+                        "attrs": {"type": IdentifierType.VARIABLE.value,
+                                  "raw_type": "let_declaration", "rust_binding": True}})
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk initializer expression — skip variable name identifier
-        found_name = False
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type in ("let", "mut", "ref", ";", ":", "=", "_",
-                              "mutable_specifier", "reference_type"):
-                continue
-            if child.type == "type_identifier":
-                continue
-            # Skip the variable name identifier (first identifier is LHS)
-            if not found_name and child.type == "identifier":
-                found_name = True
-                continue
-            init_pos = self._walk_node(child, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-            if init_pos is not None:
-                # Create assignment operator node for DFG builder
-                eq_pos = add_node({
-                    "label": NodeLabel.OPERATOR.value,
-                    "name": "=",
-                    "lineno": lineno,
-                    "language": self.language,
-                    "attrs": {
-                        "type": OperatorType.ASSIGN.value,
-                        "raw_type": "let_declaration",
-                    },
-                })
-                self._own_edge(add_edge, ctx_stack, eq_pos, depth + 1)
-                self._ast_edge(add_edge, eq_pos, pos, AstRole.LHS.value)
-                self._ast_edge(add_edge, eq_pos, init_pos, AstRole.RHS.value)
-            break
-
+        if any(c.type == "mutable_specifier" for c in node.children):
+            ctx_stack.bindings.pop(self._text(pattern), None)
+        else:
+            ctx_stack.bindings[self._text(pattern)] = pos
+        if rhs is not None:
+            eq = container(OperatorType.ASSIGN.value, "=", node, 'let_declaration')
+            self._ast_edge(add_edge, eq, pos, "lhs")
+            self._ast_edge(add_edge, eq, rhs, "rhs")
         return pos
 
     # ===================================================================
