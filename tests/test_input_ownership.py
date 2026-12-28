@@ -80,3 +80,36 @@ def test_R1_packages(archive, classes, package, expected, reverse):
     for entry in row['entries']:
         unit, = [r for r in doc['files'].values() if r['physical'] == entry['output']]
         assert unit['derived']['unit'] == entry['path'][:-6]+'.java'
+
+
+@pytest.mark.parametrize('mode', ['duplicate', 'short', 'version', 'forged', 'inner'])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_R2_delivery(archive, classes, tmp_path, mode, reverse):
+    key = 'catalog/Atlas.class'
+    items = [(key, classes[key])]
+    if mode == 'inner':
+        src = tmp_path/'Atlas.java'
+        src.write_text('package catalog; class Atlas {class Chapter {}}')
+        subprocess.run(['javac', '-d', str(tmp_path), str(src)], check=True)
+        items = [(f.relative_to(tmp_path).as_posix(), f.read_bytes())
+                 for f in (tmp_path/'catalog').glob('*.class')]
+    elif mode != 'forged':
+        prefix = 'META-INF/versions/11/' if mode == 'version' else 'BOOT-INF/classes/'
+        data = classes[key]
+        items.append((prefix+key, data[:8] if mode == 'short' else data))
+    doc, row, values = archive(items[::-1] if reverse else items)
+    if mode in ('inner', 'forged'):
+        assert archive_delivered(row)
+        assert len(row['outputs']) == 1 and len(row['entries']) == len(items)
+        forged = copy.deepcopy(doc)
+        altered, = forged['archives'].values()
+        altered['entries'][0]['source_digest'] = '0'*64
+        assert not archive_delivered(altered)
+        assert archive_errors(forged, forged['archives'])
+    else:
+        assert not archive_delivered(row) and row['status']=='failed'
+        if mode == 'short':
+            assert values == ['43']
+            assert sorted(e['status'] for e in row['entries']) == ['failed','success']
+    assert {e['path']:e['source_digest'] for e in row['entries']} == {
+        path:hashlib.sha256(data).hexdigest() for path,data in items}
