@@ -62,3 +62,21 @@ def test_origin(tmp_path, body, mode):
               + body + "return pick(undefined)} pick(undefined)")
     assert [call_bindings(g, c.index)[0].mode for c in g.vs.select(
         name="pick", type="call")] == [mode, "default"]
+
+
+def test_default_write_identity(tmp_path):
+    g = build(tmp_path, "let ticks=0;function pick(p=++ticks){return [p,ticks]}"
+              "function other(){let ticks=99;return ticks}pick();pick(9);pick(undefined);pick(0)")
+    from core.graph.typescript import update_parts
+    action, = g.vs.select(type="update")
+    u = update_parts(g, action.index)
+    outer, local = g.vs.select(name="ticks", raw_type="variable_declarator")
+    returned = g.es.select(label="ast", role="item")[1].target
+    for point in (u.operand, returned):
+        assert g.es.select(label="dfg", _source=outer.index, _target=point)
+        assert not g.es.select(label="dfg", _source=local.index, _target=point)
+    calls = g.vs.select(type="call")
+    assert [(e.source, e["condition"]) for e in g.es.select(
+        label="ast", role="default_argument", _target=action.index)] == [
+            (calls[0].index, "default"), (calls[2].index, "default")]
+    assert not g.es.select(label="dfg", _source=u.write, _target=returned)
