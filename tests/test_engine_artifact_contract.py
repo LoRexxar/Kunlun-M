@@ -588,6 +588,43 @@ def test_digest_path_work(tmp_path, monkeypatch, single):
         assert calls['relative'] == 1
 
 
+@pytest.mark.parametrize('batch', [False, True])
+def test_reserved_boundary(tmp_path, batch):
+    from core.parse_context import ParseContext
+
+    root = tmp_path / 'books'
+    root.mkdir()
+    reserved = root / '.kunlun-derived'
+    reserved.mkdir()
+    with ParseContext(str(root)) as ctx:
+        for directory in (root / '.kunlun-derived-copy', root / 'normal' / reserved.name):
+            directory.mkdir(parents=True)
+            names = [directory / name for name in ('a.py', 'b.py')]
+            for name in names:
+                name.write_bytes(b'pages=7')
+            if batch:
+                assert ctx.canonical_many(ctx.target, names) == set(map(str, names))
+            for name in names:
+                assert ctx.snapshot(name).raw == b'pages=7'
+        for path in (reserved, reserved/'private.py', reserved/'inner'/'a.py',
+                     tmp_path/'books-other'/'private.py'):
+            reason = 'unregistered_derived' if reserved in (path, *path.parents) else 'outside_root'
+            with pytest.raises(ValueError, match=reason):
+                if batch:
+                    ctx.canonical_many(ctx.target, [path, path.with_name('other.py')])
+                else:
+                    ctx.canonical(ctx.target, path)
+        if os.name == 'nt':
+            with pytest.raises(ValueError, match='unregistered_derived'):
+                ctx.canonical(ctx.target, root/'.KUNLUN-DERIVED'/'private.py')
+            drive = 'Z:' if root.drive.upper() != 'Z:' else 'Y:'
+            with pytest.raises(ValueError, match='outside_root'):
+                ctx._check('跨盘', drive + os.sep + 'private.py')
+        source = root/'.kunlun-derived-copy'/'a.py'
+        unit = ctx.derive(str(source), 'test', 'local', [], 'chapter.py', b'pages=9')
+        assert ctx.snapshot(unit).raw == b'pages=9'
+
+
 def test_relative_target_cwd(tmp_path, monkeypatch):
     from core.parse_context import ParseContext
     for name, number in [('one', 31), ('two', 47)]:
