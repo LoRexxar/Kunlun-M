@@ -129,3 +129,23 @@ def test_separate(tmp_path):
         assert incoming(g, param) == [arg]
         targets.add(param)
     assert len(targets) == 2
+
+
+@pytest.mark.parametrize("body,target", [
+    ("auto choose=[](){return 42;};return choose();", "LambdaExpression"),
+    ("auto choose=[](){return 42;};return ::choose();", "FunctionDefinition"),
+    ("{auto choose=[](){return 42;};}return choose();", "FunctionDefinition"),
+])
+def test_local_callable(tmp_path, body, target):
+    g = build(tmp_path, "int choose(int x=16){return x;} int f(){" + body + "}")
+    c, = g.vs.select(raw_type="CallExpression")
+    edge, = g.es.select(label="use", _source=c.index)
+    assert g.vs[edge.target]["raw_type"] == target
+    assert len(g.es.select(_source=c.index, role="default_argument")) == (target == "FunctionDefinition")
+
+
+def test_shadow_callback(tmp_path):
+    g = build(tmp_path, "int choose(int x=16){return x;} int f(int (*choose)()){return choose();}")
+    c, = g.vs.select(raw_type="CallExpression")
+    assert not g.es.select(label="use", _source=c.index)
+    assert not incoming(g, c.index)
