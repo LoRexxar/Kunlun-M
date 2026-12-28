@@ -362,16 +362,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 continue
             if self._vtype[vid] not in _CALL_TYPES:
                 continue
-            # 无参 Java 调用也可以是外层调用的接收表达式，须先解析其声明返回类型。
-            # 链中的调用即使没有实参也要绑定。调用结果再次被调用时，不能沿用
-            # 前一次的声明；返回函数的身份需要另外的证据。
-            chain_call = language == "javascript" and _vattr(v, "chain_call", "") in (True, "True")
-            if chain_call and any(
-                    role == "callee" and self._vraw_type[wrapped_callees.get(vid, target)] == "CallExpression"
-                    for target, role in self._ast_src_from.get(vid, ())):
-                continue
-            if (vid in callee_targets and vid not in callee_with_args and not chain_call
-                    and not (language == "java" and self._vraw_type[vid] == "MethodInvocation")):
+            if language == "javascript":
+                # 实际调用即使无参也有独立声明。作为被调方的成员读取由调用节点绑定。
+                if vid in callee_targets and self._vraw_type[vid] != "CallExpression":
+                    continue
+                # 外层调用的是返回值，链包装不提供返回函数的声明证据。
+                if any(role == "callee" and self._vraw_type[wrapped_callees.get(vid, target)] == "CallExpression"
+                       for target, role in self._ast_src_from.get(vid, ())):
+                    continue
+            elif (vid in callee_targets and vid not in callee_with_args
+                  and not (language == "java" and self._vraw_type[vid] == "MethodInvocation")):
                 continue
 
             lineno = self._vlineno[vid]

@@ -1624,7 +1624,7 @@ class Normalizer:
     # ===================================================================
 
     def _walk_call(self, node, add_node, add_edge,
-                   ctx_stack, file_path, depth) -> int:
+                   ctx_stack, file_path, depth, *, as_callee=False) -> int:
         lineno, end_lineno = self._loc(node)
         callee = getattr(node, "callee", None)
         arguments = getattr(node, "arguments", []) or []
@@ -1653,7 +1653,7 @@ class Normalizer:
             else:
                 break
 
-        if not chain_call and getattr(callee, "type", None) == "MemberExpression":
+        if not as_callee and not chain_call and getattr(callee, "type", None) == "MemberExpression":
             callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if callee_pos is not None:
@@ -1689,10 +1689,14 @@ class Normalizer:
 
             self._own_edge(add_edge, ctx_stack, pos, depth)
 
-            # callee (non-MemberExpression)
             if callee is not None:
-                callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
-                                              file_path, 0)
+                # 连续调用的内层动作不能折叠为成员读取，否则外层会重新绑定该成员。
+                if callee.type == "CallExpression":
+                    callee_pos = self._walk_call(callee, add_node, add_edge, ctx_stack,
+                                                 file_path, 0, as_callee=True)
+                else:
+                    callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
+                                                 file_path, 0)
                 if callee_pos is not None:
                     self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
