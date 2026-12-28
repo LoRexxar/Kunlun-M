@@ -114,3 +114,20 @@ def test_property_shadow(tmp_path):
              and v["raw_type"] != "property_declaration"]
     assert not children(g, read, "getter")
     assert sources(g, read) == [p]
+
+
+def test_combined_returns(tmp_path):
+    g = build(tmp_path, """class C{int N{get{return 21;}}
+        int pick(int i=6){switch(i){case 6:return N; default:return 9;}}
+        int use(){return pick();}}""")
+    call, = g.vs.select(raw_type="invocation_expression")
+    assert sorted(x["name"] for x in sources(g, call)) == ["9", "N"]
+
+
+def test_combined_null(tmp_path):
+    from core.graph.csharp import call_bindings
+    g = build(tmp_path, 'class C{int f(string s="b"){return s==null?8:9;}'
+              'int use(){return f()+f(null);}}')
+    slots = [call_bindings(g, v.index)[0] for v in g.vs.select(raw_type="invocation_expression")]
+    assert sorted((mode, g.vs[value]["name"]) for _, _, mode, value in slots) == [
+        ("argument", "null"), ("default", '"b"')]
