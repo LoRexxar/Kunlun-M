@@ -1699,7 +1699,7 @@ class Normalizer:
     def _walk_composite(self, node, add_node, add_edge, ctx_stack, file_path, depth):
         kind = node.child_by_field_name("type")
         body = node.child_by_field_name("body")
-        if kind is None or kind.type != "type_identifier" or body is None:
+        if kind is None or kind.type not in ("type_identifier", "slice_type") or body is None:
             return self._walk_children(node, add_node, add_edge, ctx_stack, file_path, depth)
         name = self._text(kind)
         pos = add_node({
@@ -1715,7 +1715,7 @@ class Normalizer:
             key = item.child_by_field_name("key")
             value = item.child_by_field_name("value") if key else item
             entry = add_node({
-                "label": NodeLabel.OPERATOR.value, "name": "field",
+                "label": NodeLabel.OPERATOR.value, "name": "element" if kind.type == "slice_type" else "field",
                 "lineno": self._lineno(item), "language": self.language,
                 "attrs": {"type": "initializer", "raw_type": item.type},
             })
@@ -1731,7 +1731,8 @@ class Normalizer:
             if source is not None:
                 self._ast_edge(add_edge, entry, source, "value")
             entries.append((entry, self._text(key), source))
-        add_node.literals[pos] = (name, entries)
+        if kind.type == "type_identifier":
+            add_node.literals[pos] = (name, entries)
         return pos
 
     def _link_fields(self, nodes, add_node, add_edge):
