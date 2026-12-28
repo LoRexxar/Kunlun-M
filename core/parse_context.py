@@ -198,6 +198,7 @@ class ParseContext:
         self._bounded = bool(target)
         self.parse_diagnostics = {}
         self.derived = {}
+        self.script_units = {}
         self.archives = {}
         self.rejected = []
         self.target = os.path.abspath(target or '.')

@@ -127,6 +127,9 @@ def freeze(context, files, project, task, attempt, plan, derived=None):
     index = dict(protocol=1, project=project, task=task, attempt=attempt, root=root,
                  plan=sorted(plan), plan_digest=fingerprint('plan', sorted(plan)),
                  files=records, rejected=sorted(rejected), policy='source-v1')
+    if context.script_units:
+        index['script_units'] = {page: [dict(unit) for unit in units]
+                                 for page, units in context.script_units.items()}
     if context.archives:
         from copy import deepcopy
         index['archives'] = deepcopy(context.archives)

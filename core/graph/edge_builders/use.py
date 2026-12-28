@@ -313,6 +313,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             return 0
         python_origins = self._index_declarations(graph, language, annotate=True)
 
+        # 同一外链可供多个页面使用。记录脚本在每次装载时的可见范围，不复制文件节点。
+        self._script_scopes = defaultdict(list)
+        if language == 'javascript' and 'script_units' in graph.attributes():
+            for units in graph['script_units'].values():
+                for index, unit in enumerate(units):
+                    self._script_scopes[unit['path']].append((units, index))
+
         # ── 收集 callee_targets set ──
         callee_targets: set[int] = set()
         for src_vid, targets in self._ast_src_from.items():
@@ -1828,19 +1835,21 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if _sf is not None and not self._vis_external[_sf]:
                 return _sf
 
-        # 模板脚本先在当前片段、再在同一原件查声明。其他模板的同名声明不能证明调用。
-        if language == 'javascript' and 'script_origins' in graph.attributes() and '.' not in fullname:
-            origins = graph['script_origins']
+        if language == 'javascript' and self._script_scopes and '.' not in fullname:
             choices = self._func_name_file_idx.get(func_name, {})
-            if caller_file in choices:
-                return choices[caller_file]
-            owner = origins.get(caller_file)
-            local = [fn for path, fn in choices.items() if owner and origins.get(path) == owner]
-            if local:
-                return local[0] if len(local) == 1 else None
-            if any(path in origins for path in choices):
-                external = [fn for path, fn in choices.items() if path not in origins]
-                return external[0] if len(external) == 1 else None
+            scopes = self._script_scopes.get(caller_file)
+            if scopes:
+                # 不能以目录里的最后一个同名声明替代页面实际加载的脚本。
+                targets = set()
+                for units, last in scopes:
+                    visible = {choices[unit['path']] for unit in units[:last+1]
+                               if unit['path'] in choices}
+                    if len(visible) != 1:
+                        return None
+                    targets.update(visible)
+                return next(iter(targets)) if len(targets) == 1 else None
+            if any(path in self._script_scopes for path in choices):
+                return choices.get(caller_file)
 
         # 1. Exact fullname match
         vid = self._func_fullname_idx.get(fullname)

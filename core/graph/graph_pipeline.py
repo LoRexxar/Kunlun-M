@@ -39,7 +39,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 3,
+    "javascript": 4,
     "typescript": 2,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
@@ -202,6 +202,9 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
             from tools.input_manifest import fingerprint
             step = parse_context.derived[path]
             checksum = fingerprint("derived", {k:v for k,v in step.items() if k not in ("text", "source")})
+        if parse_context and path in parse_context.script_units:
+            from tools.input_manifest import fingerprint
+            checksum = fingerprint('script-units', [checksum, parse_context.script_units[path]])
         if ext in ('.jar', '.class') and parse_context:
             from tools.input_manifest import fingerprint
             archive = parse_context.archives.get(path, {})
@@ -953,6 +956,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         graph["php_output_version"] = _PHP_OUTPUT_VERSION
         graph["php_incomplete_files"] = php_incomplete
 
+    if 'javascript' in built_languages and parse_context.script_units:
+        graph['script_units'] = parse_context.script_units
     if 'javascript' in built_languages and parse_context.derived:
         graph['script_origins'] = {path: step['source'] for path, step in parse_context.derived.items()
                                    if path.endswith('.js')}

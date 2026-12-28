@@ -236,6 +236,7 @@ class Pretreatment(object):
         code = context.snapshot(origin).source
         soup = BeautifulSoup(code, 'html.parser')
         scripts = []
+        units = context.script_units[origin] = []
 
         def emit(kind, number, text, line):
             if not text.strip():
@@ -247,6 +248,7 @@ class Pretreatment(object):
             step = context.derived[name]
             step.update(generated_start=line or 1, generated_end=len(raw.splitlines()),
                         precision=('line' if kind=='script' else 'tag') if line else 'unknown')
+            units.append(dict(kind=kind, index=number, path=name))
             scripts.append(name)
 
         # 解析器给出起始标签的位置。跳过引号内的 >，正文起始行不依赖内容匹配。
@@ -261,6 +263,8 @@ class Pretreatment(object):
                 path = unquote(uri.path)
                 base = context.logical_root if path.startswith('/') else os.path.dirname(origin)
                 path = self.get_path(os.path.join(base, path.lstrip('/')))
+                # 同一实体只解析一次，每个页面的每次引用都单独登记。
+                units.append(dict(kind='external', index=i, path=path))
                 if path not in self._scripts_seen:
                     self._scripts_seen.add(path)
                     scripts.append(path)
