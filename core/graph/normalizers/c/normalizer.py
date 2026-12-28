@@ -32,7 +32,8 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import declarator_chain, declarator_name, function_parts, type_tokens, undef_name, visible_bindings
+from core.graph.c import (declarator_chain, declarator_name, function_parts, type_tokens,
+                          typedef_parts, undef_name, visible_bindings)
 
 __all__ = ["Normalizer"]
 
@@ -489,9 +490,6 @@ class Normalizer:
 
     def _walk_type_def(self, node, add_node, add_edge,
                        ctx_stack, file_path, depth) -> int:
-        declarators = node.children_by_field_name("declarator")
-        base = [t for part in node.named_children if part not in declarators
-                for t in type_tokens(part)]
         struct_node = self._find_child_by_type(node, "struct_specifier")
         union_node = self._find_child_by_type(node, "union_specifier")
         enum_node = self._find_child_by_type(node, "enum_specifier")
@@ -506,16 +504,13 @@ class Normalizer:
             cls_type = ClassType.CLASS.value
 
         declarations = []
-        for index, part in enumerate(declarators):
-            ident = declarator_name(part)
-            if ident is None:
-                continue
+        for index, (ident, underlying) in enumerate(typedef_parts(node)):
             name = self._text(ident)
             pos = add_node({
                 "label": NodeLabel.CLASS.value, "name": name,
                 "lineno": self._lineno(ident), "language": self.language,
                 "attrs": {"fullname": name, "type": cls_type, "raw_type": "TypeDefinition",
-                          "underlying_type": " ".join([*base, *type_tokens(part, ident)])},
+                          "underlying_type": underlying},
             })
             self._own_edge(add_edge, ctx_stack, pos, depth + index)
             add_node.aliases[ident] = pos

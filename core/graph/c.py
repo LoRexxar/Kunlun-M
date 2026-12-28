@@ -111,10 +111,8 @@ def visible_bindings(root):
                 if value is not None:
                     visit(value, env)
         elif kind == "type_definition":
-            for part in node.children_by_field_name("declarator"):
-                ident = declarator_name(part)
-                if ident is not None:
-                    declare(env, ident)
+            for ident, _ in typedef_parts(node):
+                declare(env, ident)
         elif kind == "type_identifier":
             targets = {stack[-1][1] if stack else None for _, stack in env.get(node.text, absent)}
             if len(targets) == 1 and None not in targets:
@@ -170,3 +168,33 @@ def function_parts(node):
             name = part
     params = fn.child_by_field_name("parameters") if fn else None
     return name, [p for p in params.named_children if p.type == "parameter_declaration"] if params else []
+
+
+def typedef_parts(node):
+    """将同组声明符还原成名字与各自的抽象类型。可见性和建图使用同一身份。"""
+    parts = node.children_by_field_name("declarator")
+    base = [t for part in node.named_children if part not in parts for t in type_tokens(part)]
+    spec = node.child_by_field_name("type")
+    for index, part in enumerate(parts):
+        # 解析器会把宽度说明后的内建类型误作函数名，把括号中的别名误作匿名参数。
+        if (index == 0 and spec and spec.type == "sized_type_specifier"
+                and part.type == "function_declarator"):
+            stem = part.child_by_field_name("declarator")
+            params = part.child_by_field_name("parameters")
+            args = [p for p in params.named_children if p.type != "comment"] if params else []
+            if (stem and stem.type == "primitive_type" and len(args) == 1
+                    and args[0].type == "parameter_declaration"):
+                names = [c for c in args[0].named_children if c.type != "comment"]
+                if len(names) == 1 and names[0].type == "type_identifier":
+                    base.extend(type_tokens(stem))
+                    yield names[0], " ".join(base)
+                    continue
+
+        ident = declarator_name(part)
+        if ident is None:
+            continue
+        # 只有单独包围名称的括号才透明，函数指针的分组仍参与类型。
+        omit = ident
+        while omit != part and omit.parent.type == "parenthesized_declarator":
+            omit = omit.parent
+        yield ident, " ".join([*base, *type_tokens(part, omit)])
