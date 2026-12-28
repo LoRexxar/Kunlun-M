@@ -178,3 +178,31 @@ def test_field_slots(tmp_path, fields, init):
     for item, (_, field) in zip(ordered(g, obj, "item"), positions if "," in init else positions[-1:]):
         edge, = g.es.select(label="ast", role="field_decl", _source=item)
         assert edge.target == field
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("{top,last:=pair(36,48);_=top;_=last}", ["27", "15"]),
+    ("{top,last=pair(36,48);_=top;_=last}", ["48", "36"]),
+    ("top,next:=pair(36,48);_=next", ["48", "15"]),
+    ("top,last=last,top", ["15", "27"]),
+])
+def test_block_assignment(tmp_path, body, expected):
+    from core.graph.go import ordered
+    g = build(tmp_path, "func pair(x,y int)(int,int){return y,x}\n"
+              "func read()(int,int){top,last:=pair(15,27);" + body + ";return top,last}")
+    reads = ordered(g, g.vs.select(raw_type="ReturnStatement")[-1].index, "value")
+    actual = []
+    for read in reads:
+        target, = sources(g, read)
+        value, = sources(g, target)
+        if body == "top,last=last,top":
+            prev, = sources(g, value)
+            value, = sources(g, prev)
+        param, = sources(g, value)
+        # 每次调用按本次实参绑定，不能从形参汇总来源取第一个常量。
+        assign, = g.es.select(label="ast", role="lhs", _target=target if body != "top,last=last,top" else prev)
+        call, = ordered(g, assign.source, "rhs")
+        fn, = g.es.select(label="use", _source=call)
+        arg = ordered(g, call, "arg")[ordered(g, fn.target, "param").index(param)]
+        actual.append(g.vs[arg]["name"])
+    assert actual == expected
