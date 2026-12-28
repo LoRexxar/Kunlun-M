@@ -195,6 +195,9 @@ def capture_sources(target, files):
 class ParseContext:
     def __init__(self, target):
         self._cwd = os.getcwd()
+        self._bounded = bool(target)
+        self.derived = {}
+        self.rejected = []
         self.target = os.path.abspath(target or '.')
         self._target_key = os.path.normcase(self.target)
         self._target_is_file = os.path.isfile(self.target)
@@ -286,6 +289,45 @@ class ParseContext:
         self.verified_parts.clear()
         self.closed = True
 
+    def derive(self, origin, step, tool, args, unit, raw, line=None):
+        """逻辑文件只在本次内存清单内存在，不读取磁盘上的同名文件。"""
+        origin = self.canonical(self.target, origin)
+        source = self.snapshot(origin)
+        relative = os.path.relpath(origin, os.path.realpath(self._root)).replace(os.sep, '/')
+        if not unit or any(x in ('', '.', '..') or ':' in x for x in unit.split('/')) or chr(92) in unit:
+            raise ValueError('非法派生路径')
+        token = hashlib.sha256(relative.encode()).hexdigest()
+        name = os.path.join(os.path.realpath(self._root), '.kunlun-derived', token, *unit.split('/'))
+        key = self._identity(name)[0]
+        if key in self._sources or os.path.realpath(name) != name:
+            raise ValueError('派生身份冲突')
+        digest = hashlib.sha256(raw).hexdigest()
+        self._sources[key] = Snapshot(name, self._root, digest, hashlib.md5(raw).hexdigest(), len(raw), raw)
+        self._canonical[key] = name
+        self.derived[name] = dict(source=origin, step=step, tool=tool, arguments=args, unit=unit,
+                                  version=source.raw_digest, output=digest, source_line=line,
+                                  lines=len(raw.splitlines()), text=raw.decode('utf8', 'replace'))
+        return name
+
+    def _check(self, absolute):
+        if not self._bounded:
+            return
+        root = os.path.realpath(self._root)
+        path = os.path.realpath(absolute)
+        try:
+            inside = os.path.commonpath([root, path]) == root
+        except ValueError:
+            inside = False
+        reason = 'outside_root'
+        if inside:
+            if os.path.normcase(os.path.relpath(path, root).split(os.sep)[0]) != '.kunlun-derived':
+                return
+            if path in self.derived:
+                return
+            reason = 'unregistered_derived'
+        self.rejected.append([str(absolute), reason])
+        raise ValueError(reason)
+
     def resolve(self, target, path):
         """同一目标和输入只做一次路径选择，后续不再查询候选文件是否存在。"""
         # 摘要仍使用原路径拼写，文件访问固定在任务起始目录。
@@ -293,7 +335,7 @@ class ParseContext:
             return path
         key = (self._identity(target)[0], os.fspath(path))
         if key not in self._paths:
-            self._paths[key] = source_path(target, path, isfile=self._is_file)
+            self._paths[key] = os.path.join(self._root, path)
         return self._paths[key]
 
     def canonical_many(self, target, paths):
@@ -302,6 +344,7 @@ class ParseContext:
         selected = set()
         for path in paths:
             key, absolute = self._identity(self.resolve(target, path))
+            self._check(absolute)
             if key in self._canonical:
                 selected.add(self._canonical[key])
             else:
@@ -336,6 +379,7 @@ class ParseContext:
         """固定首次选中的物理路径，同一文件的别名共用快照和图身份。"""
         key, absolute = self._identity(self.resolve(target, path))
         if key not in self._canonical:
+            self._check(absolute)
             selected = os.path.realpath(absolute)
             self._canonical[key] = selected
             self._canonical[os.path.normcase(selected)] = selected
@@ -365,6 +409,7 @@ class ParseContext:
             raise OSError(self._failures[key], '原始快照不可用', path)
         if key not in self._sources:
             try:
+                self._check(absolute)
                 with open(absolute, 'rb') as stream:
                     raw = stream.read() if limit is None else stream.read(limit + 1)
                 if limit is not None and len(raw) > limit:

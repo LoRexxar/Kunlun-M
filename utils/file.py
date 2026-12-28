@@ -667,7 +667,7 @@ class Directory(object):
         self.result = {}
         self.file = []
 
-        self.absolute_path = absolute_path
+        self.absolute_path = os.path.abspath(absolute_path)
         self.black_path_list = list(default_black_list)
         self.black_path_list.extend(black_path_list)
 
@@ -705,7 +705,7 @@ class Directory(object):
                 if len(es) >= 2:
                     # Exists Extension
                     # os.extsep + es[len(es) - 1]
-                    if f.endswith(extension) and extension:
+                    if f.lower().endswith(extension) and extension:
                         self.result[extension]['list'].append(f)
                 else:
                     # Didn't have extension
@@ -723,8 +723,7 @@ class Directory(object):
             logger.debug('[PICKUP] ' + absolute_path)
         try:
             if os.path.isfile(absolute_path):
-                filename, directory = os.path.split(absolute_path)
-                self.file_info(directory, filename)
+                self.file_info(absolute_path, os.path.basename(absolute_path))
             else:
                 for filename in os.listdir(absolute_path):
                     directory = os.path.join(absolute_path, filename)
@@ -787,7 +786,8 @@ class Directory(object):
 
         self.type_nums.setdefault(file_extension.lower(), []).append(filename)
 
-        path = path.replace(self.absolute_path, '').lstrip('/')
+        root = os.path.dirname(self.absolute_path) if os.path.isfile(self.absolute_path) else self.absolute_path
+        path = os.path.relpath(path, root)
         self.file.append(path)
         self.file_sum += 1
 

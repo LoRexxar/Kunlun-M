@@ -198,6 +198,10 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
                 owner = 'python'
             elif ext in _CODE_EXT_MAP['php']:
                 owner = 'php'
+        if parse_context and path in parse_context.derived:
+            from tools.input_manifest import fingerprint
+            step = parse_context.derived[path]
+            checksum = fingerprint("derived", {k:v for k,v in step.items() if k not in ("text", "source")})
         catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
     return InputDigest(digest.hexdigest(), catalog)

@@ -88,17 +88,17 @@ def aliases(name, path, physical, root, target, logical_root=None):
 def freeze(context, files, project, task, attempt, plan, derived=None):
     if not attempt or not task or not plan or len(plan) != len(set(plan)):
         raise ValueError('执行或计划无效')
-    derived = derived or {}
+    derived = {**(derived or {}), **context.derived}
     root = os.path.realpath(context.logical_root)
     records, rejected = {}, []
     for ext, group in files:
         for name in group['list']:
-            physical = context.canonical(context.target, name)
             try:
+                physical = context.canonical(context.target, name)
                 rel = os.path.relpath(physical, root).replace(os.sep, '/')
                 key = file_key(project, rel)
-            except ValueError:
-                rejected.append([str(name), 'outside_root'])
+            except ValueError as exc:
+                rejected.append([str(name), str(exc)])
                 continue
             if key not in records:
                 try:

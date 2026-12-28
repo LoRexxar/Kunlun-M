@@ -198,22 +198,7 @@ class Pretreatment(object):
         self.target_directory = os.path.normpath(self.target_directory)
 
     def get_path(self, filepath):
-        os.chdir(os.path.dirname(os.path.dirname(__file__)))
-
-        if os.path.isfile(filepath):
-            return os.path.normpath(filepath)
-
-        # 去掉前导 /，避免 os.path.join 把它当绝对路径
-        clean_filepath = filepath.lstrip('/')
-
-        joined = os.path.normpath(os.path.join(self.target_directory, clean_filepath))
-        if os.path.isfile(joined):
-            return joined
-
-        if os.path.isfile(self.target_directory):
-            return os.path.normpath(self.target_directory)
-        else:
-            return joined
+        return self.parse_context.canonical(self.target_directory, filepath)
 
     def _normalize_define_key(self, key_node):
         """
