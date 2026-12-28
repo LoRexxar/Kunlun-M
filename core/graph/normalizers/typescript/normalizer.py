@@ -161,6 +161,8 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.positions = {}
+        _add_node.writes = {}
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
@@ -172,6 +174,9 @@ class Normalizer:
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
 
+        if _add_node.writes:
+            from core.graph.typescript import link_updates
+            link_updates(root, _add_node.positions, _add_node.writes, nodes, edges)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -250,6 +255,12 @@ class Normalizer:
 
     def _walk_node(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int | None:
+        pos = self._dispatch(node, add_node, add_edge, ctx_stack, file_path, depth)
+        if pos is not None and node.type in ("identifier", "member_expression", "subscript_expression"):
+            add_node.positions[node] = pos
+        return pos
+
+    def _dispatch(self, node, add_node, add_edge, ctx_stack, file_path, depth):
         """Dispatch to the appropriate handler based on node type."""
         if node is None:
             return None
@@ -347,6 +358,51 @@ class Normalizer:
         if ntype == "binary_expression":
             return self._walk_binary(node, add_node, add_edge,
                                      ctx_stack, file_path, depth)
+        if ntype == "update_expression":
+            arg = node.child_by_field_name("argument")
+            op = node.child_by_field_name("operator")
+            if arg is None or op is None:
+                return None
+            old = self._walk_node(arg, add_node, add_edge, ctx_stack, file_path, depth)
+            if old is None:
+                return None
+            prefix = op.start_byte < arg.start_byte
+            delta = 1 if op.type == "++" else -1
+            action = add_node({
+                "label": "operator", "name": op.type, "language": self.language,
+                "lineno": self._lineno(node),
+                "attrs": {"type": "update", "raw_type": ntype, "delta": delta,
+                          "result_version": "new" if prefix else "old"},
+            })
+            self._own_edge(add_edge, ctx_stack, action, depth)
+            write = add_node({
+                "label": "operator", "name": op.type, "language": self.language,
+                "lineno": self._lineno(node),
+                "attrs": {"type": "writeback", "raw_type": "update_write"},
+            })
+            result = write if prefix else old
+            for role, target in (("operand", old), ("write", write), ("result", result)):
+                self._ast_edge(add_edge, action, target, role)
+            for source, target in ((old, write), (result, action)):
+                add_edge({"label": "dfg", "source": source, "target": target,
+                          "attrs": {"type": "forward_slice"}})
+            add_node.writes[node] = (write, delta, prefix)
+            return action
+        if ntype == "array":
+            pos = add_node({"label": "operator", "name": "[]", "lineno": self._lineno(node),
+                            "language": self.language, "attrs": {"type": "array", "raw_type": ntype}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            index = 0
+            for item in node.children:
+                if item.type == ",":
+                    index += 1
+                elif item.is_named and item.type != "comment":
+                    value = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, index)
+                    if value is not None:
+                        self._ast_edge(add_edge, pos, value, "item", extra={"index": index})
+                        add_edge({"label": "dfg", "source": value, "target": pos,
+                                  "attrs": {"type": "forward_slice"}})
+            return pos
         if ntype == "unary_expression":
             return self._walk_unary(node, add_node, add_edge,
                                      ctx_stack, file_path, depth)

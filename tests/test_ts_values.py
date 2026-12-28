@@ -91,3 +91,18 @@ def test_after(tmp_path, expr, count):
 def test_jsx(tmp_path):
     g = build(tmp_path, "const view=<span>{3}</span>", ".tsx")
     assert len(g.vs.select(name="3")) == 1
+
+
+def test_unknown_spread(tmp_path):
+    g = build(tmp_path, "function pick(a=4,b=6){return a} pick(...xs,3)")
+    call, = g.vs.select(type="call")
+    assert [b.mode for b in call_bindings(g, call.index)] == ["possible", "possible"]
+    assert not [e for e in g.es.select(label="dfg") if g.vs[e.target]["label"] == "parameter"]
+
+
+def test_conditional_update(tmp_path):
+    g = build(tmp_path, "let n=0;function pick(a=++n){return a} pick();pick(9);pick(undefined);pick(0)")
+    calls = g.vs.select(type="call")
+    action, = g.vs.select(raw_type="update_expression")
+    assert [e.source for e in g.es.select(label="ast", role="default_argument",
+                                         _target=action.index)] == [calls[0].index, calls[2].index]

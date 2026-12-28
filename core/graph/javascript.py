@@ -70,14 +70,21 @@ def parameter_sources(g, parameter, arguments, call=None):
     owner, = (e.source for e in g.es.select(_target=parameter, label="own"))
     params = sorted((int(e["index"]), e.target) for e in g.es.select(_source=owner, label="own")
                     if g.vs[e.target]["label"] == "parameter")
+    uncertain = None
+    if call is not None and g.vs[call]["language"] == "typescript":
+        uncertain = min((int(e["index"]) for e in g.es.select(
+            _source=call, label="ast", role="spread_tail")), default=None)
     previous = {}
     for index, param in params:
-        arg = arguments.get(index) if isinstance(arguments, dict) else (arguments[index] if index < len(arguments) else None)
+        if isinstance(arguments, dict):
+            arg = arguments.get(index)
+        else:
+            arg = arguments[index] if index < len(arguments) else None
         defaults = _children(g, param, "default")
         sources = () if arg is None else (arg,)
         mode = "missing" if arg is None else "argument"
         if defaults:
-            kind = _argument_kind(g, arg)
+            kind = "unknown" if uncertain is not None and index >= uncertain else _argument_kind(g, arg)
             if kind != "present":
                 value, = defaults
                 name = g.vs[value]["name"]
@@ -97,6 +104,8 @@ def call_bindings(g, call):
     if len(targets) != 1:
         return ()
     args = _children(g, call, "arg")
+    if g.vs[call]["language"] == "typescript":
+        args = {int(e["arg_index"]): e.target for e in g.es.select(_source=call, label="ast", role="arg")}
     params = sorted((int(e["index"]), e.target) for e in g.es.select(_source=targets[0], label="own")
                     if g.vs[e.target]["label"] == "parameter")
     return tuple(parameter_sources(g, param, args, call) for _, param in params)

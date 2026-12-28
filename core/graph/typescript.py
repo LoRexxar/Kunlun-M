@@ -1,0 +1,94 @@
+"""TypeScript 更新动作和顺序语句中的写回来源。"""
+from typing import NamedTuple
+
+
+class Update(NamedTuple):
+    operand: int
+    write: int
+    result: int
+    delta: int
+
+
+def update_parts(graph, action):
+    """返回旧值读取、写点、表达式交付节点和变化方向，不假定操作数类型。"""
+    node = graph.vs[action]
+    if node["raw_type"] != "update_expression":
+        raise ValueError("不是更新表达式")
+    def child(role):
+        edge, = graph.es.select(_source=action, label="ast", role=role)
+        return edge.target
+    return Update(child("operand"), child("write"), child("result"), int(node["delta"]))
+
+
+def link_updates(root, positions, writes, nodes, edges):
+    """按原生语法顺序跟踪直线片段。遇到分支和未知调用停止沿用确定写点。"""
+    def walk(node, state, numbers):
+        kind = node.type
+        field = node.child_by_field_name
+        if kind in ("function_declaration", "arrow_function", "method_definition", "function_expression"):
+            body = field("body")
+            if body:
+                walk(body, {}, {})
+            return
+        if kind in ("if_statement", "switch_statement", "for_statement", "while_statement",
+                    "do_statement", "try_statement", "ternary_expression", "for_in_statement"):
+            state.clear()
+            numbers.clear()
+            return
+        if kind in ("variable_declarator", "assignment_expression", "augmented_assignment_expression"):
+            name = field("name") or field("left")
+            value = field("value") or field("right")
+            number = walk(value, state, numbers) if value else None
+            if name and name.type == "identifier":
+                key = name.text
+                numbers[key] = number
+                for slot in list(state):
+                    if slot[0] == key:
+                        del state[slot]
+            else:
+                state.clear()
+                numbers.clear()
+            return number
+        if kind == "number":
+            return int(node.text) if node.text.isdigit() and len(node.text) < 16 else None
+        if kind == "update_expression":
+            arg = field("argument")
+            if node not in writes:
+                return
+            slot, old = read(arg, state, numbers)
+            write, delta, prefix = writes[node]
+            new = old + delta if old is not None else None
+            if slot:
+                state[slot] = write
+                if len(slot) == 1:
+                    numbers[slot[0]] = new
+            else:
+                state.clear()
+            return new if prefix else old
+        if kind in ("identifier", "member_expression", "subscript_expression"):
+            return read(node, state, numbers)[1]
+        for child in node.named_children:
+            walk(child, state, numbers)
+        if kind in ("call_expression", "new_expression"):
+            state.clear()
+            numbers.clear()
+
+    def read(node, state, numbers):
+        if node.type == "identifier":
+            slot = (node.text,)
+        elif node.type in ("member_expression", "subscript_expression"):
+            obj = node.child_by_field_name("object")
+            walk(obj, state, numbers)
+            prop = node.child_by_field_name("property")
+            key = prop.text if prop else walk(node.child_by_field_name("index"), state, numbers)
+            slot = (obj.text, key) if obj.type == "identifier" and key is not None else None
+        else:
+            return None, None
+        if slot in state and node in positions:
+            target = positions[node]
+            nodes[target]["attrs"]["updated_read"] = True
+            edges.append({"source": state[slot], "target": target, "label": "dfg",
+                          "attrs": {"type": "same"}})
+        return slot, numbers.get(node.text) if node.type == "identifier" else None
+
+    walk(root, {}, {})
