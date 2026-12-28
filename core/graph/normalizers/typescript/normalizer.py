@@ -282,7 +282,7 @@ class Normalizer:
                 "label": NodeLabel.IDENTIFIER.value, "name": "undefined",
                 "lineno": self._lineno(node), "language": self.language,
                 "attrs": {"type": IdentifierType.VARIABLE.value, "raw_type": "identifier",
-                          "undefined_origin": self._undefined_origin(node)},
+                          "undefined_origin": "local" if node in add_node.bindings else "builtin"},
             })
 
         # Literals
@@ -603,11 +603,17 @@ class Normalizer:
                 function = scope = node
                 scopes[node] = {}
                 declare(scope, field("parameter"))
-            elif kind in ("program", "statement_block", "catch_clause"):
+            elif kind in ("program", "statement_block", "catch_clause", "for_statement",
+                          "for_in_statement"):
                 scope = node
                 scopes[node] = {}
                 if kind == "catch_clause":
                     declare(scope, field("parameter"))
+                elif kind == "for_in_statement":
+                    # for-in/of 的声明关键字直接挂在循环上。省略关键字是赋值。
+                    keyword = next((c.type for c in node.children if c.type in ("let", "const", "var")), None)
+                    if keyword:
+                        declare(function if keyword == "var" else scope, field("left"))
             elif kind in ("required_parameter", "optional_parameter"):
                 declare(function, field("pattern"))
             elif kind == "variable_declarator":
@@ -627,39 +633,6 @@ class Normalizer:
                     break
                 parent = parent.parent
         return bindings
-
-    def _function_vars(self, block):
-        """只向当前函数或程序收集 var，跳过嵌套函数和类。"""
-        for child in block.named_children:
-            if child.type == "variable_declaration":
-                yield from (c.child_by_field_name("name") for c in child.named_children)
-            elif child.type not in ("function_declaration", "function_expression", "arrow_function",
-                                     "generator_function_declaration", "generator_function",
-                                     "method_definition", "class_declaration", "class"):
-                yield from self._function_vars(child)
-
-    def _undefined_origin(self, node):
-        scope = node.parent
-        while scope is not None:
-            params = scope.child_by_field_name("parameters")
-            names = [scope.child_by_field_name("parameter")]
-            if params:
-                names.extend(p.child_by_field_name("pattern") for p in params.named_children)
-            if scope.type in ("program", "statement_block"):
-                for child in scope.named_children:
-                    if child.type in ("lexical_declaration", "variable_declaration"):
-                        names.extend(c.child_by_field_name("name") for c in child.named_children)
-                    elif child.type in ("function_declaration", "class_declaration"):
-                        names.append(child.child_by_field_name("name"))
-            if scope.type == "program" or (scope.type == "statement_block" and scope.parent.type in (
-                    "function_declaration", "function_expression", "arrow_function",
-                    "generator_function_declaration", "generator_function", "method_definition")):
-                names.extend(self._function_vars(scope))
-            if any(self._text(binding) == "undefined" for n in names if n
-                   for binding, _ in self._pattern_bindings(n)):
-                return "local"
-            scope = scope.parent
-        return "builtin"
 
     def _parameters(self, node, pos, add_node, add_edge, file_path, kind):
         group = node.child_by_field_name("parameters")
