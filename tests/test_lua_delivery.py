@@ -69,3 +69,24 @@ def test_index(tmp_path):
     member, = g.es.select(label="member")
     assert member["access_type"] == "array_offset"
     assert not incoming(g, member.target)
+
+
+def returned(g):
+    return [e.target for e in g.es if e["label"] == "ast" and e["role"] == "value"
+            and g.vs[e.source]["label"] == "return"]
+
+
+@pytest.mark.parametrize("body,expr,expected", [
+    ("local t={a=1}", "t.a", ["1"]),
+    ("local t={b=1}", "t.a", []),
+    ("local t={a=3,b=6}", 't["a"]', ["3"]),
+    ("local t={['a']=7}", "t.a", ["7"]),
+    ("local book={pages=9} local other={pages=8}", "book.pages", ["9"]),
+    ("local book={pages=9}", "book[k]", []),
+    ("local book={[k]=9}", "book.k", []),
+    ("local pages=5", "external.pages", []),
+])
+def test_field(tmp_path, body, expr, expected):
+    g = build(tmp_path, f"function pick(k) {body} return {expr} end")
+    read, = returned(g)
+    assert [g.vs[i]["name"] for i in incoming(g, read)] == expected
