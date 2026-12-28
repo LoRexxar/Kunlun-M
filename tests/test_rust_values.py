@@ -45,3 +45,33 @@ def test_guard(tmp_path):
     decl, = g.vs.select(raw_type="pattern_binding")
     assert source(g, decl)["name"] == "p"
     assert [source(g, v).index for v in g.vs.select(name="v") if v != decl] == [decl.index]*2
+
+
+@pytest.mark.parametrize("pat,rhs,path,name", [
+    ("(x,y)", "(p,q)", (0,), "p"),
+    ("(_,x)", "(p,q)", (1,), "q"),
+    ("(y,(_,x))", "(p,(q,p))", (1,1), "p"),
+    ("(p,x)", "(q,p)", (1,), "p"),
+    ("(y,x)", "(q,q)", (1,), "q"),
+])
+def test_slots(tmp_path, pat, rhs, path, name):
+    g = graph(tmp_path, f"let {pat}={rhs};x")
+    read = child(g, g.vs.find(label="return"), "value")
+    decl = source(g, read)
+    from core.graph.rust import projection
+    assert projection(g, decl.index) == (path, source(g, decl).index)
+    assert source(g, decl)["name"] == name
+    assert source(g, source(g, decl))["label"] == "parameter"
+    assert not g.vs.select(name="_", label="identifier")
+
+
+def test_old(tmp_path):
+    g = graph(tmp_path, "let x=p;let (x,y)=(q,x);y")
+    y = source(g, child(g, g.vs.find(label="return"), "value"))
+    old = source(g, source(g, y))
+    assert source(g, old)["name"] == "p"
+
+
+def test_no_tail(tmp_path):
+    g = graph(tmp_path, "return q;")
+    assert len(g.vs.select(label="return")) == 1
