@@ -72,3 +72,21 @@ def has_script(code, vue):
 
 def ts_grammar(path):
     return 'tsx' if os.path.splitext(path)[1].lower() == '.tsx' else 'typescript'
+
+
+SOURCE_LIMIT = 512 * 1024
+
+
+def script_skip(path, context):
+    """只用显式排除名、容量和文本密度判定，不按行数排除。"""
+    name = path.replace('\\', '/').lower()
+    if (name.endswith(('.min.js', '.min.ts', '.min.tsx')) or
+            any(part in name for part in ('/node_modules/', '/bower_components/', 'jquery'))):
+        return 'special'
+    source = context.admitted_snapshot(path, SOURCE_LIMIT)
+    if source is None or source.size > SOURCE_LIMIT:
+        return 'oversize'
+    sample = source.source[:10240]
+    if len(sample) > 500 * (sample.count('\n') + 1):
+        return 'compact'
+    return None

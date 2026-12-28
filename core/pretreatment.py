@@ -36,7 +36,7 @@ import subprocess
 from collections.abc import Hashable
 
 from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, _SCRIPT_TYPES,
-                             normalize_language, script_type as tag_type, ts_grammar)
+                             normalize_language, script_type as tag_type, ts_grammar, script_skip)
 
 could_ast_pase_lans = [*_CODE_EXT_MAP, 'chromeext', 'html']
 ext_dict = {**ext_dict, **_CODE_EXT_MAP, 'html': DERIVED['javascript']}
@@ -566,11 +566,12 @@ class Pretreatment(object):
                     self.pre_result[filepath]['ast_nodes'] = []
 
                     try:
-                        code_content = self.parse_context.snapshot(filepath).text
-                        line_count = code_content.count('\n') + 1
-                        if filepath not in self.parse_context.derived and (
-                                len(code_content) / line_count > 500 or line_count < 5):
+                        reason = script_skip(filepath, self.parse_context)
+                        if reason:
+                            self.pre_result[filepath].update(parse_status='skipped', skip_reason=reason)
+                            self.parse_context.record('pre', filepath, 'skipped', reason)
                             continue
+                        code_content = self.parse_context.snapshot(filepath).text
                         if not self.is_unprecom:
                             all_nodes = esprima.parse(code_content, {"loc": True, "tolerant": True})
                         else:
@@ -728,6 +729,11 @@ class Pretreatment(object):
                     self.pre_result[filepath]["ast_nodes"] = []
 
                     try:
+                        reason = script_skip(filepath, self.parse_context)
+                        if reason:
+                            self.pre_result[filepath].update(parse_status='skipped', skip_reason=reason)
+                            self.parse_context.record('pre', filepath, 'skipped', reason)
+                            continue
                         code_content = self.parse_context.snapshot(filepath).text
                         grammar = ts_grammar(filepath)
                         self.pre_result[filepath]['grammar'] = grammar

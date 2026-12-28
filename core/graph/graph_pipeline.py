@@ -39,8 +39,8 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 6,
-    "typescript": 3,
+    "javascript": 7,
+    "typescript": 4,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
     "c": 3,
@@ -105,13 +105,13 @@ def _try_get_normalizer(language: str):
 # 含 CVE-2026-111215 的 exec sink interfaces.inc:3379）、phpMyAdmin libraries 等
 # 都用它；不在扩展集内 = 文件发现层静默丢弃整个库。但 .inc 也被模板系统用作
 # HTML 片段（phplist ui/*/footer.inc），故配套内容甄别（见 _INC_PHP_OPEN_RE）。
-from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language, ts_grammar
+from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language, ts_grammar, script_skip, SOURCE_LIMIT
 
 # Fix 120: .inc 内容甄别——仅 PHP 开标签（<?php / <?= / <?，容忍 BOM 与前导空白）
 # 开头的 .inc 才按 PHP 收录；HTML 模板片段 .inc 跳过（skipped_special）。
 _INC_PHP_OPEN_RE = re.compile(r"^(?:\ufeff|\s)*<\?")
 
-_MAX_GRAPH_FILE_SIZE = 512 * 1024
+_MAX_GRAPH_FILE_SIZE = SOURCE_LIMIT
 
 
 _SNAPSHOT_EXTENSIONS = _CODE_EXT_MAP['php'] | _CODE_EXT_MAP['python']
@@ -655,7 +655,20 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
 
             # 跳过特殊文件（minified / vendor / bundled 等）
             _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
-            if any(pat in abs_filepath for pat in _skip_patterns):
+            if detected_lang in ('javascript', 'typescript'):
+                try:
+                    reason = script_skip(abs_filepath, parse_context)
+                except OSError:
+                    reason = None  # 交给下方统一的原件读取失败处理
+                if reason:
+                    parse_context.record('graph', abs_filepath, 'skipped', reason)
+                    record.update(status='skipped', reason=reason)
+                    if reason == 'oversize':
+                        skipped_large += 1
+                    else:
+                        skipped_special += 1
+                    continue
+            elif any(pat in abs_filepath for pat in _skip_patterns):
                 parse_context.record('graph', abs_filepath, 'skipped', 'special')
                 record.update(status='skipped', reason='special')
                 skipped_special += 1
@@ -694,14 +707,6 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             content_hash = source.checksum if source else ''
 
             if detected_lang:
-                if detected_lang in ('javascript', 'typescript') and source is not None:
-                    sample = source.source[:10240]
-                    lines = sample.count('\n') + 1
-                    if abs_filepath not in parse_context.derived and (len(sample) / lines > 500 or lines < 5):
-                        record.update(status='skipped', reason='compact')
-                        skipped_special += 1
-                        continue
-
                 # Fix 41: PHP 数据文件守卫。TCPDF 等库把字形/CID 映射表存成
                 # PHP 数组形态（fonts/uni2cid_*.php、cid0*.php、
                 # include/tcpdf_font_data.php：$x['k'] = array(32=>1,33=>2,...)
