@@ -2676,3 +2676,27 @@ def test_R58Merge(tmp_path, kind, py, java, want):
 ])
 def test_R58Merge_limits(tmp_path, kind, body, want):
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind,body,want', [
+    ('python','n=0\nn+=1\nif n>0:x=22', [22]),
+    ('python','n=0\nwhile n<1:\n    x=22\n    n+=1', [22]),
+    ('python','n=c\nwhile n:\n    x=22\n    break', [11,22]),
+    ('python','n=0\nwhile c:\n    n+=1\n    x=22', [11,22]),
+    ('local','long n=3L;if(n>0L)X=22;', [22]),
+    ('field','long n=3;if(n>0)X=22;', [22]),
+    ('explicit','int n=0;n++;if(n>0)X=22;', [22]),
+    ('local','int n=3;for(;n>0;){X=22;break;}', [22]),
+    ('local','int n=0;while(n++<1){X=22;}', [22]),
+    ('local','int n=0;for(;n<2;n++){if(n==0)continue;X=22;break;}', [22]),
+    ('local','int n=0;for(;n<1;n++){X=22;}if(n==1)X=33;', [33]),
+    ('local','int n=0;while(c){n++;X=22;}', [11,22]),
+    ('local','int n=2147483647;if(++n<0)X=22;', [22]),
+    ('local','long n=2147483647;if(++n>0)X=22;', [22]),
+    ('local','long n=9223372036854775807L;n++;if(n<0)X=22;', [22]),
+    ('local','int n=0;if(n++<n)X=22;', [22]),
+    ('local','int n=0;if(n==++n)X=22;', [11]),
+    ('local','int n=c?0:2;for(;n>0;){X=22;break;}', [11,22]),
+])
+def test_R58Update(tmp_path, kind, body, want):
+    assert _loop_writes(tmp_path, kind, body) == want
