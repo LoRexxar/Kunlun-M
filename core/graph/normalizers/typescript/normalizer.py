@@ -256,7 +256,8 @@ class Normalizer:
     def _walk_node(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int | None:
         pos = self._dispatch(node, add_node, add_edge, ctx_stack, file_path, depth)
-        if pos is not None and node.type in ("identifier", "member_expression", "subscript_expression"):
+        if pos is not None and node.type in ("identifier", "member_expression", "subscript_expression",
+                                             "augmented_assignment_expression"):
             add_node.positions[node] = pos
         return pos
 
@@ -1449,7 +1450,7 @@ class Normalizer:
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
-            "name": text if len(text) < 80 else "aug_assign",
+            "name": self._text(node.child_by_field_name("operator")) or "aug_assign",
             "lineno": lineno,
             "language": self.language,
             "attrs": {
@@ -1459,10 +1460,13 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+        for field, role in (("left", "operand"), ("right", "rhs")):
+            child = node.child_by_field_name(field)
+            value = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+            if value is not None:
+                self._ast_edge(add_edge, pos, value, role)
+                add_edge({"label": "dfg", "source": value, "target": pos,
+                          "attrs": {"type": "forward_slice"}})
 
         return pos
 

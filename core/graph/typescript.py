@@ -38,13 +38,32 @@ def link_updates(root, positions, writes, nodes, edges):
         if kind in ("variable_declarator", "assignment_expression", "augmented_assignment_expression"):
             name = field("name") or field("left")
             value = field("value") or field("right")
+            compound = kind == "augmented_assignment_expression"
+            # 复合赋值先取旧值，再执行右侧，右侧也可能更新同一个槽。
+            old = walk(name, state, numbers) if compound and name else None
             number = walk(value, state, numbers) if value else None
+            if compound:
+                op = field("operator")
+                if old is None or number is None or not op:
+                    number = None
+                elif op.type == "+=":
+                    number = old + number
+                elif op.type == "-=":
+                    number = old - number
+                elif op.type == "*=":
+                    number = old * number
+                else:
+                    number = None
+                if number is not None and abs(number) >= 2 ** 53:
+                    number = None
             if name and name.type == "identifier":
                 key = name.text
                 numbers[key] = number
                 for slot in list(state):
                     if slot[0] == key:
                         del state[slot]
+                if compound and node in positions:
+                    state[(key,)] = positions[node]
             else:
                 state.clear()
                 numbers.clear()
