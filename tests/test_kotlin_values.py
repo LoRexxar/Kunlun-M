@@ -60,3 +60,15 @@ def test_branch(tmp_path, body):
         else:
             assert children(g, returns[0], "value") == [branch]
         assert arm["name"] == name
+
+
+@pytest.mark.parametrize("subject,labels", [("(a)", "0,2"), ("", "a>0")])
+def test_when(tmp_path, subject, labels):
+    g = build(tmp_path, f"fun pages(a:Int):Int = when{subject} {{\n {labels} -> {{a+1}}\n else -> 8\n}}")
+    branch, = g.vs.select(raw_type="WhenExpression")
+    assert len(children(g, branch, "condition")) == bool(subject)
+    first, last = children(g, branch, "entry")
+    assert [x["name"] for x in children(g, first, "condition")] == (["0", "2"] if subject else [">"])
+    assert not children(g, last, "condition") and last["type"] == "default"
+    assert [children(g, item, "value")[0]["name"] for item in (first, last)] == ["+", "8"]
+    assert children(g, g.vs.find(label="return"), "value") == [branch]
