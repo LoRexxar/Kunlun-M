@@ -122,3 +122,25 @@ def test_single_call(tmp_path):
     target, = sources(g, result(g))
     assert g.vs[target]["name"] == "x"
     assert any(g.vs[i]["name"] == "a" for i in sources(g, target))
+
+
+@pytest.mark.parametrize("body,values", [
+    ("return []int{3,/*页*/7,11}[:2]", ["3", "7", "11"]),
+    ("a:=[]int{7,3,11};return a[1:]", ["7", "3", "11"]),
+    ("return []int{}[:]", []),
+    ("return []int{3,3}[:]", ["3", "3"]),
+])
+def test_literal_container(tmp_path, body, values):
+    from core.graph.go import ordered, slice_parts
+    g = build(tmp_path, "func view()[]int{" + body + "}")
+    obj = slice_parts(g, result(g))["operand"]
+    if g.vs[obj]["label"] == "identifier":
+        dec, = sources(g, obj)
+        obj, = sources(g, dec)
+    assert g.vs[obj]["raw_type"] == "composite_literal"
+    elements = []
+    for item in ordered(g, obj, "item"):
+        edge, = g.es.select(_source=item, label="ast", role="value")
+        elements.append(edge.target)
+    assert len(set(elements)) == len(values)
+    assert [g.vs[i]["name"] for i in elements] == values
