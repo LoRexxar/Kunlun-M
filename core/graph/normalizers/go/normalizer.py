@@ -1351,6 +1351,22 @@ class Normalizer:
                 bindings[target] = ("declare" if slot == target else "write", ())
                 state[slot] = (target,)
 
+        def sequence(children, scopes, state):
+            live = True
+            for child in children:
+                if live:
+                    live = visit(child, scopes, state)
+                    continue
+                # 跳出后只登记不可达的名字，不求值，也不允许同名回退补边。
+                pending = [child]
+                while pending:
+                    skipped = pending.pop()
+                    if skipped.type == "identifier":
+                        bindings.setdefault(skipped, ("unreachable", ()))
+                    elif skipped.type != "func_literal":
+                        pending.extend(skipped.named_children)
+            return live
+
         def visit(node, scopes, state):
             if node is None or node.type in ("func_literal", "function_declaration", "method_declaration"):
                 return True
@@ -1362,9 +1378,11 @@ class Normalizer:
                     previous = bindings.get(node, ("read", ()))[1]
                     bindings[node] = ("read", tuple(dict.fromkeys(previous + state[slot])))
                 return True
+            if kind == "statement_list":
+                return sequence(node.named_children, scopes, state)
             if kind == "block":
                 local = [*scopes, {}]
-                live = all(visit(child, local, state) for child in node.named_children)
+                live = sequence(node.named_children, local, state)
                 for slot in local[-1].values():
                     state.pop(slot, None)
                 return live
@@ -1479,8 +1497,7 @@ class Normalizer:
                         if self._text(name) != "_":
                             scope[self._text(name)] = name
             state = {slot: (slot,) for slot in scope.values()}
-            for child in body.named_children:
-                visit(child, [scope], state)
+            sequence(body.named_children, [scope], state)
         return bindings
 
     def _walk_var_decl(self, node, add_node, add_edge,
