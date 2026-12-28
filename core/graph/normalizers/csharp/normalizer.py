@@ -1978,27 +1978,13 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk condition, true branch, false branch
-        found_question = False
-        found_colon = False
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type == "?":
-                found_question = True
-                continue
-            if child.type == ":":
-                found_colon = True
-                continue
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                         ctx_stack, file_path, 0)
-            if child_pos is not None:
-                if not found_question:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.CONDITION.value)
-                elif not found_colon:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.IFTRUE.value)
-                else:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.IFFALSE.value)
+        for field, role in (("condition", AstRole.CONDITION), ("consequence", AstRole.IFTRUE),
+                            ("alternative", AstRole.IFFALSE)):
+            child = node.child_by_field_name(field)
+            if child is not None:
+                value = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+                if value is not None:
+                    self._ast_edge(add_edge, pos, value, role.value)
 
         return pos
 

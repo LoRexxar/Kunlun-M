@@ -47,7 +47,7 @@ _GRAPH_BUILD_VERSIONS = {
     "cpp": 13,
     "ruby": 3,
     "rust": 2,
-    "csharp": 4,
+    "csharp": 5,
     "kotlin": 5,
     "lua": 15,
 }
