@@ -352,10 +352,9 @@ class Normalizer:
 
         # ---- Identifier ------------------------------------------------
         if ntype == "identifier":
-            if isinstance(ctx_stack, _MethodScope) and len(ctx_stack) == 2:
-                name = self._text(node)
-                if name in ctx_stack.methods and name not in ctx_stack.locals:
-                    return self._walk_call(node, add_node, add_edge, ctx_stack, file_path, depth)
+            value = self._bare_value(node, add_node, add_edge, ctx_stack, file_path, depth)
+            if value is not None:
+                return value
             return self._walk_identifier(node, add_node, file_path)
 
         # ---- Element Reference (hash/array access) ----------------------
@@ -1225,6 +1224,17 @@ class Normalizer:
     # Call expression (function call / method call)
     # ===================================================================
 
+    def _bare_value(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        """裸读和关键字简写使用相同的局部优先规则。"""
+        if not isinstance(ctx_stack, _MethodScope) or len(ctx_stack) != 2:
+            return None
+        name = self._text(node)
+        if name in ctx_stack.locals:
+            return self._walk_identifier(node, add_node, file_path)
+        if name in ctx_stack.methods:
+            return self._walk_call(node, add_node, add_edge, ctx_stack, file_path, depth)
+        return None
+
     def _walk_call(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int | None:
         lineno = self._lineno(node)
@@ -1235,7 +1245,7 @@ class Normalizer:
         #   method_call:    identifier '.' identifier argument_list?
         #                  constant  '.' identifier argument_list?
         #                  receiver   '.' identifier argument_list?
-        method_node = node if node.type == "identifier" else None
+        method_node = node if node.type in ("identifier", "hash_key_symbol") else None
         receiver = self._find_child_by_type(node, "receiver")
         call_op = self._find_child_by_type(node, "call_operator")
 
@@ -1328,13 +1338,12 @@ class Normalizer:
                     key = arg.child_by_field_name("key")
                     value = arg.child_by_field_name("value")
                     keyword = self._text(key) if key and key.type == "hash_key_symbol" else None
-                    if (keyword and value is None and isinstance(ctx_stack, _MethodScope)
-                            and len(ctx_stack) == 2 and keyword in ctx_stack.locals):
-                        # 简写的键同时标记局部读取位置，值端仍是独立读点。
-                        attrs.update(argument_kind="keyword", keyword=keyword)
-                        read = self._walk_identifier(key, add_node, file_path)
-                        self._ast_edge(add_edge, pos, read, AstRole.ARG.value, extra=attrs)
-                        continue
+                    if keyword and value is None:
+                        read = self._bare_value(key, add_node, add_edge, ctx_stack, file_path, arg_idx)
+                        if read is not None:
+                            attrs.update(argument_kind="keyword", keyword=keyword)
+                            self._ast_edge(add_edge, pos, read, AstRole.ARG.value, extra=attrs)
+                            continue
                     if keyword and value is not None:
                         attrs.update(argument_kind="keyword", keyword=keyword)
                     else:
