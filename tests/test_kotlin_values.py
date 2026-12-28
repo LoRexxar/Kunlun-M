@@ -227,3 +227,29 @@ def test_label_short_circuit(tmp_path, labels):
     assert sources(g, other) == [w2]
     merged, = sources(g, result)
     assert update_paths(g, merged.index) == (switch.index, {0: selected.index, 1: w2.index})
+
+
+@pytest.mark.parametrize("init", ["19", "level++", "++level", "8+2"])
+@pytest.mark.parametrize("choice", ["if", "when"])
+def test_shadow_init(tmp_path, init, choice):
+    from core.graph.kotlin import update_paths
+    arm = f"{{ val level={init}\n level }}"
+    expr = (f"if(tag>0) {arm} else 11" if choice == "if"
+            else f"when(tag){{\n 1 -> {arm}\n else -> 11\n}}")
+    g = build(tmp_path, f"fun run(tag:Int):Int {{\n var level=4\n val v={expr}\n return v+level\n}}")
+    branch, = g.vs.select(type="if" if choice == "if" else "switch")
+    body = (children(g, branch, "iftrue")[0] if choice == "if" else
+            children(g, children(g, branch, "entry")[0], "value")[0])
+    inner, = sources(g, body)
+    outer, = [x for x in g.vs.select(type="property", name="level") if x != inner]
+    assign, = [x for x in g.vs.select(type="assign") if children(g, x, "lhs") == [inner]]
+    rhs, = children(g, assign, "rhs")
+    result, = children(g, g.vs.find(label="return"), "value")
+    after, = sources(g, children(g, result, "rhs")[0])
+    if "++" in init:
+        assert sources(g, children(g, rhs, "operand")[0]) == [outer]
+        write, = children(g, rhs, "writeback")
+        assert update_paths(g, after.index) == (branch.index, {0: write.index, 1: outer.index})
+    else:
+        assert after == outer
+    assert sources(g, inner) == [rhs]
