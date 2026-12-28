@@ -75,3 +75,9 @@ def test_old(tmp_path):
 def test_no_tail(tmp_path):
     g = graph(tmp_path, "return q;")
     assert len(g.vs.select(label="return")) == 1
+
+
+def test_selected_value(tmp_path):
+    g = graph(tmp_path, "let r=match p {0=>q,_=>p};r")
+    decl = source(g, child(g, g.vs.find(label="return"), "value"))
+    assert source(g, decl)["raw_type"] == "MatchExpression"
