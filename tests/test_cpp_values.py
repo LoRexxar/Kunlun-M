@@ -149,3 +149,25 @@ def test_shadow_callback(tmp_path):
     c, = g.vs.select(raw_type="CallExpression")
     assert not g.es.select(label="use", _source=c.index)
     assert not incoming(g, c.index)
+
+
+@pytest.mark.parametrize("expr,expected", [
+    ("(choose)()", [("default", "12")]),
+    ("((choose))(31)", [("argument", "31")]),
+    ("([](int x=43){return x;})()", [("default", "43")]),
+    ("[](int x=43){return x;}(47)", [("argument", "47")]),
+    ("[](int a,int b=5){return a+b;}(7)", [("argument", "7"), ("default", "5")]),
+])
+def test_callable_slots(tmp_path, expr, expected):
+    from core.graph.cpp import call_bindings
+    g = build(tmp_path, "int choose(int x=12){return x;} int f(){return " + expr + ";}")
+    c, = g.vs.select(raw_type="CallExpression")
+    assert [(kind, g.vs[val]["name"]) for _, _, kind, val in call_bindings(g, c.index)] == expected
+
+
+def test_lambda_defaults_separate(tmp_path):
+    from core.graph.cpp import call_bindings
+    g = build(tmp_path, "int f(){return [](int n=19){return n;}()+[](int n=23){return n;}();}")
+    slots = [call_bindings(g, c.index)[0] for c in g.vs.select(raw_type="CallExpression")]
+    assert len({s[1] for s in slots}) == 2
+    assert sorted(g.vs[s[3]]["name"] for s in slots) == ["19", "23"]
