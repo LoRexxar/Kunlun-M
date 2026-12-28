@@ -2610,3 +2610,40 @@ def test_R57Block_shadow(tmp_path):
 ])
 def test_R57Entry(tmp_path, kind, init, test, want):
     assert _loop_writes(tmp_path, kind, f'for({init};{test};i++){{X=22;break;}}') == want
+
+
+@pytest.mark.parametrize('jump,want', [('inner',8),('outer',3)])
+def test_R58Local_label(tmp_path, jump, want):
+    src = ('class Book {int pages(){int n=0; outer:{inner:{n=3;if(n>0) break '
+           + jump + ';}n=8;}return n;}}')
+    graph = build(tmp_path, 'java', 'java', src)
+    ret, = graph.vs.select(label_eq='return')
+    read = child(graph, ret, 'value')
+    writes = {}
+    for val in (0,3,8):
+        const, = graph.vs.select(label_eq='const', name_eq=str(val)) if val else [
+            n for n in graph.vs.select(label_eq='const', name_eq='0')
+            if any(graph.vs[e.target]['name']=='n' for e in graph.es.select(_source=n.index, label_eq='dfg'))]
+        edge, = graph.es.select(_source=const.index, label_eq='dfg')
+        writes[val] = edge.target
+        assert [e.source for e in graph.es.select(_target=edge.target, label_eq='dfg')] == [const.index]
+    assert [e.source for e in graph.es.select(_target=read.index, label_eq='dfg')] == [writes[want]]
+
+
+@pytest.mark.parametrize('kind', ['python','local'])
+@pytest.mark.parametrize('py,java,test,want', [
+    ('n=3','int n=3;', 'n>0',22),
+    ('n=0','int n=0;', 'n>0',33),
+    ('n=0\nn=3','int n=0;n=3;', 'n>0',22),
+    ('n=3\nn=0','int n=3;n=0;', 'n>0',33),
+    ('n=3\nm=n\nn=0','int n=3,m=n;n=0;', 'm>0',22),
+    ('n=-3','int n=-3;', 'n<0',22),
+    ('n=3','int n=3;', '0<n',22),
+    ('n=3','int n=3;', 'n==3',22),
+    ('n=3','int n=3;', 'n!=3',33),
+    ('n=3\nm=4','int n=3,m=4;', 'n<m',22),
+])
+def test_R58Local(tmp_path, kind, py, java, test, want):
+    body = (py+'\nif '+test+':x=22\nelse:x=33' if kind=='python'
+            else java+'if('+test+')X=22;else X=33;')
+    assert _loop_writes(tmp_path, kind, body) == [want]
