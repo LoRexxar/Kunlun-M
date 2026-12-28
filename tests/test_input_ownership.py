@@ -170,3 +170,36 @@ def test_R4_module_visible(tmp_path):
     doc, graph = build(tmp_path, 'javascript')
     assert any(r.get('derived') for r in doc['files'].values())
     assert graph['scope_evidence']['selected'] == 1
+﻿
+
+@pytest.mark.parametrize('compression', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, None])
+def test_R5_member_failure(tmp_path, classes, archive, compression):
+    path = tmp_path/'input'/'Books.jar'
+    path.parent.mkdir()
+    if compression is None:
+        path.write_bytes(b'not a zip')
+    else:
+        bad = 'index/Atlas.class'
+        with zipfile.ZipFile(path, 'w', compression=compression) as z:
+            for name in sorted(classes):
+                z.writestr(name, classes[name])
+            info = z.getinfo(bad)
+        data = bytearray(path.read_bytes())
+        start = info.header_offset + 30 + len(bad)
+        data[start + info.compress_size//2] ^= 1
+        path.write_bytes(data)
+    doc, graph = build(path.parent, 'java')
+    row = doc['archives'][str(path)]
+    assert row['status'] == 'failed'
+    if compression is None:
+        assert row['reason'] == 'BadZipFile' and not row['entries'] and not row['outputs']
+        return
+    assert sorted(v['name'] for v in graph.vs if v['label']=='const') == ['43', '61']
+    assert len(row['entries']) == 3 and len(row['outputs']) == 2
+    for entry in row['entries']:
+        if entry['path'] == bad:
+            assert entry['status'] == 'failed' and entry['reason']
+            assert 'source_digest' not in entry and 'output' not in entry
+        else:
+            assert entry['status'] == 'success' and entry['output'] in row['outputs']
+            assert entry['source_digest'] == hashlib.sha256(classes[entry['path']]).hexdigest()
