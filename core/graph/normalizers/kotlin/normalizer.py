@@ -135,6 +135,9 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.writes = {}
+        _add_node.edges = edges
+        _add_node.nodes = nodes
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
@@ -764,6 +767,7 @@ class Normalizer:
         # Push context
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
+        outer_writes, add_node.writes = add_node.writes, {}
         # Parameters
         for idx, pname in enumerate(param_names):
             p_pos = add_node({
@@ -798,6 +802,7 @@ class Normalizer:
                                     file_path, 0)
                     break
 
+        add_node.writes = outer_writes
         ctx_stack.pop()
         return pos
 
@@ -848,6 +853,7 @@ class Normalizer:
 
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
+        outer_writes, add_node.writes = add_node.writes, {}
         # Parameters
         for idx, pname in enumerate(param_names):
             p_pos = add_node({
@@ -872,6 +878,7 @@ class Normalizer:
         if block:
             self._walk_block(block, add_node, add_edge, ctx_stack, file_path, 0)
 
+        add_node.writes = outer_writes
         ctx_stack.pop()
         return pos
 
@@ -900,10 +907,12 @@ class Normalizer:
         for child in node.children:
             if self._is_skip(child):
                 continue
-            ctx_stack.append((pos, NodeLabel.FUNCTION.value))
+            outer_writes, add_node.writes = add_node.writes, {}
+        ctx_stack.append((pos, NodeLabel.FUNCTION.value))
             self._walk_node(child, add_node, add_edge, ctx_stack,
                             file_path, 0)
-            ctx_stack.pop()
+            add_node.writes = outer_writes
+        ctx_stack.pop()
             break  # Only walk first non-skip child as body
 
         return pos
@@ -1454,6 +1463,24 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
         if operand is not None:
             self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
+            if op in ("++", "--"):
+                token = next(c for c in node.children if c.type == op)
+                arg = node.child_by_field_name("argument") or node.named_children[0]
+                prefix = token.start_byte < arg.start_byte
+                write = add_node({
+                    "label": NodeLabel.OPERATOR.value, "name": op,
+                    "lineno": self._lineno(node), "language": self.language,
+                    "attrs": {"type": "update_write", "operator": op},
+                })
+                result = write if prefix else operand
+                self._ast_edge(add_edge, pos, write, "writeback")
+                self._ast_edge(add_edge, pos, result, "result")
+                for src, dst in ((operand, write), (result, pos)):
+                    add_edge({"label": "dfg", "source": src, "target": dst,
+                              "attrs": {"type": "forward_slice"}})
+                add_node.nodes[pos]["attrs"]["delivery"] = "new" if prefix else "old"
+                if arg.type == "identifier":
+                    add_node.writes[self._text(arg)] = write
         return pos
 
     # ===================================================================
@@ -1490,8 +1517,11 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         if left_node is not None:
-            lhs_pos = self._walk_node(left_node, add_node, add_edge,
-                                       ctx_stack, file_path, 0)
+            if left_node.type == "identifier":
+                lhs_pos = self._emit_identifier(add_node, self._text(left_node),
+                                                self._lineno(left_node), IdentifierType.VARIABLE)
+            else:
+                lhs_pos = self._walk_node(left_node, add_node, add_edge, ctx_stack, file_path, 0)
             if lhs_pos is not None:
                 self._ast_edge(add_edge, pos, lhs_pos, AstRole.LHS.value)
 
@@ -1501,6 +1531,8 @@ class Normalizer:
             if rhs_pos is not None:
                 self._ast_edge(add_edge, pos, rhs_pos, AstRole.RHS.value)
 
+        if left_node is not None and left_node.type == "identifier":
+            add_node.writes.pop(self._text(left_node), None)
         return pos
 
     # ===================================================================
@@ -1646,6 +1678,7 @@ class Normalizer:
                 found_init = True
             break
 
+        add_node.writes.pop(name, None)
         return pos
 
     # ===================================================================
@@ -1708,8 +1741,12 @@ class Normalizer:
     def _walk_identifier(self, node, add_node, file_path) -> int:
         name = self._text(node)
         lineno = self._lineno(node)
-        return self._emit_identifier(add_node, name, lineno,
-                                       IdentifierType.VARIABLE)
+        pos = self._emit_identifier(add_node, name, lineno, IdentifierType.VARIABLE)
+        if name in add_node.writes and node.parent.type != "navigation_expression":
+            add_node.nodes[pos]["attrs"]["updated_read"] = True
+            add_node.edges.append({"label": "dfg", "source": add_node.writes[name],
+                                   "target": pos, "attrs": {"type": "same"}})
+        return pos
 
     # ===================================================================
     # Emit helpers

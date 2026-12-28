@@ -508,6 +508,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 continue
 
             vid = v.index
+            if self._language == "kotlin" and _vattr(v, "delivery", ""):
+                # 前后缀由归一化器按实际交付值建边，写回不一定是表达式值。
+                continue
             if self._language == "lua" and self._vraw_type[vid] == "bracket_index_expression":
                 continue
             if vid in self._java_fields:
@@ -6042,7 +6045,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if (self._language == "go" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "go_binding", "")):
             return
-        if (self._language == "typescript" and dfg_type == DfgType.SAME.value
+        if (self._language in ("typescript", "kotlin") and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "updated_read", "") in (True, "True")):
             return
         # 内建读取不能接收已退出作用域的同名定义，仍保留它作为实参的求值边。
