@@ -264,3 +264,22 @@ def test_only_own_returns(tmp_path, body, values):
     g = build(tmp_path, "int f(int flag){" + body + "} int run(){return f(1);}")
     c, = g.vs.select(raw_type="CallExpression", name="f")
     assert sorted(g.vs[i]["name"] for i in incoming(g, c.index)) == sorted(["1", *values])
+
+
+@pytest.mark.parametrize("statement,local,mode", [
+    ("int ((( /*页*/ pages )))=52;return pages;", "pages", []),
+    ("int ((copy))=pages;return copy;", "copy", ["value"]),
+    ("return int(((pages)));", None, ["value"]),
+])
+def test_grouped_name(tmp_path, statement, local, mode):
+    from core.graph.cpp import captures
+    g = build(tmp_path, "int f(){int pages=4;return [=](){" + statement + "}();}")
+    closure, = g.vs.select(raw_type="LambdaExpression")
+    assert [m for m, _ in captures(g, closure.index)] == mode
+    assert len(g.vs.select(raw_type="CallExpression")) == (1 if local else 2)
+    if local:
+        read, = g.vs.select(name=local, cpp_binding="read")
+        decl, = incoming(g, read.index)
+        assert g.vs[decl]["cpp_binding"] == "declaration"
+        source, = incoming(g, decl)
+        assert g.vs[source]["name"] == ("pages" if mode else "52")
