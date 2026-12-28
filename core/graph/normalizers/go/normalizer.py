@@ -362,8 +362,23 @@ class Normalizer:
 
         # ---- Slice expression (a[i:j]) --------------------------------
         if ntype == "slice_expression":
-            return self._walk_children(node, add_node, add_edge, ctx_stack,
-                                        file_path, depth)
+            pos = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "slice",
+                "lineno": self._lineno(node), "language": self.language,
+                "attrs": {"type": "slice", "raw_type": ntype},
+            })
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            for idx, (field, role) in enumerate((("operand", "operand"), ("start", "low"),
+                                                 ("end", "high"), ("capacity", "max"))):
+                expr = node.child_by_field_name(field)
+                if expr is None:
+                    continue
+                part = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, idx)
+                if part is not None:
+                    self._ast_edge(add_edge, pos, part, role)
+                    add_edge({"label": "dfg", "source": part, "target": pos,
+                              "attrs": {"type": "forward_slice"}})
+            return pos
 
         # ---- Composite literal (MyStruct{...}) -----------------------
         if ntype == "composite_literal":
