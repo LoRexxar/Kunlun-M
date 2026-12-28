@@ -2541,3 +2541,15 @@ def test_R56Else(tmp_path, body, want):
 ])
 def test_R56Cleanup(tmp_path, body, want):
     assert _loop_writes(tmp_path, 'python', body) == want
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('body,want', [
+    ('for(;c;X=44){X=22;break;}', [11,22]),
+    ('for(;c;X=44,c=false){X=22;continue;}', [11,44]),
+    ('for(;;){X=22;break;}', [22]),
+    ('for(;(X=33)<0;){X=22;}', [33]),
+    ('for(int i:new int[]{}){X=22;}', [11]),
+])
+def test_R56For(tmp_path, kind, body, want):
+    assert _loop_writes(tmp_path, kind, body) == want
