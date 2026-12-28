@@ -2734,3 +2734,16 @@ def test_R59Static_parameter(tmp_path):
     write, = graph.es.select(_target=read.index, label_eq='dfg')
     value, = graph.es.select(_target=write.source, label_eq='dfg')
     assert graph.vs[value.source]['name'] == '22'
+
+
+@pytest.mark.parametrize('kind', ['local', 'field', 'explicit'])
+@pytest.mark.parametrize('expr,test', [
+    ('-(long)n', 'm>0'), ('(long)-n', 'm<0'), ('(int)4294967301L', 'm==5'),
+    ('(int)-4294967301L', 'm==-5'), ('(int)2147483649L', 'm==-2147483647'),
+    ('-(long)n++', 'm>0 && n==-2147483647'),
+    ('-(true?n:(long)n++)', 'm>0 && n==-2147483648'),
+    ('-(c?(long)n:l)', 'm>0'),
+])
+def test_R60Cast(tmp_path, kind, expr, test):
+    body = f'int n=-2147483648;long l=n;long m={expr};if({test})X=22;else X=33;'
+    assert _loop_writes(tmp_path, kind, body) == [22]
