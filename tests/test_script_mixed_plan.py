@@ -37,7 +37,7 @@ class MixedPlanTests(TestCase):
                     patch.object(scanner, 'RUNNING_PATH', str(base)):
                 scanner.Running(str(pk)).status({'status': 'running'})
                 try:
-                    cli.start(str(root), 'csv', str(base / '结果.csv'), None, a_sid=str(pk),
+                    cli.start(str(root), 'csv', str(base / f'结果{pk}.csv'), None, a_sid=str(pk),
                               language=mode, auto_yes=True, skip_display=True)
                 except RuntimeError:
                     if not missing:
