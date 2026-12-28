@@ -142,6 +142,7 @@ class Normalizer:
         _add_node.functions = {}
         _add_node.block_functions = {}
         _add_node.grouped_names = {}
+        _add_node.capture_sources = {}
         _add_node.local_closures = {}
         _add_node.lambda_slots = {}
         _add_node.namespace = ()
@@ -1919,22 +1920,27 @@ class Normalizer:
                 explicit[part.text] = "reference" if reference else "value"
                 reference = False
 
-        linked = set()
+        linked = add_node.capture_sources[node] = {}
 
-        def capture(name, origin):
+        def capture(name, origin, owner):
+            if owner == node or (body.start_byte <= owner.start_byte and owner.end_byte <= body.end_byte):
+                return True
             mode = explicit.get(name, default)
             if mode and origin not in linked:
                 self._ast_edge(add_edge, pos, origin, "capture", {"mode": mode})
-                linked.add(origin)
+                linked[origin] = (name, owner)
             return mode
 
         for name in explicit:
-            origin, _ = self._visible_value(node, name, add_node)
+            origin, owner = self._visible_value(node, name, add_node)
             if origin is not None:
-                capture(name, origin)
+                capture(name, origin, owner)
 
         def visit(part):
             if part.type == "lambda_expression":
+                # 内层已完成绑定，只传递它实际捕获的声明，不重访内层读点。
+                for origin, (name, owner) in add_node.capture_sources.get(part, {}).items():
+                    capture(name, origin, owner)
                 return
             if part.type == "identifier" and part in add_node.identifiers:
                 target = add_node.identifiers[part]
@@ -1944,8 +1950,7 @@ class Normalizer:
                     return
                 origin, owner = self._visible_value(part, part.text, add_node)
                 if origin is not None and origin != target:
-                    local = owner == node or (body.start_byte <= owner.start_byte and owner.end_byte <= body.end_byte)
-                    if (local or capture(part.text, origin)) and binding != "callable":
+                    if capture(part.text, origin, owner) and binding != "callable":
                         add_node.nodes[target]["attrs"]["cpp_binding"] = "read"
                         add_edge({"label": "dfg", "source": origin, "target": target, "attrs": {"type": "same"}})
             for child in part.named_children:
