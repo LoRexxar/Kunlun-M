@@ -24,3 +24,21 @@ def test_type_parameter(tmp_path, signature, local):
         default, = g.es.select(_source=call.index, label="ast", role="default_argument")
         assert default["condition"] == binding.mode == ("possible" if shadow else "default")
         assert [g.vs[i]["name"] for i in binding.sources] == (["undefined", "7"] if shadow else ["7"])
+
+
+@pytest.mark.parametrize("prefix", ["", "a=3;"])
+@pytest.mark.parametrize("gap", [
+    "tick();", "{let a=17;}tick();", "{const a=17;tick();}", "tick();{let a=17;}",
+])
+def test_after_call(tmp_path, prefix, gap):
+    g = build(tmp_path, "function tick(){} function pick(a:number){"
+              + prefix + gap + "return a} pick(9)")
+    source = (g.es.select(label="ast", role="lhs")[0].target if prefix
+              else g.vs.select(label="parameter", name="a")[0].index)
+    result = g.vs.select(name="a")[-1].index
+    assert origins(g, result) == [source]
+
+
+def test_local_after_call(tmp_path):
+    g = build(tmp_path, "function tick(){} function f(){let a=8;{const a=2;}tick();return a}")
+    assert origins(g, g.vs.select(name="a")[-1].index) == [g.vs.select(name="a")[0].index]
