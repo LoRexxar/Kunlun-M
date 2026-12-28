@@ -51,3 +51,25 @@ def test_previous(tmp_path):
     for name in ("a", "b", "c"):
         read = g.vs.find(label="identifier", name=name)
         assert incoming(g, read.index) == [g.vs.find(label="parameter", name=name).index]
+
+
+@pytest.mark.parametrize("args,expected", [("fee: 5", ["5", "9"]), ("tax: 2,fee: 7", ["7", "2"])])
+def test_keywords(tmp_path, args, expected):
+    g = build(tmp_path, f"def bill(fee:,tax: 9)\n fee+tax\nend\ndef run()\n bill({args})\nend")
+    assert len(g.vs.select(label="parameter")) == 2
+    from core.graph.ruby import call_bindings
+    slots = call_bindings(g, calls(g)[0])
+    assert [g.vs[s.value]["name"] for s in slots] == expected
+    assert all(incoming(g, s.parameter) == [s.value] for s in slots)
+
+
+@pytest.mark.parametrize("param,pack,kind", [("n=7", "*", "splat_argument"),
+                                              ("n: 7", "**", "hash_splat_argument")])
+def test_pack(tmp_path, param, pack, kind):
+    g = build(tmp_path, f"def bill({param})\n n\nend\ndef run(xs)\n bill({pack}xs)\nend")
+    arg, = g.es.select(label="ast", role="arg")
+    assert arg["argument_kind"] == kind
+    from core.graph.ruby import call_bindings
+    slot, = call_bindings(g, calls(g)[0])
+    assert slot.mode == "unknown" and slot.value is None
+    assert not incoming(g, slot.parameter)
