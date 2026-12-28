@@ -59,6 +59,95 @@ _LITERAL_TYPES = frozenset({
 # Normalizer
 # ---------------------------------------------------------------------------
 
+class _Context(list):
+    """每次归一化独有的原生名字到图节点的对照。"""
+
+    def __init__(self, file_pos):
+        super().__init__([(file_pos, NodeLabel.FILE.value)])
+        self.positions = {}
+
+
+def _bind_names(root, positions, add_edge):
+    """名字指向声明槽，槽内保存当前定义。函数的外层写入仅在直接调用后生效。"""
+    effects = {}
+
+    def visit(node, names, definitions):
+        kind = node.type
+        children = node.named_children
+        if kind == "identifier":
+            read = positions.get(node)
+            if read is not None:
+                for src in definitions.get(names.get(node.text, node.text), ()):
+                    if src != read:
+                        add_edge({"label": "dfg", "source": src, "target": read,
+                                  "attrs": {"type": "same"}})
+            return
+        if kind in ("variable_declaration", "assignment_statement"):
+            local = kind == "variable_declaration"
+            assignment = next((c for c in children if c.type == "assignment_statement"), node)
+            targets = []
+            for group in assignment.named_children:
+                if group.type == "variable_list":
+                    for target in group.named_children:
+                        if target.type == "identifier":
+                            targets.append(target)
+                        else:
+                            visit(target, names, definitions)
+                else:
+                    visit(group, names, definitions)
+            # 所有右值先看旧环境，随后才同时安装新声明。
+            for target in targets:
+                if target in positions:
+                    if local:
+                        names[target.text] = positions[target]
+                    definitions[names.get(target.text, target.text)] = {positions[target]}
+            return
+        if kind in ("function_declaration", "function_definition"):
+            name = node.child_by_field_name("name")
+            fn = positions.get(node)
+            if name is not None and name.type == "identifier" and fn is not None:
+                if node.children[0].type == "local":
+                    names[name.text] = fn
+                definitions[names.get(name.text, name.text)] = {fn}
+            inner, state = names.copy(), definitions.copy()
+            params = node.child_by_field_name("parameters")
+            for param in params.named_children if params else ():
+                if param in positions:
+                    slot = inner[param.text] = positions[param]
+                    state[slot] = {slot}
+            block = node.child_by_field_name("body")
+            if block:
+                visit(block, inner, state)
+            if fn is not None:
+                effects[fn] = {k: v for k, v in state.items()
+                               if (isinstance(k, bytes) or k in definitions) and definitions.get(k) != v}
+            return
+        if kind == "function_call":
+            callee = node.child_by_field_name("name")
+            targets = ()
+            if callee and callee.type == "identifier":
+                targets = definitions.get(names.get(callee.text, callee.text), ())
+            for child in children:
+                visit(child, names, definitions)
+            if len(targets) == 1:
+                definitions.update(effects.get(next(iter(targets)), {}))
+            return
+        if kind == "block":
+            names = names.copy()
+        if kind in ("if_statement", "while_statement", "for_statement", "repeat_statement"):
+            # 条件或循环内的写入不一定执行，保留各入口。
+            for child in children:
+                state = definitions.copy()
+                visit(child, names.copy(), state)
+                for slot, sources in state.items():
+                    definitions[slot] = definitions.get(slot, set()) | sources
+            return
+        for child in children:
+            visit(child, names, definitions)
+
+    visit(root, {}, {})
+
+
 class Normalizer:
     """Converts tree-sitter Lua AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -117,7 +206,7 @@ class Normalizer:
             edges.append(ed)
 
         file_pos = _add_node(file_node)
-        ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
+        ctx_stack = _Context(file_pos)
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         if root is not None:
@@ -126,6 +215,8 @@ class Normalizer:
                     continue
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
+
+            _bind_names(root, ctx_stack.positions, _add_edge)
 
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
@@ -218,8 +309,9 @@ class Normalizer:
 
         # ---- Function declaration (named) ------------------------------
         if ntype == "function_declaration":
-            return self._walk_function(node, add_node, add_edge, ctx_stack,
-                                       file_path, depth)
+            fn = self._walk_function(node, add_node, add_edge, ctx_stack, file_path, depth)
+            ctx_stack.positions[node] = fn
+            return fn
 
         # ---- Function definition (anonymous) --------------------------
         if ntype == "function_definition":
@@ -322,7 +414,9 @@ class Normalizer:
 
         # ---- Identifier ------------------------------------------------
         if ntype == "identifier":
-            return self._walk_identifier(node, add_node, file_path)
+            pos = self._walk_identifier(node, add_node, file_path)
+            ctx_stack.positions[node] = pos
+            return pos
 
         # ---- name (table field) ----------------------------------------
         if ntype == "name":
@@ -526,6 +620,7 @@ class Normalizer:
                     "file_path": file_path,
                 },
             })
+            ctx_stack.positions[param] = p_pos
             add_edge({
                 "label": EdgeLabel.OWN.value,
                 "source": pos,
@@ -590,6 +685,7 @@ class Normalizer:
                     "file_path": file_path,
                 },
             })
+            ctx_stack.positions[param] = p_pos
             add_edge({
                 "label": EdgeLabel.OWN.value,
                 "source": pos,
@@ -947,14 +1043,12 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk return value expressions
-        for child in node.children:
-            if child.type == "return":
-                continue
-            ret_pos = self._walk_node(child, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-            if ret_pos is not None:
-                self._ast_edge(add_edge, pos, ret_pos, AstRole.VALUE.value)
+        for group in node.named_children:
+            values = group.named_children if group.type == "expression_list" else [group]
+            for index, value in enumerate(values):
+                child = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
+                if child is not None:
+                    self._ast_edge(add_edge, pos, child, AstRole.VALUE.value, {"index": index})
 
         return pos
 
@@ -1156,19 +1250,7 @@ class Normalizer:
                          ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # assignment: left = right
-        left_node = None
-        right_node = None
-        found_op = False
-        for child in node.children:
-            if child.type == "=":
-                found_op = True
-                continue
-            if not found_op and left_node is None:
-                left_node = child
-            elif found_op and right_node is None:
-                right_node = child
-
+        local = node.type == "variable_declaration" or node.parent.type == "variable_declaration"
         text = self._text(node)
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
@@ -1177,22 +1259,16 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": OperatorType.ASSIGN.value,
-                "raw_type": "assignment",
+                "raw_type": "local_declaration" if local else "assignment",
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        if left_node is not None:
-            lhs_pos = self._walk_node(left_node, add_node, add_edge,
-                                       ctx_stack, file_path, 0)
-            if lhs_pos is not None:
-                self._ast_edge(add_edge, pos, lhs_pos, AstRole.LHS.value)
-
-        if right_node is not None:
-            rhs_pos = self._walk_node(right_node, add_node, add_edge,
-                                       ctx_stack, file_path, 0)
-            if rhs_pos is not None:
-                self._ast_edge(add_edge, pos, rhs_pos, AstRole.RHS.value)
+        for group in node.named_children:
+            role = "lhs" if group.type == "variable_list" else "rhs"
+            for index, expr in enumerate(group.named_children):
+                child = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
+                if child is not None:
+                    self._ast_edge(add_edge, pos, child, role, {"index": index})
 
         return pos
 
@@ -1208,6 +1284,8 @@ class Normalizer:
         # 1. local_declaration: [local, identifier, =, expr, ...]
         # 2. variable_declaration (tree-sitter-lua): [local, assignment_statement > [variable_list > identifier, =, expression_list > expr]]
         asmt = self._find_child_by_type(node, "assignment_statement")
+        if not asmt and self._find_child_by_type(node, "variable_list"):
+            return self._walk_assignment(node, add_node, add_edge, ctx_stack, file_path, depth)
         if asmt:
             # Format 2: delegate to _walk_assignment which already creates operator + LHS/RHS
             return self._walk_assignment(asmt, add_node, add_edge, ctx_stack,

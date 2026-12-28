@@ -363,15 +363,17 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # scope flows, so the "has dfg-in" guard there sees re-assigns
             # ($d = array_map(hsc,$d)) and skips param→use links that would
             # bypass the sanitizer.
-            self._analyze_parameter_scope_flows()
+            if language != "lua":
+                self._analyze_parameter_scope_flows()
             # NOTE: builtin_and_summary (step 5) must run BEFORE same_variables
             # (step 4) so that param_flow DFG edges (e.g. snprintf output params)
             # are already accumulated in _dfg_edges when same_variables checks
             # for DFG incoming edges on output param identifiers.
             self._analyze_builtin_and_summary(language)
-            self._analyze_same_variables()
             if language == "lua":
                 self._lua_fields()
+            else:
+                self._analyze_same_variables()
             # Fix 116b (CVE-2026-126481): PHP `global $x;` write-through capture
             self._analyze_php_global_capture()
             # Fix 21c: foreach array -> keyvar/valvar element flows
@@ -984,6 +986,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
         就是 lhs（declarator identifier），value 是实际数据来源。
         """
         for vid, lhs_nodes, rhs_nodes in self._assignment_inputs():
+            if self._language == "lua":
+                pairs = {"lhs": {}, "rhs": {}}
+                for eid in self.graph.incident(vid, mode="out"):
+                    if self._erole[eid] in pairs:
+                        pairs[self._erole[eid]][self._eindex_attr[eid]] = self.graph.es[eid].target
+                for index, lhs in pairs["lhs"].items():
+                    if index in pairs["rhs"]:
+                        self._add_dfg_edge(pairs["rhs"][index], lhs, DfgType.FORWARD_SLICE.value)
+                continue
             # 变体：穿透 type_cast / subscript_expression
             # type_cast: TS as-expression, C cast 等 — identity
             # subscript: arr[key] — 取 object operand 作为真正的 rhs
@@ -4763,6 +4774,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
     def _lua_fields(self):
         """沿接收者的唯一定义查找表构造器，只传播同键值。"""
         sources = defaultdict(set)
+        for edge in self.graph.es.select(label="dfg"):
+            sources[edge.target].add(edge.source)
         for src, dst, kind in self._dfg_edges:
             sources[dst].add(src)
         for (read, role), receivers in self._ast_role_from.items():
@@ -5986,8 +5999,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
     def _add_dfg_edge(self, src: int, tgt: int, dfg_type: str) -> None:
         """累积一条 dfg 边（set 自动去重）。"""
         if src == tgt:
-            return
-        if self._language == "lua" and self._vtype[tgt] == "field" and dfg_type == DfgType.SAME.value:
             return
         if (self._language == "java" and dfg_type == DfgType.SAME.value
                 and self._vname[src] == self._vname[tgt] and not self._same_java_slot(src, tgt)):
