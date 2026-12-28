@@ -581,6 +581,16 @@ class Normalizer:
     # Function
     # ===================================================================
 
+    def _function_vars(self, block):
+        """只向当前函数或程序收集 var，跳过嵌套函数和类。"""
+        for child in block.named_children:
+            if child.type == "variable_declaration":
+                yield from (c.child_by_field_name("name") for c in child.named_children)
+            elif child.type not in ("function_declaration", "function_expression", "arrow_function",
+                                     "generator_function_declaration", "generator_function",
+                                     "method_definition", "class_declaration", "class"):
+                yield from self._function_vars(child)
+
     def _undefined_origin(self, node):
         scope = node.parent
         while scope is not None:
@@ -594,7 +604,12 @@ class Normalizer:
                         names.extend(c.child_by_field_name("name") for c in child.named_children)
                     elif child.type in ("function_declaration", "class_declaration"):
                         names.append(child.child_by_field_name("name"))
-            if any(n and self._text(n) == "undefined" for n in names):
+            if scope.type == "program" or (scope.type == "statement_block" and scope.parent.type in (
+                    "function_declaration", "function_expression", "arrow_function",
+                    "generator_function_declaration", "generator_function", "method_definition")):
+                names.extend(self._function_vars(scope))
+            if any(self._text(binding) == "undefined" for n in names if n
+                   for binding, _ in self._pattern_bindings(n)):
                 return "local"
             scope = scope.parent
         return "builtin"
@@ -1364,17 +1379,17 @@ class Normalizer:
         t = node.type
         if t == "shorthand_property_identifier_pattern":
             yield node, None
-        elif t == "identifier":
+        elif t in ("identifier", "undefined"):
             yield node, None
         elif t == "pair_pattern":
-            kids = [c for c in node.children if c.type not in _SKIP_TYPES]
-            for c in kids[1:]:
-                yield from self._pattern_bindings(c)
-        elif t == "assignment_pattern":
-            kids = [c for c in node.children if c.type not in _SKIP_TYPES]
-            if len(kids) >= 2:
-                for b, _d in self._pattern_bindings(kids[0]):
-                    yield b, kids[1]
+            value = node.child_by_field_name("value")
+            if value:
+                yield from self._pattern_bindings(value)
+        elif t in ("assignment_pattern", "object_assignment_pattern"):
+            left = node.child_by_field_name("left")
+            if left:
+                for binding, _ in self._pattern_bindings(left):
+                    yield binding, node.child_by_field_name("right")
         elif t in ("object_pattern", "array_pattern", "rest_pattern"):
             for c in node.children:
                 if c.type in _SKIP_TYPES:
