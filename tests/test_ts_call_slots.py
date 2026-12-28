@@ -28,3 +28,36 @@ def test_optional_parameter(tmp_path, name, arrow):
     param, = g.vs.select(label="parameter")
     result, = g.es.select(label="ast", role="value")
     assert origins(g, result.target) == [param.index]
+
+
+@pytest.mark.parametrize("body,source", [
+    ("a--; tick();", "update_write"),
+    ("a-=2; tick();", "augmented_assignment_expression"),
+    ("a++; a--; tick();", "update_write"),
+    ("a++; a=4; tick();", "identifier"),
+    ("tick(a++);", "update_write"),
+    ("a+=3; {let a=17;} tick();", "augmented_assignment_expression"),
+    ("a++; {let a=17; a--;} tick();", "outer"),
+    ("{let a=17; tick();}", "parameter"),
+    ("tick(); a++;", "update_write"),
+])
+def test_last_scalar(tmp_path, body, source):
+    g = build(tmp_path, "function tick(){} function wrap(a:number){" + body + "return a}")
+    result, = g.es.select(label="ast", role="value")
+    if source == "outer":
+        expected = update_parts(g, g.vs.select(type="update")[0].index).write
+    elif source == "identifier":
+        expected = g.es.select(label="ast", role="lhs")[0].target
+    else:
+        expected = g.vs.select(raw_type=source)[-1].index
+    assert origins(g, result.target) == [expected]
+
+
+@pytest.mark.parametrize("body,read", [
+    ("a.x++; tick(a);", "a.x"),
+    ("a++; function change(){a=0} change();", "a"),
+])
+def test_invalidation(tmp_path, body, read):
+    g = build(tmp_path, "function wrap(a:any){" + body + "return " + read + "}")
+    result, = g.es.select(label="ast", role="value")
+    assert update_parts(g, g.vs.select(type="update")[0].index).write not in origins(g, result.target)
