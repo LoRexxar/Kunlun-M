@@ -32,7 +32,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import declarator_name, object_macros, type_tokens, undef_name
+from core.graph.c import declarator_name, type_tokens, undef_name, visible_bindings
 
 __all__ = ["Normalizer"]
 
@@ -130,7 +130,7 @@ class Normalizer:
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
-        _add_node.macros = object_macros(root)
+        _add_node.macros, _add_node.type_refs = visible_bindings(root)
         _add_node.definitions = {}
         if root is not None:
             for idx, child in enumerate(root.children):
@@ -513,7 +513,7 @@ class Normalizer:
                           "underlying_type": " ".join([*base, *type_tokens(part, ident)])},
             })
             self._own_edge(add_edge, ctx_stack, pos, depth + index)
-            add_node.aliases[node.parent, name] = pos
+            add_node.aliases[ident] = pos
             declarations.append(pos)
         if not declarations:
             return None
@@ -1674,14 +1674,10 @@ class Normalizer:
 
         base = descriptor.child_by_field_name("type") if descriptor else None
         if base is not None and base.type == "type_identifier":
-            scope = node.parent
-            while scope is not None:
-                decl = add_node.aliases.get((scope, self._text(base)))
-                if decl is not None:
-                    add_edge({"label": "use", "source": pos, "target": decl,
-                              "attrs": {"role": "typedef"}})
-                    break
-                scope = scope.parent
+            decl = add_node.aliases.get(add_node.type_refs.get(base))
+            if decl is not None:
+                add_edge({"label": "use", "source": pos, "target": decl,
+                          "attrs": {"role": "typedef"}})
 
         value = node.child_by_field_name("value")
         if value is not None:

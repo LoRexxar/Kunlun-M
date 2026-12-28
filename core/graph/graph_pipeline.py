@@ -43,7 +43,7 @@ _GRAPH_BUILD_VERSIONS = {
     "typescript": 24,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 15,
-    "c": 6,
+    "c": 7,
     "cpp": 3,
     "ruby": 3,
     "rust": 2,

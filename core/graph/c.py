@@ -37,10 +37,25 @@ def undef_name(node):
     return None
 
 
-def object_macros(root):
+def visible_bindings(root):
     """按翻译单元推进对象宏。None 表示一条路径上没有可用对象定义。"""
     uses = {}
-    absent = (None,)
+    aliases = {}
+    # 每个名字保留可达的（对象宏，词法声明栈）组合，避免合流后拼出不存在的路径。
+    absent = ((None, ()),)
+    scopes = [root]
+
+    def define(env, name, macro):
+        env[name] = tuple(dict.fromkeys((macro, stack) for _, stack in env.get(name, absent)))
+
+    def declare(env, ident):
+        def push(stack):
+            if stack and stack[-1][0] == scopes[-1]:
+                stack = stack[:-1]
+            return stack + ((scopes[-1], ident),)
+        env[ident.text] = tuple(dict.fromkeys((macro, push(stack))
+                                              for macro, stack in env.get(ident.text, absent)))
+
 
     def visit(node, env):
         field = node.child_by_field_name
@@ -48,11 +63,11 @@ def object_macros(root):
         if kind in ("preproc_def", "preproc_function_def"):
             name = field("name")
             if name is not None:
-                env[name.text] = (node,) if kind == "preproc_def" else absent
+                define(env, name.text, node if kind == "preproc_def" else None)
         elif kind == "preproc_call":
             name = undef_name(node)
             if name:
-                env[name] = absent
+                define(env, name, None)
         elif kind in ("preproc_if", "preproc_ifdef", "preproc_elif", "preproc_elifdef"):
             condition = field("condition") or field("name")
             alt = field("alternative")
@@ -69,16 +84,39 @@ def object_macros(root):
             else:
                 for key in active.keys() | other.keys():
                     env[key] = tuple(dict.fromkeys(active.get(key, absent) + other.get(key, absent)))
+        elif kind in ("compound_statement", "function_definition", "for_statement"):
+            scopes.append(node)
+            for child in node.named_children:
+                visit(child, env)
+            scopes.pop()
+            for name, paths in list(env.items()):
+                env[name] = tuple(dict.fromkeys(
+                    (macro, stack[:-1] if stack and stack[-1][0] == node else stack)
+                    for macro, stack in paths))
+        elif kind == "type_definition":
+            for part in node.children_by_field_name("declarator"):
+                ident = declarator_name(part)
+                if ident is not None:
+                    declare(env, ident)
+        elif kind == "type_identifier":
+            targets = {stack[-1][1] if stack else None for _, stack in env.get(node.text, absent)}
+            if len(targets) == 1 and None not in targets:
+                aliases[node] = targets.pop()
         elif kind == "identifier":
-            if env and env.get(node.text, absent) != absent:
-                uses[node] = env[node.text]
+            macros = tuple(dict.fromkeys(m for m, _ in env.get(node.text, absent)))
+            if macros != (None,):
+                uses[node] = macros
         elif not kind.startswith("preproc_") or kind == "preproc_else":
             for child in node.named_children:
                 visit(child, env)
 
     if root is not None:
         visit(root, {})
-    return uses
+    return uses, aliases
+
+
+def object_macros(root):
+    return visible_bindings(root)[0]
 
 
 def declarator_name(node):
