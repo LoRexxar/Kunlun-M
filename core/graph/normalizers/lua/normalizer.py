@@ -58,6 +58,11 @@ _LITERAL_TYPES = frozenset({
 # Normalizer
 # ---------------------------------------------------------------------------
 
+def _items(node):
+    """按语法位置编号，未能归一化的表达式仍占据一个位置。"""
+    return (child for child in node.named_children if not child.is_extra)
+
+
 class _Context(list):
     """每次归一化独有的原生名字到图节点的对照。"""
 
@@ -161,9 +166,9 @@ def _bind_names(root, context, add_node, add_edge):
             local = kind == "variable_declaration"
             assignment = next((c for c in children if c.type == "assignment_statement"), node)
             targets, values, inputs = [], [], []
-            for group in assignment.named_children:
+            for group in _items(assignment):
                 if group.type == "variable_list":
-                    for target in group.named_children:
+                    for target in _items(group):
                         if target.type == "identifier":
                             slot = positions.get(target) if local else names.get(target.text, target.text)
                         elif target in context.keys:
@@ -172,11 +177,10 @@ def _bind_names(root, context, add_node, add_edge):
                             continue
                         targets.append((target, slot))
                 elif group.type == "expression_list":
-                    for expr in group.named_children:
+                    for expr in _items(group):
                         read = visit(expr, names, definitions)
-                        if expr.type != "comment":
-                            inputs.append(read)
-                            values.append(table_of(expr, names, definitions))
+                        inputs.append(read)
+                        values.append(table_of(expr, names, definitions))
             # 地址与右值均使用写入前的环境，别名共享表身份。
             for index, (target, slot) in enumerate(targets):
                 if slot is not None and target in positions:
@@ -1140,8 +1144,8 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        for group in node.named_children:
-            values = group.named_children if group.type == "expression_list" else [group]
+        for group in _items(node):
+            values = _items(group) if group.type == "expression_list" else [group]
             for index, value in enumerate(values):
                 child = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
                 if child is not None:
@@ -1267,15 +1271,12 @@ class Normalizer:
         # Walk arguments
         arg_list = self._find_child_by_type(node, "arguments")
         if arg_list:
-            for arg in arg_list.children:
-                if arg.type in ("(", ")", ","):
-                    continue
+            for index, arg in enumerate(_items(arg_list), start=arg_idx):
                 arg_pos = self._walk_node(arg, add_node, add_edge,
                                           ctx_stack, file_path, 0)
                 if arg_pos is not None:
                     self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"arg_index": arg_idx})
-                arg_idx += 1
+                                   extra={"arg_index": index})
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
@@ -1326,15 +1327,12 @@ class Normalizer:
         arg_list = self._find_child_by_type(node, "arguments")
         if arg_list:
             arg_idx = 0
-            for arg in arg_list.children:
-                if arg.type in ("(", ")", ","):
-                    continue
+            for index, arg in enumerate(_items(arg_list), start=arg_idx):
                 arg_pos = self._walk_node(arg, add_node, add_edge,
                                           ctx_stack, file_path, 0)
                 if arg_pos is not None:
                     self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"arg_index": arg_idx})
-                arg_idx += 1
+                                   extra={"arg_index": index})
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
@@ -1361,9 +1359,9 @@ class Normalizer:
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-        for group in node.named_children:
+        for group in _items(node):
             role = "lhs" if group.type == "variable_list" else "rhs"
-            for index, expr in enumerate(group.named_children):
+            for index, expr in enumerate(_items(group)):
                 child = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, 0)
                 if child is not None:
                     self._ast_edge(add_edge, pos, child, role, {"index": index})
