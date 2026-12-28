@@ -1077,7 +1077,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 if input_digest is None:
                     input_digest = scan_input_digest(scan_target, files, parse_context, include_empty=True)
                 from web.graph_publication import stage
-                if not coverage_only:
+                # 输入失败仍须交给扫描器形成逐文件失败回执，不能暂存为可发布分片。
+                if not coverage_only and graph_build_issue(graph) not in ('archive_incomplete', 'parse_incomplete'):
                     stage(parse_context, scan_id, _language_scope(scan_languages), graph, input_digest)
             else:
                 save_scan_graph(graph, scan_id, scan_target, scan_languages, input_digest, processed_count)
