@@ -86,7 +86,11 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
                 numbers.clear()
             return number
         if kind == "number":
-            return int(node.text) if node.text.isdigit() and len(node.text) < 16 else None
+            raw = node.text
+            if raw.isdigit() and len(raw) <= 16 and (raw == b"0" or not raw.startswith(b"0")):
+                value = int(raw)
+                return value if value < 2 ** 53 else None
+            return None
         if kind == "update_expression":
             arg = field("argument")
             if node not in writes:
@@ -123,7 +127,9 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
                 # 仅无转义字符串可直接与点号属性比较，其他下标仍按表达式求值一次。
                 key = index.text[1:-1]
             else:
-                key = walk(index, state, numbers)
+                # 只转换已证的安全整数，字符串属性保留原字节（包括前导零）。
+                number = walk(index, state, numbers)
+                key = str(number).encode("ascii") if number is not None and abs(number) < 2 ** 53 else None
             slot = (identity(obj), key) if obj.type == "identifier" and key is not None else None
         else:
             return None, None
