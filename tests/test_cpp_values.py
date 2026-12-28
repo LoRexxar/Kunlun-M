@@ -62,3 +62,32 @@ def test_cancel(tmp_path):
     g = build(tmp_path, "#define RATE 8\n#undef RATE\nint f(int RATE){return RATE;}")
     read, = g.vs.select(label="identifier", name="RATE")
     assert g.vs.find(label="parameter").index in incoming(g, read.index)
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("int f(int a=7){return a;} int g(){return f();}", [("default", "7")]),
+    ("int f(int a=7){return a;} int g(){return f(4);}", [("argument", "4")]),
+    ("int f(int v=8); int f(int x){return x;} int g(){return f();}", [("default", "8")]),
+    ("namespace P{int f(int a=6){return a;}} namespace Q{int f(int a=9){return a;}}"
+     "int g(){return Q::f();}", [("default", "9")]),
+])
+def test_call(tmp_path, source, expected):
+    g = build(tmp_path, source)
+    call, = g.vs.select(raw_type="CallExpression")
+    target, = g.es.select(_source=call.index, label="use")
+    assert g.vs[target.target]["raw_type"] == "FunctionDefinition"
+    from core.graph.cpp import call_bindings
+    assert [(kind, g.vs[value]["name"]) for _, _, kind, value in call_bindings(g, call.index)] == expected
+
+
+def test_ambiguous(tmp_path):
+    g = build(tmp_path, "int f(int x=3); int f(long y=9); int g(){return f();}")
+    call, = g.vs.select(raw_type="CallExpression")
+    assert not g.es.select(_source=call.index, label="use")
+
+
+def test_per_call(tmp_path):
+    g = build(tmp_path, "int f(int a,int b=8){return a+b;} int g(){return f(1)+f(2,3);}")
+    from core.graph.cpp import call_bindings
+    assert sorted([[g.vs[v]["name"] for _, _, _, v in call_bindings(g, c.index)]
+                   for c in g.vs.select(raw_type="CallExpression")]) == [["1", "8"], ["2", "3"]]
