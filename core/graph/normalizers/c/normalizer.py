@@ -32,7 +32,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import declarator_name, function_parts, type_tokens, undef_name, visible_bindings
+from core.graph.c import declarator_chain, declarator_name, function_parts, type_tokens, undef_name, visible_bindings
 
 __all__ = ["Normalizer"]
 
@@ -714,164 +714,44 @@ class Normalizer:
 
     def _walk_declaration(self, node, add_node, add_edge,
                           ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-
-        # declaration: type init_declarator [, init_declarator ...] ;
-        # init_declarator: identifier [= expr]
-        declarators = self._find_children_by_type(node, "init_declarator",
-                                                    "pointer_declarator")
-        init_decls = self._find_children_by_type(node, "init_declarator")
-
-        if not init_decls:
-            # Might be just: type identifier ;
-            idents = self._find_children_by_type(node, "identifier",
-                                                  "array_declarator")
-            type_node = self._find_child_by_type(node, "primitive_type",
-                                                    "type_identifier")
-            last_pos = None
-            for id_node in idents:
-                # array_declarator 的文本是整个 "cmd[256]"，需要深入到
-                # 其内部 identifier 子节点，否则后续引用 "cmd" 时同变量
-                # 匹配失败导致 DFG 断裂。
-                if id_node.type == "array_declarator":
-                    inner_ident = self._find_child_by_type(
-                        id_node, "identifier")
-                    if inner_ident is None:
-                        continue
-                    id_pos = self._walk_identifier(
-                        inner_ident, add_node, file_path)
-                else:
-                    id_pos = self._walk_identifier(id_node, add_node, file_path)
-                if id_pos is not None:
-                    self._own_edge(add_edge, ctx_stack, id_pos, depth)
-                    last_pos = id_pos
-            return last_pos
-
         last_pos = None
-        for decl in init_decls:
-            # init_declarator > identifier [= expr]
-            # Check function pointer first (nested identifier inside
-            # function_declarator > parenthesized_declarator > pointer_declarator)
-            # to avoid matching the RHS identifier instead
-            func_decl = self._find_child_by_type(decl, "function_declarator")
-            if func_decl:
-                paren_decl = self._find_child_by_type(
-                    func_decl, "parenthesized_declarator")
-                if not paren_decl:
-                    paren_decl = func_decl
-                name_node = None
-                if paren_decl:
-                    ptr = self._find_child_by_type(
-                        paren_decl, "pointer_declarator")
-                    if ptr:
-                        name_node = self._find_child_by_type(
-                            ptr, "identifier")
-                    if not name_node:
-                        name_node = self._find_child_by_type(
-                            paren_decl, "identifier")
-            else:
-                name_node = self._find_child_by_type(decl, "identifier")
-                # Might be pointer_declarator > identifier
-                # or pointer_declarator > array_declarator > identifier
-                if not name_node:
-                    ptr = self._find_child_by_type(
-                        decl, "pointer_declarator", "array_declarator")
-                    if ptr:
-                        name_node = self._find_child_by_type(ptr, "identifier")
-                        # Handle nested: pointer_declarator > array_declarator > identifier
-                        if not name_node:
-                            arr = self._find_child_by_type(ptr, "array_declarator")
-                            if arr:
-                                name_node = self._find_child_by_type(arr, "identifier")
+        for index, decl in enumerate(node.children_by_field_name("declarator")):
+            name = declarator_name(decl)
+            if name is None:
+                continue
+            id_pos = self._walk_identifier(name, add_node, file_path)
+            self._own_edge(add_edge, ctx_stack, id_pos, depth + index)
+            last_pos = id_pos
+            value = decl.child_by_field_name("value")
+            if value is None:
+                continue
+            if value.type == "initializer_list":
+                # 保留每个元素的数据来源，兼容原有指向末元素的值边。
+                tail = None
+                for item in value.named_children:
+                    if item.type == "comment":
+                        continue
+                    part = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, 0)
+                    if part is not None:
+                        tail = part
+                        add_edge({"label": "dfg", "source": part, "target": id_pos,
+                                  "attrs": {"type": "initializer"}})
+                if tail is not None:
+                    self._ast_edge(add_edge, id_pos, tail, AstRole.VALUE.value)
+                continue
 
-            id_pos = None
-            if name_node:
-                id_pos = self._walk_identifier(name_node, add_node, file_path)
-                if id_pos is not None:
-                    self._own_edge(add_edge, ctx_stack, id_pos, depth)
-                    last_pos = id_pos
-
-            # Check for initializer (= expr or = initializer_list)
-            # In tree-sitter C, = and expr are siblings of identifier
-            found_eq = False
-            for child in decl.children:
-                if child.type == "=":
-                    found_eq = True
-                    continue
-                if found_eq and child.type not in _SKIP_TYPES:
-                    # initializer_list: walk all elements and create DFG
-                    # edges from each to the declared variable, so taint can
-                    # flow from initializer elements (e.g. argv[1]) into
-                    # the declared array variable.  Also keep an ast[value]
-                    # edge to the last element for backward compatibility.
-                    if child.type == "initializer_list":
-                        last_pos = None
-                        for init_child in child.children:
-                            if init_child.type in _SKIP_TYPES:
-                                continue
-                            val_pos = self._walk_node(
-                                init_child, add_node, add_edge,
-                                ctx_stack, file_path, 0)
-                            if val_pos is not None:
-                                last_pos = val_pos
-                                if id_pos is not None:
-                                    add_edge({
-                                        "label": "dfg",
-                                        "source": val_pos,
-                                        "target": id_pos,
-                                        "attrs": {"type": "initializer"},
-                                    })
-                        # Keep ast[value] to last element for backward compat
-                        if last_pos is not None and id_pos is not None:
-                            self._ast_edge(add_edge, id_pos, last_pos,
-                                           AstRole.VALUE.value)
-                    else:
-                        val_pos = self._walk_node(child, add_node, add_edge,
-                                                   ctx_stack, file_path, 0)
-                        if val_pos is not None and id_pos is not None:
-                            # Function pointer assignment: use assign operator
-                            # + LHS/RHS so DFG builder creates forward_slice
-                            # edges needed by alias builder for indirect calls
-                            if func_decl:
-                                eq_pos = add_node({
-                                    "label": NodeLabel.OPERATOR.value,
-                                    "name": "=",
-                                    "lineno": lineno,
-                                    "language": self.language,
-                                    "attrs": {
-                                        "type": OperatorType.ASSIGN.value,
-                                        "raw_type": "func_ptr_init",
-                                    },
-                                })
-                                self._own_edge(add_edge, ctx_stack, eq_pos,
-                                                depth + 1)
-                                self._ast_edge(add_edge, eq_pos, id_pos,
-                                               AstRole.LHS.value)
-                                self._ast_edge(add_edge, eq_pos, val_pos,
-                                               AstRole.RHS.value)
-                            else:
-                                # Variable initialization: create assign operator
-                                # + LHS/RHS so DFG builder creates forward_slice
-                                # edges. E.g. int size = atoi(argv[1]) needs
-                                # atoi→size DFG to reach malloc(size) sink.
-                                eq_pos = add_node({
-                                    "label": NodeLabel.OPERATOR.value,
-                                    "name": "=",
-                                    "lineno": lineno,
-                                    "language": self.language,
-                                    "attrs": {
-                                        "type": OperatorType.ASSIGN.value,
-                                        "raw_type": "var_init",
-                                    },
-                                })
-                                self._own_edge(add_edge, ctx_stack, eq_pos,
-                                                depth + 1)
-                                self._ast_edge(add_edge, eq_pos, id_pos,
-                                               AstRole.LHS.value)
-                                self._ast_edge(add_edge, eq_pos, val_pos,
-                                               AstRole.RHS.value)
-                    break
-
+            rhs = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
+            if rhs is not None:
+                is_fn = any(p.type == "function_declarator" for p in declarator_chain(decl))
+                eq_pos = add_node({
+                    "label": NodeLabel.OPERATOR.value, "name": "=",
+                    "lineno": self._lineno(name), "language": self.language,
+                    "attrs": {"type": OperatorType.ASSIGN.value,
+                              "raw_type": "func_ptr_init" if is_fn else "var_init"},
+                })
+                self._own_edge(add_edge, ctx_stack, eq_pos, depth + index + 1)
+                self._ast_edge(add_edge, eq_pos, id_pos, AstRole.LHS.value)
+                self._ast_edge(add_edge, eq_pos, rhs, AstRole.RHS.value)
         return last_pos
 
     # ===================================================================
