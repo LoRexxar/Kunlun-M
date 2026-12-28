@@ -63,6 +63,17 @@ def _items(node):
     return (child for child in node.named_children if not child.is_extra)
 
 
+def _single(node):
+    """只穿过单值表达式的括号。调用和可变参数的括号有截取语义。"""
+    original = node
+    while node is not None and node.type == "parenthesized_expression":
+        inner = next(_items(node), None)
+        if inner is None or inner.type in ("function_call", "method_call", "vararg_expression"):
+            return original
+        node = inner
+    return node
+
+
 class _Context(list):
     """每次归一化独有的原生名字到图节点的对照。"""
 
@@ -110,6 +121,7 @@ def _bind_names(root, context, add_node, add_edge):
     constructors = {}
 
     def table_of(expr, names, definitions):
+        expr = _single(expr)
         if expr is None:
             return None
         if expr in context.tables:
@@ -159,6 +171,7 @@ def _bind_names(root, context, add_node, add_edge):
         return copy
 
     def visit(node, names, definitions):
+        node = _single(node)
         if node is None:
             return
         kind = node.type
@@ -573,13 +586,9 @@ class Normalizer:
 
         # ---- parenthesized expression ----------------------------------
         if ntype == "parenthesized_expression":
-            inner = self._find_child_by_type(node,
-                "binary_operation", "unary_operation", "function_call",
-                "method_call", "identifier", "dot_index_expression",
-                "bracket_index_expression", "if_statement")
-            if inner:
-                return self._walk_node(inner, add_node, add_edge, ctx_stack,
-                                        file_path, depth)
+            inner = _single(node)
+            if inner is not node:
+                return self._walk_node(inner, add_node, add_edge, ctx_stack, file_path, depth)
 
         # ---- Fallback -------------------------------------------------
         return self._walk_children(node, add_node, add_edge, ctx_stack,
@@ -1279,6 +1288,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.CALL.value,
                 "raw_type": "function_call",
+                **({"single_result": True} if node.parent.type == "parenthesized_expression" else {}),
             },
         })
         ctx_stack.positions[node] = pos
