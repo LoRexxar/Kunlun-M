@@ -1,4 +1,4 @@
-﻿"""Ruby 直接方法的实参、默认表达式与返回来源。"""
+"""Ruby 直接方法的实参、默认表达式与返回来源。"""
 import pytest
 
 from tests.test_js_semantics import pipeline
@@ -22,24 +22,14 @@ def calls(g):
 
 
 def test_required(tmp_path):
-    g = build(tmp_path, "def bill(a)
- a
-end
-def run()
- bill(8)
-end")
+    g = build(tmp_path, "def bill(a)\n a\nend\ndef run()\n bill(8)\nend")
     assert g.vs[incoming(g, g.vs.find(label="parameter").index)[0]]["name"] == "8"
 
 
 @pytest.mark.parametrize("arg,mode", [("", "default"), ("nil", "argument"),
                                        ("false", "argument"), ("0", "argument")])
 def test_optional(tmp_path, arg, mode):
-    g = build(tmp_path, f"def bill(rate=12)
- rate
-end
-def run()
- bill({arg})
-end")
+    g = build(tmp_path, f"def bill(rate=12)\n rate\nend\ndef run()\n bill({arg})\nend")
     param, = g.vs.select(label="parameter")
     from core.graph.ruby import call_bindings
     slot, = call_bindings(g, calls(g)[0])
@@ -49,12 +39,7 @@ end")
 
 
 def test_trailing_required(tmp_path):
-    g = build(tmp_path, "def bill(a=12,b)
- a+b
-end
-def run()
- bill(5)+bill(7,8)
-end")
+    g = build(tmp_path, "def bill(a=12,b)\n a+b\nend\ndef run()\n bill(5)+bill(7,8)\nend")
     from core.graph.ruby import call_bindings
     rows = [[(s.mode, g.vs[s.value]["name"]) for s in call_bindings(g, c)] for c in calls(g)]
     assert rows == [[("default", "12"), ("argument", "5")],
@@ -62,9 +47,7 @@ end")
 
 
 def test_previous(tmp_path):
-    g = build(tmp_path, "def bill(a=2,b=a+3,c=b*4)
- c
-end")
+    g = build(tmp_path, "def bill(a=2,b=a+3,c=b*4)\n c\nend")
     for name in ("a", "b", "c"):
         read = g.vs.find(label="identifier", name=name)
         assert incoming(g, read.index) == [g.vs.find(label="parameter", name=name).index]
