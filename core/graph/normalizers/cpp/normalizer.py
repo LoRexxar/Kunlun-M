@@ -737,8 +737,7 @@ class Normalizer:
             expr = parts[0]
         return expr
 
-    @staticmethod
-    def _grouped_declaration(expr):
+    def _grouped_declaration(self, expr):
         # 仅处理独立语句中被解析为原生类型调用的单名声明。
         if expr is None or expr.type != "assignment_expression":
             return None
@@ -751,8 +750,10 @@ class Normalizer:
         if not kind or kind.type != "primitive_type" or not args:
             return None
         names = [x for x in args.named_children if x.type != "comment"]
-        if len(names) == 1 and names[0].type == "identifier":
-            return names[0]
+        if len(names) == 1:
+            name = self._unparen(names[0])
+            if name.type == "identifier":
+                return name
 
     def _initialized(self, ident, expr, add_node, add_edge, ctx_stack, file_path):
         value = self._unparen(expr)
