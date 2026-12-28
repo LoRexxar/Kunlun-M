@@ -1327,6 +1327,30 @@ class Normalizer:
     # Branch: While
     # ===================================================================
 
+    def _loop_else(self, node, add_node, add_edge, ctx_stack, file_path, pos):
+        # 正常耗尽分支归属于循环，不能作为循环体中的普通语句执行。
+        lineno = node.lineno
+        if node.orelse:
+            else_pos = add_node({
+                "label": NodeLabel.BRANCH.value,
+                "name": "<else>",
+                "lineno": lineno,
+                "language": self.language,
+                "attrs": {
+                    "type": BranchType.ELSE.value,
+                    "condition": "",
+                    "raw_type": "Else",
+                },
+            })
+            self._own_edge(add_edge, ctx_stack, else_pos, len(node.body))
+            self._ast_edge(add_edge, pos, else_pos, AstRole.IFFALSE.value)
+            ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
+            for idx, child in enumerate(node.orelse):
+                self._walk_node(
+                    child, add_node, add_edge, ctx_stack, file_path, idx,
+                )
+            ctx_stack.pop()
+
     def _walk_while(self, node: ast.While, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
         lineno = node.lineno if hasattr(node, "lineno") else 0
@@ -1361,26 +1385,7 @@ class Normalizer:
         for idx, child in enumerate(node.body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
 
-        # orelse (else on while)
-        if node.orelse:
-            else_pos = add_node({
-                "label": NodeLabel.BRANCH.value,
-                "name": "<else>",
-                "lineno": lineno,
-                "language": self.language,
-                "attrs": {
-                    "type": BranchType.ELSE.value,
-                    "condition": "",
-                    "raw_type": "Else",
-                },
-            })
-            ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
-            for idx, child in enumerate(node.orelse):
-                self._walk_node(
-                    child, add_node, add_edge, ctx_stack, file_path, idx,
-                )
-            ctx_stack.pop()
-
+        self._loop_else(node, add_node, add_edge, ctx_stack, file_path, pos)
         ctx_stack.pop()
         return pos
 
@@ -1393,6 +1398,10 @@ class Normalizer:
         lineno = node.lineno if hasattr(node, "lineno") else 0
         end_lineno = node.end_lineno if hasattr(node, "end_lineno") else 0
         is_async = isinstance(node, ast.AsyncFor)
+        size = None
+        if not is_async and isinstance(node.iter, (ast.List, ast.Tuple)) and not any(
+                isinstance(item, ast.Starred) for item in node.iter.elts):
+            size = len(node.iter.elts)
 
         pos = add_node({
             "label": NodeLabel.BRANCH.value,
@@ -1404,6 +1413,7 @@ class Normalizer:
                 "type": BranchType.FOR.value,
                 "condition": "",
                 "raw_type": "AsyncFor" if is_async else "For",
+                **({"iteration_size": size} if size is not None else {}),
             },
         })
 
@@ -1440,26 +1450,7 @@ class Normalizer:
         for idx, child in enumerate(node.body):
             self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
 
-        # orelse (else on for)
-        if node.orelse:
-            else_pos = add_node({
-                "label": NodeLabel.BRANCH.value,
-                "name": "<else>",
-                "lineno": lineno,
-                "language": self.language,
-                "attrs": {
-                    "type": BranchType.ELSE.value,
-                    "condition": "",
-                    "raw_type": "Else",
-                },
-            })
-            ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
-            for idx, child in enumerate(node.orelse):
-                self._walk_node(
-                    child, add_node, add_edge, ctx_stack, file_path, idx,
-                )
-            ctx_stack.pop()
-
+        self._loop_else(node, add_node, add_edge, ctx_stack, file_path, pos)
         ctx_stack.pop()
         return pos
 

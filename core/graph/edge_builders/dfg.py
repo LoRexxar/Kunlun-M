@@ -4066,6 +4066,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 if len(self._ast_role_from.get((i, "right"), ())) > 1:
                     controls.add(self._get_scope_parent(i))
             if i in operands or raw in ("If", "IfStatement", "While", "WhileStatement",
+                                        "For", "ForStatement", "DoStatement",
                                         "TryStatement", "IfExp", "TernaryExpression"):
                 controls.add(self._get_scope_parent(i))
         results = defaultdict(set)
@@ -4141,12 +4142,16 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             or all(p == scope for p in self._edges_to(i, "own"))]
                 alt = self._ast_role_from.get((block, "iffalse"), [])
                 children[block] = [i for i in body if i not in alt]
+                if self._vraw_type[block] == "Try" and any(
+                        self._vraw_type[i] in ("ExceptHandler", "TryElse") for i in body):
+                    # 有处理器的异常出口仍交给 Python 专用分析。
+                    opaque.add(block)
                 for i in body + list(alt):
                     if self._vlabel[i] != NodeLabel.BRANCH.value:
                         continue
                     if self._vraw_type[i] not in ("If", "IfStatement", "Else", "Elif",
                                                  "For", "ForStatement", "While", "WhileStatement",
-                                                 "TryStatement", "Finally"):
+                                                 "DoStatement", "TryStatement", "Try", "Finally"):
                         opaque.add(i)
                     if i not in blocks:
                         blocks.add(i)
@@ -4544,25 +4549,45 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     if state is None:
                         break
                     raw = self._vraw_type[stmt]
-                    if raw in ("While", "WhileStatement", "For", "ForStatement"):
+                    if raw in ("While", "WhileStatement", "For", "ForStatement", "DoStatement"):
                         for item in (*role(stmt, "init"), *role(stmt, "rhs")):
                             state = merge(*expression(item, state))
                         state.cases.clear()
                         head = state
+                        iterate = raw == "For" or self._vtype[stmt] == "foreach"
+                        count = _vattr(self.graph.vs[stmt], "iteration_size", "")
+                        size = int(count) if str(count).isdecimal() else None
+                        untested = str(_vattr(self.graph.vs[stmt], "no_condition", "")).lower() == "true"
+                        done = None
                         while True:
-                            enter, leave = condition(stmt, head.copy())
+                            if iterate:
+                                enter = None if size == 0 else head.copy()
+                                for target in role(stmt, "lhs"):
+                                    write(target, enter)
+                            elif raw == "DoStatement" or untested:
+                                enter, leave = head.copy(), None
+                            else:
+                                enter, leave = condition(stmt, head.copy())
                             back, stop = sequence(children[stmt], enter)
                             back = merge(back, stop.pop(("continue", stmt), None),
                                          stop.pop(("continue", None), None))
-                            leave = merge(leave, stop.pop(("break", stmt), None),
-                                          stop.pop(("break", None), None))
-                            if back is not None:
-                                for update in role(stmt, "update"):
-                                    back = merge(*expression(update, back))
+                            done = merge(done, stop.pop(("break", stmt), None),
+                                         stop.pop(("break", None), None))
                             collect(stop)
+                            if iterate:
+                                # 已知非空时只能在至少一次正常尾部之后耗尽。
+                                leave = back if size else merge(state, back)
+                            elif back is not None:
+                                if raw == "DoStatement":
+                                    back, leave = condition(stmt, back)
+                                else:
+                                    for update in role(stmt, "update"):
+                                        back = merge(*expression(update, back))
                             joined = merge(state, back)
-                            if joined == head:
-                                state = leave
+                            if joined == head or size == 1:
+                                normal, stop = sequence(role(stmt, "iffalse"), leave)
+                                collect(stop)
+                                state = merge(normal, done)
                                 if state is not None:
                                     state.cases.clear()
                                 break
@@ -4578,7 +4603,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     elif raw == "Else":
                         state, stop = sequence(children[stmt], state)
                         collect(stop)
-                    elif raw == "TryStatement":
+                    elif raw in ("TryStatement", "Try") and stmt not in opaque:
                         body_ids = children[stmt]
                         normal = [s for s in body_ids if self._vraw_type[s] != "Finally"]
                         state, stop = sequence(normal, state)

@@ -1157,6 +1157,15 @@ class Normalizer:
         lineno, _ = self._loc(node)
         control = getattr(node, "control", None)
         body = getattr(node, "body", None)
+        loop_attrs = {}
+        if type(control).__name__ == "ForControl" and control.condition is None:
+            loop_attrs["no_condition"] = True
+        elif type(control).__name__ == "EnhancedForControl":
+            iterable = control.iterable
+            if type(iterable).__name__ == "ArrayCreator" and not iterable.selectors:
+                init = iterable.initializer
+                if init is not None:
+                    loop_attrs["iteration_size"] = len(init.initializers or [])
 
         node_dict = {
             "label": NodeLabel.BRANCH.value,
@@ -1167,6 +1176,7 @@ class Normalizer:
                 "type": BranchType.FOR.value,
                 "condition": "",
                 "raw_type": "ForStatement",
+                **loop_attrs,
             },
         }
         pos = add_node(node_dict)
