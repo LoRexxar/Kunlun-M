@@ -41,6 +41,7 @@ def visible_bindings(root):
     """按翻译单元推进对象宏。None 表示一条路径上没有可用对象定义。"""
     uses = {}
     aliases = {}
+    ordinary = {}
     # 每个名字保留可达的（对象宏，词法声明栈）组合，避免合流后拼出不存在的路径。
     absent = ((None, ()),)
     scopes = [root]
@@ -86,6 +87,14 @@ def visible_bindings(root):
                     env[key] = tuple(dict.fromkeys(active.get(key, absent) + other.get(key, absent)))
         elif kind in ("compound_statement", "function_definition", "for_statement"):
             scopes.append(node)
+            if kind == "function_definition":
+                fn = field("declarator")
+                params = fn.child_by_field_name("parameters") if fn else None
+                if params:
+                    for param in params.named_children:
+                        ident = declarator_name(param.child_by_field_name("declarator"))
+                        if ident is not None:
+                            declare(env, ident)
             for child in node.named_children:
                 visit(child, env)
             scopes.pop()
@@ -93,6 +102,16 @@ def visible_bindings(root):
                 env[name] = tuple(dict.fromkeys(
                     (macro, stack[:-1] if stack and stack[-1][0] == node else stack)
                     for macro, stack in paths))
+                if env[name] == absent:
+                    del env[name]
+        elif kind == "declaration" and len(scopes) > 1:
+            for part in node.children_by_field_name("declarator"):
+                ident = declarator_name(part)
+                if ident is not None:
+                    declare(env, ident)
+                value = part.child_by_field_name("value")
+                if value is not None:
+                    visit(value, env)
         elif kind == "type_definition":
             for part in node.children_by_field_name("declarator"):
                 ident = declarator_name(part)
@@ -106,13 +125,22 @@ def visible_bindings(root):
             macros = tuple(dict.fromkeys(m for m, _ in env.get(node.text, absent)))
             if macros != (None,):
                 uses[node] = macros
+                if None in macros:
+                    ordinary[node] = tuple(dict.fromkeys(
+                        stack[-1][1] for macro, stack in env[node.text]
+                        if macro is None and stack and stack[-1][1].type == "identifier"))
         elif not kind.startswith("preproc_") or kind == "preproc_else":
             for child in node.named_children:
                 visit(child, env)
 
     if root is not None:
         visit(root, {})
-    return uses, aliases
+    return uses, aliases, ordinary
+
+
+def ordinary_candidates(graph, index):
+    """宏缺席的路径中已证可见的普通声明，不代表确定的值来源。"""
+    return [e.target for e in graph.es.select(_source=index, label="use", role="ordinary_candidate")]
 
 
 def object_macros(root):

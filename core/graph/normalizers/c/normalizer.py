@@ -130,7 +130,8 @@ class Normalizer:
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
-        _add_node.macros, _add_node.type_refs = visible_bindings(root)
+        _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
+        _add_node.identifiers = {}
         _add_node.definitions = {}
         if root is not None:
             for idx, child in enumerate(root.children):
@@ -259,6 +260,10 @@ class Normalizer:
                     if certain:
                         add_edge({"label": "dfg", "source": value, "target": ref,
                                   "attrs": {"type": "forward_slice"}})
+            for ident in add_node.ordinary.get(node, ()):
+                if ident in add_node.identifiers:
+                    add_edge({"label": "use", "source": ref, "target": add_node.identifiers[ident],
+                              "attrs": {"role": "ordinary_candidate"}})
             return ref
 
         # ---- Include ---------------------------------------------------
@@ -668,6 +673,9 @@ class Normalizer:
         for idx, param in enumerate(params):
             p_pos = self._walk_parameter(param, add_node, file_path)
             if p_pos is not None:
+                ident = declarator_name(param[0].child_by_field_name("declarator"))
+                if ident is not None:
+                    add_node.identifiers[ident] = p_pos
                 add_edge({
                     "label": EdgeLabel.OWN.value,
                     "source": pos,
@@ -1754,7 +1762,7 @@ class Normalizer:
         elif node.type == "field_identifier":
             id_type = IdentifierType.FIELD.value
 
-        return add_node({
+        pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
             "name": name,
             "lineno": lineno,
@@ -1764,6 +1772,8 @@ class Normalizer:
                 "raw_type": node.type,
             },
         })
+        add_node.identifiers[node] = pos
+        return pos
 
     # ===================================================================
     # Literal
