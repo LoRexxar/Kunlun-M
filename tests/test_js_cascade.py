@@ -1,8 +1,8 @@
 """连续调用只绑定实际被调声明。"""
 import pytest
 
-from core.graph.javascript import call_bindings
 from tests.test_js_semantics import build
+from core.graph.javascript import call_bindings
 
 
 def verify(tmp_path, expression, argument):
