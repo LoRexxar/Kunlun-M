@@ -131,3 +131,58 @@ def test_combined_null(tmp_path):
     slots = [call_bindings(g, v.index)[0] for v in g.vs.select(raw_type="invocation_expression")]
     assert sorted((mode, g.vs[value]["name"]) for _, _, mode, value in slots) == [
         ("argument", "null"), ("default", '"b"')]
+
+
+@pytest.mark.parametrize("accessors,initializer,root,parts", [
+    ("get;set;", "", None, []),
+    ("get;set;", " = 0;", "0", []),
+    ("get;", " = 16;", "16", []),
+    ("get;set;", " = -12;", "-", ["12"]),
+    ("get;set;", " = 4+9;", "+", ["4", "9"]),
+])
+def test_property_initializer(tmp_path, accessors, initializer, root, parts):
+    g = build(tmp_path, "class C{int Size{" + accessors + "}" + initializer +
+              " int Read(){return Size+this.Size;}}")
+    prop, = g.vs.select(raw_type="property_declaration")
+    getter, = g.vs.select(name="get")
+    assert children(g, getter, "storage") == [prop]
+    assert not children(g, getter, "value")
+    assert not sources(g, getter)
+    reads = [v for v in g.vs if children(g, v, "getter")]
+    assert len(reads) == 2
+    for read in reads:
+        assert children(g, read, "getter") == [getter]
+        assert sources(g, read) == [prop]
+    init = children(g, prop, "initializer")
+    assert sources(g, prop) == init
+    if root is None:
+        assert not init and not g.vs.select(label="const")
+        return
+    value, = init
+    assert value["name"] == root
+    operands = children(g, value, "operand") + children(g, value, "lhs") + children(g, value, "rhs")
+    assert [v["name"] for v in operands] == parts
+    assert len(g.vs.select(label="const")) == (len(parts) or 1)
+
+
+def test_property_initializer_owners(tmp_path):
+    g = build(tmp_path, "class A{public static int Size{get;}=7;}"
+              "class B{static int Size{get;}=8;static int Read(){return Size+A.Size;}}")
+    values = {}
+    for read in g.vs:
+        if children(g, read, "getter"):
+            prop, = sources(g, read)
+            owner, = g.es.select(_target=prop.index, label="own")
+            value, = sources(g, prop)
+            values[g.vs[owner.source]["name"]] = value["name"]
+            assert children(g, prop, "initializer") == [value]
+    assert values == {"A": "7", "B": "8"}
+
+
+def test_property_initializer_single_call(tmp_path):
+    g = build(tmp_path, "class C{static int Start(){return 4;}"
+              "int Size{get;set;}=Start();int Read(){return Size+Size;}}")
+    prop, = g.vs.select(raw_type="property_declaration")
+    call, = g.vs.select(raw_type="invocation_expression")
+    assert children(g, prop, "initializer") == sources(g, prop) == [call]
+    assert not children(g, call, "getter")
