@@ -196,6 +196,7 @@ class ParseContext:
     def __init__(self, target):
         self._cwd = os.getcwd()
         self._bounded = bool(target)
+        self.parse_diagnostics = {}
         self.derived = {}
         self.archives = {}
         self.rejected = []
@@ -203,6 +204,7 @@ class ParseContext:
         self._target_key = os.path.normcase(self.target)
         self._target_is_file = os.path.isfile(self.target)
         self._root = os.path.dirname(self.target) if self._target_is_file else self.target
+        self._physical_root = os.path.realpath(self._root)
         self._identities = {}
         self._paths = {}
         self._canonical = {}
@@ -310,11 +312,12 @@ class ParseContext:
                                   lines=len(raw.splitlines()), text=raw.decode('utf8', 'replace'))
         return name
 
-    def _check(self, absolute):
+    def _check(self, absolute, path=None):
         if not self._bounded:
             return
-        root = os.path.realpath(self._root)
-        path = os.path.realpath(absolute)
+        root = self._physical_root
+        if path is None:
+            path = os.path.realpath(absolute)
         try:
             inside = os.path.commonpath([root, path]) == root
         except ValueError:
@@ -345,7 +348,6 @@ class ParseContext:
         selected = set()
         for path in paths:
             key, absolute = self._identity(self.resolve(target, path))
-            self._check(absolute)
             if key in self._canonical:
                 selected.add(self._canonical[key])
             else:
@@ -355,6 +357,7 @@ class ParseContext:
             if len(names) > 1:
                 try:
                     parent = os.path.realpath(directory)
+                    self._check(directory, parent)
                     # 大目录内的稀疏输入限制枚举成本，余下路径逐个核实。
                     budget = 4 * len(names)
                     with os.scandir(directory) as entries:
@@ -367,6 +370,7 @@ class ParseContext:
                                                     & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                                 continue
                             physical = os.path.join(parent, entry.name)
+                            self._check(physical, physical)
                             self._canonical[names.pop(entry.name)] = physical
                             self._canonical[os.path.normcase(physical)] = physical
                             selected.add(physical)
@@ -380,8 +384,8 @@ class ParseContext:
         """固定首次选中的物理路径，同一文件的别名共用快照和图身份。"""
         key, absolute = self._identity(self.resolve(target, path))
         if key not in self._canonical:
-            self._check(absolute)
             selected = os.path.realpath(absolute)
+            self._check(absolute, selected)
             self._canonical[key] = selected
             self._canonical[os.path.normcase(selected)] = selected
         return self._canonical[key]
@@ -410,7 +414,8 @@ class ParseContext:
             raise OSError(self._failures[key], '原始快照不可用', path)
         if key not in self._sources:
             try:
-                self._check(absolute)
+                if key not in self._canonical:
+                    self._check(absolute)
                 with open(absolute, 'rb') as stream:
                     raw = stream.read() if limit is None else stream.read(limit + 1)
                 if limit is not None and len(raw) > limit:
@@ -429,6 +434,8 @@ class ParseContext:
     def admitted_snapshot(self, path, limit):
         """先检查大小，超限只记标记。其余按实际读取的字节数决定准入。"""
         key, absolute = self._identity(path)
+        if key in self._sources and self._sources[key]._path in self.derived:
+            return self.snapshot(absolute)
         if os.path.splitext(absolute)[1].lower() in ('.jar', '.class'):
             return self.snapshot(absolute)
         if key in self._sources:
