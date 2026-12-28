@@ -104,7 +104,14 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             obj = node.child_by_field_name("object")
             walk(obj, state, numbers)
             prop = node.child_by_field_name("property")
-            key = prop.text if prop else walk(node.child_by_field_name("index"), state, numbers)
+            index = node.child_by_field_name("index")
+            if prop is not None:
+                key = prop.text
+            elif index.type == "string" and b"\\" not in index.text:
+                # 仅无转义字符串可直接与点号属性比较，其他下标仍按表达式求值一次。
+                key = index.text[1:-1]
+            else:
+                key = walk(index, state, numbers)
             slot = (identity(obj), key) if obj.type == "identifier" and key is not None else None
         else:
             return None, None
