@@ -748,7 +748,8 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         record.update(language=detected_lang, parser_version=parser_versions[detected_lang])
                     ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
-                        record['reason'] = 'parse'
+                        record['reason'] = ('read_error' if source is None and detected_lang in ('php', 'python')
+                                            else 'parse')
                         if quality:
                             record['diagnostics'] = parse_context.parse_diagnostics.get(
                                 abs_filepath, [dict(kind='parse', type='no_tree', range=None)])

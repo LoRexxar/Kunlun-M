@@ -182,6 +182,14 @@ class Pretreatment(object):
         path = self.parse_context.canonical(self.target_directory, path)
         if path in self.pre_result and self.pre_result[path].get('language') == language:
             return self.pre_result[path]
+        # 只隔离原件读取故障。parse 复用已捕获的快照，内部故障仍向上传递。
+        try:
+            self.parse_context.snapshot(path)
+        except OSError as exc:
+            self.parse_context.record('pre', path, 'failed', type(exc).__name__)
+            self.pre_result[path] = dict(language=language, ast_nodes=[], parse_status='read_error')
+            logger.warning('[AST] %s %s', path, exc)
+            return self.pre_result[path]
         artifact = self.parse_context.parse(path, language, stage='pre', skip=self.is_unprecom)
         status = artifact.status
         nodes = []
@@ -657,13 +665,7 @@ class Pretreatment(object):
             elif fileext[0] in ext_dict["python"] and "python" in self.lan:
                 # 针对 Python 的预处理
                 for filepath in fileext[1]["list"]:
-                    try:
-                        self._pre_source(filepath, 'python')
-                    except OSError as exc:
-                        path = self.parse_context.canonical(self.target_directory, filepath)
-                        self.parse_context.record('pre', path, 'failed', type(exc).__name__)
-                        self.pre_result[path] = dict(language='python', ast_nodes=[], parse_status='read_error')
-                        logger.warning('[AST] %s %s', path, exc)
+                    self._pre_source(filepath, 'python')
 
             elif fileext[0] in ext_dict["go"] and "go" in self.lan:
                 # 针对 Go 的预处理
