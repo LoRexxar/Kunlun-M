@@ -94,3 +94,26 @@ def test_unsupported_reference(tmp_path, suffix):
         assert [(v['name'], v['lineno']) for v in graph.vs if v['label'] == 'const'] == [('4', 2)]
     finally:
         pre.close()
+
+def test_page_cache_identity(tmp_path):
+    from copy import deepcopy
+
+    (tmp_path / 'index.html').write_text('<script src="page.mjs"></script>\n<script>let n=5;</script>')
+    (tmp_path / 'page.mjs').write_text('let n=7;')
+    pre, _, doc = inspect_inputs(tmp_path)
+    try:
+        context = pre.parse_context
+        units = deepcopy(context.script_units)
+        digest = gp.scan_input_digest(str(tmp_path), pre.file_list, context)
+        for references in units.values():
+            for item in references:
+                if item['kind'] == 'external':
+                    for key in ('source_line', 'coverage_language', 'reason', 'language'):
+                        item.pop(key)
+        context.script_units = units
+        original = gp.scan_input_digest(str(tmp_path), pre.file_list, context)
+        for language in ['python', 'php', 'java']:
+            assert original.dependency(language) == digest.dependency(language)
+        assert doc['script_units'][str(tmp_path / 'index.html')][0]['reason'] == 'unsupported'
+    finally:
+        pre.close()
