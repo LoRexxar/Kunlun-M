@@ -44,7 +44,7 @@ _GRAPH_BUILD_VERSIONS = {
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 15,
     "c": 12,
-    "cpp": 8,
+    "cpp": 9,
     "ruby": 3,
     "rust": 2,
     "csharp": 4,

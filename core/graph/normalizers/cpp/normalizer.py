@@ -141,6 +141,7 @@ class Normalizer:
         _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
         _add_node.functions = {}
         _add_node.local_closures = {}
+        _add_node.lambda_slots = {}
         _add_node.namespace = ()
         _add_node.nodes = nodes
         _add_node.aliases = {}
@@ -1233,7 +1234,7 @@ class Normalizer:
             if origin is not None:
                 closure = add_node.local_closures.get(origin)
                 if closure is not None:
-                    self._bind_target(pos, closure, add_node, add_edge)
+                    self._bind_target(pos, closure, count, add_node, add_edge)
                 else:
                     add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
                 return
@@ -1260,11 +1261,15 @@ class Normalizer:
             add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
             return
         target, defaults, size = choices[0]
-        self._bind_target(pos, target, add_node, add_edge)
+        self._bind_target(pos, target, count, add_node, add_edge, (size, defaults))
+
+    def _bind_target(self, pos, target, count, add_node, add_edge, slots=None):
+        size, defaults = slots if slots is not None else add_node.lambda_slots[target]
+        if count > size or any(i not in defaults for i in range(count, size)):
+            add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
+            return
         for i in range(count, size):
             self._ast_edge(add_edge, pos, defaults[i], "default_argument", {"arg_index": i})
-
-    def _bind_target(self, pos, target, add_node, add_edge):
         add_node.nodes[pos]["attrs"]["cpp_target"] = "direct"
         add_edge({"source": pos, "target": target, "label": "use",
                   "attrs": {"call_type": "direct", "lineno": add_node.nodes[pos]["lineno"]}})
@@ -1273,6 +1278,11 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
         func_node = node.child_by_field_name("function")
+        while func_node is not None and func_node.type == "parenthesized_expression":
+            parts = [x for x in func_node.named_children if x.type != "comment"]
+            if len(parts) != 1:
+                break
+            func_node = parts[0]
         immediate = func_node is not None and func_node.type == "lambda_expression"
         arg_list = self._find_child_by_type(node, "argument_list")
 
@@ -1315,8 +1325,10 @@ class Normalizer:
                                    extra={"arg_index": arg_idx})
                 arg_idx += 1
 
-        if immediate:
-            self._bind_target(pos, callee_pos, add_node, add_edge)
+        if func_node and func_node.type in ("call_expression", "comma_expression", "conditional_expression"):
+            add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
+        elif immediate:
+            self._bind_target(pos, callee_pos, arg_idx, add_node, add_edge)
         else:
             self._direct_call(func_node, arg_idx, pos, add_node, add_edge)
         return pos
@@ -1839,7 +1851,8 @@ class Normalizer:
         args = decl.child_by_field_name("parameters") if decl else None
         params = [parameter_shape(p, self._text) for p in args.named_children
                   if p.type in ("parameter_declaration", "optional_parameter_declaration")] if args else []
-        self._parameters(params, pos, add_node, add_edge, ctx_stack, file_path)
+        defaults = self._parameters(params, pos, add_node, add_edge, ctx_stack, file_path)
+        add_node.lambda_slots[pos] = len(params), defaults
         body = node.child_by_field_name("body")
         if body:
             for idx, child in enumerate(body.named_children, len(params)):
