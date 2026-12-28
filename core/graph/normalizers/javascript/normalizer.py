@@ -1706,46 +1706,26 @@ class Normalizer:
 
         callee_text = self._expr_text(callee) if callee else ""
 
-        # For MemberExpression callees, _walk_member already creates the
-        # operator node.  Reuse it instead of creating a duplicate.
-        if not optional and getattr(callee, "type", None) == "MemberExpression":
+        # 构造动作独立于被构造者的成员读取，实参只属于构造节点。
+        pos = add_node({
+            "label": NodeLabel.OPERATOR.value,
+            "name": callee_text or "<new>",
+            "lineno": lineno,
+            "end_lineno": end_lineno,
+            "language": self.language,
+            "attrs": {
+                "type": OperatorType.NEW.value,
+                "raw_type": "NewExpression",
+            },
+        })
+
+        self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        if callee is not None:
             callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if callee_pos is not None:
-                pos = callee_pos
-            else:
-                pos = add_node({
-                    "label": NodeLabel.OPERATOR.value,
-                    "name": callee_text or "<new>",
-                    "lineno": lineno,
-                    "end_lineno": end_lineno,
-                    "language": self.language,
-                    "attrs": {
-                        "type": OperatorType.NEW.value,
-                        "raw_type": "NewExpression",
-                    },
-                })
-                self._own_edge(add_edge, ctx_stack, pos, depth)
-        else:
-            pos = add_node({
-                "label": NodeLabel.OPERATOR.value,
-                "name": callee_text or "<new>",
-                "lineno": lineno,
-                "end_lineno": end_lineno,
-                "language": self.language,
-                "attrs": {
-                    "type": OperatorType.NEW.value,
-                    "raw_type": "NewExpression",
-                },
-            })
-
-            self._own_edge(add_edge, ctx_stack, pos, depth)
-
-            if callee is not None:
-                callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
-                                              file_path, 0)
-                if callee_pos is not None:
-                    self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
+                self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
 
         for idx, arg in enumerate(arguments):
             arg_pos = self._walk_node(arg, add_node, add_edge, ctx_stack,
