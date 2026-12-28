@@ -84,3 +84,33 @@ def test_binding_ambiguous(tmp_path):
     call, = g.vs.select(raw_type="invocation_expression")
     assert not g.es.select(_source=call.index, label="use")
     assert not children(g, call, "default_argument")
+
+
+@pytest.mark.parametrize("body,want", [
+    ("return this.Count;", "8"), ("return Count;", "8"), ("return A.Count;", "6"),
+])
+def test_property_owner(tmp_path, body, want):
+    g = build(tmp_path, "class A{public static int Count=>6;}class B{int Count{get{return 8;}set{}}"
+              "int see(){" + body + "}}")
+    reads = [v for v in g.vs.select(name="Count") if v["raw_type"] != "property_declaration"]
+    read, = reads
+    getter, = children(g, read, "getter")
+    assert getter["name"] == "get"
+    assert [v["name"] for v in sources(g, read)] == [want]
+
+
+def test_property_auto(tmp_path):
+    g = build(tmp_path, "class B{int N{get;set;}int see(){return N;}}")
+    prop, = g.vs.select(raw_type="property_declaration")
+    get, = g.vs.select(name="get")
+    assert children(g, get, "storage") == [prop]
+    assert not g.vs.select(label="const")
+
+
+def test_property_shadow(tmp_path):
+    g = build(tmp_path, "class B{int N{get{return 8;}}int see(int N){return N;}}")
+    p, = g.vs.select(label="parameter")
+    read, = [v for v in g.vs.select(name="N") if v["label"] == "identifier"
+             and v["raw_type"] != "property_declaration"]
+    assert not children(g, read, "getter")
+    assert sources(g, read) == [p]
