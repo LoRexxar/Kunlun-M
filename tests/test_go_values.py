@@ -292,6 +292,10 @@ def test_loop_header(tmp_path, head, roles):
     loop, = g.vs.select(raw_type="ForRangeStatement" if "range" in roles else "ForStatement")
     edges = g.es.select(label="ast", _source=loop.index)
     assert sorted(e["role"] for e in edges) == sorted(roles)
+    if "update" in roles:
+        update, = [e.target for e in edges if e["role"] == "update"]
+        operand, = g.es.select(label="ast", _source=update, role="operand")
+        assert sources(g, update) == [operand.target]
     if "arranged" in head:
         read = edges[0].target
         if "!" in head:
