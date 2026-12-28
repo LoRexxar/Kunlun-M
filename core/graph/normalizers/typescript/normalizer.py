@@ -168,15 +168,16 @@ class Normalizer:
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         if root is not None:
+            _add_node.bindings = self._bindings(root)
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
                     continue
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
 
-        if _add_node.writes:
+        if root is not None:
             from core.graph.typescript import link_updates
-            link_updates(root, _add_node.positions, _add_node.writes, nodes, edges)
+            link_updates(root, _add_node.bindings, _add_node.positions, _add_node.writes, nodes, edges)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -581,6 +582,52 @@ class Normalizer:
     # Function
     # ===================================================================
 
+    def _bindings(self, root):
+        """先登记声明，再从每个使用点向外查找。槽由原生绑定节点标识。"""
+        scopes = {}
+        uses = []
+        functions = {"function_declaration", "function_expression", "arrow_function",
+                     "method_definition", "generator_function", "generator_function_declaration"}
+
+        def declare(scope, pattern):
+            if pattern is not None:
+                for name, _ in self._pattern_bindings(pattern):
+                    scopes[scope].setdefault(name.text, name)
+
+        def collect(node, scope, function):
+            kind = node.type
+            field = node.child_by_field_name
+            if kind in functions:
+                if kind.endswith("declaration"):
+                    declare(scope, field("name"))
+                function = scope = node
+                scopes[node] = {}
+                declare(scope, field("parameter"))
+            elif kind in ("program", "statement_block", "catch_clause"):
+                scope = node
+                scopes[node] = {}
+                if kind == "catch_clause":
+                    declare(scope, field("parameter"))
+            elif kind in ("required_parameter", "optional_parameter"):
+                declare(function, field("pattern"))
+            elif kind == "variable_declarator":
+                declare(function if node.parent.type == "variable_declaration" else scope, field("name"))
+            elif kind in ("identifier", "undefined"):
+                uses.append(node)
+            for child in node.named_children:
+                collect(child, scope, function)
+
+        collect(root, root, root)
+        bindings = {}
+        for use in uses:
+            parent = use.parent
+            while parent is not None:
+                if parent in scopes and use.text in scopes[parent]:
+                    bindings[use] = scopes[parent][use.text]
+                    break
+                parent = parent.parent
+        return bindings
+
     def _function_vars(self, block):
         """只向当前函数或程序收集 var，跳过嵌套函数和类。"""
         for child in block.named_children:
@@ -631,6 +678,7 @@ class Normalizer:
                 "lineno": self._lineno(param), "language": self.language,
                 "attrs": {"type": IdentifierType.VARIABLE.value, "raw_type": kind},
             })
+            add_node.positions[name] = target
             self._own_edge(add_edge, scope, target, index)
             self._ast_edge(add_edge, pos, target, AstRole.ARG.value, extra={"index": index})
             default = param.child_by_field_name("value")
@@ -1316,6 +1364,9 @@ class Normalizer:
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
+
+        if name_node is not None:
+            add_node.positions[name_node] = pos
 
         # Walk initializer — create assignment operator node for DFG builder
         init_pos = None

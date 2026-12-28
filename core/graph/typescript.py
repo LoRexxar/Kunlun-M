@@ -20,8 +20,11 @@ def update_parts(graph, action):
     return Update(child("operand"), child("write"), child("result"), int(node["delta"]))
 
 
-def link_updates(root, positions, writes, nodes, edges):
+def link_updates(root, bindings, positions, writes, nodes, edges):
     """按原生语法顺序跟踪直线片段。遇到分支和未知调用停止沿用确定写点。"""
+    def identity(node):
+        return bindings.get(node, node.text)
+
     def walk(node, state, numbers):
         kind = node.type
         field = node.child_by_field_name
@@ -57,11 +60,13 @@ def link_updates(root, positions, writes, nodes, edges):
                 if number is not None and abs(number) >= 2 ** 53:
                     number = None
             if name and name.type == "identifier":
-                key = name.text
+                key = identity(name)
                 numbers[key] = number
                 for slot in list(state):
                     if slot[0] == key:
                         del state[slot]
+                if name in positions and not compound:
+                    state[(key,)] = positions[name]
                 if compound and node in positions:
                     state[(key,)] = positions[node]
             else:
@@ -94,21 +99,25 @@ def link_updates(root, positions, writes, nodes, edges):
 
     def read(node, state, numbers):
         if node.type == "identifier":
-            slot = (node.text,)
+            slot = (identity(node),)
         elif node.type in ("member_expression", "subscript_expression"):
             obj = node.child_by_field_name("object")
             walk(obj, state, numbers)
             prop = node.child_by_field_name("property")
             key = prop.text if prop else walk(node.child_by_field_name("index"), state, numbers)
-            slot = (obj.text, key) if obj.type == "identifier" and key is not None else None
+            slot = (identity(obj), key) if obj.type == "identifier" and key is not None else None
         else:
             return None, None
-        if slot in state and node in positions:
+        if node.type == "identifier" and slot not in state:
+            declaration = bindings.get(node)
+            if declaration in positions and nodes[positions[declaration]]["label"] == "parameter":
+                state[slot] = positions[declaration]
+        if slot in state and node in positions and state[slot] != positions[node]:
             target = positions[node]
             nodes[target]["attrs"]["updated_read"] = True
             edges.append({"source": state[slot], "target": target, "label": "dfg",
                           "attrs": {"type": "same"}})
-        return slot, numbers.get(node.text) if node.type == "identifier" else None
+        return slot, numbers.get(identity(node)) if node.type == "identifier" else None
 
     walk(root, {}, {})
 
