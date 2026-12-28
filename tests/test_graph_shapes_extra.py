@@ -2531,3 +2531,13 @@ def _loop_writes(tmp_path, kind, body):
 ])
 def test_R56Else(tmp_path, body, want):
     assert _loop_writes(tmp_path, 'python', body) == want
+
+
+@pytest.mark.parametrize('body,want', [
+    ('while c:\n    try:\n        x=22\n        break\n    finally: x=44', [11,44]),
+    ('while c:\n    try:\n        x=22\n        c=False\n        continue\n    finally: x=44', [11,44]),
+    ('for i in (1,):\n    try:\n        x=22\n        break\n    finally: continue\nelse: x=33', [33]),
+    ('for i in (1,):\n    try: continue\n    finally:\n        x=44\n        break\nelse: x=33', [44]),
+])
+def test_R56Cleanup(tmp_path, body, want):
+    assert _loop_writes(tmp_path, 'python', body) == want
