@@ -67,3 +67,30 @@ def test_reference_weight(tmp_path, reverse, ext, other):
         assert len(doc['script_units']) == 2
     finally:
         pre.close()
+
+@pytest.mark.parametrize('suffix', ['.jsx', '.cjs', '.mjs', ''])
+def test_unsupported_reference(tmp_path, suffix):
+    page = tmp_path / 'book.html'
+    source = tmp_path / ('source' + suffix)
+    source.write_text('let p=99;')
+    (tmp_path / 'unused.mjs').write_text('let p=48;')
+    link = f'<script src="{source.name}"></script>'
+    page.write_text(link)
+    assert Detection(str(tmp_path), Directory(str(tmp_path), []).collect_files()[0]).language == []
+    page.write_text(link + link + '\n<script>let p=4;</script>')
+    pre, detected, doc = inspect_inputs(tmp_path)
+    try:
+        assert detected == ['javascript']
+        assert len(applicable(doc, 'javascript')) == 2
+        a, b, _ = doc['script_units'][str(page)]
+        assert a['reason'] == b['reason'] == 'unsupported'
+        assert a['path'] == b['path'] == str(source)
+        assert str(source) not in pre.pre_result
+        graph = gp.build_ast_graph(files=pre.file_list, language=detected,
+                                   target_directory=str(tmp_path), parse_context=pre.parse_context)
+        scope = graph['scope_evidence']
+        assert (scope['skipped'], scope['success']) == (1, 1)
+        assert scope['files'][str(source)]['reason'] == 'unsupported'
+        assert [(v['name'], v['lineno']) for v in graph.vs if v['label'] == 'const'] == [('4', 2)]
+    finally:
+        pre.close()
