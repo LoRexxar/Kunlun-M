@@ -769,7 +769,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     continue
 
             key = _vattr(v, "php_function_key", "") if language == "php" else ""
-            if key:
+            # Lua 的名字读取已按调用时的词法槽绑定，不能退回到最后一个同名声明。
+            lexical = set()
+            if language == "lua" and op_type == OperatorType.CALL.value:
+                for target, role in self._ast_src_from.get(vid, ()):
+                    if role == "callee" and self._vlabel[target] == NodeLabel.IDENTIFIER.value:
+                        lexical.update(edge.source for edge in graph.es[graph.incident(target, mode="in")]
+                                       if edge["label"] == "dfg" and edge["type"] == "same")
+            if len(lexical) == 1 and self._vlabel[next(iter(lexical))] == NodeLabel.FUNCTION.value:
+                target_vid = next(iter(lexical))
+            elif key:
                 if key not in self._php_func_lower_idx and v["php_name_form"] == "bare":
                     key = callee_name.lower()
                 if key in self._php_func_lower_idx:

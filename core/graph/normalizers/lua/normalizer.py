@@ -265,7 +265,7 @@ def _bind_names(root, context, add_node, add_edge):
                 pending.append((fn, definitions.copy()))
             return
         if kind == "function_call":
-            callee = node.child_by_field_name("name")
+            callee = _single(node.child_by_field_name("name"))
             targets = ()
             if callee and callee.type == "identifier":
                 targets = definitions.get(names.get(callee.text, callee.text), ())
