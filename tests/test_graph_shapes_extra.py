@@ -2562,3 +2562,14 @@ def test_R56For(tmp_path, kind, body, want):
 ])
 def test_R56Do(tmp_path, kind, body, want):
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind', ['local','field','explicit'])
+@pytest.mark.parametrize('init,condition,want', [
+    ('int i=1,j=2','i<4',[22]),
+    ('int i=5','i<4',[11]),
+    ('int i=0','i<(c?1:0)',[11,22]),
+])
+def test_R56For_entry(tmp_path, kind, init, condition, want):
+    body = f'for({init};{condition};i++){{X=22;}}'
+    assert _loop_writes(tmp_path, kind, body) == want
