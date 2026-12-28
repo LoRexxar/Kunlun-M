@@ -1787,8 +1787,11 @@ class Normalizer:
                 node, "call_expression", "selector_expression")
 
         base = node.child_by_field_name("operand")
-        while base is not None and base.type == "selector_expression":
-            base = base.child_by_field_name("operand")
+        while base is not None and base.type in ("selector_expression", "parenthesized_expression"):
+            if base.type == "selector_expression":
+                base = base.child_by_field_name("operand")
+            else:
+                base = next((c for c in base.named_children if c.type != "comment"), None)
         projection = base is not None and base.type == "composite_literal"
         if projection:
             chained_call = node.child_by_field_name("operand")
