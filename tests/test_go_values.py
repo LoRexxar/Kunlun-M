@@ -332,3 +332,35 @@ def test_back_edge(tmp_path, tail, want):
     before, = sources(g, old.index)
     for read, expected in [(inside, want), (before, [3])]:
         assert sorted(int(g.vs[sources(g, w)[0]]["name"]) for w in sources(g, read)) == expected
+
+
+@pytest.mark.parametrize("jump,expected", [("break", [8]), ("break /*页*/ Shelf", [5])])
+def test_jump_values(tmp_path, jump, expected):
+    g = build(tmp_path, "func read()int{n:=3;Shelf: /*书*/ for {for {n=5;" + jump +
+              "};n=8;break Shelf};return n}")
+    assert [int(g.vs[sources(g, w)[0]]["name"]) for w in sources(g, result(g))] == expected
+
+
+@pytest.mark.parametrize("jump,outer", [
+    ("break", False), ("break Row", False), ("break Shelf", True),
+    ("continue", False), ("continue Row", False), ("continue Shelf", True),
+])
+def test_jump_destination(tmp_path, jump, outer):
+    # 两层都不改变返回值，目标只能从控制关系核实。
+    body = "Shelf: for flag {Row: for flag {" + jump + "};break Shelf}"
+    g = build(tmp_path, "func read(flag bool)int{" + body + ";return 3}")
+    loops = g.vs.select(raw_type="ForStatement")
+    nested, = [v for v in loops if any(g.vs[e.source]["raw_type"] == "ForStatement"
+                                     for e in g.es.select(label="own", _target=v.index))]
+    control, = [e.target for e in g.es.select(label="own", _source=nested.index)
+                if g.vs[e.target]["raw_type"] in ("break_statement", "continue_statement")]
+    dest, = g.es.select(label="use", role="jump_target", _source=control)
+    assert dest.target in [v.index for v in loops]
+    assert (dest.target != nested.index) == outer
+
+
+@pytest.mark.parametrize("statement", ["break Missing", "continue Missing"])
+def test_unresolved_jump(tmp_path, statement):
+    g = build(tmp_path, "func view(flag bool)int{for flag {" + statement + "};return 2}")
+    jump, = g.vs.select(raw_type=statement.split()[0] + "_statement")
+    assert not list(g.es.select(label="use", _source=jump.index))
