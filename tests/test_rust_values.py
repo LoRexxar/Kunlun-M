@@ -107,3 +107,15 @@ def test_signed_options(tmp_path, choices):
     assert [g.vs[i]["name"] for i in first.patterns] == choices.split("|")
     assert all(g.vs[i]["label"] == "const" for i in first.patterns)
     assert last.default
+
+
+@pytest.mark.parametrize("count", [3, 12])
+def test_numeric_order(tmp_path, count):
+    options = [str(i) for i in range(count)]
+    cases = "".join(f"{i}=>{i}," for i in options)
+    g = graph(tmp_path, "match p {" + cases + "_=>q}")
+    arms = arms_of(g)
+    assert [g.vs[a.value]["name"] for a in arms[:-1]] == options
+    assert arms[-1].default
+    h = graph(tmp_path, "match p {" + "|".join(options) + "=>p,_=>q}")
+    assert [h.vs[i]["name"] for i in arms_of(h)[0].patterns] == options
