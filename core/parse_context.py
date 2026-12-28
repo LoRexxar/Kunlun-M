@@ -197,6 +197,7 @@ class ParseContext:
         self._cwd = os.getcwd()
         self._bounded = bool(target)
         self.derived = {}
+        self.archives = {}
         self.rejected = []
         self.target = os.path.abspath(target or '.')
         self._target_key = os.path.normcase(self.target)
@@ -428,6 +429,8 @@ class ParseContext:
     def admitted_snapshot(self, path, limit):
         """先检查大小，超限只记标记。其余按实际读取的字节数决定准入。"""
         key, absolute = self._identity(path)
+        if os.path.splitext(absolute)[1].lower() in ('.jar', '.class'):
+            return self.snapshot(absolute)
         if key in self._sources:
             source = self._sources[key]
             return source if source.size <= limit else None

@@ -202,6 +202,8 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
             from tools.input_manifest import fingerprint
             step = parse_context.derived[path]
             checksum = fingerprint("derived", {k:v for k,v in step.items() if k not in ("text", "source")})
+        if ext in ('.jar', '.class') and parse_context:
+            checksum = 'archive-v1:' + parse_context.snapshot(path).raw_digest
         catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
     return InputDigest(digest.hexdigest(), catalog)

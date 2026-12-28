@@ -78,6 +78,12 @@ def prepare(path, language='java'):
     return pre,files
 
 
+@pytest.fixture(autouse=True)
+def private_outputs(monkeypatch, tmp_path):
+    from core.graph import workspace
+    monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path/'work'))
+
+
 @pytest.fixture
 def cfr(monkeypatch):
     tool = os.environ.get('KUNLUN_TEST_CFR')

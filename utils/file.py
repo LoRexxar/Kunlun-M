@@ -769,6 +769,9 @@ class Directory(object):
                     # Directory Structure
                     logger.debug('[PICKUP] [FILES] ' + '|  ' * (level - 1) + '|--' + filename)
                     if os.path.isdir(directory):
+                        if (filename.lower().endswith(('.jar_decompiled', '.class_decompiled'))
+                                and os.path.isfile(directory[:-len('_decompiled')])):
+                            continue
                         self.files(directory, level + 1)
                     if os.path.isfile(directory):
                         self.file_info(directory, filename)
