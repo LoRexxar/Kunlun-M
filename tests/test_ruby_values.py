@@ -135,3 +135,21 @@ def test_bare_method(tmp_path, body, params, expected):
         name = "absent" if body == "absent" else "quote"
         read = g.vs.select(label="identifier", name=name)[-1]
         assert len(incoming(g, read.index)) == int(body != "absent")
+
+@pytest.mark.parametrize("body", ["return fee; 91", "((return fee))", "return (fee)",
+                                  "return fee\n fee=1\n fee"])
+def test_straight_exit(tmp_path, body):
+    g = build(tmp_path, f"def bill(fee=22)\n {body}\nend\ndef run()\n bill()\nend")
+    method, = g.vs.select(label="function", name="bill")
+    ret, = [e.target for e in g.es.select(_source=method.index, label="own")
+            if g.vs[e.target]["label"] == "return"]
+    value, = g.es.select(_source=ret, label="ast", role="value")
+    assert g.vs[value.target]["name"] == "fee"
+    assert incoming(g, calls(g)[0]) == [value.target]
+
+
+def test_conditional_exit(tmp_path):
+    g = build(tmp_path, "def bill(ok)\n if ok\n return 22\n end\n 31\nend")
+    values = [g.vs[e.target]["name"] for v in g.vs.select(label="return")
+              for e in g.es.select(_source=v.index, label="ast", role="value")]
+    assert sorted(values) == ["22", "31"]
