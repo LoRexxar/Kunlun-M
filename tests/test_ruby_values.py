@@ -73,3 +73,24 @@ def test_pack(tmp_path, param, pack, kind):
     slot, = call_bindings(g, calls(g)[0])
     assert slot.mode == "unknown" and slot.value is None
     assert not incoming(g, slot.parameter)
+
+
+@pytest.mark.parametrize("tail", ["return cost", "cost"])
+def test_exit(tmp_path, tail):
+    g = build(tmp_path, f"def bill(cost)\n unused=cost+4\n {tail}\nend\ndef run()\n bill(3)\nend")
+    method = g.vs.find(label="function", name="bill")
+    ret, = [g.vs[e.target] for e in g.es.select(label="own", _source=method.index)
+            if g.vs[e.target]["label"] == "return"]
+    val, = g.es.select(label="ast", _source=ret.index, role="value")
+    assert g.vs[val.target]["name"] == "cost"
+    assert incoming(g, calls(g)[0]).count(val.target) == 1
+    assert g.vs.find(name="=").index not in incoming(g, calls(g)[0])
+
+
+def test_before_write(tmp_path):
+    g = build(tmp_path, "def fee(z=7,s=z+5)\n z=4\n s+z\nend\ndef other(z=8)\n z\nend")
+    reads = g.vs.select(label="identifier", name="z")
+    assert len(reads) == 4
+    assert [g.vs[incoming(g, r.index)[0]]["label"] for r in reads] == [
+        "parameter", "const", "identifier", "parameter"]
+    assert incoming(g, reads[0].index) != incoming(g, reads[-1].index)
