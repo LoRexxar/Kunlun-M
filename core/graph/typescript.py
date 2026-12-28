@@ -36,8 +36,8 @@ def update_parts(graph, action):
     return Update(child("operand"), child("write"), child("result"), int(node["delta"]))
 
 
-def link_updates(root, bindings, positions, writes, nodes, edges):
-    """按原生语法顺序跟踪直线片段。遇到分支和未知调用停止沿用确定写点。"""
+def link_updates(root, bindings, private_slots, positions, writes, nodes, edges):
+    """按原生语法顺序跟踪直线片段。分支中断证明，调用只保留私有槽的写点。"""
     # 调用可使数值或字段证明失效，但后续同名回溯仍须辨别本文件的声明槽。
     slots = {}
     for node, pos in positions.items():
@@ -85,7 +85,7 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
                     number = None
                 if number is not None and abs(number) >= 2 ** 53:
                     number = None
-            if name and name.type == "identifier":
+            if name and name.type in ("identifier", "undefined"):
                 key = identity(name)
                 numbers[key] = number
                 for slot in list(state):
@@ -124,7 +124,10 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
         for child in node.named_children:
             walk(child, state, numbers)
         if kind in ("call_expression", "new_expression"):
-            state.clear()
+            # 实参已求值。成员可经别名改写，捕获槽也可能被调用修改。
+            for slot in list(state):
+                if len(slot) != 1 or slot[0] not in private_slots:
+                    del state[slot]
             numbers.clear()
 
     def read(node, state, numbers):
@@ -152,7 +155,7 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             nodes[target]["attrs"]["updated_read"] = True
             edges.append({"source": state[slot], "target": target, "label": "dfg",
                           "attrs": {"type": "same"}})
-        return slot, numbers.get(identity(node)) if node.type == "identifier" else None
+        return slot, numbers.get(identity(node)) if node.type in ("identifier", "undefined") else None
 
     walk(root, {}, {})
 

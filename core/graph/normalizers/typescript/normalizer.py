@@ -170,7 +170,7 @@ class Normalizer:
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         if root is not None:
-            _add_node.bindings = self._bindings(root)
+            _add_node.bindings, private_slots = self._bindings(root)
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
                     continue
@@ -178,7 +178,8 @@ class Normalizer:
                                 file_path, idx)
 
         if root is not None:
-            link_updates(root, _add_node.bindings, _add_node.positions, _add_node.writes, nodes, edges)
+            link_updates(root, _add_node.bindings, private_slots, _add_node.positions,
+                         _add_node.writes, nodes, edges)
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
 
@@ -586,7 +587,7 @@ class Normalizer:
     def _bindings(self, root):
         """先登记声明，再从每个使用点向外查找。槽由原生绑定节点标识。"""
         scopes = {}
-        uses = []
+        owners = {}
         functions = {"function_declaration", "function_expression", "arrow_function",
                      "method_definition", "generator_function", "generator_function_declaration"}
 
@@ -619,20 +620,25 @@ class Normalizer:
             elif kind == "variable_declarator":
                 declare(function if node.parent.type == "variable_declaration" else scope, field("name"))
             elif kind in ("identifier", "undefined"):
-                uses.append(node)
+                owners[node] = function
             for child in node.named_children:
                 collect(child, scope, function)
 
         collect(root, root, root)
         bindings = {}
-        for use in uses:
+        for use in owners:
             parent = use.parent
             while parent is not None:
                 if parent in scopes and use.text in scopes[parent]:
                     bindings[use] = scopes[parent][use.text]
                     break
                 parent = parent.parent
-        return bindings
+        # 只保留函数私有槽的最后写点。跨函数引用即视作可能捕获。
+        private = {decl for decl in bindings.values() if decl in owners and owners[decl] != root}
+        for use, decl in bindings.items():
+            if owners[use] != owners.get(decl):
+                private.discard(decl)
+        return bindings, private
 
     def _parameters(self, node, pos, add_node, add_edge, file_path, kind):
         scope = [(pos, NodeLabel.FUNCTION.value)]
