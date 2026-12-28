@@ -64,6 +64,9 @@ class Detection(object):
                             logger.warning('[DETECTION] 页面不可读 %s', name)
                             continue
                         for unit in units:
+                            if not unit.language:
+                                logger.warning('[DETECTION] 本地引用无可用图语法 %s', unit.value)
+                                continue
                             identity = unit.value if unit.kind == 'external' else (origin, unit.kind, unit.index)
                             scripts.add((unit.language, identity))
                 elif DIRECT.get(ext) in ('javascript', 'typescript'):

@@ -11,10 +11,16 @@ else:
     from languages import _CODE_EXT_MAP, _LANG_ALIASES, language_key
 
 
+def script_gaps(pages, languages):
+    return {unit['path'] for units in pages.values() for unit in units
+            if unit.get('coverage_language') in languages and unit.get('reason') == 'unsupported'}
+
+
 def applicable(doc, language):
     extensions = _CODE_EXT_MAP.get(language_key(language), ())
+    gaps = script_gaps(doc.get('script_units', {}), {language_key(language)})
     return {key for key, rec in doc['files'].items()
-            if os.path.splitext(rec['path'])[1].lower() in extensions}
+            if os.path.splitext(rec['path'])[1].lower() in extensions or rec.get('physical') in gaps}
 
 
 def fingerprint(kind, value):

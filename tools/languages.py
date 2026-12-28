@@ -96,7 +96,7 @@ class PageInput(NamedTuple):
     mime: str
     kind: str
     value: str
-    language: str
+    language: str | None
 
 
 def page_inputs(context, origin):
@@ -111,8 +111,9 @@ def page_inputs(context, origin):
                 base = context.logical_root if value.startswith('/') else os.path.dirname(origin)
                 value = context.canonical(context.target, os.path.join(base, value.lstrip('/')))
                 ext = os.path.splitext(value)[1].lower()
-                if DIRECT.get(ext) == 'typescript':
-                    language = 'typescript'
+                language = DIRECT.get(ext)
+                if language not in ('javascript', 'typescript'):
+                    language = None
             inputs.append(PageInput(index, tag.sourceline, tag.sourcepos, mime, kind, value, language))
         context.page_inputs[origin] = inputs
     return context.page_inputs[origin]

@@ -249,6 +249,10 @@ class Pretreatment(object):
                 # 同一实体只解析一次，每个页面的每次引用都单独登记。
                 units.append(dict(kind='external', index=i, path=path, type=script_type,
                                   language=language, source_line=tag_line))
+                if not language:
+                    # 能力缺口只归账一次，不向任何解析器投递。
+                    owner = 'javascript' if 'javascript' in self.lan else 'typescript'
+                    units[-1].update(reason='unsupported', coverage_language=owner)
                 if path not in self._scripts_seen:
                     self._scripts_seen.add(path)
                     scripts.append(path)
@@ -306,7 +310,7 @@ class Pretreatment(object):
                 return True
 
         self._scripts_seen = {self.get_path(name) for ext, group in self.file_list
-                              if DIRECT.get(ext.lower()) in ('javascript', 'typescript') for name in group['list']}
+                              for name in group['list']}
         for fileext in self.file_list:
             self.target_queue.put(fileext)
 
@@ -542,7 +546,8 @@ class Pretreatment(object):
                 for ext, scripts in groups.items():
                     group = (ext, dict(count=len(scripts), list=scripts))
                     self.file_list.append(group)
-                    self.target_queue.put(group)
+                    if DIRECT.get(ext) in ('javascript', 'typescript'):
+                        self.target_queue.put(group)
 
             elif fileext[0] in ext_dict['javascript'] and 'javascript' in self.lan:
 

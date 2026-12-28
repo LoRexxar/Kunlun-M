@@ -644,7 +644,13 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 code_ext_to_lang[ext] = lan
 
         manifest = _input_manifest(target_directory, files, parse_context)
+        from tools.input_manifest import script_gaps
+        gaps = script_gaps(parse_context.script_units, normalized_lans)
         for abs_filepath in manifest:
+            if abs_filepath in gaps:
+                records[abs_filepath] = dict(status='skipped', reason='unsupported')
+                parse_context.record('graph', abs_filepath, 'skipped', 'unsupported')
+                continue
             file_ext = os.path.splitext(abs_filepath)[1].lower()
 
             detected_lang = code_ext_to_lang.get(file_ext)
