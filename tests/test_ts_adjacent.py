@@ -34,3 +34,16 @@ def test_field_identity(tmp_path):
     roots = [call_bindings(g, c.index)[0].sources[0] for c in g.vs.select(type="call")]
     assert [g.vs[field_source(g, r, "x")]["name"] for r in roots[:2]] == ["4", "8"]
     assert field_source(g, roots[2], "x") is None
+
+
+@pytest.mark.parametrize("expr,slot", [("i=1", 1), ("i*=2", 4), ("i-=1", 1), ("i+=0", 2),
+                                       ("i+=d", None), ("i/=3", None), ("i+=i++", 4)])
+def test_computed(tmp_path, expr, slot):
+    g = build(tmp_path, f"function pick(a:number[],d:any){{let i=2;{expr};a[i]++;"
+                        "return [a[0],a[1],a[2],a[3],a[4]]}")
+    from core.graph.typescript import update_parts
+    updates = [update_parts(g, x.index) for x in g.vs.select(type="update")]
+    assert len(updates) == 1 + int("++" in expr)
+    items = [e.target for e in g.es.select(label="ast", role="item")]
+    assert [items.index(e.target) for e in g.es.select(label="dfg", _source=updates[-1].write)
+            if e.target in items] == ([] if slot is None else [slot])
