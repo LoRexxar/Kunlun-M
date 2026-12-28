@@ -225,9 +225,12 @@ def test_parenthesized_object(tmp_path, expr):
     assert g.vs[call_bindings(g, c.index)[0][3]]["name"] == "45"
 
 
-@pytest.mark.parametrize("statement,decl", [("int (pages)=65;", True), ("int(pages);", False)])
+@pytest.mark.parametrize("statement,decl", [("int (pages)=65;", True), ("return int(pages);", False)])
 def test_parenthesized_integer(tmp_path, statement, decl):
-    g = build(tmp_path, "int f(int pages){return [=](){" + statement + "return pages;}();}")
+    tail = "return pages;" if decl else ""
+    g = build(tmp_path, "int f(int pages){return [=](){" + statement + tail + "}();}")
+    if not decl:
+        assert len(g.vs.select(raw_type="CallExpression")) == 2
     assert bool(g.vs.select(name="pages", cpp_binding="declaration")) == decl
 
 

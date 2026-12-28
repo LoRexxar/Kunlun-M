@@ -1964,6 +1964,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
             seen.add(x)
             if x != resolved_vid and self._vlabel[x] == NodeLabel.RETURN.value:
                 result.append(x)
+            # C++ 闭包有独立返回域，捕获关系也不能跨过函数边界。
+            if (self._language == "cpp" and x != resolved_vid
+                    and self._vlabel[x] == NodeLabel.FUNCTION.value):
+                continue
             # Fix 173 (CVE-2026-45568 zrok): a nested python def owns its own
             # returns — do not descend into it.  Without this gate the route
             # handler's `return Response(...)` was bound as a return value of

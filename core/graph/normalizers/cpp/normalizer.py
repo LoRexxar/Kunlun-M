@@ -140,6 +140,8 @@ class Normalizer:
         root = getattr(ast_nodes, "root_node", ast_nodes)
         _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
         _add_node.functions = {}
+        _add_node.block_functions = {}
+        _add_node.grouped_names = {}
         _add_node.local_closures = {}
         _add_node.lambda_slots = {}
         _add_node.namespace = ()
@@ -359,6 +361,15 @@ class Normalizer:
                                               "update_expression",
                                               "binary_expression",
                                               "unary_expression")
+            name = self._grouped_declaration(inner)
+            if name is not None:
+                pos = self._walk_identifier(name, add_node, file_path)
+                add_node.nodes[pos]["attrs"]["cpp_binding"] = "declaration"
+                add_node.grouped_names[node] = name
+                self._own_edge(add_edge, ctx_stack, pos, depth)
+                self._initialized(pos, inner.child_by_field_name("right"), add_node, add_edge,
+                                  ctx_stack, file_path)
+                return pos
             if inner:
                 return self._walk_node(inner, add_node, add_edge, ctx_stack,
                                         file_path, depth)
@@ -717,6 +728,42 @@ class Normalizer:
     # Variable declaration
     # ===================================================================
 
+    @staticmethod
+    def _unparen(expr):
+        while expr is not None and expr.type == "parenthesized_expression":
+            parts = [x for x in expr.named_children if x.type != "comment"]
+            if len(parts) != 1:
+                break
+            expr = parts[0]
+        return expr
+
+    @staticmethod
+    def _grouped_declaration(expr):
+        # 仅处理独立语句中被解析为原生类型调用的单名声明。
+        if expr is None or expr.type != "assignment_expression":
+            return None
+        left = expr.child_by_field_name("left")
+        op = expr.child_by_field_name("operator")
+        if not left or left.type != "call_expression" or not op or op.type != "=":
+            return None
+        kind = left.child_by_field_name("function")
+        args = left.child_by_field_name("arguments")
+        if not kind or kind.type != "primitive_type" or not args:
+            return None
+        names = [x for x in args.named_children if x.type != "comment"]
+        if len(names) == 1 and names[0].type == "identifier":
+            return names[0]
+
+    def _initialized(self, ident, expr, add_node, add_edge, ctx_stack, file_path):
+        value = self._unparen(expr)
+        val_pos = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
+        if val_pos is not None:
+            if value.type == "lambda_expression":
+                add_node.local_closures[ident] = val_pos
+            add_edge({"label": "dfg", "source": val_pos, "target": ident,
+                      "attrs": {"type": "forward_slice"}})
+            self._ast_edge(add_edge, ident, val_pos, AstRole.VALUE.value)
+
     def _walk_declaration(self, node, add_node, add_edge,
                           ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -760,24 +807,9 @@ class Normalizer:
                     self._own_edge(add_edge, ctx_stack, id_pos, depth)
                     last_pos = id_pos
 
-            # Check for initializer (= expr)
-            # In tree-sitter C, = and expr are siblings of identifier
-            found_eq = False
-            for child in decl.children:
-                if child.type == "=":
-                    found_eq = True
-                    continue
-                if found_eq and child.type not in _SKIP_TYPES:
-                    val_pos = self._walk_node(child, add_node, add_edge,
-                                               ctx_stack, file_path, 0)
-                    if val_pos is not None and id_pos is not None:
-                        if child.type == "lambda_expression":
-                            add_node.local_closures[id_pos] = val_pos
-                        add_edge({"label": "dfg", "source": val_pos, "target": id_pos,
-                                  "attrs": {"type": "forward_slice"}})
-                        self._ast_edge(add_edge, id_pos, val_pos,
-                                       AstRole.VALUE.value)
-                    break
+            value = decl.child_by_field_name("value")
+            if value is not None and name_node is not None:
+                self._initialized(id_pos, value, add_node, add_edge, ctx_stack, file_path)
 
         return last_pos
 
@@ -1216,11 +1248,18 @@ class Normalizer:
 
     def _register(self, node, name, pos, params, add_node, add_edge, ctx_stack, file_path):
         defaults = self._parameters(params, pos, add_node, add_edge, ctx_stack, file_path)
+        key = (*add_node.namespace, name)
+        kinds = tuple(kind for _, _, kind in params)
+        if node.parent.type == "compound_statement":
+            # 块声明继承同签名的函数体，但默认槽只在本块内累积。
+            signatures = add_node.block_functions.setdefault((node.parent, name), {})
+            target, _ = add_node.functions.get(key, {}).get(kinds, (pos, {}))
+            _, prior = signatures.get(kinds, (target, {}))
+            signatures[kinds] = target, {**prior, **defaults}
+            return
         if node.parent.type not in ("translation_unit", "declaration_list"):
             return
-        key = (*add_node.namespace, name)
         signatures = add_node.functions.setdefault(key, {})
-        kinds = tuple(kind for _, _, kind in params)
         target, prior = signatures.get(kinds, (pos, {}))
         if node.type == "function_definition":
             target = pos
@@ -1229,11 +1268,16 @@ class Normalizer:
     def _direct_call(self, func, count, pos, add_node, add_edge):
         if func is None or func.type not in ("identifier", "qualified_identifier"):
             return
+        candidates = None
         if func.type == "identifier":
-            origin, _ = self._visible_value(func, func.text, add_node)
+            origin, owner = self._visible_value(func, func.text, add_node)
+            candidates = add_node.block_functions.get((owner, self._text(func)))
             if origin is not None:
                 closure = add_node.local_closures.get(origin)
                 if closure is not None:
+                    ref = add_node.identifiers[func]
+                    add_node.nodes[ref]["attrs"]["cpp_binding"] = "callable"
+                    add_edge({"label": "dfg", "source": origin, "target": ref, "attrs": {"type": "same"}})
                     self._bind_target(pos, closure, count, add_node, add_edge)
                 else:
                     add_node.nodes[pos]["attrs"]["cpp_target"] = "unresolved"
@@ -1249,9 +1293,9 @@ class Normalizer:
             func = func.child_by_field_name("name")
         names.append(self._text(func))
         for depth in range(len(scope), -1, -1):
-            candidates = add_node.functions.get((*scope[:depth], *names))
             if candidates:
                 break
+            candidates = add_node.functions.get((*scope[:depth], *names))
         if not candidates:
             return
         # 无类型依据时只按实参数量排除不可能的声明，歧义不交给短名回退。
@@ -1281,11 +1325,7 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
         func_node = node.child_by_field_name("function")
-        while func_node is not None and func_node.type == "parenthesized_expression":
-            parts = [x for x in func_node.named_children if x.type != "comment"]
-            if len(parts) != 1:
-                break
-            func_node = parts[0]
+        func_node = self._unparen(func_node)
         immediate = func_node is not None and func_node.type == "lambda_expression"
         arg_list = self._find_child_by_type(node, "argument_list")
 
@@ -1898,12 +1938,13 @@ class Normalizer:
             if part.type == "identifier" and part in add_node.identifiers:
                 target = add_node.identifiers[part]
                 # 仅跳过声明符的名字，初始化值仍由父节点逐项遍历。
-                if add_node.nodes[target]["attrs"].get("cpp_binding") == "declaration":
+                binding = add_node.nodes[target]["attrs"].get("cpp_binding")
+                if binding in ("declaration", "function") or part.parent.type == "qualified_identifier":
                     return
                 origin, owner = self._visible_value(part, part.text, add_node)
                 if origin is not None and origin != target:
                     local = owner == node or (body.start_byte <= owner.start_byte and owner.end_byte <= body.end_byte)
-                    if local or capture(part.text, origin):
+                    if (local or capture(part.text, origin)) and binding != "callable":
                         add_node.nodes[target]["attrs"]["cpp_binding"] = "read"
                         add_edge({"label": "dfg", "source": origin, "target": target, "attrs": {"type": "same"}})
             for child in part.named_children:
@@ -1917,6 +1958,9 @@ class Normalizer:
         while scope:
             if scope.type == "compound_statement":
                 for stmt in reversed(scope.named_children):
+                    grouped = add_node.grouped_names.get(stmt)
+                    if grouped and grouped.text == name and grouped.start_byte < node.start_byte:
+                        return add_node.identifiers[grouped], scope
                     if stmt.type != "declaration" or stmt.start_byte >= node.start_byte:
                         continue
                     for item in reversed(stmt.children_by_field_name("declarator")):
