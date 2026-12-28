@@ -38,3 +38,29 @@ def verify(tmp_path, expression, argument):
                                   "launch({})?.page", "launch({})?.(6)?.(2)"])
 def test_optional(tmp_path, arg, expr):
     verify(tmp_path, expr.format(arg), arg)
+
+
+@pytest.mark.parametrize("arg", ["", "8"])
+@pytest.mark.parametrize("expr", ["launch({})()", "(launch({}))(6)", "launch({})(6)(2)",
+                                  "(launch?.({}))(6)"])
+def test_result_call(tmp_path, arg, expr):
+    verify(tmp_path, expr.format(arg), arg)
+
+
+@pytest.mark.parametrize("expr", ["s.book()(2)", "s.book(5)(2)", "s.book()?.(2)"])
+def test_method_result(tmp_path, expr):
+    g = build(tmp_path, f"function run(s){{return {expr}}}")
+    member, = g.vs.select(raw_type="MemberExpression")
+    first, = g.es.select(label="ast", role="callee", _target=member.index)
+    outer, = g.es.select(label="ast", role="callee", _target=first.source)
+    assert g.vs[first.source]["raw_type"] == "CallExpression"
+    assert len(g.es.select(label="use", _source=first.source)) == 1
+    assert not g.es.select(label="use", _source=outer.source)
+    assert not g.es.select(label="use", _source=member.index)
+    assert len(g.es.select(label="dfg", _source=first.source, _target=outer.source)) == 1
+
+
+def test_independent_calls(tmp_path):
+    g = build(tmp_path, "function book(i=1){return i} book();book(5);")
+    assert [[g.vs[i]["name"] for i in call_bindings(g, c.index)[0].sources]
+            for c in g.vs.select(raw_type="CallExpression")] == [["1"], ["5"]]
