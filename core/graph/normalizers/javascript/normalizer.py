@@ -1554,9 +1554,20 @@ class Normalizer:
             elif callee.type == "Super":
                 call_type = OperatorType.METHOD_CALL.value
 
-        # For MemberExpression callees, _walk_member already creates the
-        # operator node.  Reuse it instead of creating a duplicate.
-        if not optional and getattr(callee, "type", None) == "MemberExpression":
+        # 只沿被调表达式的接收者路径查找短路段。实参和计算键内的链不影响外层调用。
+        cursor = callee
+        chain_call = bool(optional)
+        while not chain_call and cursor is not None:
+            if cursor.type == "ChainExpression" or getattr(cursor, "optional", False):
+                chain_call = True
+            elif cursor.type == "MemberExpression":
+                cursor = cursor.object
+            elif cursor.type == "CallExpression":
+                cursor = cursor.callee
+            else:
+                break
+
+        if not chain_call and getattr(callee, "type", None) == "MemberExpression":
             callee_pos = self._walk_node(callee, add_node, add_edge, ctx_stack,
                                           file_path, 0)
             if callee_pos is not None:
@@ -1585,6 +1596,7 @@ class Normalizer:
                 "attrs": {
                     "type": call_type,
                     "raw_type": "CallExpression",
+                    **({"chain_call": True} if chain_call else {}),
                     "optional": optional,
                 },
             })

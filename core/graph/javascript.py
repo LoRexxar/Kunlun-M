@@ -31,7 +31,7 @@ def chain_steps(g, node):
         if attrs.get("raw_type") == "MemberExpression":
             source, = (e.source for e in g.es.select(_target=i, label="member"))
             key, = _children(g, i, "right")
-        elif attrs.get("raw_type") == "CallExpression" and optional:
+        elif attrs.get("raw_type") == "CallExpression" and (optional or attrs.get("chain_call") in (True, "True")):
             source, = _children(g, i, "callee")
             key = None
         else:
