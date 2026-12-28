@@ -697,28 +697,11 @@ class Directory(object):
     def collect_files(self):
         t1 = time.time()
         self.files(self.absolute_path)
-        self.result['no_extension'] = {'count': 0, 'list': []}
-        for extension, values in sorted(self.type_nums.items(), key=lambda item: item[0]):
-            extension = extension.strip()
-            if extension:
-                self.result[extension] = {'count': len(values), 'list': []}
-            # .php : 123
-            logger.debug('[PICKUP] [EXTENSION-COUNT] {0} : {1}'.format(extension, len(values)))
-            for f in sorted(self.file):
-                filename = f.split("/")[-1].split("\\")[-1]
-                es = filename.split(os.extsep)
-                if len(es) >= 2:
-                    # Exists Extension
-                    # os.extsep + es[len(es) - 1]
-                    if f.lower().endswith(extension) and extension:
-                        self.result[extension]['list'].append(f)
-                else:
-                    # Didn't have extension
-                    if not extension:
-                        self.result['no_extension']['count'] = int(self.result['no_extension']['count']) + 1
-                        self.result['no_extension']['list'].append(f)
-        if self.result['no_extension']['count'] == 0:
-            del self.result['no_extension']
+        for name in sorted(self.file):
+            extension = os.path.splitext(name)[1].lower() or 'no_extension'
+            group = self.result.setdefault(extension, {'list': []})
+            group['list'].append(name)
+            group['count'] = len(group['list'])
         t2 = time.time()
         self.result = sorted(self.result.items(), key=lambda t: t[0])
         return self.result, self.file_sum, t2 - t1

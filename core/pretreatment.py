@@ -36,7 +36,7 @@ import subprocess
 from collections.abc import Hashable
 
 from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, _SCRIPT_TYPES,
-                             normalize_language, script_type as tag_type)
+                             normalize_language, script_type as tag_type, ts_grammar)
 
 could_ast_pase_lans = [*_CODE_EXT_MAP, 'chromeext', 'html']
 ext_dict = {**ext_dict, **_CODE_EXT_MAP, 'html': DERIVED['javascript']}
@@ -558,7 +558,7 @@ class Pretreatment(object):
                 for filepath in fileext[1]['list']:
                     filepath = self.get_path(filepath)
 
-                    if not filepath.endswith(".js"):
+                    if not filepath.lower().endswith(".js"):
                         continue
 
                     self.pre_result[filepath] = {}
@@ -728,23 +728,19 @@ class Pretreatment(object):
                     self.pre_result[filepath]["ast_nodes"] = []
 
                     try:
-                        fi = codecs.open(filepath, "r", encoding="utf-8", errors="ignore")
-                        code_content = fi.read()
-                        fi.close()
-
+                        code_content = self.parse_context.snapshot(filepath).text
+                        grammar = ts_grammar(filepath)
+                        self.pre_result[filepath]['grammar'] = grammar
                         if not self.is_unprecom:
                             try:
                                 import tree_sitter_typescript as tsts
                                 from tree_sitter import Language, Parser
-                                # Fix 50: TSX 语法是 TS 的超集 — language_tsx()
-                                # 同时正确解析 .ts 与 .tsx(含 JSX 节点)。
-                                # 旧 language_typescript() 对 .tsx 整树 ERROR,
-                                # React 组件(GenericBody.tsx 等)完全不可见。
-                                TS_LANG = Language(tsts.language_tsx())
+                                TS_LANG = Language(getattr(tsts, 'language_' + grammar)())
                                 ts_parser = Parser(TS_LANG)
                                 tree = ts_parser.parse(bytes(code_content, 'utf8'))
                                 self.pre_result[filepath]['ast_nodes'] = tree
-                            except ImportError:
+                            except (ImportError, AttributeError):
+                                self.pre_result[filepath]["parse_status"] = "grammar_unavailable"
                                 logger.warning("[AST] tree-sitter-typescript not installed, skip AST for {}".format(filepath))
                             except Exception as e:
                                 logger.warning("[AST] [ERROR] tree-sitter parse error for {}: {}".format(filepath, str(e)))

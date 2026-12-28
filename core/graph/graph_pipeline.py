@@ -40,7 +40,7 @@ _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
     "javascript": 6,
-    "typescript": 2,
+    "typescript": 3,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
     "c": 3,
@@ -105,7 +105,7 @@ def _try_get_normalizer(language: str):
 # 含 CVE-2026-111215 的 exec sink interfaces.inc:3379）、phpMyAdmin libraries 等
 # 都用它；不在扩展集内 = 文件发现层静默丢弃整个库。但 .inc 也被模板系统用作
 # HTML 片段（phplist ui/*/footer.inc），故配套内容甄别（见 _INC_PHP_OPEN_RE）。
-from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language
+from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language, ts_grammar
 
 # Fix 120: .inc 内容甄别——仅 PHP 开标签（<?php / <?= / <?，容忍 BOM 与前导空白）
 # 开头的 .inc 才按 PHP 收录；HTML 模板片段 .inc 跳过（skipped_special）。
@@ -398,7 +398,7 @@ def _parse_source(filepath: str, language: str, parse_context=None):
             return esprima.parse(code, {"loc": True, "tolerant": True})
 
         elif language in _TS_MODULE_MAP:
-            return _parse_tree_sitter(code, language)
+            return _parse_tree_sitter(code, language, filepath)
 
     except Exception as e:
         import traceback
@@ -469,7 +469,7 @@ def _diagnostics(tree, language):
         yield dict(kind='root_error', type=root.type, range=[list(root.start_point), list(root.end_point)])
 
 
-def _parse_tree_sitter(code: str, language: str):
+def _parse_tree_sitter(code: str, language: str, filepath=""):
     """Parse source with tree-sitter."""
     module_name = _TS_MODULE_MAP.get(language)
     if not module_name:
@@ -480,19 +480,8 @@ def _parse_tree_sitter(code: str, language: str):
         from tree_sitter import Language, Parser
 
         ts_mod = importlib.import_module(module_name)
-        # TypeScript 模块拆分为 language_typescript / language_tsx，
-        # 而非统一的 language()
-        # Fix 50: 统一用 language_tsx —— TSX 语法是 TS 的超集,.ts/.tsx
-        # 通吃;language_typescript() 对 .tsx 文件整树 ERROR,React 组件
-        # (dangerouslySetInnerHTML 等 JSX 形态)完全不可见。
-        if language == "typescript":
-            lang_func = getattr(ts_mod, "language_tsx", None)
-            if not lang_func:
-                lang_func = getattr(ts_mod, "language_typescript", None)
-            if not lang_func:
-                lang_func = ts_mod.language
-        else:
-            lang_func = ts_mod.language
+        lang_func = (getattr(ts_mod, 'language_' + ts_grammar(filepath))
+                     if language == 'typescript' else ts_mod.language)
         ts_lang = Language(lang_func())
         ts_parser = Parser(ts_lang)
         return ts_parser.parse(bytes(code, "utf8"))
@@ -742,11 +731,15 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                         if detected_lang not in parser_versions:
                             parser_versions[detected_lang] = _parser_version(detected_lang)
                         record.update(language=detected_lang, parser_version=parser_versions[detected_lang])
+                        if detected_lang == 'typescript':
+                            record['grammar'] = ts_grammar(abs_filepath)
                     ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
                         record['reason'] = ('read_error' if source is None and detected_lang in ('php', 'python')
                                             else 'parse')
                         if quality:
+                            if source and detected_lang == 'typescript':
+                                record['reason'] = 'grammar_unavailable'
                             record['diagnostics'] = parse_context.parse_diagnostics.get(
                                 abs_filepath, [dict(kind='parse', type='no_tree', range=None)])
                         parsed = parse_context.artifact(abs_filepath, 'graph')
@@ -1216,6 +1209,8 @@ def graph_build_issue(graph, *, details=None):
                         continue
                     if row.get('language') != lang or row.get('parser_version') in (None, 'unverified'):
                         return 'parser_unverified'
+                    if lang == 'typescript' and row.get('grammar') != ts_grammar(name):
+                        return 'parser_changed'
                     if row['parser_version'] != version:
                         return 'parser_changed'
     if isinstance(versions, dict) and any(lang in versions for lang in ("python", "php")):

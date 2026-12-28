@@ -68,3 +68,7 @@ def has_script(code, vue):
     return (any(script_type(tag) in _SCRIPT_TYPES and
                 (tag.get('src') or str(tag.string or '').strip()) for tag in page.find_all('script'))
             or (vue and page.find(attrs={'v-html': True}) is not None))
+
+
+def ts_grammar(path):
+    return 'tsx' if os.path.splitext(path)[1].lower() == '.tsx' else 'typescript'

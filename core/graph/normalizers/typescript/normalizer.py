@@ -360,6 +360,21 @@ class Normalizer:
                                         ctx_stack, file_path, depth)
 
         # ---- TypeScript-specific expression nodes ----
+        if ntype == "type_assertion":
+            parts = [child for child in node.named_children if child.type != "comment"]
+            if len(parts) == 2 and parts[0].type == "type_arguments":
+                types = [t for t in parts[0].named_children if t.type != "comment"]
+                pos = add_node({
+                    "label": NodeLabel.OPERATOR.value, "name": "<>",
+                    "lineno": self._lineno(node), "language": self.language,
+                    "attrs": {"type": OperatorType.TYPE_CAST.value, "raw_type": ntype,
+                              "cast_type": self._text(types[0]) if len(types) == 1 else ""},
+                })
+                self._own_edge(add_edge, ctx_stack, pos, depth)
+                operand = self._walk_node(parts[1], add_node, add_edge, ctx_stack, file_path, depth + 1)
+                if operand is not None:
+                    self._ast_edge(add_edge, pos, operand, AstRole.OPERAND.value)
+                return pos
         if ntype == "as_expression":
             return self._walk_as_expression(node, add_node, add_edge,
                                            ctx_stack, file_path, depth)
