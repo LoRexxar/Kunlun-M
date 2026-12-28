@@ -595,13 +595,14 @@ class Normalizer:
             fields = (self._find_children_by_type(field_list,
                         "field_declaration") if field_list else [])
             declared = {}
+            positions = []
             # 嵌入字段也占位置，未解析其提升规则时不提供精确投影。
             if all(field.children_by_field_name("name") for field in fields):
-                add_node.structs.setdefault(name, []).append((pos, declared))
+                add_node.structs.setdefault(name, []).append((pos, declared, positions))
             for field in fields:
                 ftype = field.child_by_field_name("type")
                 for fname in field.children_by_field_name("name"):
-                    f_idx = len(declared)
+                    f_idx = len(positions)
                     field_pos = add_node({
                         "label": NodeLabel.IDENTIFIER.value,
                         "name": self._text(fname),
@@ -613,7 +614,9 @@ class Normalizer:
                             "raw_type": "FieldDeclaration",
                         },
                     })
-                    declared[self._text(fname)] = field_pos
+                    positions.append(field_pos)
+                    if self._text(fname) != "_":
+                        declared[self._text(fname)] = field_pos
                     add_edge({
                         "label": EdgeLabel.OWN.value,
                         "source": pos,
@@ -1742,10 +1745,9 @@ class Normalizer:
             types = add_node.structs.get(name, [])
             if len(types) != 1:
                 continue
-            cls, fields = types[0]
+            cls, fields, ordered = types[0]
             self._ast_edge(add_edge, obj, cls, "struct_type")
             values = {}
-            ordered = list(fields.values())
             for index, (entry, key, value) in enumerate(entries):
                 field = fields.get(key) if key else (ordered[index] if index < len(ordered) else None)
                 if field is None or field in values or value is None:
