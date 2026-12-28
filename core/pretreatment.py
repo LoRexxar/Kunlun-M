@@ -10,7 +10,6 @@ from core.php_lexer import PhpLexerUnderflow, new_php_lexer
 from phply.phpparse import make_parser  # 语法分析
 from phply import phpast as php
 
-from bs4 import BeautifulSoup
 
 import esprima
 import javalang
@@ -35,7 +34,7 @@ import asyncio
 import subprocess
 from collections.abc import Hashable
 
-from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, page_units,
+from tools.languages import (DIRECT, DERIVED, _CODE_EXT_MAP, page_inputs,
                              normalize_language, ts_grammar, script_skip)
 
 could_ast_pase_lans = [*_CODE_EXT_MAP, 'chromeext', 'html']
@@ -223,7 +222,6 @@ class Pretreatment(object):
         import bs4
         context = self.parse_context
         code = context.snapshot(origin).source
-        soup = BeautifulSoup(code, 'html.parser')
         scripts = []
         units = context.script_units[origin] = []
 
@@ -245,23 +243,24 @@ class Pretreatment(object):
         for row in code.splitlines(True):
             offsets.append(offsets[-1] + len(row))
         vue = origin.lower().endswith('.vue')
-        for i, tag, script_type, kind, text in page_units(soup, vue):
-            if kind == 'template':
-                emit(kind, i, '__vue_vhtml__.innerHTML = ' + text + ';', tag.sourceline)
-                continue
+        for i, tag_line, column, script_type, kind, text, language in page_inputs(context, origin):
             if kind == 'external':
                 path = text
-                base = context.logical_root if path.startswith('/') else os.path.dirname(origin)
-                path = self.get_path(os.path.join(base, path.lstrip('/')))
                 # 同一实体只解析一次，每个页面的每次引用都单独登记。
-                units.append(dict(kind='external', index=i, path=path, type=script_type))
+                units.append(dict(kind='external', index=i, path=path, type=script_type,
+                                  language=language, source_line=tag_line))
                 if path not in self._scripts_seen:
                     self._scripts_seen.add(path)
                     scripts.append(path)
                 continue
-            line = tag.sourceline
+            if language not in self.lan:
+                continue
+            if kind == 'template':
+                emit(kind, i, '__vue_vhtml__.innerHTML = ' + text + ';', tag_line)
+                continue
+            line = tag_line
             if line and text:
-                start = offsets[line-1] + tag.sourcepos
+                start = offsets[line-1] + column
                 quote = None
                 for ch in code[start:]:
                     if not quote and ch == '>':
@@ -277,7 +276,7 @@ class Pretreatment(object):
             if vue:
                 props = _vue_props_from_script(text)
                 if props:
-                    emit('props', i, '__vue_props__(' + ', '.join(props) + ');', tag.sourceline)
+                    emit('props', i, '__vue_props__(' + ', '.join(props) + ');', tag_line)
         return scripts
 
     def _archive(self, path):
@@ -307,7 +306,7 @@ class Pretreatment(object):
                 return True
 
         self._scripts_seen = {self.get_path(name) for ext, group in self.file_list
-                              if ext == '.js' for name in group['list']}
+                              if DIRECT.get(ext.lower()) in ('javascript', 'typescript') for name in group['list']}
         for fileext in self.file_list:
             self.target_queue.put(fileext)
 
@@ -535,13 +534,15 @@ class Pretreatment(object):
                         logger.warning("[Pretreatment][Chrome Ext] File {} parse error...".format(target_files_path))
                         continue
 
-            elif fileext[0] in ext_dict['html'] and 'javascript' in self.lan:
+            elif fileext[0] in ext_dict['html'] and {'javascript', 'typescript'}.intersection(self.lan):
+                groups = {}
                 for filepath in fileext[1]['list']:
-                    scripts = self._scripts(self.get_path(filepath))
-                    if scripts:
-                        group = ('.js', dict(count=len(scripts), list=scripts))
-                        self.file_list.append(group)
-                        self.target_queue.put(group)
+                    for script in self._scripts(self.get_path(filepath)):
+                        groups.setdefault(os.path.splitext(script)[1].lower(), []).append(script)
+                for ext, scripts in groups.items():
+                    group = (ext, dict(count=len(scripts), list=scripts))
+                    self.file_list.append(group)
+                    self.target_queue.put(group)
 
             elif fileext[0] in ext_dict['javascript'] and 'javascript' in self.lan:
 

@@ -199,6 +199,7 @@ class ParseContext:
         self.parse_diagnostics = {}
         self.derived = {}
         self.script_units = {}
+        self.page_inputs = {}
         self.archives = {}
         self.rejected = []
         self.target = os.path.abspath(target or '.')
@@ -295,6 +296,7 @@ class ParseContext:
         self._canonical.clear()
         self._identities.clear()
         self._oversize.clear()
+        self.page_inputs.clear()
         self._sources.clear()
         self._failures.clear()
         self._records.clear()

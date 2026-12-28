@@ -47,9 +47,10 @@ class Detection(object):
         from collections import Counter
         from contextlib import nullcontext
         from core.parse_context import ParseContext
-        from tools.languages import DERIVED, DIRECT, _CODE_EXT_MAP, UNSUPPORTED, has_script
+        from tools.languages import DERIVED, DIRECT, _CODE_EXT_MAP, UNSUPPORTED, page_inputs
 
         counts = Counter()
+        scripts = set()
         target = self.target_directory
         with nullcontext(self.context) if self.context else ParseContext(target) as context:
             for suffix, group in self.files:
@@ -57,18 +58,23 @@ class Detection(object):
                 if ext in DERIVED['javascript']:
                     for name in group['list']:
                         try:
-                            source = context.snapshot(context.canonical(target, name))
+                            origin = context.canonical(target, name)
+                            units = page_inputs(context, origin)
                         except OSError:
                             logger.warning('[DETECTION] 页面不可读 %s', name)
                             continue
-                        if has_script(source.source, ext == '.vue'):
-                            counts['javascript'] += 1
+                        for unit in units:
+                            identity = unit.value if unit.kind == 'external' else (origin, unit.kind, unit.index)
+                            scripts.add((unit.language, identity))
+                elif DIRECT.get(ext) in ('javascript', 'typescript'):
+                    scripts.update((DIRECT[ext], context.canonical(target, name)) for name in group['list'])
                 elif ext in DERIVED['java']:
                     counts['java'] += len(group['list'])
                 elif ext in DIRECT:
                     counts[DIRECT[ext]] += len(group['list'])
                 elif ext in UNSUPPORTED:
                     logger.warning('[DETECTION] 无可用图语法 %s', ext)
+        counts.update(lang for lang, _ in scripts)
         self.lang = sorted((k for k in _CODE_EXT_MAP if counts[k]), key=lambda k: -counts[k])
         return self.lang
 

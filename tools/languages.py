@@ -1,6 +1,7 @@
 """图入口的语言、文件归属与规则目录。后缀只参与分类，不改物理路径。"""
 import os
 import re
+from typing import NamedTuple
 
 _CODE_EXT_MAP = {
     "php": {".php", ".php3", ".php4", ".php5", ".php7", ".pht", ".phs", ".phtml", ".inc"},
@@ -86,6 +87,35 @@ def page_units(page, vue):
         for index, tag in enumerate(page.find_all(attrs={'v-html': True})):
             if tag['v-html'].strip():
                 yield index, tag, '', 'template', tag['v-html']
+
+
+class PageInput(NamedTuple):
+    index: int
+    line: int
+    column: int
+    mime: str
+    kind: str
+    value: str
+    language: str
+
+
+def page_inputs(context, origin):
+    """同一原件只解析一次页面，外链按物理目标归属，保留每个标签位置。"""
+    from bs4 import BeautifulSoup
+    if origin not in context.page_inputs:
+        soup = BeautifulSoup(context.snapshot(origin).source, 'html.parser')
+        inputs = []
+        for index, tag, mime, kind, value in page_units(soup, origin.lower().endswith('.vue')):
+            language = 'javascript'
+            if kind == 'external':
+                base = context.logical_root if value.startswith('/') else os.path.dirname(origin)
+                value = context.canonical(context.target, os.path.join(base, value.lstrip('/')))
+                ext = os.path.splitext(value)[1].lower()
+                if DIRECT.get(ext) == 'typescript':
+                    language = 'typescript'
+            inputs.append(PageInput(index, tag.sourceline, tag.sourcepos, mime, kind, value, language))
+        context.page_inputs[origin] = inputs
+    return context.page_inputs[origin]
 
 
 def has_script(code, vue):
