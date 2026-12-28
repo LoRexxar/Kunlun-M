@@ -201,3 +201,21 @@ def test_begin_value(tmp_path, body, result):
         assert incoming(g, calls(g)[0]) == [value.target]
         read, = g.vs.select(label="identifier", name="base")
         assert incoming(g, read.index) == [g.vs.find(label="parameter").index]
+
+
+@pytest.mark.parametrize("body,explicit", [
+    ("(fee=n+3; return fee)\n 41", True),
+    ("(fee=n+3; return fee; 51)", True),
+    ("(fee=n+3; (return fee; fee=1); fee=2)\n fee=3", True),
+    ("(fee=n+3; fee)", False),
+])
+def test_statement_group(tmp_path, body, explicit):
+    g = build(tmp_path, f"def total(n=6)\n {body}\nend\ndef run()\n total()\nend")
+    ret = [v for v in g.vs.select(label="return")
+           if g.vs[g.es.select(_source=v.index, label="ast", role="value")[0].target]["raw_type"] != "call"]
+    exit_node, = ret
+    assert (exit_node["raw_type"] == "return") == explicit
+    value, = g.es.select(_source=exit_node.index, label="ast", role="value")
+    lhs, = g.es.select(label="ast", role="lhs")
+    assert incoming(g, value.target) == [lhs.target]
+    assert incoming(g, calls(g)[0]) == [value.target]
