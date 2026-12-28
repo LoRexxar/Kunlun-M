@@ -87,3 +87,38 @@ def test_shadow_and_effect(tmp_path):
     assert [call_bindings(g, c.index)[0].mode for c in calls] == [
         "possible", "default", "argument"]
     assert len(g.vs.select(raw_type="UpdateExpression")) == 1
+
+
+@pytest.mark.parametrize("expr,expected", [
+    ("[...[9,3]]", ["9", "3"]), ("[[9,3]]", ["array"]),
+    ("[...[]]", []), ("[[]]", ["array"]),
+    ("[1,...[2,3],...[4],5]", ["1", "2", "3", "4", "5"]),
+    ("[...[[2],3]]", ["array", "3"]), ("[...[2,2],2]", ["2", "2", "2"]),
+])
+def test_array(tmp_path, expr, expected):
+    g = build(tmp_path, f"function pick(){{return {expr}}}")
+    root = result(g)
+    assert g.vs[root]["type"] == "array"
+    from core.graph.javascript import array_items
+    items = array_items(g, root)
+    assert [g.vs[i.source]["name"] for i in items] == expected
+    assert [i.index for i in items] == list(range(len(expected)))
+    assert len(set(i.source for i in items)) == len(expected)
+
+
+def test_unknown_length(tmp_path):
+    g = build(tmp_path, "function pick(a){return [1,...a,3]}")
+    from core.graph.javascript import array_items
+    first, spread, last = array_items(g, result(g))
+    assert (first.index, spread.index, last.index) == (0, 1, None)
+    assert spread.spread and not last.spread
+    assert g.vs[spread.source]["name"] == "a"
+    edge, = g.es.select(_source=spread.node, label="ast", role="operand")
+    assert edge.target == spread.source
+    assert len(g.es.select(_source=spread.node, _target=result(g), label="dfg")) == 1
+
+
+def test_other_spread_sites(tmp_path):
+    g = build(tmp_path, "function pick(src){send(...src);return {...src}}")
+    args = [g.vs[e.target]["name"] for e in g.es if e["label"] == "ast" and e["role"] == "arg"]
+    assert args == ["src", "src"]
