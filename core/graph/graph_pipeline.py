@@ -39,8 +39,8 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 9,
-    "typescript": 5,
+    "javascript": 10,
+    "typescript": 6,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
     "c": 3,
@@ -204,7 +204,12 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
             checksum = fingerprint("derived", {k:v for k,v in step.items() if k not in ("text", "source")})
         if parse_context and path in parse_context.script_units:
             from tools.input_manifest import fingerprint
-            checksum = fingerprint('script-units', [checksum, parse_context.script_units[path]])
+            # 公共摘要只包含原件决定的引用身份和顺序。脚本能力与覆盖策略
+            # 由脚本构建版本隔离，完整的逐引用记录仍进入受管清单。
+            references = [{k: v for k, v in unit.items()
+                           if k not in ('language', 'coverage_language', 'source_line', 'reason')}
+                          for unit in parse_context.script_units[path]]
+            checksum = fingerprint('script-units', [checksum, references])
         if ext in ('.jar', '.class') and parse_context:
             from tools.input_manifest import fingerprint
             archive = parse_context.archives.get(path, {})

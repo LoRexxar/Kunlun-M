@@ -310,8 +310,9 @@ class Pretreatment(object):
                 logger.info("[AST][Pretreatment] Current scan target language does not require ast pretreatment...")
                 return True
 
-        self._scripts_seen = {self.get_path(name) for ext, group in self.file_list
-                              for name in group['list']}
+        if {'javascript', 'typescript'}.intersection(lan or ()):
+            self._scripts_seen = {self.get_path(name) for _, group in self.file_list
+                                  for name in group['list']}
         for fileext in self.file_list:
             self.target_queue.put(fileext)
 

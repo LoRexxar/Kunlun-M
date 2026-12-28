@@ -313,6 +313,10 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
 
         _scan_langs = main_language
         if not _scan_langs:
+            gaps = {unit.value for units in ast_object.parse_context.page_inputs.values()
+                    for unit in units if not unit.language}
+            if gaps:
+                raise ValueError('本地脚本无可用图语法 ' + ', '.join(sorted(gaps)))
             raise ValueError('没有可用语言输入')
         unsupported = set(_scan_langs) - _CODE_EXT_MAP.keys() - {'chromeext'}
         if unsupported:
