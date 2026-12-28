@@ -77,3 +77,41 @@ def test_other_file(tmp_path):
     assert not pipeline.graph_build_issue(g)
     call, = g.vs.select(type="call", name="pick")
     assert call_bindings(g, call.index)[0].mode == "default"
+
+
+@pytest.mark.parametrize("expr,actual,want", [
+    ("[0,...a,4]", "[2,3]", ["0", "2", "3", "4"]),
+    ("[0,...[...a],4]", "[2,3]", ["0", "2", "3", "4"]),
+    ("[...[...a,...a],4]", "[7]", ["7", "7", "4"]),
+    ("[...[...[...a]],4]", "[]", ["4"]),
+    ("[...[1,...a,3],4]", "[[2]]", ["1", "array", "3", "4"]),
+    ("[...[a],4]", "[7]", ["a", "4"]),
+])
+def test_nested_binding(tmp_path, expr, actual, want):
+    g = build(tmp_path, f"function read(a){{return {expr}}} read({actual})")
+    call, = g.vs.select(type="call", name="read")
+    arg, = call_bindings(g, call.index)[0].sources
+    mapping = {n.index: arg for n in g.vs.select(label="identifier", name="a")}
+    items = array_items(g, result(g), mapping)
+    assert [g.vs[i.source]["name"] for i in items] == want
+    assert [i.index for i in items] == list(range(len(want)))
+    assert all(not i.spread for i in items)
+    if want.count("7") == 2:
+        assert items[0].source == items[1].source
+
+
+def test_mixed_length(tmp_path):
+    g = build(tmp_path, "function read(a,b){return [...[...a,...b,...a],6]} read([8],other)")
+    call, = g.vs.select(type="call", name="read")
+    known, = call_bindings(g, call.index)[0].sources
+    bound = {n.index: known for n in g.vs.select(label="identifier", name="a")}
+    items = array_items(g, result(g), bound)
+    assert [(g.vs[i.source]["name"], i.index, i.spread) for i in items] == [
+        ("8", 0, False), ("b", 1, True), ("8", None, False), ("6", None, False)]
+
+
+def test_cyclic_binding(tmp_path):
+    g = build(tmp_path, "function read(a){return [...a,6]}")
+    arg, = g.vs.select(label="identifier", name="a")
+    items = array_items(g, result(g), {arg.index: result(g)})
+    assert [(i.spread, i.index) for i in items] == [(True, 0), (False, None)]
