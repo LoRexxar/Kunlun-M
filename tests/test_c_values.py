@@ -171,3 +171,21 @@ def test_function_chain(tmp_path, stars, params, names):
     ref, = g.vs.select(raw_type="MacroReference")
     assert ordinary_candidates(g, ref.index) == (owned if names == ["slot"] else [])
     assert not inputs(g, ref.index)
+
+
+@pytest.mark.parametrize("decl", ["pos, cost=8", "cost=8, pos", "(pos)=weight", "pos=weight"])
+def test_declaration_order(tmp_path, decl):
+    from core.graph.c import ordinary_candidates
+    init = "pos=cost;" if "cost" in decl else ""
+    g = build(tmp_path, f"int page(void){{\nint weight=9;\nint {decl};\n{init}\n"
+              "#if defined(X)\n#define pos 5\n#endif\nreturn pos;}")
+    ref, = g.vs.select(raw_type="MacroReference")
+    target, = ordinary_candidates(g, ref.index)
+    assert g.vs[target]["lineno"] == 3
+    if not init:
+        read, = g.vs.select(name="weight", lineno=3)
+        original, = g.vs.select(name="weight", lineno=2)
+        assert inputs(g, read.index) == [original.index]
+        lhs, = g.es.select(_target=target, label="ast", role="lhs")
+        rhs, = g.es.select(_source=lhs.source, label="ast", role="rhs")
+        assert rhs.target == read.index
