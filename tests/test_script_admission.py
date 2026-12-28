@@ -102,3 +102,28 @@ def test_utf8_limit(tmp_path, extra):
         assert graph['scope_evidence']['success'] == 1 - extra
     finally:
         pre.close()
+
+
+@pytest.mark.parametrize('name,excluded', [
+    ('without-jquery-notes/book.js', False), ('notjqueryBook.ts', False),
+    ('notjqueryBook.tsx', False), ('books-jquery-editor.js', False),
+    ('not_node_modules/book.ts', False), ('shelf/bower_componentsX/pages.js', False),
+    ('jquery-3.7.1.notes.js', False), ('jquery.js', True), ('jQuery-3.7.1.JS', True),
+    ('node_modules/pages.tsx', True), ('bower_components/pages.js', True),
+    ('book.min.js', True), ('book.min.ts', True), ('book.min.tsx', True),
+])
+def test_exact_exclusion(tmp_path, name, excluded):
+    path = tmp_path / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('function pages(){return 17;}')
+    lang = 'javascript' if path.suffix.lower() == '.js' else 'typescript'
+    pre = prepare(tmp_path, [(path.suffix.lower(), {'list': [str(path)], 'count': 1})])
+    try:
+        reason = 'special' if excluded else None
+        assert pre.pre_result[str(path)].get('skip_reason') == reason
+        graph = gp.build_ast_graph(files=pre.file_list, language=[lang],
+                                   target_directory=str(tmp_path), parse_context=pre.parse_context)
+        assert graph['scope_evidence']['files'][str(path)]['reason'] == reason
+        assert [v['name'] for v in graph.vs if v['label'] == 'const'] == ([] if excluded else ['17'])
+    finally:
+        pre.close()
