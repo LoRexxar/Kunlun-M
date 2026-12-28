@@ -502,6 +502,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 continue
 
             vid = v.index
+            if self._language == "lua" and self._vraw_type[vid] == "bracket_index_expression":
+                continue
             if vid in self._java_fields:
                 # this 和属性名只是寻址语法，真实值由同槽字段写入提供。
                 continue
@@ -865,33 +867,20 @@ class DataFlowBuilder(BaseEdgeBuilder):
         # self/this 变量名集合（各语言）
         self_names = {"self", "this", "$this", "Me", "@me"}
 
-        for (elabel, src_vid), tgt_vids in self._edge_src_idx.items():
-            if elabel != EdgeLabel.MEMBER.value:
+        has_access = "access_type" in self.graph.es.attributes()
+        for edge in self.graph.es.select(label=EdgeLabel.MEMBER.value):
+            src, dst = edge.tuple
+            access = edge["access_type"] if has_access else None
+            if not access:
+                logger.debug("成员边 %s (%s -> %s) 缺少访问类型%s", edge.index, src, dst,
+                             "值" if has_access else "列")
                 continue
-            for tgt_vid in tgt_vids:
-                src_label = self._vlabel[src_vid]
-                tgt_label = self._vlabel[tgt_vid]
-                if (src_label == NodeLabel.IDENTIFIER.value
-                        and tgt_label == NodeLabel.IDENTIFIER.value):
-                    # Skip self/this member access — field insensitivity
-                    # causes FP when one field is tainted from user input
-                    # and another field is read in a different method.
-                    src_name = self._vname[src_vid]
-                    if src_name in self_names:
-                        continue
-                    # Skip array offset member edges ($arr[$key]) —
-                    # the subscript value comes from the array, not from
-                    # the index key. Creating a DFG edge here would
-                    # propagate taint from key to subscript result,
-                    # causing FPs like call_user_func($callbacks[$user_input]).
-                    edge_idx = self.graph.get_eid(src_vid, tgt_vid, error=False)
-                    if edge_idx != -1:
-                        at = self.graph.es[edge_idx]["access_type"] or ""
-                        if at == "array_offset":
-                            continue
-                    self._add_dfg_edge(
-                        src_vid, tgt_vid, DfgType.FORWARD_SLICE.value
-                    )
+            if access == "array_offset" or self._language == "lua":
+                # Lua 表由对应字段提供值，不能用容器或下标代替。
+                continue
+            if (self._vlabel[src] == self._vlabel[dst] == NodeLabel.IDENTIFIER.value
+                    and self._vname[src] not in self_names):
+                self._add_dfg_edge(src, dst, DfgType.FORWARD_SLICE.value)
 
     # -- 分析步骤 1：赋值传播 -------------------------------------------------
 

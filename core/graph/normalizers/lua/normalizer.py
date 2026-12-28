@@ -331,7 +331,7 @@ class Normalizer:
                                          IdentifierType.FIELD)
 
         # ---- dot_index_expression (a.b) --------------------------------
-        if ntype == "dot_index_expression":
+        if ntype in ("dot_index_expression", "method_index_expression"):
             return self._walk_dot_index(node, add_node, add_edge, ctx_stack,
                                         file_path, depth)
 
@@ -1052,8 +1052,18 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk callee
-        if callee is not None:
+        arg_idx = 0
+        if callee is not None and callee.type == "method_index_expression":
+            # 接收者只展开一次，首实参与成员边共享同一个表达式节点。
+            targets = []
+            callee_pos = self._walk_dot_index(callee, add_node, add_edge, ctx_stack,
+                                              file_path, 0, targets)
+            self._ast_edge(add_edge, pos, callee_pos, AstRole.CALLEE.value)
+            if targets:
+                self._ast_edge(add_edge, pos, targets[0], AstRole.ARG.value,
+                               {"arg_index": 0, "implicit": True})
+            arg_idx = 1
+        elif callee is not None:
             callee_pos = self._walk_node(callee, add_node, add_edge,
                                            ctx_stack, file_path, 0)
             if callee_pos is not None:
@@ -1062,7 +1072,6 @@ class Normalizer:
         # Walk arguments
         arg_list = self._find_child_by_type(node, "arguments")
         if arg_list:
-            arg_idx = 0
             for arg in arg_list.children:
                 if arg.type in ("(", ")", ","):
                     continue
@@ -1362,55 +1371,24 @@ class Normalizer:
     # Dot index expression (a.b)
     # ===================================================================
 
-    def _walk_dot_index(self, node, add_node, add_edge,
-                        ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        text = self._text(node)
-
-        # In dot_index_expression: object . field
-        # e.g. os.execute -> identifier(os), ., identifier(execute)
-        # The LAST identifier/name child is the field name, not the object
-        all_idents = self._find_children_by_type(node, "name", "identifier")
-        field_node = all_idents[-1] if all_idents else None
-        field_name = self._text(field_node) if field_node else ""
-
+    def _walk_dot_index(self, node, add_node, add_edge, ctx_stack, file_path, depth,
+                        targets=None):
+        field = node.child_by_field_name("method") or node.child_by_field_name("field")
         pos = add_node({
-            "label": NodeLabel.IDENTIFIER.value,
-            "name": field_name or text,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": IdentifierType.FIELD.value,
-                "raw_type": "dot_index_expression",
-                "full_text": text,
-            },
+            "label": NodeLabel.IDENTIFIER.value, "name": self._text(field),
+            "lineno": self._lineno(node), "language": self.language,
+            "attrs": {"type": IdentifierType.FIELD.value, "raw_type": node.type,
+                      "full_text": self._text(node)},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk object (first identifier) and create member edge for
-        # alias builder to compose qualified name (e.g. os.execute)
-        if len(all_idents) > 1:
-            obj_pos = self._walk_node(all_idents[0], add_node, add_edge,
-                                       ctx_stack, file_path, 0)
-            if obj_pos is not None:
-                add_edge({"label": "member", "source": obj_pos, "target": pos})
-        else:
-            # Non-identifier object (e.g. chained call result)
-            for child in node.children:
-                if child.type in ("name", "identifier", "."):
-                    continue
-                obj_pos = self._walk_node(child, add_node, add_edge,
-                                           ctx_stack, file_path, 0)
-                if obj_pos is not None:
-                    add_edge({
-                        "label": "member", "source": obj_pos, "target": pos})
-                break
-
+        obj = self._walk_node(node.child_by_field_name("table"), add_node, add_edge,
+                              ctx_stack, file_path, 0)
+        if obj is not None:
+            add_edge({"label": "member", "source": obj, "target": pos,
+                      "attrs": {"access_type": "property"}})
+            if targets is not None:
+                targets.append(obj)
         return pos
-
-    # ===================================================================
-    # Bracket index expression (a[b])
-    # ===================================================================
 
     def _walk_bracket_index(self, node, add_node, add_edge,
                             ctx_stack, file_path, depth) -> int:
@@ -1428,17 +1406,14 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk children (object + index), create ast edges
-        child_idx = 0
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-            if child_pos is not None:
-                role = AstRole.LHS.value if child_idx == 0 else AstRole.RHS.value
-                self._ast_edge(add_edge, pos, child_pos, role)
-            child_idx += 1
+        for role in ("table", "field"):
+            child = node.child_by_field_name(role)
+            target = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+            if target is not None:
+                self._ast_edge(add_edge, pos, target, role)
+                if role == "table":
+                    add_edge({"label": "member", "source": target, "target": pos,
+                              "attrs": {"access_type": "array_offset"}})
 
         return pos
 
