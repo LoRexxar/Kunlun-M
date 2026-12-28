@@ -296,7 +296,7 @@ def test_missing_evidence(tmp_path, kind):
                                       {'java': 8}, {'java': '7'}, {'java': 9}, {'java': '8'},
                                       {'java': 10}, {'java': '9'}, {'java': 11}, {'java': '10'},
                                       {'java': 12}, {'java': '11'}, {'java': 13}, {'java': '12'}, {'java': 14}, {'java': '13'}, {'java': 15}, {'java': '14'}, {'java': 16}, {'java': '15'}, {'java': 17}, {'java': '16'}, {'java': 18}, {'java': '17'}, {'java': 19}, {'java': '18'}, {'java': 20}, {'java': '19'}, {'java': 21}, {'java': '20'}, {'java': 22}, {'java': '21'}, {'java': 23}, {'java': '22'}, {'java': 24}, {'java': '23'}, {'java': 25}, {'java': '24'}, {'java': 26}, {'java': '25'},
-                                      {'java': 27}, {'java': '26'}, {'java': 28}, {'java': '27'}, {'java': 29}, {'java': '28'}, {'java': 30}, {'java': '29'}, {'java': 31}, {'java': '30'}, {'java': 32}, {'java': '31'}, {'java': 33}, {'java': '32'}, {'java': 34}, {'java': '33'}, {'java': 35}, {'java': '34'}, {'java': 36}, {'java': '35'}, {'java': 37}, {'java': '36'}, {'java': 38}, {'java': '37'}, {'java': 39}, {'java': '38'}, {'java': 40}, {'java': '39'}, {'java': 41}, {'java': '40'}, {'java': 42}, {'java': '41'}, {'java': 43}, {'java': '42'}, {'java': 44}, {'java': '43'}, {'java': 45}, {'java': '44'}, {'java': 46}, {'java': '45'}, {'java': 47}, {'java': '46'}, {'java': 48}, {'java': '47'}, {'java': 49}, {'java': '48'}, {'java': 50}, {'java': '49'}, {'java': 51}, {'java': '50'}, {'java': 52}, {'java': '51'}, {'java': 53}, {'java': '52'}, {'java': 54}, {'java': '53'}, {'java': 55}, {'java': '54'}, {'java': 56}, {'java': '55'}, {'java': 57}, {'java': '56'}])
+                                      {'java': 27}, {'java': '26'}, {'java': 28}, {'java': '27'}, {'java': 29}, {'java': '28'}, {'java': 30}, {'java': '29'}, {'java': 31}, {'java': '30'}, {'java': 32}, {'java': '31'}, {'java': 33}, {'java': '32'}, {'java': 34}, {'java': '33'}, {'java': 35}, {'java': '34'}, {'java': 36}, {'java': '35'}, {'java': 37}, {'java': '36'}, {'java': 38}, {'java': '37'}, {'java': 39}, {'java': '38'}, {'java': 40}, {'java': '39'}, {'java': 41}, {'java': '40'}, {'java': 42}, {'java': '41'}, {'java': 43}, {'java': '42'}, {'java': 44}, {'java': '43'}, {'java': 45}, {'java': '44'}, {'java': 46}, {'java': '45'}, {'java': 47}, {'java': '46'}, {'java': 48}, {'java': '47'}, {'java': 49}, {'java': '48'}, {'java': 50}, {'java': '49'}, {'java': 51}, {'java': '50'}, {'java': 52}, {'java': '51'}, {'java': 53}, {'java': '52'}, {'java': 54}, {'java': '53'}, {'java': 55}, {'java': '54'}, {'java': 56}, {'java': '55'}, {'java': 57}, {'java': '56'}, {'java': 58}, {'java': '57'}])
 def test_java_version(tmp_path, versions):
     args = inputs(tmp_path, 'java')
     g = pipeline.build_ast_graph(**args)
@@ -316,7 +316,7 @@ def test_java_version(tmp_path, versions):
         if versions is not None:
             assert json.dumps(g['build_versions']) == json.dumps(versions)
         current = pipeline.scan_input_digest(str(tmp_path), args['files'])
-        valid = json.dumps(versions) == '{"java": 56}'
+        valid = json.dumps(versions) == '{"java": 57}'
         if valid:
             assert pipeline.load_cached_graph(str(tmp_path))[1]['reason'] == 'input_unverified'
         for hit, info in (load(args), pipeline.load_cached_graph(str(tmp_path), None, current)):

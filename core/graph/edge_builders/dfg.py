@@ -4410,6 +4410,33 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 sign = 1 << (63 if kind == "long" else 31)
                 return (value + sign) % (2 * sign) - sign
 
+            widths = {}
+
+            def java_width(node):
+                # 只读静态类型，未选中的臂也参与提升，但不产生读写事件。
+                if node in widths:
+                    return widths[node]
+                widths[node] = None
+                kind = slot_types.get(slots.get(node))
+                if self._vtype[node] == OperatorType.UNARY_OP.value:
+                    operand = role(node, "operand")
+                    if operators.get(node) in ("+", "-", "~") and len(operand) == 1:
+                        kind = java_width(operand[0])
+                elif self._vraw_type[node] == "TernaryExpression":
+                    yes, no = role(node, "iftrue"), role(node, "iffalse")
+                    if len(yes) == len(no) == 1:
+                        arms = (java_width(yes[0]), java_width(no[0]))
+                        if None not in arms:
+                            kind = "long" if "long" in arms else "int"
+                elif self._vraw_type[node] == "Assignment" or operators.get(node) in ("++", "--"):
+                    targets = role(node, "lhs")
+                    if len(targets) == 1:
+                        kind = java_width(targets[0])
+                elif not kind:
+                    kind = _vattr(self.graph.vs[node], "java_type", "")
+                widths[node] = kind if kind in ("int", "long") else None
+                return widths[node]
+
             def values(node, state, negated=False):
                 if state is None:
                     return {}
@@ -4433,8 +4460,17 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     yes, no = role(node, "iftrue"), role(node, "iffalse")
                     if test and yes and no:
                         a, b = expression(test[0], state)
+                        width = None if python else java_width(node)
                         for arm, env in ((yes[0], a), (no[0], b)):
+                            if env is None:
+                                continue
                             for val, done in values(arm, env).items():
+                                if not python and val[0] in ("int", "long"):
+                                    if not width:
+                                        for key, path in unknown(done).items():
+                                            put(out, key, path)
+                                        continue
+                                    val = (width, val[1])
                                 put(out, val, done)
                         return out
                 # 一元包装和内层赋值可能有相同的原生类型，只有内层写槽。
