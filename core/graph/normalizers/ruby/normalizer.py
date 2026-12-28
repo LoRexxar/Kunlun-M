@@ -1327,8 +1327,16 @@ class Normalizer:
                 if arg.type == "pair":
                     key = arg.child_by_field_name("key")
                     value = arg.child_by_field_name("value")
-                    if key is not None and key.type == "hash_key_symbol" and value is not None:
-                        attrs.update(argument_kind="keyword", keyword=self._text(key))
+                    keyword = self._text(key) if key and key.type == "hash_key_symbol" else None
+                    if (keyword and value is None and isinstance(ctx_stack, _MethodScope)
+                            and len(ctx_stack) == 2 and keyword in ctx_stack.locals):
+                        # 简写的键同时标记局部读取位置，值端仍是独立读点。
+                        attrs.update(argument_kind="keyword", keyword=keyword)
+                        read = self._walk_identifier(key, add_node, file_path)
+                        self._ast_edge(add_edge, pos, read, AstRole.ARG.value, extra=attrs)
+                        continue
+                    if keyword and value is not None:
+                        attrs.update(argument_kind="keyword", keyword=keyword)
                     else:
                         attrs.update(argument_kind="unknown")
                         value = arg
