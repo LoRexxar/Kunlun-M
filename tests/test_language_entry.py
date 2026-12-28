@@ -73,3 +73,44 @@ def test_cpp_pre(tmp_path):
         assert not entry['ast_nodes'].root_node.has_error
     finally:
         pre.close()
+
+@pytest.mark.parametrize('name', ['Cover.TS', 'Book.tSx', 'Book.Rs', 'Book.GO', 'Book.JAR',
+                                  'Book.CLASS', 'README', '.note', 'dir.extless'])
+def test_suffix(tmp_path, name):
+    path = tmp_path / name
+    path.write_text(' ')
+    for root in (path, tmp_path):
+        assert collect(root) == [(path.suffix.lower() or 'no_extension', {'list': [name], 'count': 1})]
+
+
+@pytest.mark.parametrize('operand', ['pages', '47'])
+def test_assertion(tmp_path, operand):
+    path = tmp_path / 'Book.TS'
+    path.write_text('function choose(pages: unknown) {\n const n =\n <number>' + operand + ';\n return n;\n}')
+    jsx = tmp_path / 'Shelf.tsx'
+    jsx.write_text('const shelf = <T,>(item:T) => (\n <div>\n {item}\n </div>\n);')
+    files = collect(tmp_path)
+    pre = Pretreatment()
+    pre.init_pre(str(tmp_path), files)
+    try:
+        pre.pre_ast_all(['typescript'])
+        for file in [path, jsx]:
+            assert not pre.pre_result[str(file)]['ast_nodes'].root_node.has_error
+        graph = gp.build_ast_graph(files=files, language=['ts'], target_directory=str(tmp_path),
+                                   parse_context=pre.parse_context)
+        assert not gp.graph_build_issue(graph)
+        facts = graph['scope_evidence']['files']
+        assert {row['grammar'] for row in facts.values()} == {'typescript', 'tsx'}
+        cast, = [v for v in graph.vs if v['raw_type'] == 'type_assertion']
+        assert cast['cast_type'] == 'number'
+        assert [e.target_vertex['name'] for e in cast.out_edges()
+                if e['label'] == 'ast' and e['role'] == 'operand'] == [operand]
+    finally:
+        pre.close()
+
+
+@pytest.mark.parametrize('suffix', ['ts', 'tsx'])
+def test_invalid(tmp_path, suffix):
+    (tmp_path / ('book.' + suffix)).write_text('function broken(\n {\n return\n ;\n}')
+    graph = gp.build_ast_graph(files=collect(tmp_path), language=['ts'], target_directory=str(tmp_path))
+    assert gp.graph_build_issue(graph)
