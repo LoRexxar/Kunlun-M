@@ -155,6 +155,8 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.positions = {}
+        _add_node.nodes = nodes
         file_pos = _add_node(file_node)
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
@@ -930,6 +932,7 @@ class Normalizer:
                 },
             })
             self._own_edge(add_edge, ctx_stack, d_pos, depth + d_idx)
+            add_node.positions[decl] = d_pos
 
             # Find initializer: first child after identifier and "=" token
             eq_clause = self._find_child_by_type(decl, "equals_value_clause")
@@ -1061,23 +1064,14 @@ class Normalizer:
                      ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # Extract switch expression
-        switch_expr = None
-        for child in node.children:
-            if child.type not in ("switch", "(", ")", "{", "}"):
-                switch_expr = child
-                break
-
-        expr_text = self._text(switch_expr).strip() if switch_expr else "<switch>"
-
+        switch_expr = node.child_by_field_name("value")
         pos = add_node({
             "label": NodeLabel.BRANCH.value,
-            "name": expr_text,
+            "name": "switch",
             "lineno": lineno,
             "language": self.language,
             "attrs": {
                 "type": BranchType.SWITCH.value,
-                "condition": expr_text,
                 "raw_type": "switch_statement",
             },
         })
@@ -1090,44 +1084,44 @@ class Normalizer:
             if expr_pos is not None:
                 self._ast_edge(add_edge, pos, expr_pos, AstRole.CONDITION.value)
 
-        # Walk switch sections (case/default)
-        sections = self._find_children_by_type(node, "switch_section")
-        for s_idx, section in enumerate(sections):
-            # Check for default pattern
-            labels = self._find_children_by_type(section, "case_pattern_clause",
-                                                    "case_expression_list")
-            is_default = False
-            label_text = ""
-            for label in labels:
-                lt = self._text(label).strip()
-                if "default" in lt:
-                    is_default = True
-                label_text = lt
-
-            case_pos = add_node({
-                "label": NodeLabel.BRANCH.value,
-                "name": label_text or ("<case {}>".format(s_idx)),
-                "lineno": self._lineno(section),
-                "language": self.language,
-                "attrs": {
-                    "type": BranchType.DEFAULT.value if is_default else BranchType.CASE.value,
-                    "condition": label_text,
-                    "raw_type": "switch_section",
-                },
+        body = node.child_by_field_name("body")
+        labels, arms = [], []
+        for section in self._find_children_by_type(body, "switch_section") if body else ():
+            # 连续标签可能分别占据一个空段，共用下一段的语句体。
+            statements = []
+            before_colon = True
+            for child in section.children:
+                if child.type == ":":
+                    before_colon = False
+                elif child.type == "default":
+                    labels.append(None)
+                elif child.is_named and child.type != "comment":
+                    if before_colon:
+                        labels.append(child)
+                    else:
+                        statements.append(child)
+            if not statements:
+                continue
+            kind = BranchType.DEFAULT if None in labels else BranchType.CASE
+            arm = add_node({
+                "label": NodeLabel.BRANCH.value, "name": kind.value,
+                "lineno": self._lineno(section), "language": self.language,
+                "attrs": {"type": kind.value, "raw_type": "switch_section"},
             })
-            add_edge({
-                "label": EdgeLabel.AST.value,
-                "source": pos,
-                "target": case_pos,
-                "attrs": {"role": AstRole.IFTRUE.value, "index": s_idx},
-            })
-
-            # Walk section statements
-            ctx_stack.append((case_pos, NodeLabel.BRANCH.value))
-            self._walk_children(section, add_node, add_edge,
-                                ctx_stack, file_path, 0)
+            self._ast_edge(add_edge, pos, arm, AstRole.IFTRUE.value, {"index": len(arms)})
+            ctx_stack.append((arm, NodeLabel.BRANCH.value))
+            for i, label in enumerate(labels):
+                if label is None:
+                    continue
+                key = self._walk_node(label, add_node, add_edge, ctx_stack, file_path, i)
+                if key is not None:
+                    self._ast_edge(add_edge, arm, key, AstRole.KEY.value, {"index": i})
+            for i, statement in enumerate(statements):
+                self._walk_node(statement, add_node, add_edge, ctx_stack, file_path, i)
             ctx_stack.pop()
-
+            arms.append((kind, statements))
+            labels = []
+        add_node.positions[node] = arms
         return pos
 
     # ===================================================================
@@ -2027,7 +2021,71 @@ class Normalizer:
                 continue
             self._walk_node(child, add_node, add_edge, ctx_stack,
                             file_path, depth + idx)
+        if any(c.type == "switch_statement" for c in node.named_children):
+            self._switch_exits(node, add_node, add_edge)
         return None
+
+    @staticmethod
+    def _switch_exits(block, add_node, add_edge):
+        """按块内直线赋值合并 break 出口，未命中且无默认段时保留入口。"""
+        positions = add_node.positions
+        state = {}
+
+        def write(stmt, env):
+            expr = next((x for x in stmt.named_children if x.type != "comment"), None)
+            if not expr or expr.type != "assignment_expression":
+                return False
+            lhs = expr.child_by_field_name("left")
+            if lhs not in positions or lhs.type != "identifier":
+                return False
+            if not any(c.type == "=" for c in expr.children):
+                return False
+            add_node.nodes[positions[lhs]]["attrs"]["cs_binding"] = "write"
+            env[lhs.text] = {positions[lhs]}
+            return True
+
+        for stmt in block.named_children:
+            if stmt.type == "comment":
+                continue
+            if stmt.type == "local_declaration_statement":
+                for group in stmt.named_children:
+                    for decl in group.named_children:
+                        if decl.type == "variable_declarator" and decl in positions:
+                            name = decl.child_by_field_name("name")
+                            if name:
+                                add_node.nodes[positions[decl]]["attrs"]["cs_binding"] = "declaration"
+                                state[name.text] = {positions[decl]}
+            elif stmt.type == "switch_statement":
+                arms = positions.get(stmt, ())
+                exits = [] if any(k == BranchType.DEFAULT for k, _ in arms) else [state]
+                for _, statements in arms:
+                    branch = state.copy()
+                    for child in statements:
+                        if child.type == "break_statement":
+                            exits.append(branch)
+                            break
+                        if child.type in ("return_statement", "throw_statement"):
+                            break
+                        if child.type != "expression_statement" or not write(child, branch):
+                            return
+                state = {key: set.union(*(e[key] for e in exits))
+                         for key in set.intersection(*(set(e) for e in exits))} if exits else {}
+            elif stmt.type == "return_statement":
+                todo = list(stmt.named_children)
+                while todo:
+                    item = todo.pop()
+                    if item.type in ("binary_expression", "parenthesized_expression", "conditional_expression"):
+                        todo.extend(item.named_children)
+                    elif item.type == "identifier" and item.text in state and item in positions:
+                        target = positions[item]
+                        add_node.nodes[target]["attrs"]["cs_binding"] = "exit"
+                        for source in sorted(state[item.text]):
+                            add_edge({"label": "dfg", "source": source, "target": target,
+                                      "attrs": {"type": "same"}})
+                return
+            elif stmt.type != "expression_statement" or not write(stmt, state):
+                state.clear()
+
 
     # ===================================================================
     # Children walker (fallback)
@@ -2067,8 +2125,9 @@ class Normalizer:
     def _walk_identifier(self, node, add_node, file_path) -> int:
         name = self._text(node)
         lineno = self._lineno(node)
-        return self._emit_identifier(add_node, name, lineno,
-                                       IdentifierType.VARIABLE)
+        pos = self._emit_identifier(add_node, name, lineno, IdentifierType.VARIABLE)
+        add_node.positions[node] = pos
+        return pos
 
     # ===================================================================
     # Emit helpers

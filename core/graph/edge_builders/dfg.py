@@ -6027,6 +6027,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         """累积一条 dfg 边（set 自动去重）。"""
         if src == tgt:
             return
+        if (self._language == "csharp" and dfg_type == DfgType.SAME.value
+                and _vattr(self.graph.vs[tgt], "cs_binding", "")):
+            return
         if (self._language == "cpp" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "cpp_binding", "")):
             return
