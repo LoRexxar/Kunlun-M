@@ -370,6 +370,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # for DFG incoming edges on output param identifiers.
             self._analyze_builtin_and_summary(language)
             self._analyze_same_variables()
+            if language == "lua":
+                self._lua_fields()
             # Fix 116b (CVE-2026-126481): PHP `global $x;` write-through capture
             self._analyze_php_global_capture()
             # Fix 21c: foreach array -> keyvar/valvar element flows
@@ -4758,6 +4760,27 @@ class DataFlowBuilder(BaseEdgeBuilder):
             sequence(children[scope], initial)
         return results
 
+    def _lua_fields(self):
+        """沿接收者的唯一定义查找表构造器，只传播同键值。"""
+        sources = defaultdict(set)
+        for src, dst, kind in self._dfg_edges:
+            sources[dst].add(src)
+        for (read, role), receivers in self._ast_role_from.items():
+            if role != "table" or len(receivers) != 1:
+                continue
+            key = self.graph.vs[read].attributes().get("lua_key")
+            if key is None:
+                continue
+            obj, = receivers
+            seen = set()
+            while obj not in seen and self._vlabel[obj] == "identifier" and len(sources[obj]) == 1:
+                seen.add(obj)
+                obj, = sources[obj]
+            for item in self._ast_role_from.get((obj, "item"), ()):
+                if self.graph.vs[item].attributes().get("lua_key") == key:
+                    for value in self._ast_role_from.get((item, "value"), ()):
+                        self._add_dfg_edge(value, read, DfgType.FORWARD_SLICE.value)
+
     def _analyze_same_variables(self) -> None:
         """#4: 同名变量链接 — 在同一作用域内链接同名变量的「使用→定义」。
 
@@ -5963,6 +5986,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
     def _add_dfg_edge(self, src: int, tgt: int, dfg_type: str) -> None:
         """累积一条 dfg 边（set 自动去重）。"""
         if src == tgt:
+            return
+        if self._language == "lua" and self._vtype[tgt] == "field" and dfg_type == DfgType.SAME.value:
             return
         if (self._language == "java" and dfg_type == DfgType.SAME.value
                 and self._vname[src] == self._vname[tgt] and not self._same_java_slot(src, tgt)):

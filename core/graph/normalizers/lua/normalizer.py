@@ -330,6 +330,9 @@ class Normalizer:
                                          self._lineno(node),
                                          IdentifierType.FIELD)
 
+        if ntype == "table_constructor":
+            return self._walk_table(node, add_node, add_edge, ctx_stack, file_path, depth)
+
         # ---- dot_index_expression (a.b) --------------------------------
         if ntype in ("dot_index_expression", "method_index_expression"):
             return self._walk_dot_index(node, add_node, add_edge, ctx_stack,
@@ -1371,6 +1374,39 @@ class Normalizer:
     # Dot index expression (a.b)
     # ===================================================================
 
+    def _static_key(self, key):
+        # 只采信无转义的短字符串。动态索引保留原始表达式。
+        if key is not None and key.type == "string":
+            text = self._text(key)
+            if text[:1] in ("'", '"') and chr(92) not in text:
+                return text[1:-1]
+        return None
+
+    def _walk_table(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        table = add_node({"label": "operator", "name": "{}", "language": self.language,
+                          "lineno": self._lineno(node),
+                          "attrs": {"type": "new", "raw_type": node.type}})
+        for index, field in enumerate(self._find_children_by_type(node, "field")):
+            key = field.child_by_field_name("name")
+            value = field.child_by_field_name("value")
+            named = key is not None and field.children[0].type == "identifier"
+            name = self._text(key) if named else self._static_key(key)
+            item = add_node({"label": "array_item", "name": name or "[]",
+                             "language": self.language, "lineno": self._lineno(field),
+                             "attrs": {"raw_type": field.type, "lua_key": name}})
+            self._ast_edge(add_edge, table, item, "item", {"index": index})
+            if key is not None:
+                if named:
+                    k = self._emit_const(add_node, name, self._lineno(key), ConstType.STRING)
+                else:
+                    k = self._walk_node(key, add_node, add_edge, ctx_stack, file_path, 0)
+                if k is not None:
+                    self._ast_edge(add_edge, item, k, "key")
+            v = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
+            if v is not None:
+                self._ast_edge(add_edge, item, v, "value")
+        return table
+
     def _walk_dot_index(self, node, add_node, add_edge, ctx_stack, file_path, depth,
                         targets=None):
         field = node.child_by_field_name("method") or node.child_by_field_name("field")
@@ -1378,7 +1414,7 @@ class Normalizer:
             "label": NodeLabel.IDENTIFIER.value, "name": self._text(field),
             "lineno": self._lineno(node), "language": self.language,
             "attrs": {"type": IdentifierType.FIELD.value, "raw_type": node.type,
-                      "full_text": self._text(node)},
+                      "full_text": self._text(node), "lua_key": self._text(field)},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
         obj = self._walk_node(node.child_by_field_name("table"), add_node, add_edge,
@@ -1386,6 +1422,7 @@ class Normalizer:
         if obj is not None:
             add_edge({"label": "member", "source": obj, "target": pos,
                       "attrs": {"access_type": "property"}})
+            self._ast_edge(add_edge, pos, obj, "table")
             if targets is not None:
                 targets.append(obj)
         return pos
@@ -1402,6 +1439,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.BINARY_OP.value,
                 "raw_type": "bracket_index_expression",
+                "lua_key": self._static_key(node.child_by_field_name("field")),
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
