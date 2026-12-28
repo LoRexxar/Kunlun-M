@@ -2812,7 +2812,11 @@ def test_R61Argument(tmp_path, kind, field, op, version):
     param, = [v for v in g.vs if v['label']=='parameter' and v['java_type']==kind]
     assert _direct_sources(g, param.index) == [update.index]
     result, = [v for v in g.vs if v['name']=='m' and v['raw_type']=='VariableDeclarator']
-    assert _direct_sources(g, result.index) == [call.index]
+    ret, = [g.vs[e.target] for e in g.es.select(_source=dest.index, label_eq='own')
+            if e['scope']=='function-return']
+    assert _direct_sources(g, result.index) == sorted([call.index, child(g, ret, 'value').index])
+    after = child(g, child(g, g.vs.select(label_eq='return')[-1], 'value'), 'right')
+    assert _direct_sources(g, after.index) == [child(g, update, 'lhs').index]
 
 
 @pytest.mark.parametrize('expr,want', [('i++',[33]), ('++b',[22])])

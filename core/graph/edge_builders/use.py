@@ -40,6 +40,7 @@ from core.graph.node_edge_schema import (
     CgCallType,
 )
 from utils.igraph_compat import _vattr
+from core.graph.semantic_view import java_update_target
 
 logger = logging.getLogger(__name__)
 
@@ -2452,6 +2453,16 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if depth > 64:
                 return None
             name = self._vname[v]
+            if self._vtype[v] == OperatorType.AUG_ASSIGN.value and _vattr(graph.vs[v], "operator", "") in ("++", "--"):
+                target = java_update_target(graph, v)
+                if target is None:
+                    return None
+                # 更新结果沿用变量类型，前后缀只影响取值时刻。
+                base = argument_type(target, depth + 1)
+                key = self._java_type_key(base, call)
+                if self._vjava_type[v] and self._java_type_key(self._vjava_type[v], call) != key:
+                    return None
+                return base if unbox.get(key, key) in (*numeric, "char") else None
             if self._vtype[v] == OperatorType.UNARY_OP.value:
                 if self._vjava_type[v]:
                     return self._vjava_type[v]

@@ -28,6 +28,7 @@ from core.graph.node_edge_schema import (
     IdentifierType, NodeLabel, OperatorType,
 )
 from utils.igraph_compat import _vattr
+from core.graph.semantic_view import java_update_target
 
 __all__ = ["DataFlowBuilder"]
 
@@ -4817,7 +4818,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 if declaration:
                     owner = lhs
                 elif self._vraw_type[owner] not in ("Assign", "AnnAssign", "NamedExpr", "Assignment", "AugAssign"):
-                    continue
+                    if self._language != "java" or java_update_target(self.graph, owner) != lhs:
+                        continue
                 if owner not in ends:
                     pending = self._get_ast_children(owner, role="value" if declaration else AstRole.RHS.value)
                     seen = set()
@@ -4851,7 +4853,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     and self._vtype[v.index] == OperatorType.AUG_ASSIGN.value):
                 for lhv in self._get_ast_children(v.index, role=AstRole.LHS.value):
                     if self._vlabel[lhv] in (NodeLabel.IDENTIFIER.value,
-                                             NodeLabel.CONST.value):
+                                             NodeLabel.CONST.value) or lhv in self._java_fields:
                         aug_lhs_vids.add(lhv)
 
         # Parameter 节点是定义端点（类似 assign LHS）

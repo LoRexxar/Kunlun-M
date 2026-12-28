@@ -18,6 +18,19 @@ def _edges(graph, parent, role):
             if e['label'] == 'ast' and e.attributes().get('role') == role]
 
 
+def java_update_target(graph, node):
+    """前后缀更新的读写角色必须指向同一个操作数。"""
+    attrs = graph.vs[node].attributes()
+    if (attrs.get("type") != "aug_assign" or attrs.get("operator") not in ("++", "--")
+            or attrs.get("result_version") not in ("old", "new")):
+        return None
+    lhs = _edges(graph, node, "lhs")
+    operand = _edges(graph, node, "operand")
+    if len(lhs) == len(operand) == 1 and lhs[0].target == operand[0].target:
+        return lhs[0].target
+    return None
+
+
 def _index(row, key):
     """新图校验精确类型，旧图仅接受约定的非负十进制序号。"""
     attrs = row.attributes()
