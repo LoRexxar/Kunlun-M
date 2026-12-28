@@ -203,7 +203,10 @@ def assess_shard(raw, files, declared, *, managed=False, language=None):
         if language and language_key(language) in {
                 'javascript', 'typescript', 'c', 'cpp', 'csharp', 'ruby', 'go', 'kotlin', 'lua', 'rust'}:
             for result in files.values() if isinstance(files, dict) else ():
-                if isinstance(result, dict) and result.get('status') == 'success' and (
+                # 纯范围计数协议没有图声明。实际构图回执和有快照的文件须逐一证明解析质量。
+                if not isinstance(result, dict) or ('graph' not in coverage and 'digest' not in result):
+                    continue
+                if result.get('status') == 'success' and (
                         result.get('language') != language_key(language) or result.get('diagnostics')
                         or not result.get('parser_version') or result['parser_version'] == 'unverified'):
                     failed.append('parser_unverified')
