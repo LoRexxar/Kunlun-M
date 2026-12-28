@@ -42,3 +42,16 @@ def test_after_call(tmp_path, prefix, gap):
 def test_local_after_call(tmp_path):
     g = build(tmp_path, "function tick(){} function f(){let a=8;{const a=2;}tick();return a}")
     assert origins(g, g.vs.select(name="a")[-1].index) == [g.vs.select(name="a")[0].index]
+
+
+@pytest.mark.parametrize("left,right,hit", [
+    ("a[0]", "a['0']", True), ("a['1']", "a[1]", True),
+    ("a[i]", "a['1']", True), ("a[1]", "a[1]", True),
+    ("a[0]", "a['00']", False), ("a['01']", "a[i]", False),
+    ("a[i]", "b['1']", False), ("a[k]", "a['1']", False),
+])
+def test_property_key(tmp_path, left, right, hit):
+    g = build(tmp_path, f"function f(a:any,b:any,k:number){{let i=1;{left}++;return {right}}}")
+    result, = g.es.select(label="ast", role="value")
+    update = update_parts(g, g.vs.select(type="update")[0].index)
+    assert origins(g, result.target) == ([update.write] if hit else [])
