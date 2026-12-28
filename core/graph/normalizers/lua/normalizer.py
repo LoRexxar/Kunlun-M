@@ -590,7 +590,11 @@ class Normalizer:
         # ---- parenthesized expression ----------------------------------
         if ntype == "parenthesized_expression":
             inner = _single(node)
-            if inner is not node:
+            # 仅表和名字直接转交结果。其他语法仍按原子节点位置展开。
+            if inner is not node and inner.type in (
+                    "identifier", "table_constructor", "dot_index_expression",
+                    "bracket_index_expression", "binary_operation", "unary_operation",
+                    "if_statement"):
                 return self._walk_node(inner, add_node, add_edge, ctx_stack, file_path, depth)
 
         # ---- Fallback -------------------------------------------------

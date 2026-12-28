@@ -49,7 +49,7 @@ _GRAPH_BUILD_VERSIONS = {
     "rust": 2,
     "csharp": 4,
     "kotlin": 5,
-    "lua": 12,
+    "lua": 13,
 }
 _DEFAULT_GRAPH_BUILD_VERSION = 1
 # 跨语言的局部端点校验凭据，与语言输出语义版本分别演进。
