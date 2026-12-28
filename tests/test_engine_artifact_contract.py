@@ -608,6 +608,49 @@ def test_relative_target_cwd(tmp_path, monkeypatch):
         assert other.snapshot(other.resolve('books', 'book.py')).text == 'title = 47'
 
 
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_denied_source(tmp_path, monkeypatch, lang):
+    from core import parse_context
+
+    path, files = book(tmp_path, lang)
+    good = tmp_path / ('other' + path.suffix)
+    good.write_bytes(path.read_bytes())
+    files[0][1]['list'].extend([str(path), str(good)])
+    calls = []
+
+    def denied(name, *args, **kwargs):
+        if name == str(path):
+            calls.append(name)
+            raise PermissionError(13, '拒绝读取', name)
+        return open(name, *args, **kwargs)
+
+    monkeypatch.setattr(parse_context, 'open', denied, raising=False)
+    batch = prepare(tmp_path, files, lang)
+    with batch.parse_context as ctx:
+        assert ctx.events['pre', os.path.normcase(str(path))] == ('failed', 'PermissionError')
+        assert ctx.counts('pre') == {'failed':1, 'original':1}
+        assert batch.pre_result[str(path)] == dict(language=lang, ast_nodes=[], parse_status='read_error')
+        graph = pipeline.build_ast_graph(files=files, language=[lang], target_directory=str(tmp_path),
+                                         parse_context=ctx)
+        assert pipeline.graph_build_issue(graph) == 'parse_incomplete'
+        assert graph['scope_evidence']['files'][str(path)]['reason'] == 'read_error'
+        assert [v['name'] for v in graph.vs if v['label']=='const'] == ['17']
+        assert calls == [str(path)]
+
+
+@pytest.mark.parametrize('lang', ['python', 'php'])
+def test_parser_io_propagates(tmp_path, monkeypatch, lang):
+    from core.parse_context import ParseContext
+
+    def fail(*args, **kwargs):
+        raise OSError('解析器内部故障')
+
+    _, files = book(tmp_path, lang)
+    monkeypatch.setattr(ParseContext, '_attempt', fail)
+    with pytest.raises(OSError, match='解析器内部故障'):
+        prepare(tmp_path, files, lang)
+
+
 def test_missing_snapshot_stays_failed(tmp_path):
     from core.parse_context import ParseContext
     path = tmp_path / 'book.py'
