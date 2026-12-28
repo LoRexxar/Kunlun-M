@@ -1894,6 +1894,9 @@ class Normalizer:
                 return
             if part.type == "identifier" and part in add_node.identifiers:
                 target = add_node.identifiers[part]
+                # 仅跳过声明符的名字，初始化值仍由父节点逐项遍历。
+                if add_node.nodes[target]["attrs"].get("cpp_binding") == "declaration":
+                    return
                 origin, owner = self._visible_value(part, part.text, add_node)
                 if origin is not None and origin != target:
                     local = owner == node or (body.start_byte <= owner.start_byte and owner.end_byte <= body.end_byte)
