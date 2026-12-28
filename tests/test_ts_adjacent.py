@@ -47,3 +47,18 @@ def test_computed(tmp_path, expr, slot):
     items = [e.target for e in g.es.select(label="ast", role="item")]
     assert [items.index(e.target) for e in g.es.select(label="dfg", _source=updates[-1].write)
             if e.target in items] == ([] if slot is None else [slot])
+
+
+@pytest.mark.parametrize("body,mode", [
+    ("const {x:undefined}=obj;", "possible"),
+    ("const {undefined:x}=obj;", "default"),
+    ("const [undefined]=xs;", "possible"),
+    ("{var undefined=13}", "possible"),
+    ("{let undefined=13}", "default"),
+    ("function inner(){var undefined=13}", "default"),
+])
+def test_origin(tmp_path, body, mode):
+    g = build(tmp_path, "function pick(a=7){return a} function wrap(){"
+              + body + "return pick(undefined)} pick(undefined)")
+    assert [call_bindings(g, c.index)[0].mode for c in g.vs.select(
+        name="pick", type="call")] == [mode, "default"]
