@@ -48,3 +48,42 @@ def test_key_and_call(tmp_path):
     assert g.vs[key.key]["type"] == "sequence"
     assert [g.vs[i]["name"] for i in call.args] == ["x"]
     assert len(g.vs.select(raw_type="UpdateExpression")) == 1
+
+
+@pytest.mark.parametrize("default,kind", [("1", "number"), ("2", "number"), ("'1'", "string")])
+def test_defaults(tmp_path, default, kind):
+    g = build(tmp_path, f"function pick(a={default}){{return a}} pick(); pick(undefined);"
+                       "pick(9);pick(null);pick(0);pick(false);pick(other)")
+    param, = g.vs.select(label="parameter")
+    edge, = g.es.select(_source=param.index, label="ast", role="default")
+    assert g.vs[edge.target]["type"] == kind
+    from core.graph.javascript import call_bindings
+    calls = g.vs.select(type="call", name="pick")
+    entries = [call_bindings(g, c.index)[0] for c in calls]
+    assert [b.mode for b in entries] == ["default"] * 2 + ["argument"] * 4 + ["possible"]
+    assert [g.vs[b.sources[0]]["name"] for b in entries[:6]] == [
+        default, default, "9", "null", "0", "false"]
+    assert entries[-1].sources == (next(iter(g.vs.select(name="other"))).index, edge.target)
+    assert [b.call for b in entries] == calls.indices
+    for call, binding in zip(calls, entries):
+        assert len(g.es.select(_source=call.index, label="ast", role="default_argument")) == (
+            0 if binding.mode == "argument" else 1)
+
+
+def test_previous_parameter(tmp_path):
+    g = build(tmp_path, "function pick(a,b=a){return b} pick(37);pick(41)")
+    from core.graph.javascript import call_bindings
+    for call, want in zip(g.vs.select(type="call"), ["37", "41"], strict=True):
+        first, second = call_bindings(g, call.index)
+        assert first.mode == "argument" and second.mode == "default"
+        assert first.sources == second.sources and g.vs[first.sources[0]]["name"] == want
+
+
+def test_shadow_and_effect(tmp_path):
+    g = build(tmp_path, "function pick(a=(++count,8)){return a} "
+                       "function invoke(undefined){pick(undefined)} pick();pick(null)")
+    from core.graph.javascript import call_bindings
+    calls = g.vs.select(type="call", name="pick")
+    assert [call_bindings(g, c.index)[0].mode for c in calls] == [
+        "possible", "default", "argument"]
+    assert len(g.vs.select(raw_type="UpdateExpression")) == 1
