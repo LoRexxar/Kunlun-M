@@ -170,7 +170,7 @@ def test_R4_module_visible(tmp_path):
     doc, graph = build(tmp_path, 'javascript')
     assert any(r.get('derived') for r in doc['files'].values())
     assert graph['scope_evidence']['selected'] == 1
-﻿
+
 
 @pytest.mark.parametrize('compression', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, None])
 def test_R5_member_failure(tmp_path, classes, archive, compression):
