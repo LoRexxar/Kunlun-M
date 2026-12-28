@@ -160,3 +160,21 @@ def test_projection_group(tmp_path, expr, value):
     assert g.vs[source]["name"] == value
     assert g.vs[decl]["name"] == "top"
     assert g.vs[obj]["go_type"] == ("Shelf" if value == "4" else "Page")
+
+
+@pytest.mark.parametrize("fields,init", [
+    ("_ int;_ int;last int", "3,5,9"),
+    ("_,_,last int", "last:9"),
+    ("first,next,last int", "3,5,9"),
+])
+def test_field_slots(tmp_path, fields, init):
+    from core.graph.go import field_source, ordered
+    g = build(tmp_path, "type Page struct{" + fields + "}\nfunc view()int{return Page{" + init + "}.last}")
+    obj, decl, source = field_source(g, result(g))
+    positions = sorted((int(e["index"]), e.target) for e in g.es.select(label="own")
+                       if g.vs[e.target]["raw_type"] == "FieldDeclaration")
+    assert [i for i, _ in positions] == [0, 1, 2]
+    assert positions[-1][1] == decl and g.vs[source]["name"] == "9"
+    for item, (_, field) in zip(ordered(g, obj, "item"), positions if "," in init else positions[-1:]):
+        edge, = g.es.select(label="ast", role="field_decl", _source=item)
+        assert edge.target == field
