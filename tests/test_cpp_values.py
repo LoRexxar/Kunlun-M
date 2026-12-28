@@ -216,7 +216,6 @@ def test_block_default(tmp_path, body, value):
     assert g.vs[param]["name"] == "x" and g.vs[v]["name"] == value
 
 
-
 @pytest.mark.parametrize("expr", ["([](int x=45){return x;})", "(([](int x=45){return x;}))"])
 def test_parenthesized_object(tmp_path, expr):
     from core.graph.cpp import call_bindings
@@ -234,7 +233,6 @@ def test_parenthesized_integer(tmp_path, statement, decl):
     assert bool(g.vs.select(name="pages", cpp_binding="declaration")) == decl
 
 
-
 @pytest.mark.parametrize("body,value", [
     ("{auto get=[](){return 71;};}return get();", "32"),
     ("{auto get=[](){return 71;};return get();}", "71"),
@@ -249,14 +247,12 @@ def test_closure_lookup(tmp_path, body, value):
     assert [g.vs[i]["name"] for i in incoming(g, c.index)] == [value]
 
 
-
 @pytest.mark.parametrize("name,count", [("::get", 0), ("get", 1)])
 def test_qualified_capture(tmp_path, name, count):
     from core.graph.cpp import captures
     g = build(tmp_path, "int get(){return 3;} int f(){auto get=[](){return 32;};"
               "return [=](){return " + name + "();}();}")
     assert sum(len(captures(g, x.index)) for x in g.vs.select(raw_type="LambdaExpression")) == count
-
 
 
 @pytest.mark.parametrize("body,values", [
@@ -268,4 +264,3 @@ def test_only_own_returns(tmp_path, body, values):
     g = build(tmp_path, "int f(int flag){" + body + "} int run(){return f(1);}")
     c, = g.vs.select(raw_type="CallExpression", name="f")
     assert sorted(g.vs[i]["name"] for i in incoming(g, c.index)) == sorted(["1", *values])
-
