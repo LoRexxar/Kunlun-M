@@ -4110,6 +4110,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
             if common:
                 changed = {k for k in out if any(s.get(k) != out[k] for s in live)}
                 for owner in common:
+                    # 回边上的整数可能持续增长。超过预算只放弃该槽的值证明，
+                    # 所有到达定义仍由上面的并集保留，比较入口代号不受影响。
+                    if isinstance(owner, tuple) and len(set().union(*(s.cases[owner] for s in live))) > 8:
+                        continue
                     cases = out.cases[owner] = {}
                     for state in live:
                         for val, delta in state.cases[owner].items():
@@ -4159,7 +4163,8 @@ class DataFlowBuilder(BaseEdgeBuilder):
             slots = {}
             for name, ids in scope_vars.get((scope, NodeLabel.FUNCTION.value), {}).items():
                 deferred = {self._java_slots.get(i) for i in ids if i in definitions
-                            and i not in completion and self._vlabel[i] != NodeLabel.PARAMETER.value}
+                            and i not in completion and i not in augmented
+                            and self._vlabel[i] != NodeLabel.PARAMETER.value}
                 for i in ids:
                     if self._java_slots.get(i) in deferred:
                         continue
@@ -4218,7 +4223,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                 key = slots.get(target)
                 if key not in active or key[0] != "local" or target not in definitions:
                     return
-                if not any(kind in ("bool", "null", "reference") for kind, _ in outcomes):
+                if not any(kind in ("bool", "null", "reference", "int", "long") for kind, _ in outcomes):
                     return
                 for val, env in outcomes.items():
                     kind = val[0]
@@ -4229,7 +4234,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         declared = slot_types.get(key)
                         if kind == "bool" and declared != "boolean":
                             continue
-                        if kind not in ("bool", "reference", "null"):
+                        if kind in ("int", "long"):
+                            if declared not in ("int", "long") or (kind == "long" and declared == "int"):
+                                continue
+                            val = (declared, val[1])
+                        elif kind not in ("bool", "reference", "null"):
                             continue
                     # 同一写点的不同稳定结果也需区分。复制和取反通过合流时的
                     # 稀疏差异保留关联，覆盖其他槽不会消除这份依据。
@@ -4344,56 +4353,64 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return relations[op](lv, rv)
                 return None
 
-            def compare(left, steps, state):
+            def pairs(current, right):
                 nonlocal rhs_depth
+                # 右侧只执行一次，并携带完整的局部结果分区。单一左值无需还原。
+                split = len(current) > 1
+                # 将本层左出口作为临时分区。右侧分支在合流前分别写入，
+                # 即便返回值相同，merge 仍会记录各入口各自可达的写点。
+                if split:
+                    guard = object()
+                    current = {val: env.copy() for val, env in current.items()}
+                    for token, before in enumerate(current.values()):
+                        before[guard] = frozenset((token,))
+                        before.cases[guard] = {token: {}}
+                rhs_depth += split
+                try:
+                    rhs = values(right, merge(*current.values()))
+                finally:
+                    rhs_depth -= split
+                for token, ((lk, lv), before) in enumerate(current.items()):
+                    for (rk, rv), after in rhs.items():
+                        if split:
+                            if guard in after.cases:
+                                if token not in after.cases[guard]:
+                                    continue
+                                after = restrict(after, guard, token)
+                            env = project_rhs(before, after)
+                            env.forget(guard)
+                            env.pop(guard)
+                        else:
+                            env = after
+                        yield (lk, lv), (rk, rv), env
+
+            def compare(left, steps, state):
                 current = values(left, state)
                 out = {}
                 for index, (op, right) in enumerate(steps):
                     if not current:
                         break
-                    # 右侧只执行一次，并携带完整的局部结果分区。单一左值无需还原。
-                    split = len(current) > 1
-                    # 将本层左出口作为临时分区。右侧分支在合流前分别写入，
-                    # 即便返回值相同，merge 仍会记录各入口各自可达的写点。
-                    if split:
-                        guard = object()
-                        current = {val: env.copy() for val, env in current.items()}
-                        for token, before in enumerate(current.values()):
-                            before[guard] = frozenset((token,))
-                            before.cases[guard] = {token: {}}
-                    rhs_depth += split
-                    try:
-                        rhs = values(right, merge(*current.values()))
-                    finally:
-                        rhs_depth -= split
                     following = {}
-                    for token, ((lk, lv), before) in enumerate(current.items()):
-                        for (rk, rv), after in rhs.items():
-                            if split:
-                                if guard in after.cases:
-                                    if token not in after.cases[guard]:
-                                        continue
-                                    after = restrict(after, guard, token)
-                                env = project_rhs(before, after)
-                                env.forget(guard)
-                                env.pop(guard)
+                    for (lk, lv), (rk, rv), env in pairs(current, right):
+                        result = comparison_result(op, lk, lv, rk, rv)
+                        # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
+                        kind = ("unknown" if python and result is None and op not in
+                                ("Is", "IsNot", "In", "NotIn") else "bool")
+                        if result is not True:
+                            put(out, (kind, False), env)
+                        if result is not False:
+                            if index + 1 == len(steps):
+                                put(out, (kind, True), env)
                             else:
-                                env = after
-                            result = comparison_result(op, lk, lv, rk, rv)
-                            # Python 富比较可能返回对象，身份及成员判断一定返回布尔。
-                            kind = ("unknown" if python and result is None and op not in
-                                    ("Is", "IsNot", "In", "NotIn") else "bool")
-                            if result is not True:
-                                put(out, (kind, False), env)
-                            if result is not False:
-                                if index + 1 == len(steps):
-                                    put(out, (kind, True), env)
-                                else:
-                                    put(following, (rk, rv), env)
+                                put(following, (rk, rv), env)
                     current = following
                 return out
 
-            def values(node, state):
+            def signed(value, kind):
+                sign = 1 << (63 if kind == "long" else 31)
+                return (value + sign) % (2 * sign) - sign
+
+            def values(node, state, negated=False):
                 if state is None:
                     return {}
                 raw = self._vraw_type[node]
@@ -4429,7 +4446,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         put(out, ("bool", True), b)
                         return out
                     if op in ("+", "-", "~"):
-                        for (kind, value), env in values(operand, state).items():
+                        for (kind, value), env in values(operand, state, op == "-").items():
                             if python and kind == "bool" and op in ("+", "-"):
                                 kind, value = "int", int(value)
                             if kind not in ("int", "long"):
@@ -4439,8 +4456,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             number = {"+": operator.pos, "-": operator.neg, "~": operator.invert}[op](value)
                             if not python:
                                 # 小整型已提升为 int。取负溢出时按 Java 有符号位宽回绕。
-                                sign = 1 << (63 if kind == "long" else 31)
-                                number = (number + sign) % (2 * sign) - sign
+                                number = signed(number, kind)
                             put(out, (kind, number), env)
                         return out
                 if op in ("&&", "||") and operands[node]:
@@ -4457,6 +4473,34 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             else:
                                 put(out, val if python else ("bool", truth), env)
                     return out
+                if op in ("++", "--", "+=") and len(role(node, "lhs")) == 1:
+                    target, = role(node, "lhs")
+                    key = slots.get(target)
+                    version = _vattr(self.graph.vs[node], "result_version", "")
+                    if (target in augmented and key in state.cases and
+                            ((python and op == "+=" and len(role(node, "rhs")) == 1) or
+                             (not python and op != "+=" and version in ("old", "new")
+                              and list(role(node, "operand")) == [target]
+                              and slot_types.get(key) in ("int", "long")))):
+                        observe(target, state)
+                        previous = read_result(key, state)
+                        if python:
+                            updates = pairs(previous, role(node, "rhs")[0])
+                        else:
+                            updates = ((val, ("int", 1 if op == "++" else -1), env)
+                                       for val, env in previous.items())
+                        for (kind, number), (other, delta), env in updates:
+                            write(target, env)
+                            if kind not in ("int", "long") or other != "int":
+                                for val, path in unknown(env).items():
+                                    put(out, val, path)
+                                continue
+                            updated = number + delta
+                            if not python:
+                                updated = signed(updated, kind)
+                            bind_result(target, {(kind, updated): env})
+                            put(out, (kind, number if version == "old" else updated), env)
+                        return out
                 if raw in ("Assign", "AnnAssign", "NamedExpr", "Assignment", "AugAssign"):
                     targets = role(node, "lhs")
                     for target in targets:
@@ -4520,86 +4564,32 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return {("reference", True): state}
                     if self._vtype[node] == "boolean":
                         return {("bool", self._vname[node].lower() == "true"): state}
-                    number = integer_literal(node)
+                    number = integer_literal(node, negated)
                     if number is not None:
-                        return {("int", number): state}
+                        return {number: state}
                 return unknown(state)
 
-            def integer_literal(node):
-                number = self._vname[node]
-                if (self._vtype[node] == "number" and number.isdecimal() and len(number) <= 18
-                        and (len(number) == 1 or number[0] != "0")):
-                    if python or int(number) < 1 << 31:
-                        return int(number)
-                return None
-
-            def initial_test(stmt):
-                # 仅在独立的局部整数表上推演首次比较。实际读写仍由 condition
-                # 处理，既不重放表达式，也不把初值证明带入后续回边。
-                test = role(stmt, "condition")
-                if len(test) != 1 or operators.get(test[0]) not in relations:
+            def integer_literal(node, negated):
+                text = self._vname[node]
+                if python:
+                    if self._vtype[node] != "number":
+                        return None
+                    kind = "int"
+                else:
+                    kind = _vattr(self.graph.vs[node], "java_type", "")
+                    if kind not in ("int", "long"):
+                        return None
+                    if kind == "long" and text.endswith(("L", "l")):
+                        text = text[:-1]
+                if (not text.isascii() or not text.isdecimal() or len(text) > 19
+                        or (len(text) > 1 and text.startswith("0"))):
                     return None
-                counters = {}
-
-                def operand(node, allow_slot, negated=False):
-                    if self._vlabel[node] == NodeLabel.CONST.value:
-                        text = self._vname[node]
-                        wide = text.endswith(("L", "l"))
-                        digits = text[:-1] if wide else text
-                        if (not digits.isascii() or not digits.isdecimal() or len(digits) > 19
-                                or (len(digits) > 1 and digits.startswith("0"))):
-                            return None
-                        sign = 1 << (63 if wide else 31)
-                        value = int(digits)
-                        # 最小负数的正幅度只允许紧跟一元负号。
-                        return (value, sign) if value < sign or (negated and value == sign) else None
-                    if allow_slot and node in self._java_slots:
-                        return counters.get(self._java_slots[node])
-                    args = role(node, "operand")
-                    if len(args) != 1:
+                value = int(text)
+                if not python:
+                    sign = 1 << (63 if kind == "long" else 31)
+                    if value > sign or (value == sign and not negated):
                         return None
-                    child = args[0]
-                    op = operators.get(node)
-                    if op in ("+", "-"):
-                        item = operand(child, allow_slot, op == "-")
-                        if item is None or op == "+":
-                            return item
-                        number, sign = item
-                        return (-number + sign) % (2 * sign) - sign, sign
-                    if not allow_slot or op not in ("++", "--") or list(role(node, "lhs")) != [child]:
-                        return None
-                    slot = self._java_slots.get(child)
-                    version = _vattr(self.graph.vs[node], "result_version", "")
-                    if slot not in counters or version not in ("old", "new"):
-                        return None
-                    value, sign = old = counters[slot]
-                    value += 1 if op == "++" else -1
-                    counters[slot] = ((value + sign) % (2 * sign) - sign, sign)
-                    return old if version == "old" else counters[slot]
-
-                for init in role(stmt, "init"):
-                    if self._vraw_type[init] != "LocalVariableDeclaration":
-                        return None
-                    for decl in role(init, "lhs"):
-                        value = role(decl, "value")
-                        item = operand(value[0], False) if len(value) == 1 else None
-                        declared = _vattr(self.graph.vs[decl], "java_type", "")
-                        if item is None or decl not in self._java_slots or declared not in ("int", "long"):
-                            return None
-                        sign = 1 << (63 if declared == "long" else 31)
-                        if item[1] > sign:
-                            return None
-                        counters[self._java_slots[decl]] = (item[0], sign)
-                if not counters:
-                    return None
-                args = []
-                for side in ("left", "right"):
-                    nodes = role(test[0], side)
-                    item = operand(nodes[0], True) if len(nodes) == 1 else None
-                    if item is None:
-                        return None
-                    args.append(item[0])
-                return relations[operators[test[0]]](*args)
+                return kind, value
 
             def observe(node, state):
                 key = slots.get(node)
@@ -4626,14 +4616,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     if raw in ("While", "WhileStatement", "For", "ForStatement", "DoStatement"):
                         for item in (*role(stmt, "init"), *role(stmt, "rhs")):
                             state = merge(*expression(item, state))
-                        state.cases.clear()
                         head = state
                         iterate = raw == "For" or self._vtype[stmt] == "foreach"
                         count = _vattr(self.graph.vs[stmt], "iteration_size", "")
                         size = int(count) if str(count).isdecimal() else None
                         untested = str(_vattr(self.graph.vs[stmt], "no_condition", "")).lower() == "true"
                         done = None
-                        first = initial_test(stmt) if raw == "ForStatement" else None
+                        first = not iterate and raw != "DoStatement" and not untested
                         while True:
                             if iterate:
                                 enter = None if size == 0 else head.copy()
@@ -4643,10 +4632,6 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 enter, leave = head.copy(), None
                             else:
                                 enter, leave = condition(stmt, head.copy())
-                                if first is False:
-                                    enter = None
-                                elif first is True:
-                                    leave = None
                             back, stop = sequence(children[stmt], enter)
                             back = merge(back, stop.pop(("continue", stmt), None),
                                          stop.pop(("continue", None), None))
@@ -4662,17 +4647,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 else:
                                     for update in role(stmt, "update"):
                                         back = merge(*expression(update, back))
-                            if first is True and back is not None:
-                                first = None
-                                state = head = back
+                            # 已证必进时，首次入口不可能贡献零次出口。之后只在
+                            # 回边上求不动点，更新过的计数器不再使用初始化结果。
+                            if first and leave is None and back is not None:
+                                first = False
+                                head = back
                                 continue
-                            joined = merge(state, back)
-                            if joined == head or size == 1:
+                            first = False
+                            joined = merge(head, back)
+                            if size == 1 or (joined == head and joined.cases == head.cases):
                                 normal, stop = sequence(role(stmt, "iffalse"), leave)
                                 collect(stop)
                                 state = merge(normal, done)
-                                if state is not None:
-                                    state.cases.clear()
                                 break
                             head = joined
                         continue
