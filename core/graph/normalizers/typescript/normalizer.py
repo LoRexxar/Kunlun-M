@@ -572,8 +572,11 @@ class Normalizer:
         single = node.child_by_field_name("parameter")
         params = group.named_children if group else [single] if single else []
         scope = [(pos, NodeLabel.FUNCTION.value)]
-        for index, param in enumerate(p for p in params if p.type != "comment"):
-            name = param if param == single else param.child_by_field_name("pattern")
+        # this 在转译时擦除，未展开的解构和剩余形参仍占用运行位置。
+        patterns = ((p, p if p == single else p.child_by_field_name("pattern"))
+                    for p in params if p.type != "comment")
+        runtime = ((p, n) for p, n in patterns if n is None or n.type != "this")
+        for index, (param, name) in enumerate(runtime):
             if name is None or name.type != "identifier":
                 continue
             target = add_node({
