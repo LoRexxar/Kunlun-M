@@ -164,3 +164,35 @@ def test_reachable_arm(tmp_path):
     write, = sources(g, children(g, ret, "value")[0])
     branch, = g.vs.select(type="if")
     assert children(g, children(g, branch, "iffalse")[0], "writeback") == [write]
+
+
+@pytest.mark.parametrize("subject,first,last", [
+    ("(tag)", "cursor++", "cursor++"),
+    ("", "cursor++==tag", "cursor++==tag"),
+    ("(tag)", "1", "cursor++"),
+])
+def test_missed_when(tmp_path, subject, first, last):
+    from core.graph.kotlin import update_paths
+    g = build(tmp_path, f"""fun run(tag:Int):Int {{
+ var cursor=8
+ when{subject}{{
+  {first} -> --cursor
+  {last} -> ++cursor
+ }}
+ return cursor
+}}""")
+    switch, = g.vs.select(type="switch")
+    a, b = children(g, switch, "entry")
+    def update(entry):
+        test, = children(g, entry, "condition")
+        return children(g, test, "lhs")[0] if not subject else test
+
+    old, = children(g, update(b), "operand")
+    previous = (children(g, update(a), "writeback")[0] if first != "1"
+                else g.vs.find(type="property"))
+    assert sources(g, old) == [previous]
+    read, = children(g, g.vs.find(label="return"), "value")
+    merge, = sources(g, read)
+    writes = [children(g, children(g, case, "value")[0], "writeback")[0] for case in (a, b)]
+    writes.append(children(g, update(b), "writeback")[0])
+    assert update_paths(g, merge.index) == (switch.index, dict(enumerate(w.index for w in writes)))
