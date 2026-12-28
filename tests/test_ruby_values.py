@@ -179,3 +179,25 @@ def test_short_keyword(tmp_path, params, setup, source):
     else:
         value, = incoming(g, origin)
         assert g.vs[value]["name"] == source
+
+
+@pytest.mark.parametrize("body,result", [
+    ("begin\n due=base+3\n return due\n end\n 90", "due"),
+    ("begin\n due=base+3\n due\n end", "due"),
+    ("begin\n due=base+3\n end\n due", "due"),
+    ("begin\n due=base+3\n end\n 45", "45"),
+    ("begin\n return base\n rescue\n 33\n end\n 45", "45"),
+])
+def test_begin_value(tmp_path, body, result):
+    g = build(tmp_path, f"def total(base=8)\n {body}\nend\ndef run()\n total()\nend")
+    method, = g.vs.select(label="function", name="total")
+    ret, = [e.target for e in g.es.select(_source=method.index, label="own")
+            if g.vs[e.target]["label"] == "return"]
+    value, = g.es.select(_source=ret, label="ast", role="value")
+    assert g.vs[value.target]["name"] == result
+    if result == "due":
+        lhs, = g.es.select(label="ast", role="lhs")
+        assert incoming(g, value.target) == [lhs.target]
+        assert incoming(g, calls(g)[0]) == [value.target]
+        read, = g.vs.select(label="identifier", name="base")
+        assert incoming(g, read.index) == [g.vs.find(label="parameter").index]
