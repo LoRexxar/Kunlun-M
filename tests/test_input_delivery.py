@@ -942,7 +942,11 @@ from pathlib import Path
 import subprocess
 import zipfile
 
+import django
 import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
 
 from core.parse_context import ParseContext
 from core.pretreatment import Pretreatment
@@ -990,5 +994,5 @@ def test_A01_units(tmp_path):
             keys.append(sorted(doc['files']))
             assert len(keys[-1])==3 and not doc['rejected']
             for unit in units:
-                assert ctx.source_index(files).files[unit].raw == b'f()'
+                assert ctx.source_index(files).entries[unit].raw == b'f()'
     assert keys[0] == keys[1]
