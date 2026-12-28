@@ -133,6 +133,8 @@ class Normalizer:
         ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
+        _add_node.positions = {}
+        _add_node.bindings = self._local_bindings(root) if root is not None else {}
         if root is not None:
             for idx, child in enumerate(root.children):
                 if child.type == "package_clause":
@@ -145,6 +147,16 @@ class Normalizer:
                     self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                    file_path, idx)
 
+        for node, (role, source) in _add_node.bindings.items():
+            target = _add_node.positions.get(node)
+            if target is None:
+                continue
+            if role == "read":
+                if source not in _add_node.positions:
+                    continue
+                _add_edge({"label": "dfg", "source": _add_node.positions[source],
+                           "target": target, "attrs": {"type": "same"}})
+            nodes[target]["attrs"]["go_binding"] = role
         self._link_fields(nodes, _add_node, _add_edge)
         assert nodes[0] is file_node
         # 补齐所有节点缺失的 file_path
@@ -789,7 +801,7 @@ class Normalizer:
         name = self._text(name_node)
         lineno = self._lineno(name_node)
 
-        return add_node({
+        pos = add_node({
             "label": NodeLabel.PARAMETER.value,
             "name": name,
             "lineno": lineno,
@@ -800,6 +812,8 @@ class Normalizer:
                 "file_path": file_path,
             },
         })
+        add_node.positions[name_node] = pos
+        return pos
 
     # ===================================================================
     # Branch: IfStatement
@@ -1350,6 +1364,80 @@ class Normalizer:
     # Variable declarations
     # ===================================================================
 
+    def _local_bindings(self, root):
+        """按词法块记录直线语句的读点与最近写点，右侧先于整组写入。"""
+        bindings = {}
+
+        def visit(node, scopes):
+            kind = node.type
+            if kind in ("func_literal", "function_declaration", "method_declaration"):
+                return
+            if kind == "block":
+                scopes = [*scopes, {}]
+            if kind == "identifier":
+                name = self._text(node)
+                for scope in reversed(scopes):
+                    if name in scope:
+                        bindings[node] = ("read", scope[name])
+                        break
+                return
+            if kind in ("short_var_declaration", "assignment_statement", "var_spec"):
+                if kind == "var_spec":
+                    targets = node.children_by_field_name("name")
+                    right = node.child_by_field_name("value")
+                else:
+                    targets = node.child_by_field_name("left").named_children
+                    right = node.child_by_field_name("right")
+                for target in targets:
+                    if target.type != "identifier":
+                        visit(target, scopes)
+                if right is not None:
+                    visit(right, scopes)
+                for target in targets:
+                    if target.type != "identifier":
+                        continue
+                    name = self._text(target)
+                    if name == "_":
+                        bindings[target] = ("discard", None)
+                        continue
+                    scope = scopes[-1]
+                    if kind == "assignment_statement":
+                        scope = next((s for s in reversed(scopes) if name in s), None)
+                        if scope is None:
+                            continue
+                    bindings[target] = ("write" if name in scope else "declare", None)
+                    scope[name] = target
+                return
+            for child in node.named_children:
+                visit(child, scopes)
+
+        for fn in root.named_children:
+            if fn.type not in ("function_declaration", "method_declaration"):
+                continue
+            body = fn.child_by_field_name("body")
+            if body is None:
+                continue
+            # 分支合流和循环需要控制流判据，不按语法出现次序推断最后一次写入。
+            pending = [body]
+            while pending:
+                current = pending.pop()
+                if current.type in ("if_statement", "for_statement", "expression_switch_statement",
+                                    "type_switch_statement", "select_statement", "goto_statement",
+                                    "inc_statement", "dec_statement"):
+                    break
+                if current.type != "func_literal":
+                    pending.extend(current.named_children)
+            else:
+                scope = {}
+                for params in fn.children_by_field_name("parameters"):
+                    for param in params.named_children:
+                        for name in param.children_by_field_name("name"):
+                            if self._text(name) != "_":
+                                scope[self._text(name)] = name
+                for child in body.named_children:
+                    visit(child, [scope])
+        return bindings
+
     def _walk_var_decl(self, node, add_node, add_edge,
                        ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -1496,7 +1584,7 @@ class Normalizer:
                 value = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, index)
                 if value is not None:
                     attrs = {"index": index}
-                    if role == "lhs" and declare:
+                    if role == "lhs" and declare and add_node.bindings.get(expr, ("declare",))[0] == "declare":
                         attrs["decl"] = True
                     self._ast_edge(add_edge, pos, value, role, attrs)
         return pos
@@ -1909,7 +1997,7 @@ class Normalizer:
         elif node.type == "type_identifier":
             id_type = IdentifierType.STATIC.value
 
-        return add_node({
+        pos = add_node({
             "label": NodeLabel.IDENTIFIER.value,
             "name": name,
             "lineno": lineno,
@@ -1919,6 +2007,8 @@ class Normalizer:
                 "raw_type": node.type,
             },
         })
+        add_node.positions[node] = pos
+        return pos
 
     # ===================================================================
     # Literal
