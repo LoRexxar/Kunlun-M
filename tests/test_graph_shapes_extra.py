@@ -2770,3 +2770,16 @@ def _numeric_writes(tmp_path, members, expr, setup='', check='m>0'):
 def test_R60Method(tmp_path, expr, want):
     members = 'long size(long a){return 1L;}int size(int a){return 1;}long count(){return 1;}'
     assert _numeric_writes(tmp_path, members, expr) == want
+
+
+@pytest.mark.parametrize('setup,arm,want', [
+    ('int w=0;', 'this.w', [22]), ('int w=0;', '-w', [33]),
+    ('long z=0;', 'this.z', [33]), ('long z=0;', '-z', [22]),
+    ('long b=0;', 'b+1', [22]), ('int b=0;', 'b+1L', [22]),
+    ('int b=0;', 'b+1', [33]), ('int b=0;', 'b+++1L', [22]),
+    ('Long b=null;', 'b+1', [22,33]),
+])
+def test_R60Field(tmp_path, setup, arm, want):
+    check = 'm>0 && b==0' if '++' in arm else 'm>0'
+    assert _numeric_writes(tmp_path, 'long w;int z;', '-(true?n:' + arm + ')',
+                           setup, check) == want
