@@ -1045,12 +1045,10 @@ class Normalizer:
             if item.type.endswith("comment"):
                 continue
             if item.type == "property_declaration":
-                decl = self._find_child_by_type(item, "variable_declaration")
-                ident = self._find_child_by_type(decl, "identifier") if decl else None
-                if ident and self._text(ident) in add_node.writes:
-                    name = self._text(ident)
-                    shadowed[name] = add_node.writes[name]
-            value = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, i)
+                value = self._walk_property(item, add_node, add_edge, ctx_stack,
+                                            file_path, i, shadowed=shadowed)
+            else:
+                value = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, i)
             if item.type in ("return_expression", "throw_expression"):
                 reachable = False
                 break
@@ -1639,7 +1637,7 @@ class Normalizer:
     # ===================================================================
 
     def _walk_property(self, node, add_node, add_edge,
-                       ctx_stack, file_path, depth) -> int:
+                       ctx_stack, file_path, depth, *, shadowed=None) -> int:
         lineno = self._lineno(node)
 
         # Kotlin property: val/var name: Type = expr
@@ -1693,6 +1691,9 @@ class Normalizer:
             break
 
         if var_decl and name_node and any(label == NodeLabel.FUNCTION.value for _, label in ctx_stack):
+            # 初始化仍能更新同名外层变量。引入新声明前再保存它的最新写点。
+            if shadowed is not None and name in add_node.writes:
+                shadowed.setdefault(name, add_node.writes[name])
             add_node.writes[name] = pos
         return pos
 

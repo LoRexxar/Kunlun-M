@@ -6056,6 +6056,11 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if (self._language == "go" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "go_binding", "")):
             return
+        # Kotlin 声明左端只接收初始化结果；同名外层变量只可作为右侧读点的来源。
+        if (self._language == "kotlin" and dfg_type == DfgType.SAME.value
+                and self._vlabel[tgt] == NodeLabel.IDENTIFIER.value
+                and self._vraw_type[tgt] == "property_declaration"):
+            return
         if (self._language in ("typescript", "kotlin") and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "updated_read", "") in (True, "True")):
             return
