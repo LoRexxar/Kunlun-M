@@ -123,3 +123,48 @@ def test_A02_same_path(tmp_path,cfr,ext):
         pre.close()
     assert len({s for s,_ in seen})==1 and seen[0]==seen[2]!=seen[1]
     assert (legacy/'Stale.java').read_text()=='class Stale {}'
+
+@pytest.mark.parametrize('fault', ['missing','timeout','exit','empty','syntax','broken','mixed',
+                                   'resource','nested','inner','boot','ok'])
+def test_A03_archive(tmp_path, cfr, monkeypatch, fault):
+    path = tmp_path/'Book.jar'
+    data = compile_book(tmp_path/'classes',11,'class Chapter {}')
+    with zipfile.ZipFile(path,'w') as z:
+        z.writestr('book.txt',b'book')
+        if fault not in ('resource','nested'):
+            z.writestr(('BOOT-INF/classes/' if fault=='boot' else '')+'demo/Book.class',data)
+        if fault=='inner':
+            z.write(tmp_path/'classes/demo/Book$Chapter.class','demo/Book$Chapter.class')
+        if fault in ('nested','boot'):
+            z.writestr('BOOT-INF/lib/other.jar',b'unexpanded')
+        if fault=='mixed':
+            z.writestr('demo/Missing.class',b'bad')
+    if fault=='broken':
+        path.write_bytes(b'bad')
+    if fault=='missing':
+        monkeypatch.setattr(Pretreatment,'_ensure_cfr',lambda self:None)
+    if fault in ('timeout','exit','empty','syntax'):
+        def run(cmd, **kw):
+            if fault=='timeout':
+                raise subprocess.TimeoutExpired(cmd,1)
+            if fault=='syntax':
+                folder=Path(cmd[-1])/'demo'
+                folder.mkdir(parents=True)
+                (folder/'Book.java').write_text('class Book {')
+            return subprocess.CompletedProcess(cmd,int(fault=='exit'),b'',b'')
+        monkeypatch.setattr(subprocess, 'run', run)
+    pre,files = prepare(path)
+    ctx = pre.parse_context
+    doc = freeze(ctx,files,1,2,'run',['java'])
+    row = doc['archives'][str(path)]
+    assert row['status']==dict(resource='empty',nested='partial',boot='partial',
+                               inner='success',ok='success').get(fault,'failed')
+    if fault in ('mixed','inner','boot','ok'):
+        assert len(pre.decompiled_files)==1
+    if fault=='inner':
+        assert len(row['entries'])==2
+    from tools.receipt_evidence import archive_errors
+    assert bool(archive_errors(doc,{}))
+    assert not archive_errors(doc,doc['archives'])
+    if row['status']=='failed':
+        assert row['reason']
