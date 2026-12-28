@@ -1309,13 +1309,11 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         if expr_list is not None:
-            for idx, child in enumerate(expr_list.children):
-                if child.type in _SKIP_TYPES:
-                    continue
+            for idx, child in enumerate(c for c in expr_list.named_children if c.type != "comment"):
                 expr_pos = self._walk_node(child, add_node, add_edge,
                                             ctx_stack, file_path, idx)
                 if expr_pos is not None:
-                    self._ast_edge(add_edge, pos, expr_pos, AstRole.VALUE.value)
+                    self._ast_edge(add_edge, pos, expr_pos, AstRole.VALUE.value, {"index": idx})
 
         return pos
 
@@ -1358,50 +1356,8 @@ class Normalizer:
         if not specs and is_const:
             specs = self._find_children_by_type(node, "const_spec")
 
-        if not specs:
-            # short_var_declaration
-            expr_lists = self._find_children_by_type(node, "expression_list")
-            if len(expr_lists) >= 2:
-                names_list = expr_lists[0]
-                vals_list = expr_lists[1]
-
-                pos = add_node({
-                    "label": NodeLabel.OPERATOR.value,
-                    "name": ":=",
-                    "lineno": lineno,
-                    "language": self.language,
-                    "attrs": {
-                        "type": OperatorType.ASSIGN.value,
-                        "raw_type": "ShortVarDeclaration",
-                    },
-                })
-                self._own_edge(add_edge, ctx_stack, pos, depth)
-
-                # Names
-                for idx, child in enumerate(names_list.children):
-                    if child.type in _SKIP_TYPES:
-                        continue
-                    id_pos = self._walk_identifier(child, add_node, file_path)
-                    if id_pos is not None:
-                        self._ast_edge(add_edge, pos, id_pos, AstRole.LHS.value,
-                                       extra={"decl": True})
-
-                # Values
-                for idx, child in enumerate(vals_list.children):
-                    if child.type in _SKIP_TYPES:
-                        continue
-                    val_pos = self._walk_node(child, add_node, add_edge,
-                                               ctx_stack, file_path, idx)
-                    if val_pos is not None:
-                        self._ast_edge(add_edge, pos, val_pos, AstRole.RHS.value)
-                return pos
-
-            # Fallback: single expression_list
-            for child in node.children:
-                if child.type not in _SKIP_TYPES:
-                    return self._walk_node(child, add_node, add_edge,
-                                           ctx_stack, file_path, depth)
-            return None
+        if node.type == "short_var_declaration":
+            return self._walk_assignment(node, add_node, add_edge, ctx_stack, file_path, depth)
 
         # ---- const_declaration with iota → ENUM CLASS -----------------
         if is_const and specs:
@@ -1483,6 +1439,9 @@ class Normalizer:
         for spec in specs:
             names = self._find_children_by_type(spec, "identifier")
             expr_list = self._find_child_by_type(spec, "expression_list")
+            if spec.type == "var_spec" and expr_list and len(names) > 1:
+                last_pos = self._walk_assignment(spec, add_node, add_edge, ctx_stack, file_path, depth)
+                continue
             values = expr_list.children if expr_list else []
 
             for n_idx, name_node in enumerate(names):
@@ -1513,53 +1472,30 @@ class Normalizer:
 
     def _walk_assignment(self, node, add_node, add_edge,
                          ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-
-        # Go assignment: lhs, op (:=, =, +=, etc.), rhs
-        children = [c for c in node.children if c.type not in _SKIP_TYPES]
-
-        op_node = None
-        op_text = "="
-        for c in node.children:
-            if c.type in (":=", "=", "+=", "-=", "*=", "/=", "%=",
-                          "&=", "|=", "^=", "<<=", ">>=", "&^="):
-                op_node = c
-                op_text = self._text(c)
-                break
-
+        declare = node.type in ("short_var_declaration", "var_spec")
+        op = node.child_by_field_name("operator")
+        op_text = ":=" if node.type == "short_var_declaration" else self._text(op) or "="
         pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": op_text,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.ASSIGN.value,
-                "operator": op_text,
-                "raw_type": "AssignmentStatement",
-            },
+            "label": NodeLabel.OPERATOR.value, "name": op_text,
+            "lineno": self._lineno(node), "language": self.language,
+            "attrs": {"type": OperatorType.ASSIGN.value, "operator": op_text,
+                      "raw_type": "ShortVarDeclaration" if declare else "AssignmentStatement"},
         })
-
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # lhs and rhs are separated by op
-        found_op = False
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child == op_node:
-                found_op = True
-                continue
-            if not found_op:
-                child_pos = self._walk_node(child, add_node, add_edge,
-                                              ctx_stack, file_path, 0)
-                if child_pos is not None:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.LHS.value)
-            else:
-                child_pos = self._walk_node(child, add_node, add_edge,
-                                              ctx_stack, file_path, 0)
-                if child_pos is not None:
-                    self._ast_edge(add_edge, pos, child_pos, AstRole.RHS.value)
-
+        if node.type == "var_spec":
+            left = node.children_by_field_name("name")
+            right = node.child_by_field_name("value")
+        else:
+            left = node.child_by_field_name("left").named_children
+            right = node.child_by_field_name("right")
+        for role, group in (("lhs", left), ("rhs", right.named_children)):
+            for index, expr in enumerate(c for c in group if c.type != "comment"):
+                value = self._walk_node(expr, add_node, add_edge, ctx_stack, file_path, index)
+                if value is not None:
+                    attrs = {"index": index}
+                    if role == "lhs" and declare:
+                        attrs["decl"] = True
+                    self._ast_edge(add_edge, pos, value, role, attrs)
         return pos
 
     # ===================================================================
@@ -1648,8 +1584,8 @@ class Normalizer:
         # Walk arguments
         if arg_list is not None:
             arg_idx = 0
-            for child in arg_list.children:
-                if child.type in _SKIP_TYPES:
+            for child in arg_list.named_children:
+                if child.type == "comment":
                     continue
                 arg_pos = self._walk_node(child, add_node, add_edge,
                                             ctx_stack, file_path, arg_idx)

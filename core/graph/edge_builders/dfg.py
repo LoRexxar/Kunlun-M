@@ -988,6 +988,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
         就是 lhs（declarator identifier），value 是实际数据来源。
         """
         for vid, lhs_nodes, rhs_nodes in self._assignment_inputs():
+            if self._language == "go" and len(lhs_nodes) == 1 and self._vname[lhs_nodes[0]] == "_":
+                continue
+            if self._language == "go" and (len(lhs_nodes) > 1 or len(rhs_nodes) > 1):
+                from core.graph.go import ordered
+                left = ordered(self.graph, vid, "lhs")
+                right = ordered(self.graph, vid, "rhs")
+                # 单个多值调用要等 use 目标确定后才按返回槽连接。
+                if len(left) == len(right):
+                    for lhs, rhs in zip(left, right):
+                        if self._vname[lhs] != "_":
+                            self._add_dfg_edge(rhs, lhs, DfgType.FORWARD_SLICE.value)
+                continue
             if self._language == "lua":
                 pairs = {"lhs": {}, "rhs": {}}
                 for eid in self.graph.incident(vid, mode="out"):
@@ -2054,6 +2066,18 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     continue
 
                 assign_lhs = self._find_assign_lhs_for_callee(caller_vid)
+                if self._language == "go":
+                    from core.graph.go import call_targets, result_slots
+                    targets = call_targets(self.graph, caller_vid)
+                    if targets is not None and len(targets) != 1:
+                        for slot in result_slots(self.graph, caller_vid):
+                            if self._vname[slot.target] != "_":
+                                self._add_dfg_edge(slot.value, slot.target, DfgType.FORWARD_SLICE.value)
+                        continue
+                    if targets:
+                        assign_lhs = targets[0]
+                        if self._vname[assign_lhs] == "_":
+                            continue
 
                 for ret_vid in return_vids:
                     value_children = self._get_ast_children(ret_vid, role=AstRole.VALUE.value)
