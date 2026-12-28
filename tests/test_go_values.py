@@ -241,6 +241,7 @@ def test_read_before_write(tmp_path, sep, start):
     ("if flag {x,y=pair(31,43)};x,y=pair(53,67)", [[67], [53]]),
     ("for flag {x,y=pair(31,43);break}", [[19, 43], [11, 31]]),
     ("switch flag {case true:x,y=pair(31,43)}", [[19, 43], [11, 31]]),
+    ("for flag {if x>0 {x,y=pair(31,43);break};x,y=pair(53,67)}", [[19, 43, 67], [11, 31, 53]]),
 ])
 def test_block_exits(tmp_path, branch, expected):
     from core.graph.go import ordered, result_slots
