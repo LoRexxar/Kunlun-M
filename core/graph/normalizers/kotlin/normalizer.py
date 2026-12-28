@@ -978,106 +978,53 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # when_subject
-        value_node = self._find_child_by_type(node, "when_subject")
-        value_text = "<when>"
-        if value_node:
-            inner = self._find_child_by_type(value_node, "range_expression",
-                                              "binary_expression", "identifier",
-                                              "call_expression")
-            if inner:
-                value_text = self._text(inner)
-            else:
-                value_text = self._text(value_node).strip("()")
-
+        subject = self._find_child_by_type(node, "when_subject")
         pos = add_node({
-            "label": NodeLabel.BRANCH.value,
-            "name": value_text,
-            "lineno": lineno,
+            "label": NodeLabel.BRANCH.value, "name": "when", "lineno": lineno,
             "language": self.language,
-            "attrs": {
-                "type": BranchType.SWITCH.value,
-                "condition": value_text,
-                "raw_type": "WhenExpression",
-            },
+            "attrs": {"type": BranchType.SWITCH.value, "raw_type": "WhenExpression"},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk subject
-        if value_node:
-            inner = self._find_child_by_type(value_node, "range_expression",
-                                              "binary_expression", "identifier",
-                                              "call_expression")
-            if inner:
-                val_pos = self._walk_node(inner, add_node, add_edge,
-                                           ctx_stack, file_path, 0)
-                if val_pos is not None:
-                    self._ast_edge(add_edge, pos, val_pos, AstRole.CONDITION.value)
-
-        # Walk when entries (cases)
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
-        entry_idx = 0
-        for child in node.children:
-            if child.type == "when_entry":
-                self._walk_when_entry(child, add_node, add_edge, ctx_stack,
-                                      file_path, entry_idx, pos)
-                entry_idx += 1
-
+        if subject is not None:
+            self._arm(subject, pos, "condition", add_node, add_edge, ctx_stack, file_path)
+        start = add_node.writes.copy()
+        stable = start.copy()
+        for i, entry in enumerate(self._find_children_by_type(node, "when_entry")):
+            add_node.writes = start.copy()
+            self._walk_when_entry(entry, add_node, add_edge, ctx_stack, file_path, i, pos)
+            for key in list(stable):
+                if add_node.writes.get(key) != start[key]:
+                    stable.pop(key)
+        add_node.writes = stable
         ctx_stack.pop()
         return pos
 
-    def _walk_when_entry(self, node, add_node, add_edge,
-                         ctx_stack, file_path, idx, parent_pos) -> int:
-        lineno = self._lineno(node)
-
-        # Determine if this is a default (else) case
-        is_default = False
-        condition_text = ""
-        for child in node.children:
-            if child.type == "else":
-                is_default = True
-                condition_text = "else"
-                break
-            if child.type == "when_condition":
-                condition_text = self._text(child).strip()
-
-        branch_type = BranchType.DEFAULT.value if is_default else BranchType.CASE.value
-
-        entry_pos = add_node({
-            "label": NodeLabel.BRANCH.value,
-            "name": condition_text or f"case_{idx}",
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": branch_type,
-                "condition": condition_text,
-                "raw_type": "WhenEntry",
-            },
+    def _walk_when_entry(self, node, add_node, add_edge, ctx_stack, file_path, idx, parent_pos):
+        default = any(c.type == "else" for c in node.children)
+        entry = add_node({
+            "label": NodeLabel.BRANCH.value, "name": "else" if default else "case",
+            "lineno": self._lineno(node), "language": self.language,
+            "attrs": {"type": BranchType.DEFAULT.value if default else BranchType.CASE.value,
+                      "raw_type": "WhenEntry"},
         })
-        add_edge({
-            "label": EdgeLabel.AST.value,
-            "source": parent_pos,
-            "target": entry_pos,
-            "attrs": {"role": AstRole.IFTRUE.value, "index": idx},
-        })
-
-        # Walk entry body
-        ctx_stack.append((entry_pos, NodeLabel.BRANCH.value))
+        self._ast_edge(add_edge, parent_pos, entry, "entry", {"index": idx})
+        ctx_stack.append((entry, NodeLabel.BRANCH.value))
+        result = False
+        index = 0
         for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type in ("when_condition", "->", "guard"):
-                continue
-            self._walk_node(child, add_node, add_edge, ctx_stack,
-                            file_path, 0)
-            break  # Only first body child
-
+            if child.type == "->":
+                result = True
+            elif child.is_named and not child.type.endswith("comment"):
+                if result:
+                    self._arm(child, entry, "value", add_node, add_edge, ctx_stack, file_path)
+                    break
+                label = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, index)
+                if label is not None:
+                    self._ast_edge(add_edge, entry, label, "condition", {"index": index})
+                index += 1
         ctx_stack.pop()
-        return entry_pos
-
-    # ===================================================================
-    # Branch: For statement (foreach)
-    # ===================================================================
+        return entry
 
     def _walk_for(self, node, add_node, add_edge,
                   ctx_stack, file_path, depth) -> int:
