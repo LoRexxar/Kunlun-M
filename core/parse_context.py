@@ -204,7 +204,6 @@ class ParseContext:
         self._target_key = os.path.normcase(self.target)
         self._target_is_file = os.path.isfile(self.target)
         self._root = os.path.dirname(self.target) if self._target_is_file else self.target
-        self._physical_root = os.path.realpath(self._root)
         self._identities = {}
         self._paths = {}
         self._canonical = {}
@@ -219,6 +218,10 @@ class ParseContext:
         self.closed = False
         self._build = object()
         self._manifest = None
+
+    @cached_property
+    def physical_root(self):
+        return os.path.realpath(self._root)
 
     @property
     def logical_root(self):
@@ -296,11 +299,11 @@ class ParseContext:
         """逻辑文件只在本次内存清单内存在，不读取磁盘上的同名文件。"""
         origin = self.canonical(self.target, origin)
         source = self.snapshot(origin)
-        relative = os.path.relpath(origin, os.path.realpath(self._root)).replace(os.sep, '/')
+        relative = os.path.relpath(origin, self.physical_root).replace(os.sep, '/')
         if not unit or any(x in ('', '.', '..') or ':' in x for x in unit.split('/')) or chr(92) in unit:
             raise ValueError('非法派生路径')
         token = hashlib.sha256(relative.encode()).hexdigest()
-        name = os.path.join(os.path.realpath(self._root), '.kunlun-derived', token, *unit.split('/'))
+        name = os.path.join(self.physical_root, '.kunlun-derived', token, *unit.split('/'))
         key = self._identity(name)[0]
         if key in self._sources or os.path.realpath(name) != name:
             raise ValueError('派生身份冲突')
@@ -315,7 +318,7 @@ class ParseContext:
     def _check(self, absolute, path=None):
         if not self._bounded:
             return
-        root = self._physical_root
+        root = self.physical_root
         if path is None:
             path = os.path.realpath(absolute)
         try:

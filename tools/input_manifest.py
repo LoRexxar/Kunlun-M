@@ -89,7 +89,7 @@ def freeze(context, files, project, task, attempt, plan, derived=None):
     if not attempt or not task or not plan or len(plan) != len(set(plan)):
         raise ValueError('执行或计划无效')
     derived = {**(derived or {}), **context.derived}
-    root = os.path.realpath(context.logical_root)
+    root = context.physical_root
     records, rejected = {}, []
     for ext, group in files:
         for name in group['list']:
