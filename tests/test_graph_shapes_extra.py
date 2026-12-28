@@ -2820,3 +2820,29 @@ def test_R61Argument_skipped(tmp_path, expr, want):
     members = 'int pick(int a){return a;}long pick(long a){return a;}'
     assert _numeric_writes(tmp_path, members, '-(true?n:pick(' + expr + '))',
                            'long b=1;int i=0;', 'm>0 && i==0 && b==1') == want
+
+
+@pytest.mark.parametrize('target', ['x','this.x'])
+@pytest.mark.parametrize('expr', ['++{}','--{}','{}++','{}--'])
+@pytest.mark.parametrize('body,expected', [
+    ('@;', 'new'), ('if(c){@;}', 'both'), ('if(false){@;}', 'old'),
+    ('int ignored=true?1:@;', 'old'), ('@;this.x=7;', 'last'),
+    ('int before=this.x;int m=pick(@);', 'new'),
+])
+def test_R61Field(tmp_path, target, expr, body, expected):
+    src = ('class Book {int x=3;int pick(int i){return i;}int read(boolean c){' +
+           ('int x=4;' if target.startswith('this.') else '') +
+           body.replace('@', expr.format(target)) + 'return this.x;}}')
+    g = build(tmp_path, 'java', 'java', src)
+    decl, = g.vs.select(raw_type_eq='FieldDeclaration')
+    update, = g.vs.select(type_eq='aug_assign')
+    write = child(g, update, 'lhs')
+    read = child(g, g.vs.select(label_eq='return')[-1], 'value')
+    assert _direct_sources(g, write.index) == ([] if expected=='old' else [decl.index])
+    want = {'old':[decl.index], 'new':[write.index], 'both':[decl.index,write.index]}
+    if expected == 'last':
+        want['last'] = [child(g, g.vs.select(raw_type_eq='Assignment')[0], 'lhs').index]
+    if 'before' in body:
+        before, = g.vs.select(name_eq='before', raw_type_eq='VariableDeclarator')
+        assert _direct_sources(g, child(g, before, 'value').index) == [decl.index]
+    assert _direct_sources(g, read.index) == want[expected]
