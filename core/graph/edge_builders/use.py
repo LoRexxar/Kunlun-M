@@ -362,6 +362,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 continue
             if self._vtype[vid] not in _CALL_TYPES:
                 continue
+            if language == "kotlin" and _vattr(v, "kt_target", ""):
+                continue
             if language == "csharp" and _vattr(v, "cs_target", ""):
                 continue
             if language == "cpp" and _vattr(v, "cpp_target", ""):

@@ -135,6 +135,8 @@ class Normalizer:
         def _add_edge(ed: dict[str, Any]) -> None:
             edges.append(ed)
 
+        _add_node.functions = {}
+        _add_node.calls = []
         _add_node.writes = {}
         _add_node.edges = edges
         _add_node.nodes = nodes
@@ -148,6 +150,31 @@ class Normalizer:
                     continue
                 self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                 file_path, idx)
+
+        for call, arguments in _add_node.calls:
+            candidates = _add_node.functions.get(nodes[call]["name"], [])
+            if not candidates:
+                continue
+            nodes[call]["attrs"]["kt_target"] = "unresolved"
+            if len(candidates) != 1:
+                continue
+            function, names, defaults = candidates[0]
+            slots = {}
+            for i, (arg, name) in enumerate(arguments):
+                slot = names.index(name) if name in names else (-1 if name else i)
+                if slot not in range(len(names)) or slot in slots or arg is None:
+                    break
+                slots[slot] = arg
+            else:
+                if any(i not in slots and i not in defaults for i in range(len(names))):
+                    continue
+                nodes[call]["attrs"]["kt_target"] = "direct"
+                _add_edge({"label": "use", "source": call, "target": function, "attrs": {}})
+                for i, arg in slots.items():
+                    arg["arg_index"] = i
+                for i, value in defaults.items():
+                    if i not in slots:
+                        self._ast_edge(_add_edge, call, value, "default_argument", {"arg_index": i})
 
         assert nodes[0] is file_node
         return file_node, nodes[1:], edges
@@ -769,6 +796,10 @@ class Normalizer:
 
         outer_writes, add_node.writes = add_node.writes, {}
         # Parameters
+        defaults = {}
+        params = []
+        if len(ctx_stack) == 2:
+            add_node.functions.setdefault(name, []).append((pos, param_names, defaults))
         for idx, pname in enumerate(param_names):
             p_pos = add_node({
                 "label": NodeLabel.PARAMETER.value,
@@ -786,6 +817,23 @@ class Normalizer:
                 "target": p_pos,
                 "attrs": {"index": idx},
             })
+
+            params.append(p_pos)
+        if param_node is not None:
+            slot = -1
+            pending = False
+            for child in param_node.children:
+                if child.type == "parameter":
+                    slot += 1
+                    pending = False
+                elif child.type == "=":
+                    pending = True
+                elif pending and child.is_named and not child.type.endswith("comment"):
+                    pending = False
+                    value = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, slot)
+                    if value is not None and 0 <= slot < len(params):
+                        defaults[slot] = value
+                        self._ast_edge(add_edge, params[slot], value, "default")
 
         # Body: could be block or function_body (= expr)
         block = self._find_child_by_type(node, "block")
@@ -1241,17 +1289,21 @@ class Normalizer:
 
         # Walk arguments
         arg_list = self._find_child_by_type(node, "value_arguments")
+        arguments = []
         if arg_list:
-            for idx, arg in enumerate(arg_list.children):
-                if arg.type in ("(", ")", ","):
-                    continue
-                arg_pos = self._walk_node(arg, add_node, add_edge,
-                                          ctx_stack, file_path, 0)
-                if arg_pos is not None:
-                    self._ast_edge(add_edge, pos, arg_pos, AstRole.ARG.value,
-                                   extra={"index": idx})
-
-        # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
+            for idx, arg in enumerate(self._find_children_by_type(arg_list, "value_argument")):
+                parts = [c for c in arg.named_children if not c.type.endswith("comment")]
+                named = any(c.type == "=" for c in arg.children)
+                name = self._text(parts[0]) if named and parts else ""
+                value = self._walk_node(parts[-1], add_node, add_edge, ctx_stack,
+                                        file_path, idx) if parts else None
+                attrs = None
+                if value is not None:
+                    attrs = {"role": "arg", "index": idx, "arg_index": idx, "arg_name": name}
+                    add_edge({"label": "ast", "source": pos, "target": value, "attrs": attrs})
+                arguments.append((attrs, name))
+        if callee.type == "identifier" and arg_list is not None:
+            add_node.calls.append((pos, arguments))
 
         return pos
 
