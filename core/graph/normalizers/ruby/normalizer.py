@@ -50,7 +50,6 @@ _SKIP_TYPES = frozenset({
     "then", "end",
     "do",
     "attr_accessor", "attr_reader", "attr_writer",
-    "begin",  # keyword leaf — container is handled separately
     "elsif",
     "when",
     "rescue",
@@ -231,7 +230,7 @@ class Normalizer:
         return [c for c in node.children if c.type in types]
 
     def _is_skip(self, node):
-        return node.type in _SKIP_TYPES
+        return node.type in _SKIP_TYPES or (node.type == "begin" and not node.is_named)
 
     # ===================================================================
     # Walk dispatch
@@ -512,6 +511,17 @@ class Normalizer:
     # Method (def)
     # ===================================================================
 
+    def _method_statements(self, body):
+        """仅展开方法直线部分，遇到分支和异常处理仍交给原容器。"""
+        for child in body.children:
+            if child.type == "parenthesized_statements" or (
+                child.type == "begin" and child.is_named
+                and not any(c.type in ("rescue", "else", "ensure") for c in child.named_children)
+            ):
+                yield from self._method_statements(child)
+            else:
+                yield child
+
     def _walk_method(self, node, add_node, add_edge,
                      ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -604,21 +614,11 @@ class Normalizer:
             # 找到最后一个有意义的子节点（跳过 end/rescue/ensure 等）
             last_expr = None
             last_expr_pos = None
-            for idx, child in enumerate(body.children):
-                if child.type in _SKIP_TYPES:
+            for idx, child in enumerate(self._method_statements(body)):
+                if self._is_skip(child) or child.type == "else":
                     continue
-                if child.type in ("end", "rescue", "ensure", "else"):
-                    continue
-                ret = self._walk_node(child, add_node, add_edge, ctx_stack,
-                                file_path, idx)
-                # 仅穿过单语句括号。分支内部的返回不终止外层遍历。
-                statement = child
-                while statement.type == "parenthesized_statements":
-                    items = [c for c in statement.named_children if not c.is_extra]
-                    if len(items) != 1:
-                        break
-                    statement = items[0]
-                if statement.type == "return":
+                ret = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+                if child.type == "return":
                     last_expr = None
                     break
                 if ret is not None:
@@ -1113,7 +1113,7 @@ class Normalizer:
         has_ensure = False
 
         for idx, child in enumerate(node.children):
-            if child.type in ("begin", "end"):
+            if not child.is_named and child.type in ("begin", "end"):
                 continue
             if child.type == "rescue":
                 has_rescue = True
