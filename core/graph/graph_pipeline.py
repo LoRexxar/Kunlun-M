@@ -39,7 +39,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 2,
+    "javascript": 3,
     "typescript": 2,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
@@ -952,6 +952,10 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
     if normalizer_cache.get("php") is not None:
         graph["php_output_version"] = _PHP_OUTPUT_VERSION
         graph["php_incomplete_files"] = php_incomplete
+
+    if 'javascript' in built_languages and parse_context.derived:
+        graph['script_origins'] = {path: step['source'] for path, step in parse_context.derived.items()
+                                   if path.endswith('.js')}
 
     # ── 数据流分析（按语言分别运行） ──
     edge_count_before = graph.ecount()

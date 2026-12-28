@@ -1828,6 +1828,20 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             if _sf is not None and not self._vis_external[_sf]:
                 return _sf
 
+        # 模板脚本先在当前片段、再在同一原件查声明。其他模板的同名声明不能证明调用。
+        if language == 'javascript' and 'script_origins' in graph.attributes() and '.' not in fullname:
+            origins = graph['script_origins']
+            choices = self._func_name_file_idx.get(func_name, {})
+            if caller_file in choices:
+                return choices[caller_file]
+            owner = origins.get(caller_file)
+            local = [fn for path, fn in choices.items() if owner and origins.get(path) == owner]
+            if local:
+                return local[0] if len(local) == 1 else None
+            if any(path in origins for path in choices):
+                external = [fn for path, fn in choices.items() if path not in origins]
+                return external[0] if len(external) == 1 else None
+
         # 1. Exact fullname match
         vid = self._func_fullname_idx.get(fullname)
         if vid is not None:

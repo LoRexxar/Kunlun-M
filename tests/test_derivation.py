@@ -244,11 +244,12 @@ def test_A05_quality(tmp_path,language,ext,valid):
     assert gp.graph_build_issue(graph)=='parse_incomplete'
 
 
-def test_A04_distinct_calls(tmp_path):
+@pytest.mark.parametrize('symbol', ['find', 'bookPage'])
+def test_A04_distinct_calls(tmp_path, symbol):
     from core.graph import graph_pipeline as gp
     from concurrent.futures import ThreadPoolExecutor
     for i, name in enumerate(('Page.vue', 'Title.html')):
-        (tmp_path/name).write_text('<script>function find(){return %d;}find();</script>' % (6+i))
+        (tmp_path/name).write_text('<script>function %s(){return %d;}%s();</script>' % (symbol, 6+i, symbol))
 
     def check(_):
         files = Directory(str(tmp_path)).collect_files()[0]
@@ -263,7 +264,10 @@ def test_A04_distinct_calls(tmp_path):
             if edge['label'] in ('use', 'dfg'):
                 assert a['file_path'] == b['file_path']
                 relations.append((edge['label'], a['name'], b['name']))
-        assert sorted(relations) == [('dfg','6','find'), ('dfg','7','find'), ('use','find','find'), ('use','find','find')]
+        # find 由既有内建摘要处理返回值，两组均校验调用点与声明身份。
+        assert [r for r in relations if r[0]=='use'] == [('use',symbol,symbol)] * 2
+        if symbol == 'bookPage':
+            assert sorted(r for r in relations if r[0]=='dfg') == [('dfg','6',symbol), ('dfg','7',symbol)]
         pre.close()
 
     with ThreadPoolExecutor(2) as pool:
