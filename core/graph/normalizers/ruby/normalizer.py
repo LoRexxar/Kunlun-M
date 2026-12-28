@@ -611,9 +611,17 @@ class Normalizer:
                     continue
                 ret = self._walk_node(child, add_node, add_edge, ctx_stack,
                                 file_path, idx)
-                if child.type == "return":
-                    last_expr = last_expr_pos = None
-                elif ret is not None:
+                # 仅穿过单语句括号。分支内部的返回不终止外层遍历。
+                statement = child
+                while statement.type == "parenthesized_statements":
+                    items = [c for c in statement.named_children if not c.is_extra]
+                    if len(items) != 1:
+                        break
+                    statement = items[0]
+                if statement.type == "return":
+                    last_expr = None
+                    break
+                if ret is not None:
                     last_expr = child
                     last_expr_pos = ret
 
