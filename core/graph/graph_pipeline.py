@@ -399,6 +399,12 @@ def _parse_source(filepath: str, language: str, parse_context=None):
 
     except Exception as e:
         import traceback
+        if parse_context is not None and (language in _TS_MODULE_MAP or language == "javascript"):
+            line, column = getattr(e, 'lineNumber', None), getattr(e, 'column', None)
+            point = [line - 1, column - 1] if line and column else None
+            parse_context.parse_diagnostics[filepath] = [
+                dict(kind='parse', type=type(e).__name__, message=str(e),
+                     range=[point, point] if point else None)]
         logger.debug("[GraphPipeline] Parse error for %s (%s): %s\n%s", filepath, language, e, traceback.format_exc())
         return None
 
@@ -428,7 +434,10 @@ def _report_parse_coverage(processed_ok: int, failures: dict[str, int], status_c
 
 def _parser_version(language):
     from importlib.metadata import PackageNotFoundError, version
-    modules = ('esprima',) if language == 'javascript' else ('tree_sitter', _TS_MODULE_MAP[language])
+    if language == 'javascript':
+        import esprima
+        return 'esprima@' + '.'.join(map(str, esprima.__version__))
+    modules = ('tree_sitter', _TS_MODULE_MAP[language])
     try:
         return '/'.join(name + '@' + version(name) for name in modules)
     except PackageNotFoundError:
@@ -737,6 +746,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     ast_nodes = _parse_source(abs_filepath, detected_lang, parse_context) if source else None
                     if ast_nodes is None:
                         record['reason'] = 'parse'
+                        if quality:
+                            record['diagnostics'] = parse_context.parse_diagnostics.get(
+                                abs_filepath, [dict(kind='parse', type='no_tree', range=None)])
                         parsed = parse_context.artifact(abs_filepath, 'graph')
                         if detected_lang == 'php':
                             note_repair(abs_filepath)
@@ -1176,6 +1188,26 @@ def graph_build_issue(graph, *, details=None):
             or "structure_errors" not in attrs or graph["structure_errors"] != []):
         return "structure_unverified"
     versions = graph["build_versions"] if "build_versions" in attrs else {}
+    if isinstance(versions, dict):
+        quality = set(versions).intersection(set(_TS_MODULE_MAP) | {'javascript'})
+        if quality and graph['applicable_files']:
+            scope = graph['scope_evidence'] if 'scope_evidence' in attrs else {}
+            files = scope.get('files') if isinstance(scope, dict) else None
+            if not isinstance(files, dict) or not files:
+                return 'parser_unverified'
+            for lang in quality:
+                # 混合图按分片存档，独立分片按物理路径存档。
+                rows = files.get(lang, files)
+                version = _parser_version(lang)
+                for name, row in rows.items():
+                    if os.path.splitext(name)[1].lower() not in _CODE_EXT_MAP[lang]:
+                        continue
+                    if row.get('status') != 'success':
+                        continue
+                    if row.get('language') != lang or row.get('parser_version') in (None, 'unverified'):
+                        return 'parser_unverified'
+                    if row['parser_version'] != version:
+                        return 'parser_changed'
     if isinstance(versions, dict) and any(lang in versions for lang in ("python", "php")):
         from core.graph.semantic_contract import stored_errors
         errors = stored_errors(graph)

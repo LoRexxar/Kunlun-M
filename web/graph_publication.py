@@ -647,7 +647,7 @@ def prepare(pk, attempt):
             from tools.receipt_evidence import archive_errors
             if archive_errors(doc, part['coverage'].get('archives', {})):
                 raise BatchConflict('归档凭据不符')
-        state, failures, issues = assess_shard(cov, part['scope_files'], part['declarations'], managed=True)
+        state, failures, issues = assess_shard(cov, part['scope_files'], part['declarations'], managed=True, language=lang)
         if state not in ('complete', 'partial') or part['coverage_state'] != state:
             raise BatchConflict(str(failures + issues))
         if cov.get('graph_required') is False and cov.get('analysis_state') == 'not_required':

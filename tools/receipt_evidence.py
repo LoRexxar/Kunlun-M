@@ -156,7 +156,7 @@ def archive_errors(doc, archives):
     return []
 
 
-def assess_shard(raw, files, declared, *, managed=False):
+def assess_shard(raw, files, declared, *, managed=False, language=None):
     """聚合与离线回读共用原始证据，仅对有逐文件依据的策略跳过承认部分覆盖。"""
     coverage = raw if isinstance(raw, dict) else {}
     layers = dict(declared, coverage=coverage)
@@ -173,6 +173,14 @@ def assess_shard(raw, files, declared, *, managed=False):
     conflicts.extend(declaration_errors(layers, scope, partial))
     if managed or scope is not None or files is not None:
         conflicts.extend(scope_errors(scope, files))
+        if language and language_key(language) in {
+                'javascript', 'typescript', 'c', 'cpp', 'csharp', 'ruby', 'go', 'kotlin', 'lua', 'rust'}:
+            for result in files.values() if isinstance(files, dict) else ():
+                if isinstance(result, dict) and result.get('status') == 'success' and (
+                        result.get('language') != language_key(language) or result.get('diagnostics')
+                        or not result.get('parser_version') or result['parser_version'] == 'unverified'):
+                    failed.append('parser_unverified')
+                    break
     if not isinstance(raw, dict):
         failed.append('coverage')
     if coverage.get('complete') is False and not partial:
@@ -233,7 +241,7 @@ def audit(task):
             errors.extend(archive_errors(task['manifest'], cov.get('archives',{})))
         errors.extend(faults(shard=part))
         state, failed, reasons = assess_shard(cov, part.get('scope_files'),
-                                             part.get('declarations', {}), managed=True)
+                                             part.get('declarations', {}), managed=True, language=lang)
         limited = state == 'partial'
         partial |= limited
         if state not in ('complete', 'partial'):

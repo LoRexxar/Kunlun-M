@@ -28,7 +28,7 @@ def aggregate_receipts(shards, file_count, extension_count, target_directory):
         declared = declarations(shard=data, result=result)
         raw = result.get('coverage', {})
         coverage = dict(raw) if isinstance(raw, dict) else {}
-        coverage_state, failed, conflicts = assess_shard(raw, result.get('scope_files'), declared)
+        coverage_state, failed, conflicts = assess_shard(raw, result.get('scope_files'), declared, language=language)
         reasons = failed + conflicts
         if failed:
             error = error or ', '.join(failed)
