@@ -1,0 +1,69 @@
+"""本地页面引用、实体归属和脚本覆盖。"""
+import os
+from pathlib import Path
+
+import django
+import pytest
+
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Kunlun_M.settings_ci')
+django.setup()
+
+from core.detection import Detection
+from core.graph import graph_pipeline as gp
+from core.pretreatment import Pretreatment
+from tools.input_manifest import applicable, freeze
+from utils.file import Directory
+
+
+def inspect_inputs(root, languages=None, pages_only=False):
+    files = Directory(str(root), []).collect_files()[0]
+    if pages_only:
+        files = [entry for entry in files if entry[0] == '.html']
+    pre = Pretreatment()
+    pre.init_pre(str(root), files)
+    ctx = pre.parse_context
+    detected = Detection(str(root), files, ctx).language
+    plan = languages or detected
+    pre.pre_ast_all(plan)
+    doc = freeze(ctx, files, 1, 2, 'attempt', plan)
+    return pre, detected, doc
+
+
+@pytest.mark.parametrize('suffix', ['TS', 'tsx', 'JS'])
+@pytest.mark.parametrize('pages_only', [False, True])
+def test_reference_identity(tmp_path, suffix, pages_only):
+    for folder in ['one', 'two']:
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / ('A B.' + suffix)).write_text('let pages=31;')
+    link = '<script src="one/A%20B.' + suffix + '?v=1#chapter"></script>'
+    (tmp_path / 'book.html').write_text(link + link + link.replace('one/', 'two/'))
+    pre, detected, doc = inspect_inputs(tmp_path, pages_only=pages_only)
+    try:
+        lang = 'javascript' if suffix == 'JS' else 'typescript'
+        assert detected == [lang]
+        units, = doc['script_units'].values()
+        assert len(units) == 3 and units[0]['path'] == units[1]['path'] != units[2]['path']
+        assert len(applicable(doc, lang)) == len(pre.pre_result) == 2
+        graph = gp.build_ast_graph(files=pre.file_list, language=[lang],
+                                   target_directory=str(tmp_path), parse_context=pre.parse_context)
+        assert graph['scope_evidence']['success'] == 2
+        assert [v['name'] for v in graph.vs if v['label'] == 'const'] == ['31', '31']
+    finally:
+        pre.close()
+
+
+@pytest.mark.parametrize('reverse', [True, False])
+@pytest.mark.parametrize('ext,other', [('js', 'ts'), ('ts', 'js')])
+def test_reference_weight(tmp_path, reverse, ext, other):
+    entries = [('one.' + other, 'let a=34;'), ('two.' + other, 'let b=56;'),
+               ('book.' + ext, 'let p=11;')]
+    entries += [(name, f'<script src="book.{ext}"></script>') for name in ('a.html', 'b.vue')]
+    for name, text in entries[::(-1 if reverse else 1)]:
+        (tmp_path / name).write_text(text)
+    pre, detected, doc = inspect_inputs(tmp_path)
+    try:
+        assert detected == (['typescript', 'javascript'] if ext == 'js' else ['javascript', 'typescript'])
+        assert [len(applicable(doc, lang)) for lang in detected] == [2, 1]
+        assert len(doc['script_units']) == 2
+    finally:
+        pre.close()
