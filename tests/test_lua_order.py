@@ -36,3 +36,32 @@ def test_field_order(tmp_path, code, want):
 def test_capture(tmp_path, suffix, want):
     g = build(tmp_path, "local size=6 local saved=2 local function save() saved=size end " + suffix)
     assert [origins(g, i) for i in returned(g)] == [[str(x)] for x in want]
+
+
+@pytest.mark.parametrize("code", [
+    "local a,b=8,26 return a,b",
+    "local a, --[[列名]] b=8,26 return a,b",
+    "local a,b=8, --[[数值]] 26 return a,b",
+    "local a,b=26,8 a,b=b, -- 互换\na return a,b",
+    "local a,b=8,26 return a, --[[第二列]] b",
+])
+def test_list_order(tmp_path, code):
+    g = build(tmp_path, code)
+    assert [origins(g, i) for i in returned(g)] == [["8"], ["26"]]
+    assert [int(e["index"]) for e in g.es.select(label="ast", role="value")] == [0, 1]
+
+
+@pytest.mark.parametrize("callee,want", [
+    ("x:f", ["x", "7", "9"]), ("x.f", ["7", "9"]),
+    ("books():f", ["books", "7", "9"]), ("books().f", ["7", "9"]),
+])
+def test_argument_order(tmp_path, callee, want):
+    from core.graph.edge_builders.dfg import DataFlowBuilder
+
+    g = build(tmp_path, f"return {callee}(--[[页]]7, -- 卷\n9)")
+    call, = returned(g)
+    reader = DataFlowBuilder()
+    reader.build(g.copy(), language="lua", phase=2)
+    args = reader._get_ast_children_by_arg_index(call)
+    assert {i: g.vs[t]["name"] for i, t in args.items()} == dict(enumerate(want))
+    assert len(g.vs.select(name="books", type="call")) == int("books" in callee)
