@@ -4072,6 +4072,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
         results = defaultdict(set)
         fields = defaultdict(list)
         entries = {}
+        java_declarations = None
         for i, slot in self._java_fields.items():
             if self._vraw_type[i] == "FieldDeclaration":
                 entries[slot] = i
@@ -4414,6 +4415,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
 
             def java_width(node):
                 # 只读静态类型，未选中的臂也参与提升，但不产生读写事件。
+                nonlocal java_declarations
                 if node in widths:
                     return widths[node]
                 widths[node] = None
@@ -4422,8 +4424,15 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     operand = role(node, "operand")
                     if operators.get(node) in ("+", "-", "~") and len(operand) == 1:
                         kind = java_width(operand[0])
-                elif self._vraw_type[node] == "TernaryExpression":
-                    yes, no = role(node, "iftrue"), role(node, "iffalse")
+                elif self._vraw_type[node] == "MethodInvocation":
+                    if java_declarations is None:
+                        from .use import UseEdgeBuilder
+                        java_declarations = UseEdgeBuilder()
+                    kind = java_declarations.java_local_return_type(self.graph, node)
+                elif self._vraw_type[node] == "TernaryExpression" or (
+                        self._vraw_type[node] == "BinaryOperation" and operators.get(node) == "+"):
+                    roles = ("left", "right") if operators.get(node) == "+" else ("iftrue", "iffalse")
+                    yes, no = (role(node, side) for side in roles)
                     if len(yes) == len(no) == 1:
                         arms = (java_width(yes[0]), java_width(no[0]))
                         if None not in arms:
@@ -4432,6 +4441,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     targets = role(node, "lhs")
                     if len(targets) == 1:
                         kind = java_width(targets[0])
+                elif self._java_fields.get(node) in entries:
+                    decl = entries[self._java_fields[node]]
+                    kind = _vattr(self.graph.vs[decl], "java_type", "")
                 elif not kind:
                     kind = _vattr(self.graph.vs[node], "java_type", "")
                 widths[node] = kind if kind in ("int", "long") else None
@@ -4509,6 +4521,17 @@ class DataFlowBuilder(BaseEdgeBuilder):
                             else:
                                 put(out, val if python else ("bool", truth), env)
                     return out
+                if not python and self._vtype[node] == OperatorType.TYPE_CAST.value:
+                    right = role(node, "right")
+                    if len(right) == 1:
+                        target = java_width(node)
+                        for (kind, value), env in values(right[0], state).items():
+                            if target and kind in ("int", "long"):
+                                put(out, (target, signed(value, target)), env)
+                            else:
+                                for key, path in unknown(env).items():
+                                    put(out, key, path)
+                        return out
                 if op in ("++", "--", "+=") and len(role(node, "lhs")) == 1:
                     target, = role(node, "lhs")
                     key = slots.get(target)

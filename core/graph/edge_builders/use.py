@@ -63,9 +63,7 @@ class UseEdgeBuilder(BaseEdgeBuilder):
       4. Find or create target function node and add use edge.
     """
 
-    def build(self, graph: "ig.Graph", language: str = "", **kwargs) -> int:
-        if graph.vcount() == 0:
-            return 0
+    def _index_declarations(self, graph, language, *, annotate):
         # Fix 190e: language for the receiver-type helpers (java-gated
         # factory-call receiver resolution in _resolve_chain_receiver_type).
         self._lang = language or ""
@@ -213,7 +211,8 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                         self._java_bases[child].add(parent)
                         args = tuple(json.loads(_vattr(e, "java_type_args", "") or "[]"))
                         self._java_edge_args[child, parent].add(args)
-                        e["java_parent_type"] = parent
+                        if annotate:
+                            e["java_parent_type"] = parent
                     self._iface_implementors[parent].add(child)
                     if (_vattr(e, "type", "") == "extends"
                             and self._vraw_type[e.source] != "InterfaceDeclaration"):
@@ -305,6 +304,13 @@ class UseEdgeBuilder(BaseEdgeBuilder):
             self._enclosing_function(graph, vid)
         for vid in range(n):
             self._enclosing_function_lineno(graph, vid)
+
+        return python_origins
+
+    def build(self, graph: "ig.Graph", language: str = "", **kwargs) -> int:
+        if graph.vcount() == 0:
+            return 0
+        python_origins = self._index_declarations(graph, language, annotate=True)
 
         # ── 收集 callee_targets set ──
         callee_targets: set[int] = set()
@@ -2040,8 +2046,24 @@ class UseEdgeBuilder(BaseEdgeBuilder):
         cached[fn_vid] = ""
         return ""
 
-    def _java_call_order(self, graph):
-        """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
+    def java_local_return_type(self, graph, call):
+        """数据流阶段只查询本类调用的声明，不发射边或执行调用。"""
+        if not hasattr(self, "_java_methods"):
+            self._index_declarations(graph, "java", annotate=False)
+            self._java_index_slots(graph)
+        op = self._vname[call]
+        name = self._extract_callee_name(graph, call, op)
+        if not name or op not in (name, "." + name, "this." + name):
+            return None
+        caller = self._java_type_key(self._enclosing_class_name_ast(graph, call), call)
+        if not caller:
+            return None
+        arity = sum(role == "arg" for _, role in self._ast_src_from.get(call, ()))
+        choices = self._java_candidates(caller, name, arity, caller)
+        selected = self._java_exact_overload(graph, call, choices) if choices else None
+        return self._vreturn_type[selected] if selected is not None else None
+
+    def _java_index_slots(self, graph):
         # 声明槽仅在本编译单元内唯一。赋值改变值来源，但不改变声明类型。
         self._java_var_types = {}
         self._java_field_types = {}
@@ -2054,6 +2076,10 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                 slot = _vattr(graph.vs[i], "java_local_slot", "")
                 if slot:
                     self._java_var_types[self._vfile_path[i], slot] = declared
+
+    def _java_call_order(self, graph):
+        """调用按表达式后序解析。各语句仍按原顺序处理，每个节点至多展开一次。"""
+        self._java_index_slots(graph)
         seen = set()
         for root, kind in enumerate(tuple(self._vtype)):
             slot = (_vattr(graph.vs[root], "java_var_slot", "")
