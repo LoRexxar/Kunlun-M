@@ -347,7 +347,8 @@ def test_jump_values(tmp_path, jump, expected):
 ])
 def test_jump_destination(tmp_path, jump, outer):
     # 两层都不改变返回值，目标只能从控制关系核实。
-    body = "Shelf: for flag {Row: for flag {" + jump + "};break Shelf}"
+    label = "Row: " if jump.endswith("Row") else ""
+    body = "Shelf: for flag {" + label + "for flag {" + jump + "};break Shelf}"
     g = build(tmp_path, "func read(flag bool)int{" + body + ";return 3}")
     loops = g.vs.select(raw_type="ForStatement")
     nested, = [v for v in loops if any(g.vs[e.source]["raw_type"] == "ForStatement"

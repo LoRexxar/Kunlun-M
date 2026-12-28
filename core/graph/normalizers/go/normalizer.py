@@ -134,7 +134,8 @@ class Normalizer:
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         _add_node.positions = {}
-        _add_node.bindings = self._local_bindings(root) if root is not None else {}
+        jumps = self._jump_targets(root) if root is not None else {}
+        _add_node.bindings = self._local_bindings(root, jumps) if root is not None else {}
         if root is not None:
             for idx, child in enumerate(root.children):
                 if child.type == "package_clause":
@@ -146,6 +147,11 @@ class Normalizer:
                 else:
                     self._walk_node(child, _add_node, _add_edge, ctx_stack,
                                    file_path, idx)
+
+        for jump, owner in jumps.items():
+            if jump in _add_node.positions and owner in _add_node.positions:
+                _add_edge({"label": EdgeLabel.USE.value, "source": _add_node.positions[jump],
+                           "target": _add_node.positions[owner], "attrs": {"role": "jump_target"}})
 
         for node, (role, sources) in _add_node.bindings.items():
             target = _add_node.positions.get(node)
@@ -937,6 +943,7 @@ class Normalizer:
                 "raw_type": "ForRangeStatement" if is_range else "ForStatement",
             },
         })
+        add_node.positions[node] = pos
         self._own_edge(add_edge, ctx_stack, pos, depth)
         for role, part in header.items():
             child_pos = self._walk_node(part, add_node, add_edge, ctx_stack, file_path, 0)
@@ -1000,6 +1007,7 @@ class Normalizer:
             },
         })
 
+        add_node.positions[node] = pos
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # Walk subject
@@ -1117,6 +1125,7 @@ class Normalizer:
             },
         })
 
+        add_node.positions[node] = pos
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         c_idx = 0
@@ -1276,6 +1285,7 @@ class Normalizer:
             "attrs": {"type": op_type, "raw_type": node.type},
         })
 
+        add_node.positions[node] = pos
         self._own_edge(add_edge, ctx_stack, pos, depth)
         return pos
 
@@ -1283,11 +1293,40 @@ class Normalizer:
     # Variable declarations
     # ===================================================================
 
-    def _local_bindings(self, root):
+    def _jump_targets(self, root):
+        """只在当前函数的包围结构上解析 break、continue 的合法目的地。"""
+        targets = {}
+        pending = [root]
+        while pending:
+            jump = pending.pop()
+            if jump.type not in ("break_statement", "continue_statement"):
+                pending.extend(jump.named_children)
+                continue
+            label = self._find_child_by_type(jump, "label_name")
+            owner = jump.parent
+            while owner is not None and owner.type not in (
+                    "function_declaration", "method_declaration", "func_literal"):
+                wrapper = owner.parent
+                eligible = owner.type == "for_statement" or (
+                    jump.type == "break_statement" and owner.type in (
+                        "expression_switch_statement", "type_switch_statement", "select_statement"))
+                if eligible:
+                    if label is None:
+                        targets[jump] = owner
+                        break
+                    if wrapper is not None and wrapper.type == "labeled_statement":
+                        declared = wrapper.child_by_field_name("label")
+                        if declared is not None and declared.text == label.text:
+                            targets[jump] = owner
+                            break
+                owner = wrapper
+        return targets
+
+    def _local_bindings(self, root, jumps):
         """名字映射到声明节点，声明映射到此刻可达的写点元组。"""
         bindings = {}
-        breaks = []
-        continues = []
+        breaks = {}
+        continues = {}
 
         def lookup(scopes, name):
             return next((scope[name] for scope in reversed(scopes) if name in scope), None)
@@ -1329,11 +1368,11 @@ class Normalizer:
                 for slot in local[-1].values():
                     state.pop(slot, None)
                 return live
-            if kind == "break_statement" and breaks:
-                breaks[-1].append(state.copy())
-                return False
-            if kind == "continue_statement" and continues:
-                continues[-1].append(state.copy())
+            if kind in ("break_statement", "continue_statement"):
+                exits = breaks if kind == "break_statement" else continues
+                target = jumps.get(node)
+                if target in exits:
+                    exits[target].append(state.copy())
                 return False
             if kind == "if_statement":
                 local = [*scopes, {}]
@@ -1367,12 +1406,12 @@ class Normalizer:
                             for target in left.named_children:
                                 write(target, local, path, declare)
                     back = []
-                    breaks.append(exits)
-                    continues.append(back)
+                    breaks[node] = exits
+                    continues[node] = back
                     if visit(body, local, path):
                         back.append(path)
-                    continues.pop()
-                    breaks.pop()
+                    continues.pop(node)
+                    breaks.pop(node)
                     if not back:
                         break
                     post = head.copy()
@@ -1387,7 +1426,7 @@ class Normalizer:
                 local = [*scopes, {}]
                 exits = []
                 default = False
-                breaks.append(exits)
+                breaks[node] = exits
                 for child in node.named_children:
                     if child.type not in ("expression_case", "type_case", "default_case", "communication_case"):
                         visit(child, local, state)
@@ -1396,7 +1435,7 @@ class Normalizer:
                     path = state.copy()
                     if visit(child, [*local, {}], path):
                         exits.append(path)
-                breaks.pop()
+                breaks.pop(node)
                 if not default:
                     exits.append(state.copy())
                 return merge(state, exits)
