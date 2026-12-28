@@ -132,5 +132,6 @@ def test_bare_method(tmp_path, body, params, expected):
         read, = g.vs.select(label="identifier", name="cost")
         assert incoming(g, call) == [read.index]
     else:
-        read = g.vs.select(label="identifier")[-1]
+        name = "absent" if body == "absent" else "quote"
+        read = g.vs.select(label="identifier", name=name)[-1]
         assert len(incoming(g, read.index)) == int(body != "absent")

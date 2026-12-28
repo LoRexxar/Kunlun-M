@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections import Counter
 from typing import Any
 
 from core.graph.node_edge_schema import (
@@ -80,6 +81,15 @@ _MIXIN_CALLS = frozenset({
 # Normalizer
 # ---------------------------------------------------------------------------
 
+class _MethodScope(list):
+    """保留原包含栈，并将名字限制在本次方法遍历内。"""
+
+    def __init__(self, stack, methods):
+        super().__init__(stack)
+        self.methods = methods
+        self.locals = set()
+
+
 class Normalizer:
     """Converts tree-sitter Ruby AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -142,6 +152,10 @@ class Normalizer:
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         if root is not None:
+            # 同一文件只统计一次，允许调用在定义之前。
+            counts = Counter(self._text(c.child_by_field_name("name"))
+                             for c in root.named_children if c.type == "method")
+            ctx_stack = _MethodScope(ctx_stack, {k for k, count in counts.items() if count == 1})
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
                     continue
@@ -339,6 +353,10 @@ class Normalizer:
 
         # ---- Identifier ------------------------------------------------
         if ntype == "identifier":
+            if isinstance(ctx_stack, _MethodScope) and len(ctx_stack) == 2:
+                name = self._text(node)
+                if name in ctx_stack.methods and name not in ctx_stack.locals:
+                    return self._walk_call(node, add_node, add_edge, ctx_stack, file_path, depth)
             return self._walk_identifier(node, add_node, file_path)
 
         # ---- Element Reference (hash/array access) ----------------------
@@ -552,11 +570,13 @@ class Normalizer:
 
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Push context
+        methods = ctx_stack.methods if node.parent.type == "program" else set()
+        ctx_stack = _MethodScope(ctx_stack, methods)
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
         # 默认表达式属于声明，是否取用由每次调用决定。
         for index, (param, pname) in enumerate(params):
+            ctx_stack.locals.add(pname)
             keyword = param.type == "keyword_parameter"
             default = param.child_by_field_name("value")
             kind = "keyword" if keyword else "positional"
@@ -1207,7 +1227,7 @@ class Normalizer:
         #   method_call:    identifier '.' identifier argument_list?
         #                  constant  '.' identifier argument_list?
         #                  receiver   '.' identifier argument_list?
-        method_node = None
+        method_node = node if node.type == "identifier" else None
         receiver = self._find_child_by_type(node, "receiver")
         call_op = self._find_child_by_type(node, "call_operator")
 
@@ -1477,7 +1497,9 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        # Walk left and right
+        # 左端从赋值开始就是局部名，不能解释成无参调用。
+        if isinstance(ctx_stack, _MethodScope) and left and left.type == "identifier":
+            ctx_stack.locals.add(left_text)
         if left:
             left_pos = self._walk_node(left, add_node, add_edge,
                                         ctx_stack, file_path, 0)
