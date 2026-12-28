@@ -115,3 +115,14 @@ def test_cyclic_binding(tmp_path):
     arg, = g.vs.select(label="identifier", name="a")
     items = array_items(g, result(g), {arg.index: result(g)})
     assert [(i.spread, i.index) for i in items] == [(True, 0), (False, None)]
+
+
+@pytest.mark.parametrize("args", ["", "9"])
+def test_call_result_is_not_the_same_method(tmp_path, args):
+    g = build(tmp_path, f"function read(a){{return a?.open({args})()}}")
+    member, first, following = chain_steps(g, result(g))
+    assert first.receiver == member.node and following.receiver == first.node
+    assert len(g.es.select(_source=first.node, label="use")) == 1
+    assert not g.es.select(_source=following.node, label="use")
+    assert not g.es.select(_source=member.node, label="use")
+    assert len(g.es.select(_source=first.node, _target=following.node, label="dfg")) == 1
