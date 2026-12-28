@@ -72,3 +72,30 @@ def test_when(tmp_path, subject, labels):
     assert not children(g, last, "condition") and last["type"] == "default"
     assert [children(g, item, "value")[0]["name"] for item in (first, last)] == ["+", "8"]
     assert children(g, g.vs.find(label="return"), "value") == [branch]
+
+
+@pytest.mark.parametrize("args,expected", [
+    ("", [("default", "4"), ("default", "+")]),
+    ("b=3", [("default", "4"), ("argument", "3")]),
+    ("b=6,a=8", [("argument", "8"), ("argument", "6")]),
+    ("9,2", [("argument", "9"), ("argument", "2")]),
+])
+def test_slots(tmp_path, args, expected):
+    g = build(tmp_path, f"fun f(a:Int=4,b:Int=a+2):Int {{return a+b}}\nfun g():Int {{return f({args})}}")
+    call, = g.vs.select(type="call")
+    assert len(children(g, call, "arg")) == args.count(",") + bool(args)
+    from core.graph.kotlin import call_bindings
+    bindings = call_bindings(g, call.index)
+    assert [(mode, g.vs[val]["name"]) for _, _, mode, val in bindings] == expected
+    for slot, param, _, val in bindings:
+        assert g.vs[param]["name"] == "ab"[slot]
+        assert sources(g, g.vs[param]) == [g.vs[val]]
+    if args == "b=6,a=8":
+        assert [v["name"] for v in children(g, call, "arg")] == ["6", "8"]
+
+
+def test_ambiguous(tmp_path):
+    g = build(tmp_path, "fun f(a:Int=3)=a\nfun f(b:Long=4)=b\nfun g()=f()")
+    call, = g.vs.select(type="call")
+    assert not g.es.select(_source=call.index, label="use")
+    assert not children(g, call, "default_argument")
