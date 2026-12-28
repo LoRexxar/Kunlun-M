@@ -208,3 +208,8 @@ def test_A04_multiple(tmp_path):
     pre.close()
     assert not list(tmp_path.glob('*.pretty'))
     assert len([r for r in doc['files'].values() if r.get('derived',{}).get('text')])==5
+    from tools.input_manifest import derived_position
+    for name, unit in ctx.derived.items():
+        point=derived_position(doc, name+':'+str(unit['source_line']))
+        assert point['path']==Path(unit['source']).name
+        assert point['line']==unit['source_line'] and point['original']

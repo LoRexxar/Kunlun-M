@@ -13,7 +13,6 @@ from phply import phpast as php
 from bs4 import BeautifulSoup
 
 import esprima
-import jsbeautifier
 import javalang
 
 from utils.log import logger
@@ -230,6 +229,66 @@ class Pretreatment(object):
         path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'tools', 'cfr.jar')
         return path if os.path.isfile(path) else None
 
+    def _scripts(self, origin):
+        from urllib.parse import urlsplit, unquote
+        import bs4
+        context = self.parse_context
+        code = context.snapshot(origin).source
+        soup = BeautifulSoup(code, 'html.parser')
+        scripts = []
+
+        def emit(kind, number, text, line):
+            if not text.strip():
+                return
+            # 对齐原行，位置读者无需猜测片段偏移。合成标记只归属到标签。
+            raw = ('\n' * ((line or 1) - 1) + text).encode('utf8')
+            name = context.derive(origin, kind, 'html-v1/' + bs4.__version__, [],
+                                  f'{kind}-{number}.js', raw, line)
+            step = context.derived[name]
+            step.update(generated_start=line or 1, generated_end=len(raw.splitlines()),
+                        precision=('line' if kind=='script' else 'tag') if line else 'unknown')
+            scripts.append(name)
+
+        # 解析器给出起始标签的位置。跳过引号内的 >，正文起始行不依赖内容匹配。
+        offsets = [0]
+        for row in code.splitlines(True):
+            offsets.append(offsets[-1] + len(row))
+        for i, tag in enumerate(soup.find_all('script')):
+            if tag.has_attr('src'):
+                uri = urlsplit(tag['src'])
+                if uri.scheme or uri.netloc or not uri.path:
+                    continue
+                path = unquote(uri.path)
+                base = context.logical_root if path.startswith('/') else os.path.dirname(origin)
+                path = self.get_path(os.path.join(base, path.lstrip('/')))
+                if path not in self._scripts_seen:
+                    self._scripts_seen.add(path)
+                    scripts.append(path)
+                continue
+            text = str(tag.string or '')
+            line = tag.sourceline
+            if line and text:
+                start = offsets[line-1] + tag.sourcepos
+                quote = None
+                for ch in code[start:]:
+                    if not quote and ch == '>':
+                        break
+                    if ch in ('"', "'") and quote in (None, ch):
+                        quote = None if quote else ch
+                    if ch == '\n':
+                        line += 1
+                else:
+                    line = None
+            emit('script', i, text, line)
+            if origin.lower().endswith('.vue'):
+                props = _vue_props_from_script(text)
+                if props:
+                    emit('props', i, '__vue_props__(' + ', '.join(props) + ');', tag.sourceline)
+        if origin.lower().endswith('.vue'):
+            for i, tag in enumerate(soup.find_all(attrs={'v-html': True})):
+                emit('template', i, '__vue_vhtml__.innerHTML = ' + tag['v-html'] + ';', tag.sourceline)
+        return scripts
+
     def _archive(self, path):
         from core.archive_input import decompile
         kind = os.path.splitext(path)[1].lower()[1:]
@@ -256,6 +315,8 @@ class Pretreatment(object):
                 logger.info("[AST][Pretreatment] Current scan target language does not require ast pretreatment...")
                 return True
 
+        self._scripts_seen = {self.get_path(name) for ext, group in self.file_list
+                              if ext == '.js' for name in group['list']}
         for fileext in self.file_list:
             self.target_queue.put(fileext)
 
@@ -483,110 +544,12 @@ class Pretreatment(object):
                         continue
 
             elif fileext[0] in ext_dict['html'] and 'javascript' in self.lan:
-                # html only found js
                 for filepath in fileext[1]['list']:
-                    filepath = self.get_path(filepath)
-                    script_list = []
-
-                    try:
-                        fi = codecs.open(filepath, "r", encoding='utf-8', errors='ignore')
-                        code_content = fi.read()
-                        fi.close()
-
-                    except FileNotFoundError:
-                        continue
-
-                    except OSError:
-                        continue
-
-                    # tmp.js save all inline javascript code
-                    tmp_path = os.path.join(os.path.dirname(filepath), "tmp.js")
-                    fi2 = codecs.open(tmp_path, "a", encoding='utf-8', errors='ignore')
-
-                    # Fix 49: Vue SFC — extract <script> block verbatim and
-                    # synthesize `.innerHTML = EXPR;` statements from template
-                    # `v-html="EXPR"` directives so CVI_3005 (innerHTML sink)
-                    # can flag stored-XSS via v-html (CVE-2026-116554:
-                    # argilla SettingsInfo.vue:10 v-html="settings.dataset.name").
-                    if filepath.endswith(".vue"):
-                        try:
-                            # Fix 49g: 零正则的 .vue 拆解 —— SFC 不是 JS,
-                            # 用 BeautifulSoup 解析模板结构(script 块 + 任意
-                            # 标签的 v-html 属性),props 用 esprima AST 提取。
-                            # 正则仅允许用于 sink 定位后的行级匹配,不用于
-                            # 内容解析(单/双引号、多行属性、嵌套块都会漏)。
-                            _vsoup = BeautifulSoup(code_content, "html.parser")
-                            _vscript = "\n".join(
-                                t.string or "" for t in _vsoup.find_all("script"))
-                            if _vscript.strip():
-                                fi2.write(" \n{}\n ".format(_vscript))
-                            # Fix 49c/49g: Vue 组件 props 是父级传入的外部数据,
-                            # 等价于函数形参(组件实例化时由外部填充)。AST 提取
-                            # props 名注入 __vue_props__ 标记调用,由
-                            # source_discovery 登记为该文件的源变量。
-                            _pnames = _vue_props_from_script(_vscript)
-                            if _pnames:
-                                fi2.write(" \n__vue_props__({});\n ".format(
-                                    ", ".join(_pnames)))
-                            for _tag in _vsoup.find_all(True):
-                                for _an, _av in _tag.attrs.items():
-                                    if _an.lower() == "v-html":
-                                        _expr = _av if isinstance(_av, str) \
-                                            else " ".join(_av)
-                                        fi2.write(
-                                            " \n__vue_vhtml__.innerHTML = {};\n ".format(_expr))
-                            fi2.close()
-                            if tmp_path not in script_list:
-                                script_list.append(tmp_path)
-                            self.target_queue.put(('.js', {'count': len(script_list), 'list': script_list}))
-                            self.file_list.append(('.js', {'count': len(script_list), 'list': script_list}))
-                        except:
-                            logger.warning('[AST][Vue] something error, {}'.format(traceback.format_exc()))
-                        finally:
-                            # Fix 49-v2: .vue 处理完毕后必须跳过下方 html 通用逻辑,
-                            # 否则 fi2 已关闭仍会被 html 分支再次 write →
-                            # ValueError: write to closed file → asyncio.gather 崩,
-                            # pre_result 全体残缺(9 轮扫描 0 源的根因)。
-                            try:
-                                if not fi2.closed:
-                                    fi2.close()
-                            except Exception:
-                                pass
-                        continue
-
-                    try:
-                        soup = BeautifulSoup(code_content, "html.parser")
-
-                        script_tag_list = soup.find_all('script')
-
-                        for script_tag in script_tag_list:
-                            script_attrs = script_tag.attrs
-
-                            if 'src' in script_attrs:
-                                parents_path = os.path.normpath("\\".join(re.split(r'[\\|/]', filepath)[:-1]))
-
-                                script_path = os.path.join(parents_path, script_attrs['src'])
-                                script_list.append(script_path)
-
-                            else:
-                                # 如果没有src，那么代表是内联js
-                                script_content = script_tag.string
-
-                                fi2.write(" \n{}\n ".format(script_content))
-
-                        fi2.close()
-                        if tmp_path not in script_list:
-                            script_list.append(tmp_path)
-
-                        # 将content_scripts加入到文件列表中构造
-                        self.target_queue.put(('.js', {'count': len(script_list), 'list': script_list}))
-
-                        # 通过浅复制操作外部传入的files
-                        self.file_list.append(('.js', {'count': len(script_list), 'list': script_list}))
-
-                    except:
-                        logger.warning('[AST] something error, {}'.format(traceback.format_exc()))
-                        continue
+                    scripts = self._scripts(self.get_path(filepath))
+                    if scripts:
+                        group = ('.js', dict(count=len(scripts), list=scripts))
+                        self.file_list.append(group)
+                        self.target_queue.put(group)
 
             elif fileext[0] in ext_dict['javascript'] and 'javascript' in self.lan:
 
@@ -603,36 +566,11 @@ class Pretreatment(object):
                     self.pre_result[filepath]['ast_nodes'] = []
 
                     try:
-                        fi = codecs.open(filepath, "r", encoding='utf-8', errors='ignore')
-                        code_content = fi.read()
-                        fi.close()
-
-                    except FileNotFoundError:
-                        continue
-
-                    except OSError:
-                        continue
-
-                    # 添加代码美化并且写入新文件
-                    new_filepath = filepath + ".pretty"
-
-                    try:
-                        # 基于代码格式的启发式过滤：
-                        # - 跳过混淆/压缩代码（平均行长 > 500 字符）
-                        # - 跳过极短文件（总行数 < 5）
-                        # - 不再限制总字符数和总行数，以支持 Node.js 服务端大文件
+                        code_content = self.parse_context.snapshot(filepath).text
                         line_count = code_content.count('\n') + 1
-                        avg_line_len = len(code_content) / max(line_count, 1)
-                        if avg_line_len > 500 or line_count < 5:
+                        if filepath not in self.parse_context.derived and (
+                                len(code_content) / line_count > 500 or line_count < 5):
                             continue
-
-                        if not os.path.isfile(new_filepath):
-                            fi2 = codecs.open(new_filepath, "w", encoding='utf-8', errors='ignore')
-                            code_content = jsbeautifier.beautify(code_content)
-                            fi2.write(code_content)
-                            fi2.close()
-
-                        # self.pre_result[filepath]['content'] = code_content
                         if not self.is_unprecom:
                             all_nodes = esprima.parse(code_content, {"loc": True, "tolerant": True})
                         else:
@@ -1033,11 +971,7 @@ class Pretreatment(object):
         filepath = os.path.normpath(self.get_path(filepath))
 
         if filepath in self.pre_result:
-            f = codecs.open(filepath, 'r+', encoding='utf-8', errors='ignore')
-            content = f.read()
-            f.close()
-
-            return content
+            return self.parse_context.snapshot(filepath).text
 
         else:
             logger.warning("[AST] file {} parser not found...".format(filepath))

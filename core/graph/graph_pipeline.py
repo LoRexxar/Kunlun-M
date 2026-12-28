@@ -39,7 +39,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 1,
+    "javascript": 2,
     "typescript": 1,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 2,
@@ -649,9 +649,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             except OSError:
                 pass
 
-            # Fix 49: Vue SFC —— .vue 由 pretreatment 拆解为同目录 tmp.js
-            # (script 块 + v-html 合成的 .innerHTML 语句),graph 侧跳过
-            # .vue 本体(file-only), 由 tmp.js 承载全部语义。
+            # 模板正文仅作定位，脚本从本次登记的派生单元读取。
             if file_ext == ".vue":
                 file_only_count += 1
                 continue
@@ -670,7 +668,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 if detected_lang in ('javascript', 'typescript') and source is not None:
                     sample = source.source[:10240]
                     lines = sample.count('\n') + 1
-                    if len(sample) / lines > 500 or lines < 5:
+                    if abs_filepath not in parse_context.derived and (len(sample) / lines > 500 or lines < 5):
                         record.update(status='skipped', reason='compact')
                         skipped_special += 1
                         continue

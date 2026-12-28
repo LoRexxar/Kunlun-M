@@ -120,6 +120,8 @@ def freeze(context, files, project, task, attempt, plan, derived=None):
             step = rec['derived'] = dict(rec['derived'])
             origin = origins.get(step.get('source'))
             step.update(file_id=origin, version=records[origin]['version'] if origin else None)
+            if origin and step.get('precision'):
+                records[origin]['source_text'] = context.snapshot(step['source']).source
             if not step['version'] or not step.get('step'):
                 rec['reason'] = 'derived_source_unknown'
     index = dict(protocol=1, project=project, task=task, attempt=attempt, root=root,
@@ -149,3 +151,24 @@ def location(index, position):
     if index[name] is None:
         raise ValueError('别名歧义')
     return index[name], int(line)
+
+
+def derived_position(doc, position):
+    """用冻结清单回读派生位置，不访问任务结束后的文件系统。"""
+    key, line = location(alias_index(doc), position)
+    unit = doc['files'][key]
+    step = unit['derived']
+    origin = doc['files'][step['file_id']]
+    if (unit['reason'] or not origin['version'] or step['version'] != origin['version']
+            or step['output'] != unit['version']
+            or hashlib.sha256(step['text'].encode()).hexdigest() != unit['version']):
+        raise ValueError('来源版本不符')
+    lines = step['text'].splitlines()
+    if not step.get('generated_start', 1) <= line <= len(lines):
+        raise ValueError('行号越界')
+    precision = step.get('precision', 'unknown')
+    source_line = line if precision == 'line' else step.get('source_line')
+    original = origin.get('source_text', '').splitlines()
+    return dict(file_id=step['file_id'], path=origin['path'], version=origin['version'],
+                text=lines[line-1], precision=precision, line=source_line,
+                original=original[source_line-1] if source_line and source_line <= len(original) else None)
