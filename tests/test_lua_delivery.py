@@ -125,3 +125,24 @@ def test_writeback(tmp_path, outer, inner, expected):
 def test_bindings(tmp_path, body, expected):
     g = build(tmp_path, body)
     assert [origins(g, v) for v in returned(g)] == [[n] for n in expected]
+
+
+def test_table_is_not_call(tmp_path):
+    g = build(tmp_path, "local shelf={size=5} return shelf.size")
+    assert not g.es.select(label="use")
+    assert not g.es.select(label="cg")
+
+
+@pytest.mark.parametrize("expr", ["false", "true", "nil"])
+def test_local_literal(tmp_path, expr):
+    g = build(tmp_path, f"local page={expr} return page")
+    read, = returned(g)
+    assert origins(g, read) == [expr]
+
+
+def test_local_initializer_reads_outer(tmp_path):
+    g = build(tmp_path, "local line=9 do local line=line saved=line end return line")
+    outer, inner, use, _, result = g.vs.select(name="line")
+    assert incoming(g, use.index) == [outer.index]
+    assert incoming(g, inner.index) == [use.index]
+    assert incoming(g, result.index) == [outer.index]
