@@ -12,8 +12,8 @@ else:
 
 
 def script_gaps(pages, languages):
-    return {unit['path'] for units in pages.values() for unit in units
-            if unit.get('coverage_language') in languages and unit.get('reason') == 'unsupported'}
+    return {unit['path']: unit['reason'] for units in pages.values() for unit in units
+            if unit.get('coverage_language') in languages and unit.get('reason') in ('unsupported', 'read_error')}
 
 
 def applicable(doc, language):

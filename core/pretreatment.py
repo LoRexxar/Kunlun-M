@@ -243,16 +243,17 @@ class Pretreatment(object):
         for row in code.splitlines(True):
             offsets.append(offsets[-1] + len(row))
         vue = origin.lower().endswith('.vue')
-        for i, tag_line, column, script_type, kind, text, language in page_inputs(context, origin):
+        for i, tag_line, column, script_type, kind, text, language, read_error in page_inputs(context, origin):
             if kind == 'external':
                 path = text
                 # 同一实体只解析一次，每个页面的每次引用都单独登记。
                 units.append(dict(kind='external', index=i, path=path, type=script_type,
                                   language=language, source_line=tag_line))
-                if not language:
+                if read_error or not language:
                     # 能力缺口只归账一次，不向任何解析器投递。
-                    owner = 'javascript' if 'javascript' in self.lan else 'typescript'
-                    units[-1].update(reason='unsupported', coverage_language=owner)
+                    owner = language or ('javascript' if 'javascript' in self.lan else 'typescript')
+                    units[-1].update(reason='read_error' if read_error else 'unsupported',
+                                     coverage_language=owner)
                 if path not in self._scripts_seen:
                     self._scripts_seen.add(path)
                     scripts.append(path)

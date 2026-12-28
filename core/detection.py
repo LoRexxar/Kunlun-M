@@ -51,6 +51,7 @@ class Detection(object):
 
         counts = Counter()
         scripts = set()
+        missing_script = False
         target = self.target_directory
         with nullcontext(self.context) if self.context else ParseContext(target) as context:
             for suffix, group in self.files:
@@ -64,6 +65,9 @@ class Detection(object):
                             logger.warning('[DETECTION] 页面不可读 %s', name)
                             continue
                         for unit in units:
+                            if not unit.language and unit.read_error:
+                                missing_script = True
+                                continue
                             if not unit.language:
                                 logger.warning('[DETECTION] 本地引用无可用图语法 %s', unit.value)
                                 continue
@@ -78,6 +82,9 @@ class Detection(object):
                 elif ext in UNSUPPORTED:
                     logger.warning('[DETECTION] 无可用图语法 %s', ext)
         counts.update(lang for lang, _ in scripts)
+        # 仅有缺失且语种未知的本地引用时，页面入口仍须登记失败清单。
+        if missing_script and not counts:
+            counts['javascript'] = 1
         self.lang = sorted((k for k in _CODE_EXT_MAP if counts[k]), key=lambda k: -counts[k])
         return self.lang
 

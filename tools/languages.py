@@ -97,6 +97,7 @@ class PageInput(NamedTuple):
     kind: str
     value: str
     language: str | None
+    read_error: bool
 
 
 def page_inputs(context, origin):
@@ -107,14 +108,20 @@ def page_inputs(context, origin):
         inputs = []
         for index, tag, mime, kind, value in page_units(soup, origin.lower().endswith('.vue')):
             language = 'javascript'
+            read_error = False
             if kind == 'external':
                 base = context.logical_root if value.startswith('/') else os.path.dirname(origin)
                 value = context.canonical(context.target, os.path.join(base, value.lstrip('/')))
+                # 先固定原件读态，缺件优先于语法缺口。快照和失败均由上下文复用。
+                try:
+                    context.admitted_snapshot(value, SOURCE_LIMIT)
+                except OSError:
+                    read_error = True
                 ext = os.path.splitext(value)[1].lower()
                 language = DIRECT.get(ext)
                 if language not in ('javascript', 'typescript'):
                     language = None
-            inputs.append(PageInput(index, tag.sourceline, tag.sourcepos, mime, kind, value, language))
+            inputs.append(PageInput(index, tag.sourceline, tag.sourcepos, mime, kind, value, language, read_error))
         context.page_inputs[origin] = inputs
     return context.page_inputs[origin]
 

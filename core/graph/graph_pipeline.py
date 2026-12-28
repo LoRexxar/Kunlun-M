@@ -648,8 +648,12 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
         gaps = script_gaps(parse_context.script_units, normalized_lans)
         for abs_filepath in manifest:
             if abs_filepath in gaps:
-                records[abs_filepath] = dict(status='skipped', reason='unsupported')
-                parse_context.record('graph', abs_filepath, 'skipped', 'unsupported')
+                reason = gaps[abs_filepath]
+                status = 'failed' if reason == 'read_error' else 'skipped'
+                if status == 'failed':
+                    applicable += 1
+                records[abs_filepath] = dict(status=status, reason=reason)
+                parse_context.record('graph', abs_filepath, status, reason)
                 continue
             file_ext = os.path.splitext(abs_filepath)[1].lower()
 

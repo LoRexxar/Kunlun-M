@@ -408,6 +408,9 @@ def start(target, formatter, output, special_rules, a_sid=None, language=None, t
                 payload = Running(shard_sid).data()
             except (ValueError, OSError):
                 payload = None
+            if manifest is not None and input_digest is None:
+                # 读件失败仅登记清单，不可把空范围成功提交给无计划的任务。
+                error = error or '清单包含不可读原件'
             shards.append((_sl, payload, error))
 
         receipt = aggregate_receipts(shards, file_count, len(files), target_directory)
