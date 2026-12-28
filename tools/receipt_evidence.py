@@ -136,17 +136,45 @@ def declaration_errors(layers, scope, partial, *, aggregate_part=False):
     return errors
 
 
+def archive_delivered(row):
+    """只接受可从类条目逐一复核的完成、空包或受限覆盖。"""
+    if not isinstance(row, dict) or not row.get('version') or row.get('errors') != []:
+        return False
+    entries, outputs = row.get('entries'), row.get('outputs')
+    if not isinstance(entries, list) or not isinstance(outputs, list):
+        return False
+    if not entries:
+        return not outputs and row.get('status') == 'empty' and row.get('reason') == 'no_classes'
+    seen, delivered, partial = set(), set(), False
+    for item in entries:
+        if not isinstance(item, dict) or not isinstance(item.get('path'), str) or item['path'] in seen:
+            return False
+        seen.add(item['path'])
+        if item.get('status') == 'skipped' and item.get('reason') == 'nested_archive':
+            partial = True
+        elif (item.get('status') == 'success' and isinstance(item.get('output'), str)
+              and item.get('digest') and row.get('code') == 0 and row.get('tool')):
+            delivered.add(item['output'])
+        else:
+            return False
+    return (row.get('status') == ('partial' if partial else 'success')
+            and len(outputs) == len(delivered) and all(isinstance(x, str) for x in outputs)
+            and set(outputs) == delivered)
+
+
 def archive_errors(doc, archives):
     """以冻结的原件与派生清单为准，不能用源码计数替代归档交付。"""
     if not isinstance(archives, dict) or archives != doc.get('archives', {}):
         return ['archive_inventory']
-    files = {r['physical']:r for r in doc['files'].values()}
+    files = {r['physical']: r for r in doc['files'].values() if r.get('physical')}
     expected = {path for path in files if path.lower().endswith(('.jar','.class'))}
     if expected != set(archives):
         return ['archive_members']
     for path, row in archives.items():
         if not isinstance(row, dict) or row.get('version') != files[path]['version']:
             return ['archive_version']
+        if row.get('status') != 'failed' and not archive_delivered(row):
+            return ['archive_delivery']
         outputs = {name:r for name,r in files.items() if r.get('derived',{}).get('source') == path}
         if set(row['outputs']) != set(outputs):
             return ['archive_outputs']
@@ -164,8 +192,7 @@ def assess_shard(raw, files, declared, *, managed=False, language=None):
     scope = coverage.get('scope')
     limited = isinstance(scope, dict) and scope.get('state') in ('partial', 'skipped')
     archives = coverage.get('archives', {})
-    if not isinstance(archives, dict) or any(not isinstance(v, dict) or v.get('status') not in
-                                             ('success','empty','partial') for v in archives.values()):
+    if not isinstance(archives, dict) or not all(map(archive_delivered, archives.values())):
         failed.append('archive_incomplete')
     elif any(v['status']=='partial' for v in archives.values()):
         limited = True

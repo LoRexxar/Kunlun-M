@@ -166,6 +166,11 @@ def test_A03_archive(tmp_path, cfr, monkeypatch, fault):
     from tools.receipt_evidence import archive_errors
     assert bool(archive_errors(doc,{}))
     assert not archive_errors(doc,doc['archives'])
+    if fault == 'ok':
+        from tools.receipt_evidence import archive_delivered
+        assert archive_delivered(row)
+        for changes in ({'entries': []}, {'code': 1}, {'tool': None}, {'outputs': []}):
+            assert not archive_delivered(dict(row, **changes))
     if row['status']=='failed':
         assert row['reason']
 
@@ -235,7 +240,8 @@ def test_A05_quality(tmp_path,language,ext,valid):
                              target_directory=str(tmp_path))
     scope=graph['scope_evidence']
     assert (scope['success'],scope['failed'],graph['incomplete_files'])==(1,3,3)
-    assert scope['files'][names[0]]['status']=='success'
+    healthy = scope['files'][names[0]]
+    assert healthy['status']=='success' and healthy['parser_version'] != 'unverified'
     for name in names[1:]:
         fact=scope['files'][name]
         assert fact['reason'] in ('parse','recovered') and fact['parser_version']

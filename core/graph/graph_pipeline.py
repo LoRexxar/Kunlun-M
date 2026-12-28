@@ -1180,9 +1180,10 @@ def graph_build_issue(graph, *, details=None):
         return "structure_invalid"
     if "delivery_failed_files" in attrs and graph["delivery_failed_files"]:
         return "delivery_failed"
-    if "archive_missing_output" in attrs or (
-            "archives" in attrs and any(row['status']=='failed' for row in graph['archives'].values())):
-        return "archive_incomplete"
+    if "archives" in attrs:
+        from tools.receipt_evidence import archive_delivered
+        if "archive_missing_output" in attrs or not all(map(archive_delivered, graph["archives"].values())):
+            return "archive_incomplete"
     if graph["incomplete_files"]:
         return "parse_incomplete"
     if "edges_complete" not in attrs or graph["edges_complete"] is not True:
