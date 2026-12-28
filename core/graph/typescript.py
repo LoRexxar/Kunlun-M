@@ -31,7 +31,12 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
         if kind in ("function_declaration", "arrow_function", "method_definition", "function_expression"):
             body = field("body")
             if body:
-                walk(body, {}, {})
+                # 仅在函数入口提供形参的初始定义。证明失效后由常规数据流接管。
+                group = field("parameters")
+                params = ([p.child_by_field_name("pattern") for p in group.named_children]
+                          if group else [field("parameter")])
+                initial = {(identity(p),): positions[p] for p in params if p in positions}
+                walk(body, initial, {})
             return
         if kind in ("if_statement", "switch_statement", "for_statement", "while_statement",
                     "do_statement", "try_statement", "ternary_expression", "for_in_statement"):
@@ -115,10 +120,6 @@ def link_updates(root, bindings, positions, writes, nodes, edges):
             slot = (identity(obj), key) if obj.type == "identifier" and key is not None else None
         else:
             return None, None
-        if node.type == "identifier" and slot not in state:
-            declaration = bindings.get(node)
-            if declaration in positions and nodes[positions[declaration]]["label"] == "parameter":
-                state[slot] = positions[declaration]
         if slot in state and node in positions and state[slot] != positions[node]:
             target = positions[node]
             nodes[target]["attrs"]["updated_read"] = True
