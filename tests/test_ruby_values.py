@@ -111,3 +111,26 @@ def test_local_isolation(tmp_path):
     param, = g.vs.select(label="parameter")
     reads = [v for v in g.vs.select(label="identifier") if v.index != local.target]
     assert sorted(incoming(g, r.index) for r in reads) == sorted([[local.target], [param.index]])
+
+@pytest.mark.parametrize("body,params,expected", [
+    ("quote", "", 1),
+    ("quote*10+quote(4)", "", 2),
+    ("quote=3\n quote", "", 0),
+    ("quote", "quote", 0),
+    ("absent", "", 0),
+])
+def test_bare_method(tmp_path, body, params, expected):
+    g = build(tmp_path, f"def total({params})\n {body}\nend\ndef quote(cost=21)\n cost\nend")
+    assert len(calls(g)) == expected
+    if expected:
+        from core.graph.ruby import call_bindings
+        call = calls(g)[0]
+        use, = g.es.select(_source=call, label="use")
+        assert g.vs[use.target]["name"] == "quote"
+        slot, = call_bindings(g, call)
+        assert slot.mode == "default" and g.vs[slot.value]["name"] == "21"
+        read, = g.vs.select(label="identifier", name="cost")
+        assert incoming(g, call) == [read.index]
+    else:
+        read = g.vs.select(label="identifier")[-1]
+        assert len(incoming(g, read.index)) == int(body != "absent")
