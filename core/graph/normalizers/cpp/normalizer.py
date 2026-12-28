@@ -24,7 +24,7 @@ import hashlib
 import os
 from typing import Any
 
-from core.graph.c import visible_bindings
+from core.graph.c import declarator_name, visible_bindings
 from ..c.normalizer import Normalizer as CNormalizer
 
 from core.graph.node_edge_schema import (
@@ -140,6 +140,8 @@ class Normalizer:
         root = getattr(ast_nodes, "root_node", ast_nodes)
         _add_node.macros, _add_node.type_refs, _add_node.ordinary = visible_bindings(root)
         _add_node.aliases = {}
+        _add_node.definitions = {}
+        _add_node.identifiers = {}
         if root is not None:
             for idx, child in enumerate(root.children):
                 if child.type in _SKIP_TYPES:
@@ -228,6 +230,11 @@ class Normalizer:
             return None
 
         ntype = node.type
+
+        if ntype in ("preproc_def", "preproc_function_def", "preproc_call") or node in add_node.macros:
+            result = self._walk_macro(node, add_node, add_edge, ctx_stack, depth)
+            if result is not None:
+                return result
 
         # ---- Include ---------------------------------------------------
         if ntype == "preproc_include":
@@ -445,6 +452,8 @@ class Normalizer:
     # Include (#include)
     # ===================================================================
 
+    _walk_macro = CNormalizer._walk_macro
+
     def _walk_include(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
@@ -634,6 +643,9 @@ class Normalizer:
         for idx, param in enumerate(params):
             p_pos = self._walk_parameter(param, add_node, file_path)
             if p_pos is not None:
+                ident = declarator_name(param[0].child_by_field_name("declarator"))
+                if ident is not None:
+                    add_node.identifiers[ident] = p_pos
                 add_edge({
                     "label": EdgeLabel.OWN.value,
                     "source": pos,
@@ -1715,6 +1727,7 @@ class Normalizer:
             child_depth += 1
         ctx_stack.pop()
 
+        add_node.identifiers[node] = pos
         return pos
 
     # ===================================================================

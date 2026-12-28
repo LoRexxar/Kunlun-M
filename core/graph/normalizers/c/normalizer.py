@@ -232,49 +232,10 @@ class Normalizer:
 
         ntype = node.type
 
-        if ntype == "preproc_def":
-            name = node.child_by_field_name("name")
-            value = node.child_by_field_name("value")
-            pos = add_node({"label": NodeLabel.CONST.value, "name": self._text(name),
-                            "lineno": self._lineno(node), "language": self.language,
-                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroDefinition"}})
-            self._own_edge(add_edge, ctx_stack, pos, depth)
-            replacement = self._emit_const(add_node, self._text(value).strip() if value else "",
-                                           self._lineno(node), ConstType.CONSTANT)
-            self._ast_edge(add_edge, pos, replacement, "replacement")
-            add_node.definitions[node] = pos, replacement
-            return pos
-
-        if ntype in ("preproc_function_def", "preproc_call"):
-            function = ntype == "preproc_function_def"
-            name = self._text(node.child_by_field_name("name")) if function else undef_name(node)
-            if name:
-                pos = add_node({"label": NodeLabel.CONST.value,
-                                "name": name if function else name.decode("utf8", "replace"),
-                                "lineno": self._lineno(node), "language": self.language,
-                                "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "FunctionMacro" if function else "MacroUndef"}})
-                self._own_edge(add_edge, ctx_stack, pos, depth)
-                return pos
-
-        if ntype == "identifier" and node in add_node.macros:
-            candidates = add_node.macros[node]
-            certain = len(candidates) == 1 and candidates[0] in add_node.definitions
-            ref = add_node({"label": NodeLabel.CONST.value, "name": self._text(node),
-                            "lineno": self._lineno(node), "language": self.language,
-                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroReference",
-                                      "macro_state": "certain" if certain else "possible"}})
-            for candidate in candidates:
-                if candidate in add_node.definitions:
-                    decl, value = add_node.definitions[candidate]
-                    add_edge({"label": "use", "source": ref, "target": decl, "attrs": {"role": "macro"}})
-                    if certain:
-                        add_edge({"label": "dfg", "source": value, "target": ref,
-                                  "attrs": {"type": "forward_slice"}})
-            for ident in add_node.ordinary.get(node, ()):
-                if ident in add_node.identifiers:
-                    add_edge({"label": "use", "source": ref, "target": add_node.identifiers[ident],
-                              "attrs": {"role": "ordinary_candidate"}})
-            return ref
+        if ntype in ("preproc_def", "preproc_function_def", "preproc_call") or node in add_node.macros:
+            result = self._walk_macro(node, add_node, add_edge, ctx_stack, depth)
+            if result is not None:
+                return result
 
         # ---- Include ---------------------------------------------------
         if ntype == "preproc_include":
@@ -447,6 +408,52 @@ class Normalizer:
     # ===================================================================
     # Include (#include)
     # ===================================================================
+
+    def _walk_macro(self, node, add_node, add_edge, ctx_stack, depth):
+        ntype = node.type
+        if ntype == "preproc_def":
+            name = node.child_by_field_name("name")
+            value = node.child_by_field_name("value")
+            pos = add_node({"label": NodeLabel.CONST.value, "name": self._text(name),
+                            "lineno": self._lineno(node), "language": self.language,
+                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroDefinition"}})
+            self._own_edge(add_edge, ctx_stack, pos, depth)
+            replacement = self._emit_const(add_node, self._text(value).strip() if value else "",
+                                           self._lineno(node), ConstType.CONSTANT)
+            self._ast_edge(add_edge, pos, replacement, "replacement")
+            add_node.definitions[node] = pos, replacement
+            return pos
+
+        if ntype in ("preproc_function_def", "preproc_call"):
+            function = ntype == "preproc_function_def"
+            name = self._text(node.child_by_field_name("name")) if function else undef_name(node)
+            if name:
+                pos = add_node({"label": NodeLabel.CONST.value,
+                                "name": name if function else name.decode("utf8", "replace"),
+                                "lineno": self._lineno(node), "language": self.language,
+                                "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "FunctionMacro" if function else "MacroUndef"}})
+                self._own_edge(add_edge, ctx_stack, pos, depth)
+                return pos
+
+        if ntype == "identifier" and node in add_node.macros:
+            candidates = add_node.macros[node]
+            certain = len(candidates) == 1 and candidates[0] in add_node.definitions
+            ref = add_node({"label": NodeLabel.CONST.value, "name": self._text(node),
+                            "lineno": self._lineno(node), "language": self.language,
+                            "attrs": {"type": ConstType.CONSTANT.value, "raw_type": "MacroReference",
+                                      "macro_state": "certain" if certain else "possible"}})
+            for candidate in candidates:
+                if candidate in add_node.definitions:
+                    decl, value = add_node.definitions[candidate]
+                    add_edge({"label": "use", "source": ref, "target": decl, "attrs": {"role": "macro"}})
+                    if certain:
+                        add_edge({"label": "dfg", "source": value, "target": ref,
+                                  "attrs": {"type": "forward_slice"}})
+            for ident in add_node.ordinary.get(node, ()):
+                if ident in add_node.identifiers:
+                    add_edge({"label": "use", "source": ref, "target": add_node.identifiers[ident],
+                              "attrs": {"role": "ordinary_candidate"}})
+            return ref
 
     def _walk_include(self, node, add_node, add_edge,
                       ctx_stack, file_path, depth) -> int:
