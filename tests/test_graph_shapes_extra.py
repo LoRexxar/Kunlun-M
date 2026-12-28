@@ -2700,3 +2700,15 @@ def test_R58Merge_limits(tmp_path, kind, body, want):
 ])
 def test_R58Update(tmp_path, kind, body, want):
     assert _loop_writes(tmp_path, kind, body) == want
+
+
+@pytest.mark.parametrize('kind', ['local', 'field', 'explicit'])
+@pytest.mark.parametrize('expr,want', [
+    ('-(c?n:1L)', [22,33]), ('-(c?1L:n)', [22,33]),
+    ('-(c?n:l)', [22]), ('-(c?(d?n:1):1L)', [22,33]),
+    ('-(c?n:1)', [33]), ('c?-n:-1L', [33]), ('-n', [33]),
+    ('-(+(c?n:(l=n)))', [22]),
+])
+def test_R59Mixed(tmp_path, kind, expr, want):
+    body = 'int n=-2147483648;long l=n;long m=' + expr + ';if(m>0)X=22;else X=33;'
+    assert _loop_writes(tmp_path, kind, body) == want
