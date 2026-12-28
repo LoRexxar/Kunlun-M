@@ -113,3 +113,33 @@ def test_R2_delivery(archive, classes, tmp_path, mode, reverse):
             assert sorted(e['status'] for e in row['entries']) == ['failed','success']
     assert {e['path']:e['source_digest'] for e in row['entries']} == {
         path:hashlib.sha256(data).hexdigest() for path,data in items}
+
+
+@pytest.mark.parametrize('order', [('first','other'), ('other','first'), ('first','first'),
+                                   (None,None), ('both','both')])
+def test_R3_references(tmp_path, order):
+    root = tmp_path/'页面'
+    root.mkdir()
+    scripts = {'first': '41', 'other': '83'}
+    for name, n in scripts.items():
+        (root/(name+'.js')).write_text(f'function bookTotal(){{\nreturn {n};\n}}\n\n')
+    expected = []
+    for i, key in enumerate(order):
+        names = list(scripts) if key=='both' else [key] if key else []
+        tags = ''.join(f'<script src="{k}.js?x=1"></script>' for k in names)
+        page = root/f'page{i}.html'
+        page.write_text(tags+'<script>bookTotal();</script>')
+        if len(names)==1:
+            expected.append((str(page), str(root/(key+'.js')), scripts[key]))
+    doc, graph = build(root, 'javascript')
+    owners = {v['physical']:v['derived']['source'] for v in doc['files'].values() if 'derived' in v}
+    uses, returns = [], []
+    for edge in graph.es:
+        src, dst = edge.source_vertex, edge.target_vertex
+        if edge['label']=='use' and src['file_path'] in owners:
+            uses.append((owners[src['file_path']], dst['file_path']))
+        if edge['label']=='dfg' and dst['file_path'] in owners:
+            returns.append((owners[dst['file_path']], src['file_path'], src['name']))
+    assert sorted(uses)==sorted((a,b) for a,b,_ in expected)
+    assert sorted(returns)==sorted(expected)
+    assert len([v for v in graph.vs if v['label']=='function'])==2
