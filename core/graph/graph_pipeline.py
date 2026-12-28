@@ -39,7 +39,7 @@ __all__ = ["build_ast_graph", "load_cached_graph"]
 _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
-    "javascript": 7,
+    "javascript": 8,
     "typescript": 4,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 3,
@@ -683,7 +683,9 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             # (.min.js / node_modules / jquery); 512KB keeps a guard
             # against generated garbage without dropping real code.
             try:
-                if parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE):
+                # 脚本已由 script_skip 按有效正文检查，不能再按补行后的长度拒绝。
+                if (detected_lang not in ('javascript', 'typescript')
+                        and parse_context.exceeds_limit(abs_filepath, _MAX_GRAPH_FILE_SIZE)):
                     parse_context.record('graph', abs_filepath, 'skipped', 'oversize')
                     record.update(status='skipped', reason='oversize')
                     skipped_large += 1

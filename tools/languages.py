@@ -106,9 +106,11 @@ def script_skip(path, context):
             any(part in name for part in ('/node_modules/', '/bower_components/', 'jquery'))):
         return 'special'
     source = context.admitted_snapshot(path, SOURCE_LIMIT)
-    if source is None or source.size > SOURCE_LIMIT:
+    # 页面派生时每个定位行只补一个 ASCII 换行。保留正文自己的换行与原件摘要。
+    padding = context.derived.get(path, {}).get('generated_start', 1) - 1
+    if source is None or source.size - padding > SOURCE_LIMIT:
         return 'oversize'
-    sample = source.source[:10240]
+    sample = source.source[padding:padding + 10240]
     if len(sample) > 500 * (sample.count('\n') + 1):
         return 'compact'
     return None
