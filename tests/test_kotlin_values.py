@@ -99,3 +99,22 @@ def test_ambiguous(tmp_path):
     call, = g.vs.select(type="call")
     assert not g.es.select(_source=call.index, label="use")
     assert not children(g, call, "default_argument")
+
+
+@pytest.mark.parametrize("lhs", ["val size", "var size=31\n size"])
+@pytest.mark.parametrize("expr", [
+    "if(code>0) 17 else 23",
+    "when(code){\n 1 -> 17\n else -> 23\n }",
+    "code+8",
+])
+def test_branch_assignment(tmp_path, lhs, expr):
+    g = build(tmp_path, f"fun pages(code:Int):Int {{\n {lhs}={expr}\n return size\n}}")
+    read, = children(g, g.vs.find(label="return"), "value")
+    target, = sources(g, read)
+    assign, = [op for op in g.vs.select(type="assign") if children(g, op, "lhs") == [target]]
+    rhs, = children(g, assign, "rhs")
+    assert sources(g, target) == [rhs]
+    if rhs["type"] == "if":
+        assert [children(g, rhs, r)[0]["name"] for r in ("iftrue", "iffalse")] == ["17", "23"]
+    if rhs["type"] == "switch":
+        assert [children(g, p, "value")[0]["name"] for p in children(g, rhs, "entry")] == ["17", "23"]
