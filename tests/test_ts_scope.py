@@ -42,3 +42,21 @@ def test_field_keys(tmp_path, write, read, hit):
     root, = g.es.select(label="ast", role="value")
     update = update_parts(g, g.vs.select(type="update")[0].index)
     assert (update.write in origins(g, root.target)) == hit
+
+
+@pytest.mark.parametrize("body,mode", [
+    ("for(let undefined=2;undefined<4;undefined++){pick(undefined)}", "possible"),
+    ("for(const undefined in obj){pick(undefined)}", "possible"),
+    ("for(const undefined in obj){} pick(undefined)", "default"),
+    ("for(var undefined of xs){} pick(undefined)", "possible"),
+    ("for(const {p:undefined} of xs){pick(undefined)}", "possible"),
+    ("for(const {undefined:p} of xs){pick(undefined)}", "default"),
+    ("for(const [undefined] of xs){pick(undefined)}", "possible"),
+    ("function nested(){for(var undefined in obj){}} pick(undefined)", "default"),
+    ("for(undefined of xs){pick(undefined)}", "default"),
+])
+def test_loop_binding(tmp_path, body, mode):
+    g = build(tmp_path, "function pick(a=7){return a} function wrap(){"
+              + body + "} pick(undefined)")
+    calls = g.vs.select(type="call", name="pick")
+    assert [call_bindings(g, c.index)[0].mode for c in calls] == [mode, "default"]
