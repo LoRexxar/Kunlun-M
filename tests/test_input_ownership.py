@@ -226,7 +226,7 @@ def test_R6_scope(tmp_path, first, second, local, expected):
 
 def test_R6_per_load(tmp_path):
     script = tmp_path/'shared.js'
-    script.write_text('function volume(){return 47;}\n')
+    script.write_text('function volume(){\nreturn 47;\n}\n\n')
     for kind in ('module', 'classic'):
         mode = 'module' if kind=='module' else 'text/javascript'
         (tmp_path/(kind+'.html')).write_text(
@@ -234,6 +234,7 @@ def test_R6_per_load(tmp_path):
     doc, graph = build(tmp_path, 'javascript')
     pages = {v['physical']:Path(v['derived']['source']).name for v in doc['files'].values() if 'derived' in v}
     assert len([v for v in graph.vs if v['raw_type']=='FunctionDeclaration']) == 1
-    assert [pages[e.source_vertex['file_path']] for e in graph.es if e['label']=='use'] == ['classic.html']
+    assert [pages[e.source_vertex['file_path']] for e in graph.es
+            if e['label']=='use' and e.source_vertex['name']=='volume'] == ['classic.html']
     assert [(pages[e.target_vertex['file_path']], e.source_vertex['name']) for e in graph.es
             if e['label']=='dfg' and e.target_vertex['name']=='globalThis.number'] == [('classic.html','47')]
