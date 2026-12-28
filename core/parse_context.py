@@ -224,6 +224,10 @@ class ParseContext:
     def physical_root(self):
         return os.path.realpath(self._root)
 
+    @cached_property
+    def _derived_root(self):
+        return os.path.normcase(os.path.join(self.physical_root, '.kunlun-derived'))
+
     @property
     def logical_root(self):
         return self._root
@@ -330,7 +334,8 @@ class ParseContext:
             inside = False
         reason = 'outside_root'
         if inside:
-            if os.path.normcase(os.path.relpath(path, root).split(os.sep)[0]) != '.kunlun-derived':
+            # 只检查根下的保留子树，首次需要 file_id 时才计算相对名。
+            if os.path.commonpath([self._derived_root, path]) != self._derived_root:
                 return
             if path in self.derived:
                 return
