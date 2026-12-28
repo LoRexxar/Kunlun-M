@@ -1,6 +1,12 @@
 """Lua 的成员、词法绑定和读值。"""
+import os
+
+import django
 import igraph as ig
 import pytest
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "Kunlun_M.settings_ci")
+django.setup()
 
 from core.graph import graph_pipeline as pipeline
 from core.graph.edge_builders.dfg import DataFlowBuilder
@@ -23,11 +29,12 @@ def incoming(g, target):
 @pytest.mark.parametrize("reverse", [True, False])
 def test_member_edges(kind, reverse):
     g = ig.Graph(2, directed=True)
+    g.vs["type"] = ["variable"] * 2
     g.vs["label"] = ["identifier"] * 2
     g.vs["name"] = ["book", "page"]
     edges = [(0, 1, "member", kind), (0, 1, "ast", "property"), (1, 0, "member", "array_offset")]
     for s, t, label, access in edges[::(-1 if reverse else 1)]:
-        g.add_edge(s, t, label=label, access_type=access)
+        g.add_edge(s, t, label=label, index=0, role="", access_type=access)
     reader = DataFlowBuilder()
     reader.build(g, language="php")
     assert incoming(g, 1) == ([0] if kind == "property" else [])
@@ -36,9 +43,10 @@ def test_member_edges(kind, reverse):
 
 def test_no_column():
     g = ig.Graph(2, directed=True)
+    g.vs["type"] = ["variable"] * 2
     g.vs["label"] = ["identifier"] * 2
     g.vs["name"] = ["shelf", "index"]
-    g.add_edge(0, 1, label="member")
+    g.add_edge(0, 1, label="member", index=0)
     DataFlowBuilder().build(g, language="lua")
     assert not incoming(g, 1)
 
