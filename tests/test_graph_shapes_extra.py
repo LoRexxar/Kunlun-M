@@ -2499,3 +2499,35 @@ def test_R55Overwrite(tmp_path, kind, same):
         java = 'ok == (ok ? (x=37)>0 : d)'
         want = [[37,48],[48]]
     assert _paired_condition(tmp_path, kind, py, java, 'x=48\n', 'x=48;') == want
+
+
+def _loop_writes(tmp_path, kind, body):
+    if kind == 'python':
+        src = 'def read(c,d):\n    x=11\n    ' + body.replace('\n', '\n    ') + '\n    return x'
+        graph = build(tmp_path, 'python', 'py', src)
+    else:
+        field, local = ('', 'int x=11;') if kind == 'local' else ('int x=11;', '')
+        target = 'this.x' if kind == 'explicit' else 'x'
+        src = ('class Book {' + field + 'int read(boolean c,boolean d){' + local +
+               body.replace('X', target) + 'return ' + target + ';}}')
+        graph = build(tmp_path, 'java', 'java', src)
+    ret, = graph.vs.select(label_eq='return')
+    read = child(graph, ret, 'value')
+    writes = [e.source for e in graph.es.select(_target=read.index, label_eq='dfg')]
+    assert len(writes) == len(set(writes))
+    values = []
+    for write in writes:
+        edge, = graph.es.select(_target=write, label_eq='dfg')
+        values.append(int(graph.vs[edge.source]['name']))
+    return sorted(values)
+
+
+@pytest.mark.parametrize('body,want', [
+    ('while c:\n    x=22\n    break\nelse: x=33', [22,33]),
+    ('for item in ():\n    x=22\n    break\nelse: x=33', [33]),
+    ('for item in [1]:\n    x=22\n    break\nelse: x=33', [22]),
+    ('for item in (1,2):\n    x=22\n    continue\nelse: x=33', [33]),
+    ('for item in [1]:\n    while d:\n        x=22\n        break\n    else: x=33\nelse: x=44', [44]),
+])
+def test_R56Else(tmp_path, body, want):
+    assert _loop_writes(tmp_path, 'python', body) == want
