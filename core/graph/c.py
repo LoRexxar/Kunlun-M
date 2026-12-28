@@ -1,15 +1,15 @@
 """C 图上的类型和值关系。"""
 
 
-def type_tokens(node):
+def type_tokens(node, omit=None):
     """按语法叶子保留声明说明符和抽象声明符的顺序。"""
-    if node is None or node.type == "comment":
+    if node is None or node == omit or node.type == "comment":
         return
     if not node.child_count:
         yield node.text.decode("utf8", "replace")
     else:
         for child in node.children:
-            yield from type_tokens(child)
+            yield from type_tokens(child, omit)
 
 
 def cast_parts(graph, index):
@@ -79,3 +79,12 @@ def object_macros(root):
     if root is not None:
         visit(root, {})
     return uses
+
+
+def declarator_name(node):
+    while node is not None and node.type not in ("type_identifier", "identifier"):
+        if node.type == "parenthesized_declarator":
+            node = next((c for c in node.named_children if c.type != "comment"), None)
+        else:
+            node = node.child_by_field_name("declarator")
+    return node

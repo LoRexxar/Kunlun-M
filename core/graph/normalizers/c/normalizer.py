@@ -32,7 +32,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.c import object_macros, type_tokens, undef_name
+from core.graph.c import declarator_name, object_macros, type_tokens, undef_name
 
 __all__ = ["Normalizer"]
 
@@ -484,12 +484,9 @@ class Normalizer:
 
     def _walk_type_def(self, node, add_node, add_edge,
                        ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        # typedef struct { ... } Name;
-        # typedef ... Name;
-        type_id = node.child_by_field_name("declarator")
-        name = self._text(type_id) if type_id else "<typedef>"
-
+        declarators = node.children_by_field_name("declarator")
+        base = [t for part in node.named_children if part not in declarators
+                for t in type_tokens(part)]
         struct_node = self._find_child_by_type(node, "struct_specifier")
         union_node = self._find_child_by_type(node, "union_specifier")
         enum_node = self._find_child_by_type(node, "enum_specifier")
@@ -503,23 +500,25 @@ class Normalizer:
         else:
             cls_type = ClassType.CLASS.value
 
-        pos = add_node({
-            "label": NodeLabel.CLASS.value,
-            "name": name,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "fullname": name,
-                "type": cls_type,
-                "raw_type": "TypeDefinition",
-                "underlying_type": " ".join(t for part in node.named_children
-                                           if part != type_id for t in type_tokens(part)),
-            },
-        })
-        self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        if type_id is not None and type_id.type == "type_identifier":
+        declarations = []
+        for index, part in enumerate(declarators):
+            ident = declarator_name(part)
+            if ident is None:
+                continue
+            name = self._text(ident)
+            pos = add_node({
+                "label": NodeLabel.CLASS.value, "name": name,
+                "lineno": self._lineno(ident), "language": self.language,
+                "attrs": {"fullname": name, "type": cls_type, "raw_type": "TypeDefinition",
+                          "underlying_type": " ".join([*base, *type_tokens(part, ident)])},
+            })
+            self._own_edge(add_edge, ctx_stack, pos, depth + index)
             add_node.aliases[node.parent, name] = pos
+            declarations.append(pos)
+        if not declarations:
+            return None
+        # 同一组说明符只构建一份字段图。
+        pos = declarations[0]
 
         # Walk struct/union/enum fields
         for spec_node in (struct_node, union_node, enum_node):
