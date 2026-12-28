@@ -59,3 +59,61 @@ def test_A01_units(tmp_path):
             for unit in units:
                 assert ctx.source_index(files).entries[unit].raw == b'f()'
     assert keys[0] == keys[1]
+
+def compile_book(folder, number, extra=''):
+    folder.mkdir(exist_ok=True)
+    src = folder/'Book.java'
+    src.write_text('package demo; public class Book {public int pages(){return %d;}%s}' % (number, extra))
+    subprocess.run(['javac','-d',str(folder),str(src)],check=True)
+    return (folder/'demo/Book.class').read_bytes()
+
+
+def prepare(path, language='java'):
+    files = [(path.suffix.lower(),dict(list=[str(path)],count=1))]
+    pre = Pretreatment()
+    pre.init_pre(str(path), files)
+    pre.pre_ast_all([language])
+    if pre.decompiled_files:
+        files.append(('.java',dict(list=pre.decompiled_files[:])))
+    return pre,files
+
+
+@pytest.fixture
+def cfr(monkeypatch):
+    tool = os.environ.get('KUNLUN_TEST_CFR')
+    if not tool:
+        pytest.skip('需要本地 CFR')
+    monkeypatch.setattr(Pretreatment, '_ensure_cfr', lambda self:tool)
+
+
+@pytest.mark.parametrize('ext', ['.jar','.class'])
+def test_A02_same_path(tmp_path,cfr,ext):
+    from core.graph import graph_pipeline as gp
+    path = tmp_path/('Book'+ext)
+    legacy = tmp_path/(path.name+'_decompiled')
+    legacy.mkdir()
+    (legacy/'summary.txt').write_text('old')
+    (legacy/'Stale.java').write_text('class Stale {}')
+    seen = []
+    for number in (11,22,11):
+        data = compile_book(tmp_path/'build',number)
+        if ext=='.jar':
+            with zipfile.ZipFile(path,'w') as z:
+                z.writestr(zipfile.ZipInfo('demo/Book.class'),data)
+                z.writestr(zipfile.ZipInfo('resource'),b'x'*600000)
+        else:
+            path.write_bytes(data)
+        os.utime(path,(1700000000,1700000000))
+        pre,files = prepare(path)
+        ctx = pre.parse_context
+        doc = freeze(ctx,files,1,2,'run',['java'])
+        unit, = pre.decompiled_files
+        assert ('return %d;' % number) in ctx.snapshot(unit).text
+        assert ctx.derived[unit]['version']==hashlib.sha256(path.read_bytes()).hexdigest()
+        assert all(not r['reason'] for r in doc['files'].values())
+        graph=gp.build_ast_graph(files=files, language=['java'], target_directory=str(path),parse_context=ctx)
+        assert [v['name'] for v in graph.vs if v['label']=='const']==[str(number)]
+        seen.append((path.stat().st_size,gp.scan_input_digest(str(path),files,ctx)))
+        pre.close()
+    assert len({s for s,_ in seen})==1 and seen[0]==seen[2]!=seen[1]
+    assert (legacy/'Stale.java').read_text()=='class Stale {}'
