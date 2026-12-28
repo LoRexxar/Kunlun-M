@@ -165,7 +165,8 @@ def _bind_names(root, context, add_node, add_edge):
         copy = add_node({"label": "identifier", "language": "lua",
                          "name": node.text.decode("utf8", "replace"),
                          "lineno": node.start_point[0] + 1,
-                         "attrs": {"type": "variable", "raw_type": "call_" + role}})
+                         "attrs": {"type": "field" if node in context.keys else "variable",
+                                   "raw_type": "call_" + role}})
         for src, dst, kind in ((frames[-1], copy, role), (copy, pos, "origin")):
             add_edge({"label": "ast", "source": src, "target": dst, "attrs": {"role": kind}})
         return copy
@@ -186,10 +187,12 @@ def _bind_names(root, context, add_node, add_edge):
             return
         if node in context.keys:
             slot = address(node, names, definitions)
+            # 与名字读取共用调用帧，不能把后一次字段来源接回首个读点。
+            read = instance(node, "read")
             for src in definitions.fields.get(slot, ()):
-                add_edge({"label": "dfg", "source": src, "target": positions[node],
+                add_edge({"label": "dfg", "source": src, "target": read,
                           "attrs": {"type": "forward_slice"}})
-            return
+            return read
         if kind == "identifier":
             if node in positions:
                 read = instance(node, "read")
