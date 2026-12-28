@@ -291,10 +291,13 @@ def _candidate_stream(project):
 
 
 def cached(context, language, digest, *, approve=None):
+    from core.graph.graph_pipeline import script_scope_matches
     lang = language_key(language)
+    context.verified_parts.pop(lang, None)
+    if not hasattr(digest, 'dependency'):
+        return None, dict(reason='scope_or_inputs_changed')
     pk, attempt, manifest, project = context.publication
     candidates, lookup = _candidate_stream(project)
-    context.verified_parts.pop(lang, None)
     dependency = None
     for version in candidates:
         try:
@@ -310,6 +313,8 @@ def cached(context, language, digest, *, approve=None):
             if ref['dependency'] == dependency:
                 _materialized(project, version, lang, ref, lookup)
                 graph = read_part(ref, lang)
+                if not script_scope_matches(graph, {lang}, digest):
+                    continue
                 metadata = checksum(AstGraphIO(ref['path']).meta_path)
             else:
                 continue

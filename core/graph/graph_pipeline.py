@@ -133,9 +133,13 @@ def _input_manifest(target, files, context):
 
 class InputDigest(str):
     """字符串保持旧接口。只有带完整目录的本次凭据允许跨目录版本复用。"""
-    def __new__(cls, value, catalog=None):
+    def __new__(cls, value, catalog=None, script_units=None):
         result = super().__new__(cls, value)
         result.catalog = catalog
+        from tools.input_manifest import script_gaps
+        result.script_gaps = None if script_units is None else {
+            lang: script_gaps(script_units, {lang}) for lang in ('javascript', 'typescript')
+        }
         return result
 
     def dependency(self, scope):
@@ -148,6 +152,29 @@ class InputDigest(str):
             if owner in ('shared', scope):
                 digest.update(checksum.encode())
         return digest.hexdigest()
+
+
+def script_scope_matches(graph, languages, digest):
+    """先核对本次分片的物理实体和额外覆盖状态，再允许交付旧图。"""
+    scripts = {'javascript', 'typescript'}.intersection(languages)
+    if not scripts:
+        return True
+    if not isinstance(digest, InputDigest) or digest.catalog is None or digest.script_gaps is None:
+        return False
+    scope = graph['scope_evidence'] if 'scope_evidence' in graph.attributes() else None
+    files = scope.get('files') if isinstance(scope, dict) else None
+    if not isinstance(files, dict):
+        return False
+    extensions = set().union(*(_CODE_EXT_MAP.get(lang, ()) for lang in languages))
+    direct = {path for path in digest.catalog if os.path.splitext(path)[1].lower() in extensions}
+    gaps = {path: reason for lang in scripts for path, reason in digest.script_gaps[lang].items()}
+    if files.keys() != direct | gaps.keys():
+        return False
+    for path, reason in gaps.items():
+        expected = 'failed' if reason == 'read_error' else 'skipped'
+        if files[path].get('status') != expected or files[path].get('reason') != reason:
+            return False
+    return True
 
 
 def scan_input_digest(target, files, parse_context=None, *, include_empty=False):
@@ -218,7 +245,7 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
                                                    archive.get("reason"), archive.get("entries")])
         catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
         digest.update(os.fsencode(path) + b"\0" + checksum.encode("ascii"))
-    return InputDigest(digest.hexdigest(), catalog)
+    return InputDigest(digest.hexdigest(), catalog, parse_context.script_units if parse_context else None)
 
 
 def _language_scope(languages):
@@ -1450,6 +1477,8 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     if reason:
         info["reason"] = reason
         return None, info
+    if not script_scope_matches(graph, languages, input_digest):
+        return None, dict(info, reason='script_scope_changed')
     # 旧版非试点解析器会重新打开磁盘文件，输入摘要不能证明实际消费的字节。
     if (languages - {'python', 'php'} and graph['applicable_files']
             and ('input_snapshot_version' not in graph_attrs or type(graph['input_snapshot_version']) is not int
