@@ -6052,6 +6052,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if (self._language == "cpp" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "cpp_binding", "")):
             return
+        if (self._language == "rust" and dfg_type == DfgType.SAME.value
+                and _vattr(self.graph.vs[tgt], "rust_binding", "")):
+            return
         # Go 已在词法块内完成声明和读取，禁止同名回退引入未来或已退出块的定义。
         if (self._language == "go" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "go_binding", "")):

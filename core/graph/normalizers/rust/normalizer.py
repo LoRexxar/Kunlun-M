@@ -78,6 +78,14 @@ _MACRO_CALL_PATTERNS = frozenset({
 # Normalizer
 # ---------------------------------------------------------------------------
 
+class _Context(list):
+    """单个文件的包含链与不可变局部量。"""
+
+    def __init__(self, file_pos):
+        super().__init__([(file_pos, NodeLabel.FILE.value)])
+        self.bindings = {}
+
+
 class Normalizer:
     """Converts tree-sitter Rust AST output into UnifiedNode / UnifiedEdge lists.
 
@@ -136,7 +144,7 @@ class Normalizer:
             edges.append(ed)
 
         file_pos = _add_node(file_node)
-        ctx_stack: list[tuple[int, str]] = [(file_pos, NodeLabel.FILE.value)]
+        ctx_stack = _Context(file_pos)
 
         root = getattr(ast_nodes, "root_node", ast_nodes)
         if root is not None:
@@ -425,6 +433,14 @@ class Normalizer:
 
         # ---- Identifiers ----------------------------------------------
         if ntype in _IDENTIFIER_TYPES:
+            binding = ctx_stack.bindings.get(self._text(node))
+            if binding is not None and ntype == "identifier":
+                read = add_node({"label": "identifier", "name": self._text(node),
+                                 "lineno": self._lineno(node), "language": self.language,
+                                 "attrs": {"type": IdentifierType.VARIABLE.value,
+                                           "raw_type": "identifier", "rust_binding": True}})
+                self._flow(add_edge, binding, read, "same")
+                return read
             return self._walk_identifier(node, add_node, file_path)
 
         # ---- Scoped identifier (path like std::io) --------------------
@@ -776,7 +792,8 @@ class Normalizer:
         # Push context
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
-        # Parameters
+        outer = ctx_stack.bindings
+        ctx_stack.bindings = {}
         for idx, param in enumerate(params):
             p_pos = self._walk_parameter(param, add_node, file_path)
             if p_pos is not None:
@@ -787,11 +804,16 @@ class Normalizer:
                     "attrs": {"index": idx},
                 })
 
-        # Body
-        block = self._find_child_by_type(node, "block")
+        block = node.child_by_field_name("body")
         if block is not None:
-            self._walk_block(block, add_node, add_edge, ctx_stack, file_path, 0)
-
+            tail = self._walk_block(block, add_node, add_edge, ctx_stack, file_path, 0)
+            if tail is not None:
+                ret = add_node({"label": NodeLabel.RETURN.value, "name": "return",
+                                "language": self.language, "lineno": self._lineno(block.named_children[-1]),
+                                "attrs": {"raw_type": "implicit_return"}})
+                self._own_edge(add_edge, ctx_stack, ret, len(block.children))
+                self._ast_edge(add_edge, ret, tail, "value")
+        ctx_stack.bindings = outer
         ctx_stack.pop()
         return pos
 
@@ -982,91 +1004,71 @@ class Normalizer:
                     ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # Match value (scrutinee)
-        value_node = None
-        value_text = "<match>"
-        for child in node.children:
-            if child.type in ("match", "{", "}", "match_arm"):
-                continue
-            if child.type == "match_block":
-                continue
-            value_node = child
-            break
+        def walk(child):
+            return self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
 
-        if value_node:
-            value_text = self._text(value_node)
-
-        pos = add_node({
-            "label": NodeLabel.BRANCH.value,
-            "name": value_text,
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": BranchType.MATCH.value,
-                "condition": value_text,
-                "raw_type": "MatchExpression",
-            },
-        })
+        pos = add_node({"label": NodeLabel.BRANCH.value, "name": "match",
+                        "lineno": lineno, "language": self.language,
+                        "attrs": {"type": BranchType.MATCH.value, "raw_type": "MatchExpression"}})
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk value
-        if value_node is not None:
-            val_pos = self._walk_node(value_node, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-            if val_pos is not None:
-                self._ast_edge(add_edge, pos, val_pos, AstRole.CONDITION.value)
-
-        # Walk match arms
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
-        match_block = self._find_child_by_type(node, "match_block")
-        if match_block:
-            arms = self._find_children_by_type(match_block, "match_arm")
-            for a_idx, arm in enumerate(arms):
-                # Check if pattern is _ (wildcard/default)
-                pattern_node = self._find_child_by_type(arm, "match_pattern",
-                    "tuple_pattern", "identifier", "constant_identifier",
-                    "scoped_identifier", "struct_pattern", "tuple_struct_pattern",
-                    "ref_pattern", "mut_pattern", "wildcard_pattern")
-                is_default = False
-                if pattern_node and self._text(pattern_node).strip() == "_":
-                    is_default = True
-                # Also check for a direct wildcard_pattern child
-                wildcard = self._find_child_by_type(arm, "wildcard_pattern")
-                if wildcard:
-                    is_default = True
-
-                pattern_text = self._text(pattern_node) if pattern_node else "_"
-                arm_pos = add_node({
-                    "label": NodeLabel.BRANCH.value,
-                    "name": pattern_text.strip(),
-                    "lineno": self._lineno(arm),
-                    "language": self.language,
-                    "attrs": {
-                        "type": BranchType.DEFAULT.value if is_default else BranchType.CASE.value,
-                        "condition": pattern_text.strip(),
-                        "raw_type": "MatchArm",
-                    },
-                })
-                add_edge({
-                    "label": EdgeLabel.AST.value,
-                    "source": pos,
-                    "target": arm_pos,
-                    "attrs": {"role": AstRole.IFTRUE.value, "index": a_idx},
-                })
-
-                # Walk arm body
-                arm_body = self._find_child_by_type(arm, "expression", "block")
-                if arm_body:
-                    ctx_stack.append((arm_pos, NodeLabel.BRANCH.value))
-                    if arm_body.type == "block":
-                        self._walk_block(arm_body, add_node, add_edge,
-                                         ctx_stack, file_path, 0)
-                    else:
-                        self._walk_node(arm_body, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-                    ctx_stack.pop()
-
+        subject = walk(node.child_by_field_name("value"))
+        if subject is not None:
+            self._ast_edge(add_edge, pos, subject, "condition")
+        body = node.child_by_field_name("body")
+        for index, arm in enumerate(self._find_children_by_type(body, "match_arm")):
+            pattern = arm.child_by_field_name("pattern")
+            guard = pattern.child_by_field_name("condition")
+            parts = self._items(pattern)
+            default = any(part.type == "_" for part in parts)
+            case = add_node({"label": NodeLabel.BRANCH.value, "name": "_" if default else "case",
+                             "lineno": self._lineno(arm), "language": self.language,
+                             "attrs": {"type": BranchType.DEFAULT.value if default else BranchType.CASE.value,
+                                       "raw_type": "MatchArm"}})
+            self._ast_edge(add_edge, pos, case, "iftrue", {"index": index})
+            ctx_stack.append((case, NodeLabel.BRANCH.value))
+            outer = ctx_stack.bindings
+            ctx_stack.bindings = outer.copy()
+            if parts and parts[0].type == "or_pattern":
+                parts = self._items(parts[0])
+            for slot, part in enumerate(parts):
+                if part == guard or part.type == "_":
+                    continue
+                if part.type == "identifier" and subject is not None:
+                    item = self._binding(part, subject, "pattern_binding", add_node, add_edge, ctx_stack)
+                else:
+                    item = walk(part)
+                if item is not None:
+                    self._ast_edge(add_edge, case, item, "pattern", {"index": slot})
+            for role, child in (("guard", guard), ("value", arm.child_by_field_name("value"))):
+                if child is not None:
+                    result = walk(child)
+                    if result is not None:
+                        self._ast_edge(add_edge, case, result, role)
+                        if role == "value":
+                            self._flow(add_edge, result, pos, "arm", index)
+            ctx_stack.bindings = outer
+            ctx_stack.pop()
         ctx_stack.pop()
+        return pos
+
+    @staticmethod
+    def _items(node):
+        return [c for c in node.children if (c.is_named or c.type == "_") and not c.is_extra]
+
+    @staticmethod
+    def _flow(add_edge, source, target, kind, index=0):
+        add_edge({"label": "dfg", "source": source, "target": target,
+                  "attrs": {"type": kind, "index": index}})
+
+    def _binding(self, name, source, raw, add_node, add_edge, ctx_stack):
+        key = self._text(name)
+        pos = add_node({"label": "identifier", "name": key, "lineno": self._lineno(name),
+                        "language": self.language, "attrs": {"type": IdentifierType.VARIABLE.value,
+                        "raw_type": raw, "rust_binding": True}})
+        ctx_stack.bindings[key] = pos
+        if source is not None:
+            self._flow(add_edge, source, pos, "assign")
         return pos
 
     # ===================================================================
@@ -1976,12 +1978,16 @@ class Normalizer:
 
     def _walk_block(self, node, add_node, add_edge,
                     ctx_stack, file_path, depth) -> int | None:
-        for idx, child in enumerate(node.children):
-            if child.type in _SKIP_TYPES:
-                continue
-            self._walk_node(child, add_node, add_edge, ctx_stack,
-                           file_path, depth + idx)
-        return None
+        outer = ctx_stack.bindings
+        ctx_stack.bindings = outer.copy()
+        tail = None
+        for idx, child in enumerate(self._items(node)):
+            tail = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, depth + idx)
+            if (child.type.endswith(("_declaration", "_item")) or child.type == "return_expression"
+                    or any(c.type in (";", "return_expression") for c in child.children)):
+                tail = None
+        ctx_stack.bindings = outer
+        return tail
 
     # ===================================================================
     # Children walker (fallback)
