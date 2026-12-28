@@ -280,6 +280,8 @@ class Normalizer:
             return self._walk_sequence(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
             )
+        if node_type == "ArrayExpression":
+            return self._walk_array(ast_node, add_node, add_edge, ctx_stack, file_path, depth)
         if node_type == "SpreadElement":
             return self._walk_spread(
                 ast_node, add_node, add_edge, ctx_stack, file_path, depth,
@@ -1850,9 +1852,34 @@ class Normalizer:
     # Operator: SpreadElement
     # ===================================================================
 
+    def _walk_array(self, node, add_node, add_edge, ctx_stack, file_path, depth):
+        array = self._expression_node(node, "array", add_node, add_edge, ctx_stack, depth)
+        for index, element in enumerate(node.elements):
+            if element is None:
+                child = self._emit_const(add_node, name="<hole>", lineno=self._loc(node)[0],
+                                         const_type=ConstType.CONSTANT)
+            elif element.type == "SpreadElement":
+                child = self._walk_spread(element, add_node, add_edge, ctx_stack,
+                                          file_path, index, array=True)
+            else:
+                child = self._walk_node(element, add_node, add_edge, ctx_stack, file_path, index)
+            if child is not None:
+                self._ast_edge(add_edge, array, child, "item", {"index": index})
+                add_edge({"label": "dfg", "source": child, "target": array,
+                          "attrs": {"type": "forward_slice"}})
+        return array
+
     def _walk_spread(self, node, add_node, add_edge,
-                     ctx_stack, file_path, depth) -> int:
+                     ctx_stack, file_path, depth, *, array=False) -> int:
         argument = getattr(node, "argument", None)
+        if array:
+            spread = self._expression_node(node, "spread", add_node, add_edge, ctx_stack, depth)
+            operand = self._walk_node(argument, add_node, add_edge, ctx_stack, file_path, 0)
+            if operand is not None:
+                self._ast_edge(add_edge, spread, operand, "operand")
+                add_edge({"label": "dfg", "source": operand, "target": spread,
+                          "attrs": {"type": "forward_slice"}})
+            return spread
         if argument is not None:
             return self._walk_node(argument, add_node, add_edge, ctx_stack,
                                     file_path, depth)

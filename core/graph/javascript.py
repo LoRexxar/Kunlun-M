@@ -76,8 +76,7 @@ def parameter_sources(g, parameter, arguments, call=None):
                     if g.vs[e.target]["label"] == "parameter")
     previous = {}
     for index, param in params:
-        arg = arguments.get(index) if isinstance(arguments, dict) else (
-            arguments[index] if index < len(arguments) else None)
+        arg = arguments[index] if index < len(arguments) else None
         defaults = _children(g, param, "default")
         sources = () if arg is None else (arg,)
         mode = "missing" if arg is None else "argument"
@@ -105,3 +104,32 @@ def call_bindings(g, call):
     params = sorted((int(e["index"]), e.target) for e in g.es.select(_source=targets[0], label="own")
                     if g.vs[e.target]["label"] == "parameter")
     return tuple(parameter_sources(g, param, args, call) for _, param in params)
+
+
+class ArrayItem(NamedTuple):
+    node: int
+    source: int
+    index: int | None
+    spread: bool
+
+
+def array_items(g, node, bindings=None):
+    """展开已知数组一层。未知展开保留操作数，后续元素只有语法顺序。"""
+    items = []
+    index = 0
+    for child in _children(g, node, "item"):
+        if g.vs[child]["type"] == "spread":
+            source, = _children(g, child, "operand")
+            array = (bindings or {}).get(source, source)
+            if g.vs[array]["type"] == "array":
+                for item in array_items(g, array):
+                    items.append(ArrayItem(child, item.source, index, item.spread))
+                    index = None if item.spread or index is None else index + 1
+            else:
+                items.append(ArrayItem(child, source, index, True))
+                index = None
+        else:
+            items.append(ArrayItem(child, child, index, False))
+            if index is not None:
+                index += 1
+    return items
