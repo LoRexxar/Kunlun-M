@@ -4520,12 +4520,50 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         return {("reference", True): state}
                     if self._vtype[node] == "boolean":
                         return {("bool", self._vname[node].lower() == "true"): state}
-                    number = self._vname[node]
-                    if (self._vtype[node] == "number" and number.isdecimal() and len(number) <= 18
-                            and (len(number) == 1 or number[0] != "0")):
-                        if python or int(number) < 1 << 31:
-                            return {("int", int(number)): state}
+                    number = integer_literal(node)
+                    if number is not None:
+                        return {("int", number): state}
                 return unknown(state)
+
+            def integer_literal(node):
+                number = self._vname[node]
+                if (self._vtype[node] == "number" and number.isdecimal() and len(number) <= 18
+                        and (len(number) == 1 or number[0] != "0")):
+                    if python or int(number) < 1 << 31:
+                        return int(number)
+                return None
+
+            def initial_test(stmt):
+                # 只用无副作用的整数声明和直接比较证明首次入口。更新后
+                # 计数器的值不再由初始化式确定，不能将首次判断套到回边。
+                test = role(stmt, "condition")
+                if len(test) != 1 or operators.get(test[0]) not in relations:
+                    return None
+                initial_values = {}
+                for init in role(stmt, "init"):
+                    if self._vraw_type[init] != "LocalVariableDeclaration":
+                        return None
+                    for decl in role(init, "lhs"):
+                        value = role(decl, "value")
+                        number = integer_literal(value[0]) if len(value) == 1 else None
+                        if number is None:
+                            return None
+                        declared = _vattr(self.graph.vs[decl], "java_type", "")
+                        if decl in self._java_slots and declared in ("int", "long"):
+                            initial_values[self._java_slots[decl]] = number
+                if not initial_values:
+                    return None
+                args = []
+                for side in ("left", "right"):
+                    nodes = role(test[0], side)
+                    if len(nodes) != 1:
+                        return None
+                    node = nodes[0]
+                    number = initial_values.get(self._java_slots.get(node), integer_literal(node))
+                    if number is None:
+                        return None
+                    args.append(number)
+                return relations[operators[test[0]]](*args)
 
             def observe(node, state):
                 key = slots.get(node)
@@ -4559,6 +4597,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
                         size = int(count) if str(count).isdecimal() else None
                         untested = str(_vattr(self.graph.vs[stmt], "no_condition", "")).lower() == "true"
                         done = None
+                        first = initial_test(stmt) if raw == "ForStatement" else None
                         while True:
                             if iterate:
                                 enter = None if size == 0 else head.copy()
@@ -4568,6 +4607,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 enter, leave = head.copy(), None
                             else:
                                 enter, leave = condition(stmt, head.copy())
+                                if first is False:
+                                    enter = None
+                                elif first is True:
+                                    leave = None
                             back, stop = sequence(children[stmt], enter)
                             back = merge(back, stop.pop(("continue", stmt), None),
                                          stop.pop(("continue", None), None))
@@ -4583,6 +4626,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                                 else:
                                     for update in role(stmt, "update"):
                                         back = merge(*expression(update, back))
+                            if first is True and back is not None:
+                                first = None
+                                state = head = back
+                                continue
                             joined = merge(state, back)
                             if joined == head or size == 1:
                                 normal, stop = sequence(role(stmt, "iffalse"), leave)
