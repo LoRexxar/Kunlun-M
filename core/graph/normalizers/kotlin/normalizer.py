@@ -798,8 +798,18 @@ class Normalizer:
                 for child in func_body.children:
                     if child.type in _SKIP_TYPES or child.type == "=":
                         continue
-                    self._walk_node(child, add_node, add_edge, ctx_stack,
-                                    file_path, 0)
+                    if child.type.endswith("comment"):
+                        continue
+                    if child.type == "block":
+                        self._walk_block(child, add_node, add_edge, ctx_stack, file_path, 0)
+                    else:
+                        ret = add_node({"label": NodeLabel.RETURN.value, "name": "return",
+                                        "language": self.language, "lineno": self._lineno(child),
+                                        "attrs": {"raw_type": "expression_body"}})
+                        self._own_edge(add_edge, ctx_stack, ret, len(param_names))
+                        val = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+                        if val is not None:
+                            self._ast_edge(add_edge, ret, val, "value")
                     break
 
         add_node.writes = outer_writes
@@ -925,91 +935,44 @@ class Normalizer:
                  ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        # Kotlin if: condition { then } else { ... }
-        cond_node = None
-        cond_text = "<if>"
-        for child in node.children:
-            if child.type in ("if", "else", "{", "}", "block"):
-                continue
-            cond_node = child
-            break
-
-        if cond_node:
-            cond_text = self._text(cond_node)
-
+        cond = node.child_by_field_name("condition")
         pos = add_node({
-            "label": NodeLabel.BRANCH.value,
-            "name": cond_text,
-            "lineno": lineno,
+            "label": NodeLabel.BRANCH.value, "name": "if", "lineno": lineno,
             "language": self.language,
-            "attrs": {
-                "type": BranchType.IF.value,
-                "condition": cond_text,
-                "raw_type": "IfExpression",
-            },
+            "attrs": {"type": BranchType.IF.value, "raw_type": "IfExpression"},
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk condition
-        if cond_node is not None:
-            cond_pos = self._walk_node(cond_node, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
-            if cond_pos is not None:
-                self._ast_edge(add_edge, pos, cond_pos, AstRole.CONDITION.value)
-
-        # Then block(s)
-        blocks = self._find_children_by_type(node, "block")
         ctx_stack.append((pos, NodeLabel.BRANCH.value))
-
-        if blocks:
-            then_block = blocks[0]
-            self._walk_block(then_block, add_node, add_edge, ctx_stack,
-                             file_path, 0)
-
-        # Else clause
-        else_node = None
+        if cond is not None:
+            test = self._walk_node(cond, add_node, add_edge, ctx_stack, file_path, 0)
+            if test is not None:
+                self._ast_edge(add_edge, pos, test, "condition")
+        role = "iftrue"
+        start = add_node.writes.copy()
+        paths = []
         for child in node.children:
             if child.type == "else":
-                else_node = child
-                break
-
-        if else_node is not None:
-            # Check for else if
-            elif_node = self._find_child_by_type(else_node, "if_expression")
-            if elif_node is not None:
-                self._walk_if(elif_node, add_node, add_edge, ctx_stack,
-                              file_path, depth + 1)
-            else:
-                else_block = self._find_child_by_type(else_node, "block")
-                if else_block is not None:
-                    else_pos = add_node({
-                        "label": NodeLabel.BRANCH.value,
-                        "name": "<else>",
-                        "lineno": self._lineno(else_node),
-                        "language": self.language,
-                        "attrs": {
-                            "type": BranchType.ELSE.value,
-                            "condition": "",
-                            "raw_type": "Else",
-                        },
-                    })
-                    add_edge({
-                        "label": EdgeLabel.AST.value,
-                        "source": pos,
-                        "target": else_pos,
-                        "attrs": {"role": AstRole.IFFALSE.value},
-                    })
-                    ctx_stack.pop()
-                    ctx_stack.append((else_pos, NodeLabel.BRANCH.value))
-                    self._walk_block(else_block, add_node, add_edge,
-                                     ctx_stack, file_path, 0)
-
+                role = "iffalse"
+            elif child.is_named and child != cond and not child.type.endswith("comment"):
+                add_node.writes = start.copy()
+                self._arm(child, pos, role, add_node, add_edge, ctx_stack, file_path)
+                paths.append(add_node.writes)
+        add_node.writes = {k: v for k, v in start.items() if all(p.get(k) == v for p in paths)}
         ctx_stack.pop()
         return pos
 
-    # ===================================================================
-    # Branch: When expression (switch)
-    # ===================================================================
+    def _arm(self, node, owner, role, add_node, add_edge, ctx_stack, file_path):
+        # 显式返回终止当前路径，普通块只交付末项。
+        items = node.named_children if node.type == "block" else [node]
+        value = None
+        for i, item in enumerate(items):
+            if item.type.endswith("comment"):
+                continue
+            value = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, i)
+            if item.type == "return_expression":
+                break
+        if value is not None:
+            self._ast_edge(add_edge, owner, value, role)
 
     def _walk_when(self, node, add_node, add_edge,
                    ctx_stack, file_path, depth) -> int:
