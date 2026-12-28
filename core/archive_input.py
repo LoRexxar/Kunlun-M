@@ -54,6 +54,8 @@ def _types(tree):
 
 def _collect(context, origin, record, output, single):
     errors = record['errors']
+    declarations = {}
+    units = {}
     for item in sorted(output.rglob('*.java')):
         if not item.resolve().is_relative_to(output) or item.is_symlink():
             raise ValueError('非法输出路径')
@@ -64,13 +66,22 @@ def _collect(context, origin, record, output, single):
         except (javalang.parser.JavaSyntaxError, javalang.tokenizer.LexerError, UnicodeError, TypeError):
             errors.append([unit,'java_syntax'])
             continue
-        matches = []
-        for entry in record['entries']:
-            if entry['status'] != 'pending':
-                continue
-            path = entry['path'][:-6]
-            if (single and names) or any(path == n or path.endswith('/'+n) for n in names):
-                matches.append(entry)
+        units[unit] = raw
+        for declared in names:
+            declarations.setdefault(declared, []).append(unit)
+
+    by_unit = {unit: [] for unit in units}
+    for entry in record['entries']:
+        if entry['status'] != 'pending':
+            continue
+        # 独立 CLASS 不携带包目录。归档只承认标准根和已知容器根。
+        logical = entry['path'][:-6].removeprefix('BOOT-INF/classes/')
+        candidates = (list(units) if single and declarations else declarations.get(logical, ()))
+        if len(candidates) == 1:
+            by_unit[candidates[0]].append(entry)
+
+    for unit, matches in by_unit.items():
+        raw = units[unit]
         if not matches:
             errors.append([unit,'unmatched_output'])
             continue

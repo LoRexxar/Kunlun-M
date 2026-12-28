@@ -205,7 +205,7 @@ def _manifest_digest(manifest, parse_context, files=None, target=None):
         if ext in ('.jar', '.class') and parse_context:
             from tools.input_manifest import fingerprint
             archive = parse_context.archives.get(path, {})
-            checksum = fingerprint("archive-v1", [parse_context.snapshot(path).raw_digest,
+            checksum = fingerprint("archive-v2", [parse_context.snapshot(path).raw_digest,
                                                    archive.get("status"), archive.get("tool"),
                                                    archive.get("reason"), archive.get("entries")])
         catalog[path] = (checksum, owner, tuple(sorted(set(aliases.get(path, ())))))
