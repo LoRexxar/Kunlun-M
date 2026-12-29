@@ -329,3 +329,13 @@ def test_navigation_write(tmp_path):
     assert [g.vs[incoming(g, x)[0]]["name"] for x in (old, new)] == ["4", "2"]
     read, = targets(g, g.vs.find(label="return").index, "value")
     assert incoming(g, read) == [join.index]
+
+
+@pytest.mark.parametrize("expr", ["nil&.quote()", "([3]).quote()", "[3].reverse()&.quote()", "[3].quote()"])
+def test_explicit_receiver(tmp_path, expr):
+    g = build(tmp_path, f"def quote(n=6)\n n\nend\ndef run()\n {expr}\nend")
+    for call in calls(g):
+        assert g.vs[call]["type"] == "method_call"
+        assert len(targets(g, call, "operand")) == 1
+        assert not g.es.select(_source=call, label="use")
+    assert not incoming(g, g.vs.find(label="parameter").index)
