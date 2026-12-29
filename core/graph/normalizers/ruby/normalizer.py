@@ -1347,7 +1347,9 @@ class Normalizer:
                 self._ast_edge(add_edge, pos, recv_pos, AstRole.OPERAND.value)
 
         # 先求接收者。空导航跳过整个实参列表，保留两条路径各自的写点。
-        before = ctx_stack.locals.copy() if safe and isinstance(ctx_stack, _MethodScope) else {}
+        before = None
+        if safe and recv_pos is not None and isinstance(ctx_stack, _MethodScope):
+            before = ctx_stack.locals.copy()
         # Walk arguments
         args = self._find_child_by_type(node, "argument_list", "arguments")
         if args:
@@ -1376,10 +1378,14 @@ class Normalizer:
                 if a_pos is not None:
                     self._ast_edge(add_edge, pos, a_pos, AstRole.ARG.value, extra=attrs)
 
-        for name, prior in before.items():
-            written = ctx_stack.locals[name]
-            if prior is None or written == prior or recv_pos is None:
+        # 以实参求值后的名字为准。同名多次赋值只保留最后的写点。
+        for name, written in ctx_stack.locals.items() if before is not None else ():
+            prior = before.get(name)
+            if written is None or written == prior:
                 continue
+            if prior is None:
+                # 即使短路，实参首次声明的局部名在后续仍可见，值为 nil。
+                prior = self._emit_const(add_node, "nil", lineno, ConstType.NULL)
             merge = add_node({
                 "label": NodeLabel.OPERATOR.value, "name": name,
                 "lineno": lineno, "language": self.language,
