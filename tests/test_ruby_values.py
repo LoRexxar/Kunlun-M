@@ -369,3 +369,75 @@ def test_range_receiver(tmp_path, lo, hi, op):
     right, = targets(g, span, "right")
     assert [g.vs[x]["name"] for x in [left, right]] == [str(lo), str(hi)]
     assert sorted(incoming(g, span)) == sorted([left, right])
+
+
+def _navigation_sources(g, call):
+    result = {}
+    for join in targets(g, call, "effect"):
+        assert targets(g, join, "condition") == targets(g, call, "operand")
+        old, = targets(g, join, "ifnil")
+        new, = targets(g, join, "ifpresent")
+        assert sorted(incoming(g, join)) == sorted([old, new])
+        assert g.vs[new]["name"] not in result
+        result[g.vs[new]["name"]] = (join, old, new)
+    return result
+
+
+def test_first_write_names(tmp_path):
+    g = build(tmp_path, "def run(items)\n items&.fetch(offset=1, fallback=6)\n fallback\nend")
+    call, = calls(g)
+    paths = _navigation_sources(g, call)
+    assert set(paths) == {"offset", "fallback"}
+    for arg, name in zip(targets(g, call, "arg"), ("offset", "fallback"), strict=True):
+        join, old, new = paths[name]
+        assert g.vs[old]["label"] == "const" and g.vs[old]["name"] == "nil"
+        assert not incoming(g, old)
+        assert targets(g, arg, "lhs") == [new]
+        assert incoming(g, new) == targets(g, arg, "rhs")
+    read, = targets(g, g.vs.find(label="return").index, "value")
+    assert incoming(g, read) == [paths["fallback"][0]]
+
+
+def test_first_write_repeated(tmp_path):
+    g = build(tmp_path, "def run(a)\n a&.fetch(page=1, page=4)\n page\nend")
+    call, = calls(g)
+    join, old, new = _navigation_sources(g, call)["page"]
+    first, last = targets(g, call, "arg")
+    assert g.vs[old]["name"] == "nil"
+    assert new not in targets(g, first, "lhs") and [new] == targets(g, last, "lhs")
+    read, = targets(g, g.vs.find(label="return").index, "value")
+    assert incoming(g, read) == [join]
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    (None, None, "nil"), ([8], None, "0"), (None, [8, 9], "1"), ([8], [8, 9], "1"),
+])
+def test_first_write_chain(tmp_path, left, right, expected):
+    from core.graph.ruby import dispatch_enabled
+    g = build(tmp_path, "def run(a,b)\n a&.fetch(page=0)\n b&.fetch(page=1)\n page\nend")
+    prior = None
+    for call, receiver, param in zip(calls(g), (left, right), g.vs.select(label="parameter"), strict=True):
+        join, old, new = _navigation_sources(g, call)["page"]
+        assert incoming(g, targets(g, call, "operand")[0]) == [param.index]
+        if prior is None:
+            selected = old
+            assert g.vs[old]["name"] == "nil"
+        else:
+            assert old == prior
+        if dispatch_enabled(g, call, receiver):
+            selected, = incoming(g, new)
+        prior = join
+    read, = targets(g, g.vs.find(label="return").index, "value")
+    assert incoming(g, read) == [prior]
+    assert g.vs[selected]["name"] == expected
+
+
+@pytest.mark.parametrize("op", [".", "&."])
+def test_first_write_override(tmp_path, op):
+    g = build(tmp_path, f"def run(a)\n a{op}fetch(page=1)\n page=6\n page\nend")
+    read, = targets(g, g.vs.find(label="return").index, "value")
+    write, = incoming(g, read)
+    value, = incoming(g, write)
+    assert g.vs[value]["name"] == "6"
+    if op == ".":
+        assert not targets(g, calls(g)[0], "effect")
