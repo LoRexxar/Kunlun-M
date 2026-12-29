@@ -13,10 +13,14 @@ DIRECTORIES = ("db", "tmp", "tmp/running", "tmp/package", "tmp/git",
                "tmp/issue", "tmp/export", "result")
 
 
+DEFAULTS = ("settings.py", "settings.py.bak", "settings.py.public")
+LAYOUTS = [(f, "tmp") for f in DEFAULTS] + [("settings_ci.py", "tmp/ci")]
+
+
 def _copy(root, module):
-    path = root / "Kunlun_M" / (module + ".py")
+    path = root / "Kunlun_M" / ("settings_ci.py" if module == "settings_ci.py" else "settings.py")
     path.parent.mkdir()
-    shutil.copyfile(Path(__file__).resolve().parents[1] / "Kunlun_M" / path.name, path)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "Kunlun_M" / module, path)
     return path
 
 
@@ -37,8 +41,9 @@ def _load(path, target, gate):
 
 
 @pytest.mark.parametrize("directory", DIRECTORIES)
-def test_first_start(tmp_path, directory):
-    path = _copy(tmp_path, "settings")
+@pytest.mark.parametrize("module", DEFAULTS)
+def test_first_start(tmp_path, directory, module):
+    path = _copy(tmp_path, module)
     for previous in DIRECTORIES[:DIRECTORIES.index(directory)]:
         (tmp_path / previous).mkdir()
     ctx = multiprocessing.get_context("spawn")
@@ -53,7 +58,7 @@ def test_first_start(tmp_path, directory):
     assert all((tmp_path / part).is_dir() for part in DIRECTORIES)
 
 
-@pytest.mark.parametrize("module,base", [("settings", "tmp"), ("settings_ci", "tmp/ci")])
+@pytest.mark.parametrize("module,base", LAYOUTS)
 def test_reentry(tmp_path, module, base):
     path = _copy(tmp_path, module)
     for _ in range(2):
@@ -63,7 +68,7 @@ def test_reentry(tmp_path, module, base):
             assert Path(values[key]) == directory and directory.is_dir()
 
 
-@pytest.mark.parametrize("module,base", [("settings", "tmp"), ("settings_ci", "tmp/ci")])
+@pytest.mark.parametrize("module,base", LAYOUTS)
 @pytest.mark.parametrize("leaf", ["running", "export"])
 def test_file_in_place(tmp_path, module, base, leaf):
     path = _copy(tmp_path, module)
