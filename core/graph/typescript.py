@@ -106,6 +106,19 @@ def update_parts(graph, action):
     return Update(child("operand"), child("write"), child("result"), int(node["delta"]))
 
 
+def chain_receiver(node):
+    """断言仅提供静态类型。保留括号，供外层步骤识别链的边界。"""
+    child = node.child_by_field_name("function" if node.type == "call_expression" else "object")
+    while child is not None and child.type == "non_null_expression":
+        child = next((c for c in child.named_children if not c.is_extra), None)
+    return child
+
+
+def chain_boundary(node):
+    receiver = chain_receiver(node)
+    return {"restart": True} if receiver is not None and receiver.type == "parenthesized_expression" else {}
+
+
 class ChainStep(NamedTuple):
     node: int
     kind: str
@@ -113,10 +126,11 @@ class ChainStep(NamedTuple):
     optional: bool
     key: int | None
     args: tuple
+    restart: bool = False
 
 
 def chain_steps(graph, node):
-    """沿接收者逆向还原步骤。遇到可选步骤的空值时，跳过该步的键、实参和剩余链。"""
+    """沿接收者逆向还原步骤。遇到可选步骤的空值时，跳过键和实参直到下一个 restart 步骤。"""
     steps = []
     while True:
         attrs = graph.vs[node].attributes()
@@ -135,7 +149,7 @@ def chain_steps(graph, node):
             key = index.target
         args = sorted(edges.select(role="arg"), key=lambda e: int(e["arg_index"]))
         steps.append(ChainStep(node, kind, receiver, attrs.get("optional") in (True, "True"),
-                               key, tuple(e.target for e in args)))
+                               key, tuple(e.target for e in args), attrs.get("restart") in (True, "True")))
         node = receiver
     return list(reversed(steps))
 
@@ -156,7 +170,7 @@ def link_updates(root, bindings, private_slots, positions, writes, nodes, edges)
         # 先求接收者。仅合并索引或实参中实际改写的局部槽。
         guards = []
         while step.type in ("call_expression", "member_expression", "subscript_expression"):
-            receiver = step.child_by_field_name("function" if step.type == "call_expression" else "object")
+            receiver = chain_receiver(step)
             if receiver is None:
                 break
             if step.child_by_field_name("optional_chain") or any(c.type == "?." for c in step.children):

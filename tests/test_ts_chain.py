@@ -39,7 +39,7 @@ def evaluate(g, obj, index):
     current = read(steps[0].receiver)
     skipped = False
     for step in steps:
-        if getattr(step, "restart", False):
+        if step.restart:
             skipped = False
         if skipped:
             continue
@@ -105,7 +105,7 @@ def test_group_boundary(tmp_path, inner, tail, example):
         assert first.node == last.receiver and first.optional
         assert evaluate(g, example, 0) == 17
         assert evaluate(g, None, 0) == ("TypeError" if grouped and not last.optional else "undefined")
-        assert bool(getattr(last, "restart", False)) == bool(grouped)
+        assert bool(last.restart) == bool(grouped)
 
 
 @pytest.mark.parametrize("expr,guards", [

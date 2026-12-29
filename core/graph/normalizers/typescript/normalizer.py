@@ -33,7 +33,7 @@ from core.graph.node_edge_schema import (
     FrgType,
 )
 
-from core.graph.typescript import link_updates, runtime_parameters
+from core.graph.typescript import chain_boundary, chain_receiver, link_updates, runtime_parameters
 
 __all__ = ["Normalizer"]
 
@@ -260,7 +260,7 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int | None:
         pos = self._dispatch(node, add_node, add_edge, ctx_stack, file_path, depth)
         if pos is not None and node.type in ("identifier", "undefined", "member_expression", "subscript_expression",
-                                             "augmented_assignment_expression", "call_expression"):
+                                             "augmented_assignment_expression", "call_expression", "parenthesized_expression"):
             add_node.positions[node] = pos
         return pos
 
@@ -477,7 +477,7 @@ class Normalizer:
             return self._walk_as_expression(node, add_node, add_edge,
                                            ctx_stack, file_path, depth)
         if ntype == "non_null_expression":
-            return self._walk_non_null(node, add_node, add_edge,
+            return self._walk_children(node, add_node, add_edge,
                                       ctx_stack, file_path, depth)
         if ntype in ("await_expression", "yield_expression"):
             return self._walk_await(node, add_node, add_edge,
@@ -1627,7 +1627,7 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        callee = node.child_by_field_name("function")
+        callee = chain_receiver(node)
         if callee and callee.type == "identifier":
             callee_name = self._text(callee)
         elif callee and callee.type == "member_expression":
@@ -1641,6 +1641,7 @@ class Normalizer:
             "lineno": lineno,
             "language": self.language,
             "attrs": {
+                **chain_boundary(node),
                 "type": OperatorType.CALL.value,
                 "raw_type": "call_expression",
                 **({"optional": True} if any(c.type == "?." for c in node.children) else {}),
@@ -1757,6 +1758,7 @@ class Normalizer:
             "lineno": lineno,
             "language": self.language,
             "attrs": {
+                **chain_boundary(node),
                 "type": IdentifierType.FIELD.value,
                 "raw_type": "member_expression",
                 "optional": node.child_by_field_name("optional_chain") is not None,
@@ -1792,6 +1794,7 @@ class Normalizer:
             "lineno": lineno,
             "language": self.language,
             "attrs": {
+                **chain_boundary(node),
                 "type": OperatorType.BINARY_OP.value,
                 "raw_type": "subscript_expression",
                 "optional": node.child_by_field_name("optional_chain") is not None,
@@ -1855,38 +1858,6 @@ class Normalizer:
     # ===================================================================
     # TypeScript-specific: non-null expression (expr!)
     # ===================================================================
-
-    def _walk_non_null(self, node, add_node, add_edge,
-                      ctx_stack, file_path, depth) -> int:
-        lineno = self._lineno(node)
-        text = self._text(node)
-
-        pos = add_node({
-            "label": NodeLabel.OPERATOR.value,
-            "name": "!",
-            "lineno": lineno,
-            "language": self.language,
-            "attrs": {
-                "type": OperatorType.UNARY_OP.value,
-                "raw_type": "non_null_expression",
-                "full_text": text,
-            },
-        })
-        self._own_edge(add_edge, ctx_stack, pos, depth)
-
-        # Walk the inner expression
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            if child.type == "!":
-                continue
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                         ctx_stack, file_path, 0)
-            if child_pos is not None:
-                self._ast_edge(add_edge, pos, child_pos, AstRole.OPERAND.value)
-            break
-
-        return pos
 
     # ===================================================================
     # Await / Yield
