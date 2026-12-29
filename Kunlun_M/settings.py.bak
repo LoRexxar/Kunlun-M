@@ -79,8 +79,7 @@ WSGI_APPLICATION = 'Kunlun_M.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/3.0/ref/settings/#databases
 
-if os.path.isdir(os.path.join(BASE_DIR, 'db')) is not True:
-    os.mkdir(os.path.join(BASE_DIR, 'db'))
+os.makedirs(os.path.join(BASE_DIR, 'db'), exist_ok=True)
 
 DATABASES = {
     'default': {
@@ -148,30 +147,23 @@ IS_OPEN_REGISTER = True
 
 PROJECT_DIRECTORY = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 TMP_PATH = os.path.join(PROJECT_DIRECTORY, 'tmp')
-if os.path.isdir(TMP_PATH) is not True:
-    os.mkdir(TMP_PATH)
+os.makedirs(TMP_PATH, exist_ok=True)
 RUNNING_PATH = os.path.join(PROJECT_DIRECTORY, TMP_PATH, 'running')
-if os.path.isdir(RUNNING_PATH) is not True:
-    os.mkdir(RUNNING_PATH)
+os.makedirs(RUNNING_PATH, exist_ok=True)
 PACKAGE_PATH = os.path.join(PROJECT_DIRECTORY, TMP_PATH, 'package')
-if os.path.isdir(PACKAGE_PATH) is not True:
-    os.mkdir(PACKAGE_PATH)
+os.makedirs(PACKAGE_PATH, exist_ok=True)
 SOURCE_PATH = os.path.join(PROJECT_DIRECTORY, TMP_PATH, 'git')
 
-if os.path.isdir(SOURCE_PATH) is not True:
-    os.mkdir(SOURCE_PATH)
+os.makedirs(SOURCE_PATH, exist_ok=True)
 
 ISSUE_PATH = os.path.join(PROJECT_DIRECTORY, TMP_PATH, 'issue')
-if os.path.isdir(ISSUE_PATH) is not True:
-    os.mkdir(ISSUE_PATH)
+os.makedirs(ISSUE_PATH, exist_ok=True)
 
 EXPORT_PATH = os.path.join(PROJECT_DIRECTORY, TMP_PATH, 'export')
-if not os.path.exists(EXPORT_PATH):
-    os.mkdir(EXPORT_PATH)
+os.makedirs(EXPORT_PATH, exist_ok=True)
 
 RESULT_PATH = os.path.join(PROJECT_DIRECTORY, 'result')
-if os.path.isdir(RESULT_PATH) is not True:
-    os.mkdir(RESULT_PATH)
+os.makedirs(RESULT_PATH, exist_ok=True)
 DEFAULT_RESULT_PATH = RESULT_PATH
 
 KUNLUN_MAIN = os.path.join(PROJECT_DIRECTORY, 'kunlun.py')
