@@ -713,7 +713,8 @@ class PublicationTests(TestCase):
         from core import import_export as ie
         from tools.receipt_evidence import scope_state
         self.issue()
-        (self.root/'jquery.py').write_bytes(b'title=2')
+        (self.root/'node_modules').mkdir()
+        (self.root/'node_modules/shelf.py').write_bytes(b'title=2')
         self.files = [('.py', {'list': names})]
         self.restart()
         for lang in ('php', 'python'):
@@ -739,10 +740,10 @@ class PublicationTests(TestCase):
             self.assertEqual(ie.preview_import_project(again)['missing_graph_files'], [])
 
     def test_only_skipped(self):
-        self.check_skipped(['jquery.py'])
+        self.check_skipped(['node_modules/shelf.py'])
 
     def test_partly_skipped(self):
-        self.check_skipped(['jquery.py', 'book.py'])
+        self.check_skipped(['node_modules/shelf.py', 'book.py'])
 
     def test_imported_reviews(self):
         from core import import_export as ie
@@ -1934,8 +1935,9 @@ class PublicationTests(TestCase):
     def test_zero(self):
         from web import graph_publication as pub
         from tools.receipt_evidence import scope_state
-        self.files = [('.py', {'list':['jquery.py']})]
-        (self.root/'jquery.py').write_text('title=2')
+        self.files = [('.py', {'list':['node_modules/shelf.py']})]
+        (self.root/'node_modules').mkdir()
+        (self.root/'node_modules/shelf.py').write_text('title=2')
         self.task = ScanTask.objects.create(project_id=self.task.project_id, target_path=self.target,
                                            task_name='空', parameter_config='[]', is_finished=3)
         self.pk = self.task.pk

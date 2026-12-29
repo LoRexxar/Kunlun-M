@@ -41,7 +41,9 @@ class DeliveryTests(TestCase):
         root.mkdir()
         ext = '.py' if language == 'python' else '.js'
         primary = root/('book'+ext)
-        extra = root/(('jquery' if partial else 'shelf')+ext)
+        extra = (root/'node_modules' if partial else root)/('shelf'+ext)
+        if partial:
+            extra.parent.mkdir()
         content = 'title(5)\ntitle(6)\n\n\n\n'
         for path in (primary, extra):
             path.write_bytes(content.encode())
