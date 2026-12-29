@@ -16,9 +16,9 @@ import os
 import re
 import asyncio
 import traceback
-import portalocker
 
 from core.rule import Rule
+from utils.running import read_record, record_lock, write_locked
 from core.matcher import VulnerabilityMatcher as Core
 # ── Legacy engine imports (only used by oldscan/scan_single/SingleRule below) ──
 from core.rule_generator import NewCore
@@ -104,75 +104,35 @@ class Running:
         self.sid = sid
 
     def init_list(self, data=None):
-        """
-        Initialize asid_list file.
-        :param data: list or a string
-        :return:
-        """
-        file_path = os.path.join(RUNNING_PATH, '{sid}_list'.format(sid=self.sid))
-        if not os.path.exists(file_path):
-            if isinstance(data, list):
-                with open(file_path, 'w') as f:
-                    portalocker.lock(f, portalocker.LOCK_EX)
-                    f.write(json.dumps({
-                        'sids': {},
-                        'total_target_num': len(data),
-                    }))
-            else:
-                with open(file_path, 'w') as f:
-                    portalocker.lock(f, portalocker.LOCK_EX)
-                    f.write(json.dumps({
-                        'sids': {},
-                        'total_target_num': 1,
-                    }))
+        path = os.path.join(RUNNING_PATH, f"{self.sid}_list")
+        with record_lock(path):
+            if not os.path.exists(path):
+                count = len(data) if isinstance(data, list) else 1
+                write_locked(path, {"sids": {}, "total_target_num": count})
 
     def list(self, data=None):
-        file_path = os.path.join(RUNNING_PATH, '{sid}_list'.format(sid=self.sid))
+        path = os.path.join(RUNNING_PATH, f"{self.sid}_list")
         if data is None:
-            with open(file_path, 'r') as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                result = f.readline()
-                return json.loads(result)
-        else:
-            with open(file_path, 'r+') as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                result = f.read()
-                if result == '':
-                    result = {'sids': {}}
-                else:
-                    result = json.loads(result)
-                result['sids'][data[0]] = data[1]
-                f.seek(0)
-                f.truncate()
-                f.write(json.dumps(result))
+            return read_record(path)
+        # 同号登记的读取、修改和写回必须共用一次加锁。
+        with record_lock(path):
+            with open(path, encoding="utf-8") as stream:
+                result = json.load(stream)
+            result["sids"][data[0]] = data[1]
+            write_locked(path, result)
+
+    def _record(self, suffix, data):
+        path = os.path.join(RUNNING_PATH, f"{self.sid}_{suffix}")
+        if data is None:
+            return read_record(path)
+        with record_lock(path):
+            write_locked(path, data, sort_keys=suffix == "data")
 
     def status(self, data=None):
-        file_path = os.path.join(RUNNING_PATH, '{sid}_status'.format(sid=self.sid))
-        if data is None:
-            with open(file_path) as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                result = f.readline()
-            return json.loads(result)
-        else:
-            data = json.dumps(data)
-            with open(file_path, 'w') as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                f.writelines(data)
+        return self._record("status", data)
 
     def data(self, data=None):
-
-        file_path = os.path.abspath(RUNNING_PATH + '/{sid}_data'.format(sid=self.sid))
-
-        if data is None:
-            with open(file_path) as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                result = f.readline()
-            return json.loads(result)
-        else:
-            data = json.dumps(data, sort_keys=True)
-            with open(file_path, 'w+') as f:
-                portalocker.lock(f, portalocker.LOCK_EX)
-                f.writelines(data)
+        return self._record("data", data)
 
     def is_file(self, is_data=False):
         if is_data:

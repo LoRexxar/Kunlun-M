@@ -27,6 +27,7 @@ from prettytable import PrettyTable
 
 from Kunlun_M.settings import RUNNING_PATH, EXPORT_PATH, DEFAULT_RESULT_PATH, HTML_TEMPLATE_PATH
 from utils.log import logger
+from utils.running import read_record
 
 import html
 
@@ -824,16 +825,14 @@ def write_to_file(target, sid, output_format='', filename=None, template_path=No
 
     if output_format in ('csv', 'CSV'):
         try:
-            with open(scan_data_file, 'r', encoding='utf-8') as f:
-                _export_csv(json.load(f), target, filename)
+            _export_csv(read_record(scan_data_file), target, filename)
         except (OSError, ValueError, TypeError, csv.Error) as exc:
             logger.error('[EXPORT] CSV 导出失败：%s', exc)
             return False
         logger.info('[EXPORT] CSV 已导出至 %s', filename)
         return True
 
-    with open(scan_data_file, 'r') as f:
-        scan_data = json.load(f).get('result')
+    scan_data = read_record(scan_data_file).get('result')
     scan_data['target'] = target
 
     target_directory = scan_data.get("target_directory") or ""
