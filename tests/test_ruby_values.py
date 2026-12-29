@@ -302,3 +302,30 @@ def test_receiver_scope(tmp_path, first, receiver, name):
         items = g.es.select(_source=recv.index, label="ast", role="item")
         assert sorted((int(e["index"]), g.vs[e.target]["name"]) for e in items) == [
             (0, "4"), (1, "6"), (2, "8")]
+
+
+def targets(g, node, role):
+    return [e.target for e in g.es.select(_source=node, label="ast") if e["role"] == role]
+
+
+@pytest.mark.parametrize("op", ["&.", "."])
+def test_navigation(tmp_path, op):
+    g = build(tmp_path, f"def pick(a)\n a{op}size\nend")
+    call, = calls(g)
+    assert len(targets(g, call, "operand")) == 1
+    from core.graph.ruby import dispatch_enabled
+    assert dispatch_enabled(g, call, False)
+    assert dispatch_enabled(g, call, None) == (op == ".")
+
+
+def test_navigation_write(tmp_path):
+    g = build(tmp_path, "def pick(items)\n slot=4\n items&.fetch(slot=2)\n slot\nend")
+    call, = calls(g)
+    join, = g.vs.select(raw_type="safe_merge")
+    assert targets(g, join.index, "condition") == targets(g, call, "operand")
+    old, = targets(g, join.index, "ifnil")
+    new, = targets(g, join.index, "ifpresent")
+    assert old != new and sorted(incoming(g, join.index)) == sorted([old, new])
+    assert [g.vs[incoming(g, x)[0]]["name"] for x in (old, new)] == ["4", "2"]
+    read, = targets(g, g.vs.find(label="return").index, "value")
+    assert incoming(g, read) == [join.index]
