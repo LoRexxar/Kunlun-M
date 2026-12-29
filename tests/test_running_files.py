@@ -88,3 +88,53 @@ def test_record_contract(task, tmp_path, method):
         (tmp_path / ("15_" + method)).write_text(invalid, encoding="utf8")
         with pytest.raises(json.JSONDecodeError):
             access()
+
+
+def _registrar(path, method, pipe):
+    scanner.RUNNING_PATH = str(path)
+    exists = os.path.exists
+    lock = portalocker.lock
+    sent = False
+
+    def pause(stage):
+        nonlocal sent
+        if not sent:
+            sent = True
+            pipe.send((stage, os.getpid()))
+            assert pipe.recv() == "继续"
+
+    def checked(name):
+        found = exists(name)
+        if name == str(path / "15_list") and not found:
+            pause("已判缺失")
+        return found
+
+    def locking(file, flags):
+        pause("申请锁前")
+        lock(file, flags)
+
+    task = scanner.Running("15")
+    with patch.object(os.path, "exists", checked), patch.object(portalocker, "lock", locking):
+        task.init_list(["甲", "乙"])
+    task.list(("B", "第二份"))
+
+
+def test_initializers_preserve_registration(task, tmp_path):
+    with _paused(_registrar, tmp_path, "list") as event:
+        assert event[0] in ("已判缺失", "申请锁前")
+        task.init_list(["甲", "乙"])
+        task.list(("A", "第一份"))
+        assert task.list() == {"sids": {"A": "第一份"}, "total_target_num": 2}
+    task.init_list("单件")
+    print("重入后", task.list())
+    assert task.list() == {"sids": {"A": "第一份", "B": "第二份"}, "total_target_num": 2}
+
+
+def test_list_update_and_isolation(task):
+    task.init_list("单件")
+    task.list(("A", "首次登记较长的名称"))
+    task.list(("A", "短"))
+    other = scanner.Running("16")
+    other.init_list([])
+    assert other.list() == {"sids": {}, "total_target_num": 0}
+    assert task.list() == {"sids": {"A": "短"}, "total_target_num": 1}
