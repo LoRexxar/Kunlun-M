@@ -356,7 +356,7 @@ class Normalizer:
                                           file_path, depth)
 
         # ---- Binary / Unary expression --------------------------------
-        if ntype == "binary_expression":
+        if ntype in ("binary_expression", "range_expression"):
             return self._walk_binary(node, add_node, add_edge, ctx_stack,
                                      file_path, depth)
 
@@ -1687,6 +1687,11 @@ class Normalizer:
 
         op_node = None
         for child in node.children:
+            if node.type == "range_expression":
+                if child.type in ("..", "..="):
+                    op_node = child
+                    break
+                continue
             if child.type in ("==", "!=", ">=", "<=", ">", "<",
                               "&&", "||", "+", "-", "*", "/", "%",
                               "&", "|", "^", "<<", ">>"):
@@ -1718,7 +1723,7 @@ class Normalizer:
             "language": self.language,
             "attrs": {
                 "type": OperatorType.BINARY_OP.value,
-                "raw_type": "binary_expression",
+                "raw_type": node.type,
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)

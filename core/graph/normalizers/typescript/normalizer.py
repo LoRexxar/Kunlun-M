@@ -1769,6 +1769,7 @@ class Normalizer:
             "attrs": {
                 "type": IdentifierType.FIELD.value,
                 "raw_type": "member_expression",
+                "optional": node.child_by_field_name("optional_chain") is not None,
                 "full_text": text,
             },
         })

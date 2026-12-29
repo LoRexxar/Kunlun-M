@@ -1875,6 +1875,7 @@ class Normalizer:
             "attrs": {
                 "type": op_type.value,
                 "raw_type": "assignment_expression",
+                "operator": op_node.type if op_node is not None else "",
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
@@ -1999,6 +2000,7 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
         text = self._text(node)
+        target = node.child_by_field_name("type")
 
         pos = add_node({
             "label": NodeLabel.OPERATOR.value,
@@ -2009,14 +2011,16 @@ class Normalizer:
                 "type": OperatorType.TYPE_CAST.value,
                 "raw_type": "cast_expression",
                 "full_text": text,
+                "cast_type": self._text(target) if target is not None else "",
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+        value = node.child_by_field_name("value")
+        if value is not None:
+            operand = self._walk_node(value, add_node, add_edge, ctx_stack, file_path, 0)
+            if operand is not None:
+                self._ast_edge(add_edge, pos, operand, AstRole.VALUE.value)
 
         return pos
 

@@ -40,14 +40,14 @@ _GRAPH_BUILD_VERSIONS = {
     "php": 50,  # 数组键引号与可选的二进制前缀分离
     "java": 59,
     "javascript": 20,
-    "typescript": 24,
+    "typescript": 25,
     "python": 69,  # 按比较值与短路出口计算读点来源
     "go": 15,
     "c": 12,
     "cpp": 13,
     "ruby": 9,
-    "rust": 5,
-    "csharp": 6,
+    "rust": 6,
+    "csharp": 7,
     "kotlin": 8,
     "lua": 15,
 }
