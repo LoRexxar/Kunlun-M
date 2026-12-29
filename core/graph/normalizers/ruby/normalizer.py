@@ -1253,7 +1253,10 @@ class Normalizer:
         #                  constant  '.' identifier argument_list?
         #                  receiver   '.' identifier argument_list?
         method_node = node if node.type in ("identifier", "hash_key_symbol") else None
-        receiver = node.child_by_field_name("receiver") or self._find_child_by_type(node, "receiver")
+        # 仅提升可直接建点的接收者，避免将复合表达式末项当成整个对象。
+        receiver = node.child_by_field_name("receiver")
+        if receiver is None or receiver.type not in ("array", "identifier", "constant"):
+            receiver = self._find_child_by_type(node, "receiver")
         call_op = self._find_child_by_type(node, "call_operator")
 
         # Collect all identifier/constant children
