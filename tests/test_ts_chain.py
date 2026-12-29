@@ -37,9 +37,17 @@ def evaluate(g, obj, index):
         return (obj, index)[int(slot)]
 
     current = read(steps[0].receiver)
+    skipped = False
     for step in steps:
+        if getattr(step, "restart", False):
+            skipped = False
+        if skipped:
+            continue
         if current is None:
-            return "undefined" if step.optional else "TypeError"
+            if not step.optional:
+                return "TypeError"
+            skipped = True
+            continue
         if step.kind == "member_expression":
             current = current.get(g.vs[step.node]["name"])
         elif step.kind == "subscript_expression":
@@ -47,7 +55,7 @@ def evaluate(g, obj, index):
         else:
             assert step.kind == "call_expression"
             current = current(*(read(i) for i in step.args))
-    return current
+    return "undefined" if skipped else current
 
 
 @pytest.mark.parametrize("left,right,obj,guard", PAIRS)
@@ -76,3 +84,25 @@ def test_guarded_write(tmp_path, expr):
     assert g.vs[child("ifnullish")]["label"] == "parameter"
     assert g.vs[child("ifpresent")]["type"] == "writeback"
     assert g.vs[child("condition")]["raw_type"] in ("identifier", "member_expression")
+
+
+@pytest.mark.parametrize("inner,tail,example", [
+    ("row?.[0]", ".size", [{"size": 17}]),
+    ("row?.item", ".size", {"item": {"size": 17}}),
+    ("row?.add", "(idx)", {"add": lambda n: n+17}),
+    ("row?.[0]", "(idx)", [lambda n: n+17]),
+    ("row?.(idx)", ".size", lambda n: {"size": n+17}),
+    ("row?.[0]", "[0]", [[17]]),
+    ("row?.(idx)", "(idx)", lambda n: lambda m: n+m+17),
+    ("row?.item", "?.size", {"item": {"size": 17}}),
+])
+def test_group_boundary(tmp_path, inner, tail, example):
+    from core.graph.typescript import chain_steps
+    for grouped, expr in enumerate((inner+tail, f"({inner}){tail}")):
+        g = build(tmp_path / f"g{grouped}.ts", "typescript",
+                  "function quantity(row:any,idx:number){return " + expr + ";}")
+        first, last = chain_steps(g, result(g))
+        assert first.node == last.receiver and first.optional
+        assert evaluate(g, example, 0) == 17
+        assert evaluate(g, None, 0) == ("TypeError" if grouped and not last.optional else "undefined")
+        assert bool(getattr(last, "restart", False)) == bool(grouped)
