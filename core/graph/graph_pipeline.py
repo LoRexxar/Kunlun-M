@@ -105,7 +105,7 @@ def _try_get_normalizer(language: str):
 # 含 CVE-2026-111215 的 exec sink interfaces.inc:3379）、phpMyAdmin libraries 等
 # 都用它；不在扩展集内 = 文件发现层静默丢弃整个库。但 .inc 也被模板系统用作
 # HTML 片段（phplist ui/*/footer.inc），故配套内容甄别（见 _INC_PHP_OPEN_RE）。
-from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language, ts_grammar, script_skip, SOURCE_LIMIT
+from tools.languages import _CODE_EXT_MAP, _LANG_ALIASES, normalize_language, ts_grammar, script_skip, dependency_path, SOURCE_LIMIT
 
 # Fix 120: .inc 内容甄别——仅 PHP 开标签（<?php / <?= / <?，容忍 BOM 与前导空白）
 # 开头的 .inc 才按 PHP 收录；HTML 模板片段 .inc 跳过（skipped_special）。
@@ -699,7 +699,6 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                 record.update(status='failed', reason='normalization')
 
             # 跳过特殊文件（minified / vendor / bundled 等）
-            _skip_patterns = ['/node_modules/', '/bower_components/', '.min.js', '.min.css', 'jquery']
             if detected_lang in ('javascript', 'typescript'):
                 try:
                     reason = script_skip(abs_filepath, parse_context)
@@ -713,7 +712,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
                     else:
                         skipped_special += 1
                     continue
-            elif any(pat in abs_filepath for pat in _skip_patterns):
+            elif dependency_path(abs_filepath):
                 parse_context.record('graph', abs_filepath, 'skipped', 'special')
                 record.update(status='skipped', reason='special')
                 skipped_special += 1
@@ -724,7 +723,7 @@ def _build_ast_graph(pretreatment, files, language, target_directory, graph_dir,
             # hand-written sources -- c2pa-rs store.rs is 359KB of
             # legitimate Rust and its skip hid the CVE-2026-95634
             # SSRF sink (fetch_remote_manifest) entirely.  Minified
-            # bundles are still caught by the _skip_patterns above
+            # bundles are still caught by script_skip above
             # (.min.js / node_modules / jquery); 512KB keeps a guard
             # against generated garbage without dropping real code.
             try:
@@ -1480,6 +1479,11 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
     if reason:
         info["reason"] = reason
         return None, info
+    # 只拒用实际选件与现行目录边界冲突的旧分片。脚本另有文件名排除规则。
+    if languages.isdisjoint({"javascript", "typescript"}) and "scope_evidence" in graph_attrs:
+        for path, record in graph["scope_evidence"]["files"].items():
+            if (record.get("reason") == "special") != dependency_path(path):
+                return None, dict(info, reason="selection_changed")
     if not script_scope_matches(graph, languages, input_digest):
         return None, dict(info, reason='script_scope_changed')
     # 旧版非试点解析器会重新打开磁盘文件，输入摘要不能证明实际消费的字节。

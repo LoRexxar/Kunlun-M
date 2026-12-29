@@ -138,11 +138,17 @@ def ts_grammar(path):
 SOURCE_LIMIT = 512 * 1024
 
 
+def dependency_path(path):
+    """按完整目录段识别依赖，文件名与相邻目录不参与。"""
+    return any(part in ("node_modules", "bower_components")
+               for part in path.replace("\\", "/").lower().split("/")[:-1])
+
+
 def script_skip(path, context):
     """只用显式排除名、容量和文本密度判定，不按行数排除。"""
-    *directories, filename = path.replace('\\', '/').lower().split('/')
+    filename = path.replace('\\', '/').lower().rsplit('/', 1)[-1]
     if (filename.endswith(('.min.js', '.min.ts', '.min.tsx'))
-            or {'node_modules', 'bower_components'}.intersection(directories)
+            or dependency_path(path)
             or re.fullmatch(r'jquery(?:-[0-9]+(?:\.[0-9]+)*)?\.js', filename)):
         return 'special'
     source = context.admitted_snapshot(path, SOURCE_LIMIT)
