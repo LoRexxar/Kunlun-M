@@ -1,4 +1,4 @@
-﻿"""隔离图契约验收。前端及新增用例在 3.11 执行，另用 3.12 双向交换。"""
+"""隔离图契约验收。前端及新增用例在 3.11 执行，另用 3.12 双向交换。"""
 import argparse
 import hashlib
 import os
@@ -12,7 +12,7 @@ SUITE = ('graph_shapes_extra graph_assembly graph_build_cache_versions graph_boo
          'php_graph_cache scan_coverage graph_review_regressions python_declarations '
          'graph_collections python_comparisons engine_artifact_contract php_lexer '
          'graph_persistence semantic_readers frontend_review graph_delivery '
-         'manifest_contract fp_reconcile csv_export').split()
+         'manifest_contract fp_reconcile csv_export cross_language_values').split()
 
 
 def pytest_sessionfinish(session, exitstatus):
