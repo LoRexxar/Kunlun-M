@@ -369,7 +369,7 @@ class ParseContext:
         for directory, names in pending.items():
             if len(names) > 1:
                 try:
-                    parent = os.path.realpath(directory)
+                    parent = self.physical_root if directory == self._root else os.path.realpath(directory)
                     self._check(directory, parent)
                     # 大目录内的稀疏输入限制枚举成本，余下路径逐个核实。
                     budget = 4 * len(names)
