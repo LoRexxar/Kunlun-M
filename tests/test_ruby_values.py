@@ -353,3 +353,16 @@ def test_block_result(tmp_path, body):
     lhs, rhs = targets(g, value, "operand")
     assert incoming(g, lhs) == [param]
     assert incoming(g, rhs) == [param if "|a|" in body else b if "+b" in body else a]
+
+
+@pytest.mark.parametrize("lo,hi", [(1, 3), (4, 4)])
+@pytest.mark.parametrize("op", ["..", "..."])
+def test_range_receiver(tmp_path, lo, hi, op):
+    g = build(tmp_path, f"def pick\n ({lo}{op}{hi}).to_a\nend")
+    call, = calls(g)
+    span, = targets(g, call, "operand")
+    assert g.vs[span]["raw_type"] == "range" and g.vs[span]["operator"] == op
+    left, = targets(g, span, "left")
+    right, = targets(g, span, "right")
+    assert [g.vs[x]["name"] for x in [left, right]] == [str(lo), str(hi)]
+    assert sorted(incoming(g, span)) == sorted([left, right])
