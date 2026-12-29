@@ -1480,8 +1480,12 @@ def load_cached_graph(target: str, language=None, input_digest=None) -> tuple["i
         info["reason"] = reason
         return None, info
     # 只拒用实际选件与现行目录边界冲突的旧分片。脚本另有文件名排除规则。
-    if languages.isdisjoint({"javascript", "typescript"}) and "scope_evidence" in graph_attrs:
+    non_scripts = languages - {"javascript", "typescript"}
+    if non_scripts and "scope_evidence" in graph_attrs:
+        extensions = {ext for lang in non_scripts for ext in _CODE_EXT_MAP.get(lang, ())}
         for path, record in graph["scope_evidence"]["files"].items():
+            if os.path.splitext(path)[1].lower() not in extensions:
+                continue
             if (record.get("reason") == "special") != dependency_path(path):
                 return None, dict(info, reason="selection_changed")
     if not script_scope_matches(graph, languages, input_digest):
