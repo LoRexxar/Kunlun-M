@@ -149,6 +149,22 @@ CASES = {
         'def pick(a)\n a&.size\nend',
         'def pick(a)\n a.size\nend',
         (None,), None, 'NoMethodError'),
+    ('typescript', 'B-可选'): (
+        'function pick(a: any) {return a?.b;}\n\n\n\n\n',
+        'function pick(a: any) {return a.b;}\n\n\n\n\n',
+        (None,), 'undefined', 'TypeError'),
+    ('csharp', 'B-持久赋值'): (
+        'class Book { public static int pick(int a,int b){\na += b; return a;\n}\n}',
+        'class Book { public static int pick(int a,int b){\na -= b; return a;\n}\n}',
+        (13, 5), 18, 8),
+    ('csharp', 'B-显式转换'): (
+        'class Book { public static int pick(int a,int b){\nreturn (short)a;\n}\n}',
+        'class Book { public static int pick(int a,int b){\nreturn (int)a;\n}\n}',
+        (65537, 0), 1, 65537),
+    ('rust', 'B-范围'): (
+        'fn pick()->i32 { (1..3).sum() }',
+        'fn pick()->i32 { (1..=3).sum() }',
+        (), 3, 6),
 }
 
 
@@ -314,7 +330,7 @@ def observe(g, language, group, *args):
         from core.graph.c import cast_parts
         target, operand, _ = cast_parts(g, root)
         assert operand == src(root)
-        bits = {"short": 16, "int": 32}[target]  # 本组 wasm32 实跑目标
+        bits = {"short": 16, "int": 32}[target]  # 本组 wasm32 和 C# 的整数宽度
         half = 1 << (bits - 1)
         return (value(operand) + half) % (2 * half) - half
     if group == "B-宏常量":
@@ -370,6 +386,28 @@ def observe(g, language, group, *args):
             return {"safe": None, "member": "NoMethodError"}[g.vs[root]["ruby_dispatch"]]
         return len(receiver)
 
+    if group == "B-可选" and language == "typescript":
+        obj = value(child(root, "operand"))
+        if obj is None:
+            return {"True": "undefined", "False": "TypeError"}[str(g.vs[root]["optional"])]
+        return obj[name(root)]
+    if group == "B-持久赋值":
+        assign = node(type="aug_assign")
+        left = child(assign, "lhs")
+        right = child(assign, "rhs")
+        assert src(root) == left
+        param = one(e.source for e in g.es.select(_target=left, label="dfg", type="same"))
+        assert sorted(e.source for e in g.es.select(_target=left, label="dfg")) == sorted([param, right])
+        a, b = value(param), value(right)
+        return {"+=": a + b, "-=": a - b}[g.vs[assign]["operator"]]
+    if group == "B-范围" and language == "rust":
+        method = child(root, "callee")
+        assert name(method) == "sum"
+        interval = child(method, "operand")
+        assert g.vs[interval]["raw_type"] == "range_expression"
+        start, end = child(interval, "lhs"), child(interval, "rhs")
+        assert sorted(e.source for e in g.es.select(_target=interval, label="dfg")) == sorted([start, end])
+        return sum(range(value(start), value(end) + {"..": 0, "..=": 1}[name(interval)]))
     if group == "B-可选":
         from core.graph.javascript import chain_steps
         step = one(chain_steps(g, root))
