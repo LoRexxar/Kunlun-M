@@ -91,8 +91,7 @@ if os.path.isdir(ISSUE_PATH) is not True:
     os.makedirs(ISSUE_PATH, exist_ok=True)
 
 EXPORT_PATH = os.path.join(TMP_PATH, 'export')
-if not os.path.exists(EXPORT_PATH):
-    os.makedirs(EXPORT_PATH, exist_ok=True)
+os.makedirs(EXPORT_PATH, exist_ok=True)
 
 RESULT_PATH = os.path.join(TMP_PATH, 'result')
 if os.path.isdir(RESULT_PATH) is not True:
