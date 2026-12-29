@@ -854,3 +854,27 @@ owner.show()
         if status != 'bound':
             assert not result.pairs and not bind_call(g, call.index, ids)[1]
             assert not [e for e in g.es if e['label'] == 'dfg' and e.target in ids]
+
+@pytest.mark.parametrize("directory", ["books", "shelf.min.js", "shelf.min.css", "jquery-guides",
+                                       "node_modules-neighbor", "node_modules", "bower_components"])
+@pytest.mark.parametrize("lang,filename,body", [
+    ("python", "jquery_notes.py", "price=1"),
+    ("go", "book.go", "package books\nfunc count() int {return 3}\n"),
+    ("javascript", "book.js", "function pick(){return 1;}"),
+    ("typescript", "book.ts", "function pick():number{return 1;}"),
+])
+def test_directory_scope(tmp_path, directory, lang, filename, body):
+    folder = tmp_path / directory
+    folder.mkdir()
+    f = folder / filename
+    f.write_bytes(body.encode())
+    files = [(f.suffix, dict(list=[str(f)], count=1))]
+    graph = build(tmp_path, files, lang, 941)
+    scope = graph["scope_evidence"]
+    excluded = directory in ("node_modules", "bower_components")
+    assert (scope["success"], scope["skipped"]) == (int(not excluded), int(excluded))
+    record, = scope["files"].values()
+    assert record["reason"] == ("special" if excluded else None)
+    digest = p.scan_input_digest(str(tmp_path), files, include_empty=True)
+    hit, info = p.load_cached_graph(str(tmp_path), lang, digest)
+    assert info["scan_id"] == 941 and hit["scope_evidence"] == scope
