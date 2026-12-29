@@ -339,3 +339,17 @@ def test_explicit_receiver(tmp_path, expr):
         assert len(targets(g, call, "operand")) == 1
         assert not g.es.select(_source=call, label="use")
     assert not incoming(g, g.vs.find(label="parameter").index)
+
+
+@pytest.mark.parametrize("body", ["{|i| i+a}", "{|i| i+b}", "do |i| i+b end", "{|a| a+a}"])
+def test_block_result(tmp_path, body):
+    g = build(tmp_path, f"def pick(a,b)\n [1].map {body}\nend")
+    call, = calls(g)
+    block, = targets(g, call, "block")
+    value, = targets(g, block, "value")
+    assert incoming(g, block) == [value] and block in incoming(g, call)
+    a, b, param = [p.index for p in g.vs.select(label="parameter")]
+    assert incoming(g, param) == targets(g, call, "operand")
+    lhs, rhs = targets(g, value, "operand")
+    assert incoming(g, lhs) == [param]
+    assert incoming(g, rhs) == [param if "|a|" in body else b if "+b" in body else a]
