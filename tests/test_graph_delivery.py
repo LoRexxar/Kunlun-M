@@ -47,10 +47,14 @@ def test_zero(tmp_path):
     assert p.graph_build_issue(g) == 'structure_invalid'
 
 
-@pytest.mark.parametrize('names,counts', [([], (0, 0, 0)), (['compact.js'], (1, 0, 1)),
-                                         (['full.js'], (1, 1, 0)), (['full.js','compact.js'], (2, 1, 1))])
+@pytest.mark.parametrize('names,counts', [
+    ([], (0, 0, 0)), (['compact.js'], (1, 1, 0)),
+    (['full.js'], (1, 1, 0)), (['full.js', 'compact.js'], (2, 2, 0)),
+    (['compact.min.js'], (1, 0, 1)), (['full.js', 'compact.min.js'], (2, 1, 1)),
+])
 def test_scope(tmp_path, names, counts):
-    (tmp_path / 'compact.js').write_text('function price(){return 3;}')
+    for filename in ('compact.js', 'compact.min.js'):
+        (tmp_path / filename).write_text('function price(){return 3;}')
     (tmp_path / 'full.js').write_text('function price(){\nreturn 3;\n}\n\n\n')
     files = [('.js', {'list': names + names})]
     graph = build(tmp_path, files, 'javascript', 909)
@@ -245,9 +249,10 @@ def test_api_refresh(tmp_path):
 
 
 def test_partial_accounting(tmp_path):
+    import hashlib
     from core.scan_receipts import aggregate_receipts
     from tools.fp_compare import compare
-    names = ['kept.js', 'compact.js']
+    names = ['kept.js', 'compact.min.js']
     (tmp_path/names[0]).write_text('function title(){\nreturn 3;\n}\n\n\n')
     (tmp_path/names[1]).write_text('function title(){return 3;}')
     scope = build(tmp_path, [('.js', {'list':names})], 'javascript')['scope_evidence']
@@ -257,7 +262,7 @@ def test_partial_accounting(tmp_path):
         filename = str(tmp_path/name)
         facts.append(dict(id=i, language='javascript', scan_project_id=2, cvi_id='42',
                           vulfile_path=filename+':1', source_code='title',
-                          version=files[filename]['digest'], processed=True))
+                          version=hashlib.sha256((tmp_path/name).read_bytes()).hexdigest(), processed=True))
     def reconcile(seen, evidence):
         data = dict(vulnerabilities=seen, scope_files=files, coverage=evidence)
         payload = aggregate_receipts([('javascript', dict(code=1001, result=data), None)], 2, 1, str(tmp_path))
@@ -266,11 +271,23 @@ def test_partial_accounting(tmp_path):
                     export=dict(file_sha256='a'*64, raw_rows=n, unique=n, task_id=7,
                                 in_db=n, only_export=0, only_db=0))
         return [r['结果'] for r in compare(facts, [task])['逐项']]
+    assert (scope['selected'], scope['skipped']) == (1, 1)
+    assert files[str(tmp_path/names[1])]['reason'] == 'special'
     partial = dict(complete=False, execution_complete=True, scope=dict(scope, state='partial'))
     assert reconcile([], partial) == ['覆盖内未见', '缺覆盖证据']
     assert reconcile(facts[:1], partial) == ['仍见', '缺覆盖证据']
     assert reconcile([], {}) == ['缺覆盖证据'] * 2
     assert reconcile([], dict(complete=False)) == ['缺覆盖证据'] * 2
+    # 两份都已选中时，矛盾的部分覆盖声明不能证明未见。
+    names[1] = 'compact.js'
+    (tmp_path/names[1]).write_text('function title(){return 3;}')
+    full = build(tmp_path, [('.js', {'list': names})], 'javascript')['scope_evidence']
+    assert (full['selected'], full['skipped']) == (2, 0)
+    files = full['files']
+    facts[1]['vulfile_path'] = str(tmp_path/names[1]) + ':1'
+    conflict = dict(partial, scope=dict(full, state='partial'))
+    assert reconcile([], conflict) == ['缺覆盖证据'] * 2
+
 
 
 def test_shard_dependencies(tmp_path):
@@ -491,10 +508,20 @@ def test_partial_plan(declared,plan,valid):
     assert compare([row],[task])['逐项'][0]['结果']=='仍见'
 
 
-def test_mixed_receipts(tmp_path):
+def test_mixed_receipts(tmp_path, monkeypatch):
+    for folder, filename, expected in [('books', 'compact.js', 'complete'),
+                                       ('shelf', 'compact.min.js', 'partial'),
+                                       ('jquery-guides', 'compact.min.js', 'partial')]:
+        root = tmp_path / folder
+        root.mkdir()
+        monkeypatch.setattr(workspace, 'WORKSPACE_ROOT', str(tmp_path / ('store-' + folder)))
+        _check_mixed_receipts(root, filename, expected)
+
+
+def _check_mixed_receipts(tmp_path, filename, expected):
     from core.scan_receipts import aggregate_receipts
     files = []
-    for path,text in [('compact.js','price(1)'),('price.js','function p(){\nreturn 3;\n}\n\n\n'),('book.py','price=1')]:
+    for path,text in [(filename,'price(1)'),('price.js','function p(){\nreturn 3;\n}\n\n\n'),('book.py','price=1')]:
         (tmp_path/path).write_text(text)
         files.append((os.path.splitext(path)[1],dict(list=[path])))
     digest=p.scan_input_digest(str(tmp_path), files)
@@ -508,11 +535,14 @@ def test_mixed_receipts(tmp_path):
                 graph=build(tmp_path,files,lang,986)
             scope=graph['scope_evidence'].copy()
             records=scope.pop('files')
+            skipped = int(lang == 'javascript' and expected == 'partial')
+            count = 2 if lang == 'javascript' else 1
+            assert (scope['candidate'], scope['selected'], scope['skipped']) == (count, count-skipped, skipped)
             scope.update(state='partial' if scope['skipped'] else 'full')
             cov=dict(complete=not scope['skipped'], execution_complete=True,scope=scope)
             shards.append((lang,dict(code=1001,result=dict(vulnerabilities=[],coverage=cov,scope_files=records)),None))
         result=aggregate_receipts(shards,3,3,str(tmp_path))
-        assert result['code']==1001 and result['result']['coverage']['coverage_state']=='partial'
+        assert result['code']==1001 and result['result']['coverage']['coverage_state']==expected
         if not i:
             first=result
         assert first==result
