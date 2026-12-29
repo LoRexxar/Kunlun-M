@@ -106,6 +106,40 @@ def update_parts(graph, action):
     return Update(child("operand"), child("write"), child("result"), int(node["delta"]))
 
 
+class ChainStep(NamedTuple):
+    node: int
+    kind: str
+    receiver: int
+    optional: bool
+    key: int | None
+    args: tuple
+
+
+def chain_steps(graph, node):
+    """沿接收者逆向还原步骤。遇到可选步骤的空值时，跳过该步的键、实参和剩余链。"""
+    steps = []
+    while True:
+        attrs = graph.vs[node].attributes()
+        kind = attrs.get("raw_type")
+        if kind not in ("member_expression", "subscript_expression", "call_expression"):
+            break
+        edges = graph.es.select(_source=node, label="ast")
+        call = kind == "call_expression"
+        receivers = edges.select(role="callee" if call else "operand")
+        if len(receivers) != 1:
+            break
+        receiver = receivers[0].target
+        key = None
+        if kind == "subscript_expression":
+            index, = edges.select(role="index")
+            key = index.target
+        args = sorted(edges.select(role="arg"), key=lambda e: int(e["arg_index"]))
+        steps.append(ChainStep(node, kind, receiver, attrs.get("optional") in (True, "True"),
+                               key, tuple(e.target for e in args)))
+        node = receiver
+    return list(reversed(steps))
+
+
 def link_updates(root, bindings, private_slots, positions, writes, nodes, edges):
     """按原生语法顺序跟踪直线片段。分支中断证明，调用只保留私有槽的写点。"""
     # 调用可使数值或字段证明失效，但后续同名回溯仍须辨别本文件的声明槽。
@@ -117,6 +151,37 @@ def link_updates(root, bindings, private_slots, positions, writes, nodes, edges)
 
     def identity(node):
         return bindings.get(node, node.text)
+
+    def guarded(step, expr, state, numbers):
+        # 先求接收者。仅合并索引或实参中实际改写的局部槽。
+        guards = []
+        while step.type in ("call_expression", "member_expression", "subscript_expression"):
+            receiver = step.child_by_field_name("function" if step.type == "call_expression" else "object")
+            if receiver is None:
+                break
+            if step.child_by_field_name("optional_chain") or any(c.type == "?." for c in step.children):
+                guards.append(receiver)
+            step = receiver
+        if not guards:
+            return walk(expr, state, numbers)
+        before = state.copy()
+        walk(expr, state, numbers)
+        for slot, old in before.items():
+            if len(slot) != 1 or slot not in state or state[slot] == old:
+                continue
+            numbers.pop(slot[0], None)
+            for guard in guards:
+                if guard not in positions:
+                    state.pop(slot, None)
+                    break
+                merged = len(nodes)
+                nodes.append({"label": "operator", "language": "typescript", "name": "?.",
+                              "lineno": nodes[old]["lineno"], "attrs": {"type": "optional_merge"}})
+                for role, target in (("condition", positions[guard]), ("ifnullish", old),
+                                     ("ifpresent", state[slot])):
+                    edges.append({"source": merged, "target": target, "label": "ast",
+                                  "attrs": {"role": role}})
+                state[slot] = merged
 
     def walk(node, state, numbers):
         kind = node.type
@@ -192,7 +257,10 @@ def link_updates(root, bindings, private_slots, positions, writes, nodes, edges)
         if kind in ("identifier", "undefined", "member_expression", "subscript_expression"):
             return read(node, state, numbers)[1]
         for child in node.named_children:
-            walk(child, state, numbers)
+            if kind == "call_expression" and child == field("arguments"):
+                guarded(node, child, state, numbers)
+            else:
+                walk(child, state, numbers)
         if kind in ("call_expression", "new_expression"):
             # 实参已求值。成员可经别名改写，捕获槽也可能被调用修改。
             for slot in list(state):
@@ -215,7 +283,7 @@ def link_updates(root, bindings, private_slots, positions, writes, nodes, edges)
                 key = index.text[1:-1]
             else:
                 # 只转换已证的安全整数，字符串属性保留原字节（包括前导零）。
-                number = walk(index, state, numbers)
+                number = guarded(node, index, state, numbers)
                 key = str(number).encode("ascii") if number is not None and abs(number) < 2 ** 53 else None
             slot = (identity(obj), key) if obj.type == "identifier" and key is not None else None
         else:

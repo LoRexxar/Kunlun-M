@@ -260,7 +260,7 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int | None:
         pos = self._dispatch(node, add_node, add_edge, ctx_stack, file_path, depth)
         if pos is not None and node.type in ("identifier", "undefined", "member_expression", "subscript_expression",
-                                             "augmented_assignment_expression"):
+                                             "augmented_assignment_expression", "call_expression"):
             add_node.positions[node] = pos
         return pos
 
@@ -1627,22 +1627,11 @@ class Normalizer:
                    ctx_stack, file_path, depth) -> int:
         lineno = self._lineno(node)
 
-        callee = None
-        member_expr = None  # for a.b() style calls
-        for child in node.children:
-            if child.type == "identifier":
-                callee = child
-                break
-            elif child.type == "member_expression":
-                member_expr = child
-                break
-
-        if callee is not None:
+        callee = node.child_by_field_name("function")
+        if callee and callee.type == "identifier":
             callee_name = self._text(callee)
-        elif member_expr is not None:
-            # Extract full name from member_expression (e.g. "console.log")
-            callee_name = self._extract_member_name(member_expr)
-            callee = member_expr  # walk the whole member_expression as callee
+        elif callee and callee.type == "member_expression":
+            callee_name = self._extract_member_name(callee)
         else:
             callee_name = "<call>"
 
@@ -1654,6 +1643,7 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.CALL.value,
                 "raw_type": "call_expression",
+                **({"optional": True} if any(c.type == "?." for c in node.children) else {}),
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
@@ -1804,17 +1794,17 @@ class Normalizer:
             "attrs": {
                 "type": OperatorType.BINARY_OP.value,
                 "raw_type": "subscript_expression",
+                "optional": node.child_by_field_name("optional_chain") is not None,
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
-        for child in node.children:
-            if child.type in _SKIP_TYPES:
-                continue
-            child_pos = self._walk_node(child, add_node, add_edge,
-                                         ctx_stack, file_path, 0)
-            if child_pos is not None:
-                self._ast_edge(add_edge, pos, child_pos, AstRole.OPERAND.value)
+        for field, role in (("object", AstRole.OPERAND.value), ("index", "index")):
+            child = node.child_by_field_name(field)
+            if child is not None:
+                target = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, 0)
+                if target is not None:
+                    self._ast_edge(add_edge, pos, target, role)
 
         return pos
 
