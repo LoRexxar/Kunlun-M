@@ -908,3 +908,32 @@ def test_directory_scope(tmp_path, directory, lang, filename, body):
     digest = p.scan_input_digest(str(tmp_path), files, include_empty=True)
     hit, info = p.load_cached_graph(str(tmp_path), lang, digest)
     assert info["scan_id"] == 941 and hit["scope_evidence"] == scope
+
+
+@pytest.mark.parametrize('folder,old_skip,compatible', [
+    ('jquery-guides', True, False), ('node_modules', False, False),
+    ('shelf', False, True), ('bower_components', True, True),
+])
+def test_mixed_selection(tmp_path, monkeypatch, folder, old_skip, compatible):
+    # 仅替换建图时的旧非脚本选件，真实保存后用当前判据热读。
+    sub = tmp_path / folder
+    sub.mkdir()
+    (sub / 'price.py').write_text('value=3')
+    (tmp_path / 'page.min.js').write_text('function amount(){return 9;}')
+    (tmp_path / 'item.js').write_text('function price(){return 1;}')
+    files = [('.py', {'list': [str(sub / 'price.py')]}),
+             ('.js', {'list': ['item.js', 'page.min.js']})]
+    langs = ['javascript', 'python']
+    root = str(tmp_path)
+    digest = p.scan_input_digest(root, files, include_empty=True)
+    with monkeypatch.context() as old:
+        old.setattr(p, 'dependency_path', lambda path: old_skip)
+        graph = p.build_ast_graph(files=files, language=langs, target_directory=root,
+                                  scan_id=733, input_digest=digest)
+    assert graph['scope_evidence']['selected'] == 2 - old_skip
+    for _ in range(2):
+        hit, info = p.load_cached_graph(root, langs, digest)
+        if compatible:
+            assert hit['scope_evidence'] == graph['scope_evidence']
+        else:
+            assert hit is None and info['reason'] == 'selection_changed'
