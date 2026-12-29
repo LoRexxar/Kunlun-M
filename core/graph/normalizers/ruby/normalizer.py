@@ -517,9 +517,13 @@ class Normalizer:
                 child.type == "begin" and child.is_named
                 and not any(c.type in ("rescue", "else", "ensure") for c in child.named_children)
             ):
-                yield from self._method_statements(child)
+                if any(not c.is_extra for c in child.named_children):
+                    yield from self._method_statements(child)
+                else:
+                    # 空组仍交付自身位置的 nil，不能继承前一语句。
+                    yield child, True
             else:
-                yield child
+                yield child, False
 
     def _walk_method(self, node, add_node, add_edge,
                      ctx_stack, file_path, depth) -> int:
@@ -613,10 +617,13 @@ class Normalizer:
             # 找到最后一个有意义的子节点（跳过 end/rescue/ensure 等）
             last_expr = None
             last_expr_pos = None
-            for idx, child in enumerate(self._method_statements(body)):
+            for idx, (child, empty_group) in enumerate(self._method_statements(body)):
                 if self._is_skip(child) or child.type == "else":
                     continue
-                ret = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+                if empty_group:
+                    ret = self._emit_const(add_node, "nil", self._lineno(child), ConstType.NULL)
+                else:
+                    ret = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
                 if child.type == "return":
                     last_expr = None
                     break
