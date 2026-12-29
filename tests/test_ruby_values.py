@@ -279,3 +279,26 @@ def test_direct_result(tmp_path, name, assigned):
         assert sorted(incoming(g, lhs.target)) == sorted([call, result.index])
     else:
         assert incoming(g, call) == [result.index]
+
+
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("receiver,name", [("[4, 6, 8]", "count"), ("obj", "price")])
+def test_receiver_scope(tmp_path, first, receiver, name):
+    method = f"def {name}(n=12)\n n+5\nend\n"
+    caller = f"def run(obj)\n {name}=7\n {receiver}.{name}()\nend\n"
+    g = build(tmp_path, method+caller if first else caller+method)
+    call, = calls(g)
+    target, = g.vs.select(label="function", name=name)
+    assert not g.es.select(_source=call, _target=target.index)
+    assert not g.es.select(_source=target.index, _target=call)
+    from core.graph.ruby import call_bindings
+    assert not call_bindings(g, call)
+    operand, = g.es.select(_source=call, label="ast", role="operand")
+    recv = g.vs[operand.target]
+    if receiver == "obj":
+        param, = g.vs.select(label="parameter", name="obj")
+        assert incoming(g, recv.index) == [param.index]
+    else:
+        items = g.es.select(_source=recv.index, label="ast", role="item")
+        assert sorted((int(e["index"]), g.vs[e.target]["name"]) for e in items) == [
+            (0, "4"), (1, "6"), (2, "8")]
