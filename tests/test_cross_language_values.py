@@ -365,7 +365,7 @@ def observe(g, language, group, *args):
             assert projection(g, decl) == ((int(edge["index"]),), edge.target)
         assert projection(g, src(root))[0] == (0,)
         return value(root)
-    if group == "B-范围":
+    if group == "B-范围" and language == "ruby":
         receiver = child(root, "operand")
         assert g.vs[root]["ruby_member"] == "to_a"
         end = value(child(receiver, "right")) + {"..": 1, "...": 0}[name(receiver)]
