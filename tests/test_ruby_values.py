@@ -244,3 +244,20 @@ def test_method_keyword(tmp_path, setup):
         assert default.mode == "default" and g.vs[default.value]["name"] == "27"
         read, = g.vs.select(label="identifier", name="level")
         assert incoming(g, inner.index) == [read.index]
+
+
+@pytest.mark.parametrize("body,expected", [
+    ("begin\n end", "nil"), ("p=4\n ()", "nil"),
+    ("p=4\n begin\n # note\n end", "nil"), ("p=4\n (())", "nil"),
+    ("p=4\n begin\n end\n p", "p"), ("return 8\n ()", "8"),
+])
+def test_empty_group(tmp_path, body, expected):
+    g = build(tmp_path, f"def total()\n {body}\nend\ndef run()\n total()\nend")
+    call, = calls(g)
+    value, = incoming(g, call)
+    assert g.vs[value]["name"] == expected
+    if expected == "nil":
+        assert g.vs[value]["label"] == "const"
+        assert g.vs[value]["lineno"] == (2 if body.startswith("begin") else 3)
+    if expected == "8":
+        assert not g.vs.select(name="nil")
