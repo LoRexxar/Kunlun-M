@@ -261,3 +261,21 @@ def test_empty_group(tmp_path, body, expected):
         assert g.vs[value]["lineno"] == (2 if body.startswith("begin") else 3)
     if expected == "8":
         assert not g.vs.select(name="nil")
+
+
+@pytest.mark.parametrize("name", ["count", "size", "length", "price"])
+@pytest.mark.parametrize("assigned", [True, False])
+def test_direct_result(tmp_path, name, assigned):
+    expr = f"out={name}(6)\n out" if assigned else name
+    g = build(tmp_path, f"def {name}(base=12)\n base+3\nend\ndef run()\n {expr}\nend")
+    from core.graph.ruby import call_bindings
+    call, = calls(g)
+    slot, = call_bindings(g, call)
+    assert slot.mode == ("argument" if assigned else "default")
+    assert incoming(g, slot.parameter) == [slot.value]
+    result, = g.vs.select(raw_type="binary")
+    if assigned:
+        lhs, = g.es.select(label="ast", role="lhs")
+        assert sorted(incoming(g, lhs.target)) == sorted([call, result.index])
+    else:
+        assert incoming(g, call) == [result.index]
