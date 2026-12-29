@@ -815,6 +815,12 @@ class UseEdgeBuilder(BaseEdgeBuilder):
                     language=language
                 )
 
+            # 显式接收者不能仅凭短名借用顶层 Ruby 定义。
+            if (language == "ruby" and op_type == OperatorType.METHOD_CALL.value
+                    and target_vid is not None and _vattr(graph.vs[target_vid], "raw_type", "") == "method"
+                    and self._vfullname[target_vid] == self._vname[target_vid]):
+                continue
+
             if language == "java" and target_vid is not None and op_type != OperatorType.NEW.value:
                 owner, _, method = self._vfullname[target_vid].rpartition(".")
                 if owner and method == callee_name:

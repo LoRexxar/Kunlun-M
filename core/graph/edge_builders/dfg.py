@@ -195,6 +195,7 @@ class DataFlowBuilder(BaseEdgeBuilder):
             return 0
 
         # 预缓存属性数组 — O(V+E) 构建，O(1) 查询 ──
+        self._ruby_methods = None
         self._language = language  # saved for _is_safe_callee lookups
         # 预缓存边属性数组
         ec = self.graph.ecount()
@@ -2033,6 +2034,25 @@ class DataFlowBuilder(BaseEdgeBuilder):
         self._deep_returns_memo[resolved_vid] = result
         return result
 
+    def _ruby_local_call(self, vid):
+        """只有直接调用已解析到同文件唯一顶层定义时才使用其函数体。"""
+        if self._language != "ruby" or self._vtype[vid] != OperatorType.CALL.value:
+            return False
+        targets = self._get_cg_targets(vid)
+        if len(targets) != 1:
+            return False
+        target = targets[0]
+        if self._ruby_methods is None:
+            from collections import Counter
+            self._ruby_methods = Counter(
+                (self._vfile_path[i], self._vfullname[i])
+                for i, kind in enumerate(self._vraw_type) if kind == "method"
+            )
+        key = self._vfile_path[vid], self._vname[vid]
+        return (self._vraw_type[target] == "method" and self._ruby_methods[key] == 1
+                and key == (self._vfile_path[target], self._vfullname[target])
+                and self._has_function_body(target))
+
     def _analyze_return_values(self) -> None:
         """#3: 返回值传播 — 将 return 值连接到调用者的赋值目标。
 
@@ -2076,10 +2096,13 @@ class DataFlowBuilder(BaseEdgeBuilder):
             # builtin_knowledge was designed to suppress (e.g. apply_filters
             # where arg0 flows into return via internal variable usage).
             callee_name = self._get_callee_name(caller_vid)
+            local_builtin_name = False
             if callee_name:
                 bk = self._load_builtin_knowledge(self._language)
                 if bk and callee_name in bk:
-                    continue
+                    if not self._ruby_local_call(caller_vid):
+                        continue
+                    local_builtin_name = True
 
             # 通过 use 边找到函数节点，并解析到真正的定义
             # Fix 97 (CVE-2026-29080): 多目标虚分发——逐个 use 目标回传
@@ -2098,6 +2121,10 @@ class DataFlowBuilder(BaseEdgeBuilder):
                     continue
 
                 assign_lhs = self._find_assign_lhs_for_callee(caller_vid)
+                # 第一阶段尚无 use。确认实际定义后补回被同名内置规则跳过的赋值边。
+                if (local_builtin_name and assign_lhs is not None
+                        and self._is_safe_callee(callee_name, self._language)):
+                    self._add_dfg_edge(caller_vid, assign_lhs, DfgType.FORWARD_SLICE.value)
                 if self._language == "go":
                     from core.graph.go import call_targets, result_slots
                     targets = call_targets(self.graph, caller_vid)

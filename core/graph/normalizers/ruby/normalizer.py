@@ -1253,7 +1253,7 @@ class Normalizer:
         #                  constant  '.' identifier argument_list?
         #                  receiver   '.' identifier argument_list?
         method_node = node if node.type in ("identifier", "hash_key_symbol") else None
-        receiver = self._find_child_by_type(node, "receiver")
+        receiver = node.child_by_field_name("receiver") or self._find_child_by_type(node, "receiver")
         call_op = self._find_child_by_type(node, "call_operator")
 
         # Collect all identifier/constant children
@@ -1264,7 +1264,10 @@ class Normalizer:
         has_dot = call_op is not None or any(
             c.type == "." and self._text(c).strip() == "." for c in node.children)
 
-        if has_dot and len(idents) >= 2:
+        if receiver and node.child_by_field_name("method"):
+            method_node = node.child_by_field_name("method")
+            has_dot = True
+        elif has_dot and len(idents) >= 2:
             # Method call: first ident is receiver, last is method
             if not receiver:
                 receiver = idents[0]
@@ -1287,7 +1290,7 @@ class Normalizer:
         # When receiver or constant exists, build qualified name (e.g. "ERB.new")
         if method_name:
             recv = receiver or self._find_child_by_type(node, "constant")
-            if recv:
+            if recv and recv.type != "array":
                 recv_name = self._text(recv).strip()
                 if recv_name:
                     method_name = f"{recv_name}.{method_name}"
@@ -1328,7 +1331,19 @@ class Normalizer:
 
         # Walk receiver
         recv_node = receiver or self._find_child_by_type(node, "constant")
-        if recv_node:
+        if recv_node and recv_node.type == "array":
+            recv_pos = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": "[]",
+                "lineno": self._lineno(recv_node), "language": self.language,
+                "attrs": {"type": "array", "raw_type": "array"},
+            })
+            self._ast_edge(add_edge, pos, recv_pos, AstRole.OPERAND.value)
+            items = (c for c in recv_node.named_children if not c.is_extra)
+            for index, item in enumerate(items):
+                child = self._walk_node(item, add_node, add_edge, ctx_stack, file_path, index)
+                if child is not None:
+                    self._ast_edge(add_edge, recv_pos, child, "item", {"index": index})
+        elif recv_node:
             recv_pos = self._walk_node(recv_node, add_node, add_edge,
                                        ctx_stack, file_path, 0)
             if recv_pos is not None:
