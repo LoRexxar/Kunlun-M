@@ -61,3 +61,15 @@ def test_reentry(tmp_path, module, base):
         for key in ("RUNNING_PATH", "EXPORT_PATH"):
             directory = tmp_path / base / key.split("_")[0].lower()
             assert Path(values[key]) == directory and directory.is_dir()
+
+
+@pytest.mark.parametrize("module,base", [("settings", "tmp"), ("settings_ci", "tmp/ci")])
+@pytest.mark.parametrize("leaf", ["running", "export"])
+def test_file_in_place(tmp_path, module, base, leaf):
+    path = _copy(tmp_path, module)
+    occupied = tmp_path / base / leaf
+    occupied.parent.mkdir(parents=True)
+    occupied.write_bytes(b"guard")
+    with pytest.raises(FileExistsError):
+        runpy.run_path(str(path))
+    assert occupied.read_bytes() == b"guard"
