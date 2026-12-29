@@ -79,3 +79,8 @@ def call_bindings(graph, call):
         else:
             return []
     return result if cursor == len(positional) and not keywords else []
+
+
+def dispatch_enabled(graph, call, receiver):
+    """给定已求值接收者，决定是否继续求实参并派发。只有 nil 短路。"""
+    return graph.vs[call].attributes().get("ruby_dispatch") != "safe" or receiver is not None

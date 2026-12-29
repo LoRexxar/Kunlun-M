@@ -6088,6 +6088,9 @@ class DataFlowBuilder(BaseEdgeBuilder):
         if (self._language == "cpp" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "cpp_binding", "")):
             return
+        if (self._language == "ruby" and dfg_type == DfgType.SAME.value
+                and _vattr(self.graph.vs[tgt], "ruby_binding", "")):
+            return
         if (self._language == "rust" and dfg_type == DfgType.SAME.value
                 and _vattr(self.graph.vs[tgt], "rust_binding", "")):
             return

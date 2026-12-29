@@ -45,7 +45,7 @@ _GRAPH_BUILD_VERSIONS = {
     "go": 15,
     "c": 12,
     "cpp": 13,
-    "ruby": 7,
+    "ruby": 8,
     "rust": 5,
     "csharp": 6,
     "kotlin": 8,

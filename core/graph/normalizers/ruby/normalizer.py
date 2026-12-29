@@ -86,7 +86,9 @@ class _MethodScope(list):
     def __init__(self, stack, methods):
         super().__init__(stack)
         self.methods = methods
-        self.locals = set()
+        self.locals = {}
+        self.merged = set()
+        self.in_block = False
 
 
 class Normalizer:
@@ -436,11 +438,28 @@ class Normalizer:
             return self._walk_children(node, add_node, add_edge, ctx_stack,
                                         file_path, depth)
 
+        if ntype == "range":
+            operator = next(c.type for c in node.children if c.type in ("..", "..."))
+            span = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": operator,
+                "lineno": self._lineno(node), "language": self.language,
+                "attrs": {"raw_type": "range", "type": "range", "operator": operator},
+            })
+            for role, field in (("left", "begin"), ("right", "end")):
+                part = node.child_by_field_name(field)
+                if part is not None:
+                    value = self._walk_node(part, add_node, add_edge, ctx_stack, file_path, depth)
+                    if value is not None:
+                        self._ast_edge(add_edge, span, value, role)
+                        add_edge({"label": EdgeLabel.DFG.value, "source": value,
+                                  "target": span, "attrs": {"type": role}})
+            return span
+
         # ---- Splat / Arguments / etc. ----------------------------------
         if ntype in ("argument_list", "arguments",
                      "method_parameters", "parameter",
                      "block_parameter", "hash_splat",
-                     "splat", "range", "scope",
+                     "splat", "scope",
                      "else", "then", "end",
                      "do_block", "body_statement",
                      "elsif", "when", "rescue",
@@ -589,7 +608,6 @@ class Normalizer:
 
         # 默认表达式属于声明，是否取用由每次调用决定。
         for index, (param, pname) in enumerate(params):
-            ctx_stack.locals.add(pname)
             keyword = param.type == "keyword_parameter"
             default = param.child_by_field_name("value")
             kind = "keyword" if keyword else "positional"
@@ -604,6 +622,7 @@ class Normalizer:
             })
             add_edge({"label": EdgeLabel.OWN.value, "source": pos, "target": target,
                       "attrs": {"index": index}})
+            ctx_stack.locals[pname] = target
             if default is not None:
                 value = self._walk_node(default, add_node, add_edge, ctx_stack, file_path, index)
                 if value is not None:
@@ -698,6 +717,11 @@ class Normalizer:
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
+        outer = ctx_stack
+        ctx_stack = _MethodScope(outer, set())
+        ctx_stack.in_block = True
+        if isinstance(outer, _MethodScope):
+            ctx_stack.locals.update(outer.locals)
         ctx_stack.append((pos, NodeLabel.FUNCTION.value))
 
         # Walk block parameters
@@ -747,6 +771,7 @@ class Normalizer:
                             "target": p_pos,
                             "attrs": {"index": param_idx},
                         })
+                        ctx_stack.locals[pname] = p_pos
                         # Fix 31b: iterator data flow (identifier form,
                         # tree-sitter-ruby bare block params)
                         if receiver_pos is not None:
@@ -758,16 +783,16 @@ class Normalizer:
                             })
                         param_idx += 1
 
-        # Walk body
-        body = self._find_child_by_type(node, "body_statement")
+        body = self._find_child_by_type(node, "block_body", "body_statement")
         if body:
-            for idx, child in enumerate(body.children):
-                if child.type in _SKIP_TYPES:
-                    continue
-                self._walk_node(child, add_node, add_edge, ctx_stack,
-                                file_path, idx)
-
-        ctx_stack.pop()
+            tail = None
+            for idx, child in enumerate(body.named_children):
+                if not child.is_extra:
+                    tail = self._walk_node(child, add_node, add_edge, ctx_stack, file_path, idx)
+            if tail is not None:
+                self._ast_edge(add_edge, pos, tail, "value")
+                add_edge({"label": EdgeLabel.DFG.value, "source": tail,
+                          "target": pos, "attrs": {"type": "block_result"}})
         return pos
 
     # ===================================================================
@@ -1233,9 +1258,21 @@ class Normalizer:
 
     def _bare_value(self, node, add_node, add_edge, ctx_stack, file_path, depth):
         """裸读和关键字简写使用相同的局部优先规则。"""
-        if not isinstance(ctx_stack, _MethodScope) or len(ctx_stack) != 2:
+        if not isinstance(ctx_stack, _MethodScope):
             return None
         name = self._text(node)
+        source = ctx_stack.locals.get(name)
+        if source is not None and (ctx_stack.in_block or name in ctx_stack.merged):
+            read = add_node({
+                "label": NodeLabel.IDENTIFIER.value, "name": name,
+                "lineno": self._lineno(node), "language": self.language,
+                "attrs": {"type": IdentifierType.VARIABLE.value, "ruby_binding": True},
+            })
+            add_edge({"label": EdgeLabel.DFG.value, "source": source,
+                      "target": read, "attrs": {"type": "same"}})
+            return read
+        if len(ctx_stack) != 2:
+            return None
         if name in ctx_stack.locals:
             return self._walk_identifier(node, add_node, file_path)
         if name in ctx_stack.methods:
@@ -1247,65 +1284,14 @@ class Normalizer:
         lineno = self._lineno(node)
         text = self._text(node).strip()
 
-        # tree-sitter-ruby call:
-        #   function_call:  identifier argument_list?
-        #   method_call:    identifier '.' identifier argument_list?
-        #                  constant  '.' identifier argument_list?
-        #                  receiver   '.' identifier argument_list?
-        method_node = node if node.type in ("identifier", "hash_key_symbol") else None
-        # 仅提升可直接建点的接收者，避免将复合表达式末项当成整个对象。
         receiver = node.child_by_field_name("receiver")
-        if receiver is None or receiver.type not in ("array", "identifier", "constant"):
-            receiver = self._find_child_by_type(node, "receiver")
-        call_op = self._find_child_by_type(node, "call_operator")
-
-        # Collect all identifier/constant children
-        idents = [c for c in node.children
-                  if c.type in ("identifier", "constant")]
-
-        # Detect dot separator (tree-sitter-ruby uses literal "." not "call_operator")
-        has_dot = call_op is not None or any(
-            c.type == "." and self._text(c).strip() == "." for c in node.children)
-
-        if receiver and node.child_by_field_name("method"):
-            method_node = node.child_by_field_name("method")
-            has_dot = True
-        elif has_dot and len(idents) >= 2:
-            # Method call: first ident is receiver, last is method
-            if not receiver:
-                receiver = idents[0]
-            method_node = idents[-1]
-        elif idents:
-            if not receiver:
-                # Could be constant.method (ERB.new) or just method
-                if idents[0].type == "constant":
-                    receiver = idents[0]
-                    if len(idents) > 1:
-                        method_node = idents[-1]
-                    # else: bare constant call — rare
-                else:
-                    method_node = idents[0]
-            else:
-                method_node = idents[-1] if idents else None
-
-        method_name = self._text(method_node) if method_node else ""
-
-        # When receiver or constant exists, build qualified name (e.g. "ERB.new")
-        if method_name:
-            recv = receiver or self._find_child_by_type(node, "constant")
-            if recv and recv.type != "array":
-                recv_name = self._text(recv).strip()
-                if recv_name:
-                    method_name = f"{recv_name}.{method_name}"
-            else:
-                # Chained call: receiver is a nested call node (e.g. Rails.logger
-                # in Rails.logger.info). Use its text as qualified name prefix.
-                first_child = node.children[0] if node.children else None
-                if (first_child and first_child.type == "call" and has_dot
-                        and method_node):
-                    recv_text = self._text(first_child).strip()
-                    if recv_text:
-                        method_name = f"{recv_text}.{method_name}"
+        has_dot = receiver is not None
+        safe = has_dot and any(c.type == "&." for c in node.children)
+        method_node = node.child_by_field_name("method") if node.type == "call" else node
+        member = self._text(method_node) if method_node else ""
+        method_name = member
+        if receiver and receiver.type in ("constant", "identifier", "call"):
+            method_name = f"{self._text(receiver)}.{member}"
 
         # Check for import/mixin calls
         if not receiver and method_name in _IMPORT_CALLS:
@@ -1328,12 +1314,20 @@ class Normalizer:
                 "type": op_type.value,
                 "text": text,
                 "raw_type": "call",
+                **({"ruby_member": member, "ruby_dispatch": "safe" if safe else "member"}
+                   if has_dot else {}),
             },
         })
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # Walk receiver
-        recv_node = receiver or self._find_child_by_type(node, "constant")
+        recv_pos = None
+        recv_node = receiver
+        while recv_node and recv_node.type == "parenthesized_statements":
+            parts = [c for c in recv_node.named_children if not c.is_extra]
+            if len(parts) != 1:
+                break
+            recv_node = parts[0]
         if recv_node and recv_node.type == "array":
             recv_pos = add_node({
                 "label": NodeLabel.OPERATOR.value, "name": "[]",
@@ -1352,6 +1346,8 @@ class Normalizer:
             if recv_pos is not None:
                 self._ast_edge(add_edge, pos, recv_pos, AstRole.OPERAND.value)
 
+        # 先求接收者。空导航跳过整个实参列表，保留两条路径各自的写点。
+        before = ctx_stack.locals.copy() if safe and isinstance(ctx_stack, _MethodScope) else {}
         # Walk arguments
         args = self._find_child_by_type(node, "argument_list", "arguments")
         if args:
@@ -1380,14 +1376,31 @@ class Normalizer:
                 if a_pos is not None:
                     self._ast_edge(add_edge, pos, a_pos, AstRole.ARG.value, extra=attrs)
 
-        # Walk block (do...end / {})
-        # Fix 31b: route blocks directly so the iterator receiver flows
-        # into the block parameters (X.each { |i| } => dfg receiver -> i).
+        for name, prior in before.items():
+            written = ctx_stack.locals[name]
+            if prior is None or written == prior or recv_pos is None:
+                continue
+            merge = add_node({
+                "label": NodeLabel.OPERATOR.value, "name": name,
+                "lineno": lineno, "language": self.language,
+                "attrs": {"type": "conditional", "raw_type": "safe_merge"},
+            })
+            self._ast_edge(add_edge, pos, merge, "effect")
+            self._ast_edge(add_edge, merge, recv_pos, "condition")
+            for role, source in (("ifnil", prior), ("ifpresent", written)):
+                self._ast_edge(add_edge, merge, source, role)
+                add_edge({"label": EdgeLabel.DFG.value, "source": source,
+                          "target": merge, "attrs": {"type": role}})
+            ctx_stack.locals[name] = merge
+            ctx_stack.merged.add(name)
+
         block = self._find_child_by_type(node, "block", "do_block")
         if block:
-            self._walk_block_func(block, add_node, add_edge, ctx_stack,
-                                  file_path, depth,
-                                  receiver_pos=recv_pos if recv_node else None)
+            func = self._walk_block_func(block, add_node, add_edge, ctx_stack,
+                                         file_path, depth, receiver_pos=recv_pos)
+            self._ast_edge(add_edge, pos, func, "block")
+            add_edge({"label": EdgeLabel.DFG.value, "source": func,
+                      "target": pos, "attrs": {"type": "block_result"}})
 
         # NOTE: use edge generation moved to UseEdgeBuilder (phase 2).
 
@@ -1548,11 +1561,12 @@ class Normalizer:
         self._own_edge(add_edge, ctx_stack, pos, depth)
 
         # 左端从赋值开始就是局部名，不能解释成无参调用。
-        if isinstance(ctx_stack, _MethodScope) and left and left.type == "identifier":
-            ctx_stack.locals.add(left_text)
+        local = isinstance(ctx_stack, _MethodScope) and left and left.type == "identifier"
+        if local:
+            ctx_stack.locals.setdefault(left_text, None)
         if left:
-            left_pos = self._walk_node(left, add_node, add_edge,
-                                        ctx_stack, file_path, 0)
+            left_pos = (self._walk_identifier(left, add_node, file_path) if local else
+                        self._walk_node(left, add_node, add_edge, ctx_stack, file_path, 0))
             if left_pos is not None:
                 self._ast_edge(add_edge, pos, left_pos, AstRole.LHS.value)
         if right:
@@ -1561,6 +1575,9 @@ class Normalizer:
             if right_pos is not None:
                 self._ast_edge(add_edge, pos, right_pos, AstRole.RHS.value)
 
+        if local:
+            ctx_stack.locals[left_text] = left_pos
+            ctx_stack.merged.discard(left_text)
         return pos
 
     # ===================================================================

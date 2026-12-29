@@ -337,7 +337,10 @@ def test_explicit_receiver(tmp_path, expr):
     for call in calls(g):
         assert g.vs[call]["type"] == "method_call"
         assert len(targets(g, call, "operand")) == 1
-        assert not g.es.select(_source=call, label="use")
+        # 内层 reverse 可有独立的内建目标，但两次调用都不得绑定本地方法。
+        assert all(g.vs[e.target]["raw_type"] != "method"
+                   for e in g.es.select(_source=call, label="use"))
+        assert not any(g.vs[i]["name"] == "n" for i in incoming(g, call))
     assert not incoming(g, g.vs.find(label="parameter").index)
 
 
